@@ -1,0 +1,826 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: mydgx-tray\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "RAM libre: %s / %s"
+msgstr "Free RAM: %s / %s"
+
+msgid "RAM libre: —"
+msgstr "Free RAM: —"
+
+msgid "Restaurando estado anterior"
+msgstr "Restoring previous state"
+
+msgid "Ejecutando benchmarks"
+msgstr "Running benchmarks"
+
+msgid "%d/%d modelos"
+msgstr "%d/%d models"
+
+msgid "Los modelos y perfiles anteriores se restaurarán al terminar."
+msgstr "Previous models and profiles will be restored when finished."
+
+msgid "Cambiar equipo"
+msgstr "Switch device"
+
+msgid "Comprobando"
+msgstr "Checking"
+
+msgid "Online"
+msgstr "Online"
+
+msgid "Offline"
+msgstr "Offline"
+
+msgid "Detener conexión y túnel"
+msgstr "Stop connection and tunnel"
+
+msgid "Iniciar conexión y túnel"
+msgstr "Start connection and tunnel"
+
+msgid "Conectar"
+msgstr "Connect"
+
+msgid "Apagar equipo"
+msgstr "Shut down device"
+
+msgid "Apagar…"
+msgstr "Shut down…"
+
+msgid "Reiniciar…"
+msgstr "Restart…"
+
+msgid "Actualizar ahora"
+msgstr "Refresh now"
+
+msgid "Preferencias…"
+msgstr "Settings…"
+
+msgid "Perfiles cargados: %d/2"
+msgstr "Loaded profiles: %d/2"
+
+msgid "%d modelo(s)"
+msgstr "%d model(s)"
+
+msgid "%s · encendido desde Modelos"
+msgstr "%s · started from Models"
+
+msgid "Apagar %s"
+msgstr "Stop %s"
+
+msgid "predeterminado"
+msgstr "default"
+
+msgid "Detener %s"
+msgstr "Stop %s"
+
+msgid "Preparando perfil…"
+msgstr "Preparing profile…"
+
+msgid "Ningún perfil cargado"
+msgstr "No profile loaded"
+
+msgid "Arrancar otro perfil"
+msgstr "Start another profile"
+
+msgid "%s · cargado · %s"
+msgstr "%s · loaded · %s"
+
+msgid "%s · predeterminado · %s"
+msgstr "%s · default · %s"
+
+msgid "Abrir Dashboard"
+msgstr "Open Dashboard"
+
+msgid "Copiar contraseña del dashboard"
+msgstr "Copy dashboard password"
+
+msgid "Abrir Open WebUI"
+msgstr "Open Open WebUI"
+
+msgid "Abrir ComfyUI"
+msgstr "Open ComfyUI"
+
+msgid "Abrir %s"
+msgstr "Open %s"
+
+msgid "Abrir Terminal SSH"
+msgstr "Open SSH Terminal"
+
+msgid "Agentes de código · sin modelo adecuado"
+msgstr "Coding agents · no suitable model"
+
+msgid "Agentes de código"
+msgstr "Coding agents"
+
+msgid "%s · plan, solo lectura"
+msgstr "%s · plan, read-only"
+
+msgid "%s · edición (--active)"
+msgstr "%s · edit (--active)"
+
+msgid "¿Detener %s?"
+msgstr "Stop %s?"
+
+msgid "Se descargarán sus modelos y se parará su app si tiene una. No volverá a arrancar en el próximo inicio."
+msgstr "Its models will be unloaded and its app stopped, if it has one. It won't start again on next boot."
+
+msgid "Detener perfil"
+msgstr "Stop profile"
+
+msgid "¿Apagar %s?"
+msgstr "Shut down %s?"
+
+msgid "Se quitará del perfil Quick y liberará su memoria."
+msgstr "It will be removed from the Quick profile and its memory freed."
+
+msgid "Apagar modelo"
+msgstr "Stop model"
+
+msgid "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?"
+msgstr "The device's models and services will be stopped. The app will then check that the shutdown has completed. Are you sure you want to continue?"
+
+msgid "¿Reiniciar %s?"
+msgstr "Restart %s?"
+
+msgid "Se detendrán los modelos y servicios del equipo y se reiniciará. La aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?"
+msgstr "The device's models and services will be stopped and it will restart. The app will wait for it to respond again and reconnect the tunnel. Are you sure you want to continue?"
+
+msgid "Reiniciar equipo"
+msgstr "Restart device"
+
+msgid "No hay perfiles cargados."
+msgstr "No profiles are loaded."
+
+msgid "Los %d perfil(es) cargados seguirán funcionando."
+msgstr "The %d loaded profile(s) will keep running."
+
+msgid "Este perfil será el predeterminado para el próximo arranque. "
+msgstr "This profile will be the default on next boot. "
+
+msgid "%s\n\nMemoria adicional: %s\nMemoria total prevista: %s de %s\nReserva del sistema: %s\nModelos compartidos: %d\n\n%sLa aplicación mostrará y supervisará la descarga y la carga, que pueden tardar más de 15 minutos. ¿Está seguro de que desea continuar?"
+msgstr "%s\n\nAdditional memory: %s\nExpected total memory: %s of %s\nSystem reserve: %s\nShared models: %d\n\n%sThe app will show and monitor the download and loading, which may take more than 15 minutes. Are you sure you want to continue?"
+
+msgid "¿Arrancar %s?"
+msgstr "Start %s?"
+
+msgid "Arrancar perfil"
+msgstr "Start profile"
+
+msgid "No se puede arrancar el perfil"
+msgstr "Can't start the profile"
+
+msgid "El identificador del perfil no es válido."
+msgstr "The profile identifier is invalid."
+
+msgid "MyDGX devolvió HTTP %d."
+msgstr "MyDGX returned HTTP %d."
+
+msgid "El certificado CA configurado no es válido."
+msgstr "The configured CA certificate is invalid."
+
+msgid "La URL de MyDGX no es válida."
+msgstr "The MyDGX URL is invalid."
+
+msgid "MyDGX devolvió una respuesta no válida."
+msgstr "MyDGX returned an invalid response."
+
+msgid "Mi DGX"
+msgstr "My DGX"
+
+msgid "El alias del equipo no es válido."
+msgstr "The device alias isn’t valid."
+
+msgid "El servidor debe usar http o https y tener una dirección válida."
+msgstr "The server must use http or https and have a valid address."
+
+msgid "La URL de Open WebUI debe ser una dirección http o https válida."
+msgstr "The Open WebUI URL must be a valid http or https address."
+
+msgid "La configuración SSH contiene valores no válidos."
+msgstr "The SSH configuration contains invalid values."
+
+msgid "La configuración del túnel contiene puertos no válidos."
+msgstr "The tunnel configuration contains invalid ports."
+
+msgid "El directorio remoto de despliegue no es válido."
+msgstr "The remote deployment directory is invalid."
+
+msgid "Debe existir al menos un perfil de conexión."
+msgstr "There must be at least one connection profile."
+
+msgid "El perfil activo no existe."
+msgstr "The active profile doesn’t exist."
+
+msgid "Los alias e identificadores de los perfiles deben ser únicos."
+msgstr "Profile aliases and identifiers must be unique."
+
+msgid "Equipo actual"
+msgstr "Current device"
+
+msgid "La cuenta de la clave API no es válida."
+msgstr "The API key account is not valid."
+
+msgid "La clave API debe tener entre 16 y 512 caracteres imprimibles, sin espacios."
+msgstr "The API key must have 16 to 512 printable characters, without spaces."
+
+msgid "El archivo de credenciales no es un archivo normal."
+msgstr "The credentials file is not a regular file."
+
+msgid "Cancelar"
+msgstr "Cancel"
+
+msgid "Aceptar"
+msgstr "OK"
+
+msgid "límite de 2 perfiles o Quick"
+msgstr "limit of 2 profiles or Quick"
+
+msgid "alias y puerto en uso"
+msgstr "alias and port in use"
+
+msgid "alias en uso"
+msgstr "alias in use"
+
+msgid "puerto %s ocupado"
+msgstr "port %s in use"
+
+msgid "total %s > %s"
+msgstr "total %s > %s"
+
+msgid "necesita %s + %s reserva"
+msgstr "needs %s + %s reserve"
+
+msgid "no disponible"
+msgstr "unavailable"
+
+msgid "Ya hay dos perfiles o modelos Quick cargados."
+msgstr "Two profiles or Quick models are already loaded."
+
+msgid "Alias incompatibles: %s; puertos ocupados: %s."
+msgstr "Incompatible aliases: %s; ports in use: %s."
+
+msgid "Alias incompatibles: %s."
+msgstr "Incompatible aliases: %s."
+
+msgid "Puertos ocupados: %s."
+msgstr "Ports in use: %s."
+
+msgid "Los perfiles requieren %s en total y la capacidad segura es %s."
+msgstr "The profiles need %s in total and the safe capacity is %s."
+
+msgid "Se necesitan %s adicionales más %s de reserva; hay %s libres."
+msgstr "%s more plus %s of reserve are needed; %s are free."
+
+msgid "La combinación no supera el preflight de memoria y compatibilidad."
+msgstr "This combination doesn’t pass the memory and compatibility preflight."
+
+msgid "Comprobando modelos del gateway…"
+msgstr "Checking gateway models…"
+
+msgid "No conectado"
+msgstr "Not connected"
+
+msgid "Benchmarks %d%%"
+msgstr "Benchmarks %d%%"
+
+msgid "Perfil cargado: %s"
+msgstr "Profile loaded: %s"
+
+msgid "Restaurando estado · Benchmarks"
+msgstr "Restoring state · Benchmarks"
+
+msgid "Ejecutando benchmarks · %d%%"
+msgstr "Running benchmarks · %d%%"
+
+msgid "Suite de benchmarks"
+msgstr "Benchmark suite"
+
+msgid "Internet"
+msgstr "Internet"
+
+msgid "LAN"
+msgstr "LAN"
+
+msgid "Conectado a %s · %s"
+msgstr "Connected to %s · %s"
+
+msgid "MyDGX no está conectado."
+msgstr "MyDGX isn’t connected."
+
+msgid "Spark saturado (memoria)"
+msgstr "Spark saturated (memory)"
+
+msgid "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI."
+msgstr "The Spark answers over SSH, but it is running out of memory and MyDGX takes too long to reply. Stop a model or cancel the ComfyUI job."
+
+msgid "MyDGX tarda en responder"
+msgstr "MyDGX is slow to respond"
+
+msgid "El Spark responde por SSH, pero la API de MyDGX no contestó a tiempo."
+msgstr "The Spark answers over SSH, but the MyDGX API did not reply in time."
+
+msgid "Autenticación requerida"
+msgstr "Authentication required"
+
+msgid "MyDGX está disponible, pero falta la clave API. Añádela en Preferencias o deja que la extensión la importe por SSH."
+msgstr "MyDGX is available, but the API key is missing. Add it in Preferences or let the extension import it over SSH."
+
+msgid "Apagado"
+msgstr "Off"
+
+msgid "Undeployed"
+msgstr "Undeployed"
+
+msgid "Clave API importada · conectando…"
+msgstr "API key imported · connecting…"
+
+msgid "Completa host, usuario y puerto SSH del perfil."
+msgstr "Fill in the profile’s SSH host, user, and port."
+
+msgid "en la red local"
+msgstr "on the local network"
+
+msgid "por internet"
+msgstr "over the internet"
+
+msgid "%s seleccionado (%s)"
+msgstr "%s selected (%s)"
+
+msgid "Equipo seleccionado automáticamente"
+msgstr "Device selected automatically"
+
+msgid "%s está disponible %s; MyDGX lo usa en lugar de %s."
+msgstr "%s is available %s; MyDGX uses it instead of %s."
+
+msgid "%s no responde; MyDGX usa %s %s."
+msgstr "%s does not respond; MyDGX uses %s %s."
+
+msgid "Buscando equipos disponibles…"
+msgstr "Looking for available devices…"
+
+msgid "Conectando…"
+msgstr "Connecting…"
+
+msgid "Esperando red para reconectar…"
+msgstr "Waiting for network to reconnect…"
+
+msgid "Red disponible · reconectando…"
+msgstr "Network available · reconnecting…"
+
+msgid "Conexión restaurada"
+msgstr "Connection restored"
+
+msgid "MyDGX se reconectó automáticamente a %s."
+msgstr "MyDGX reconnected automatically to %s."
+
+msgid "Reintentando conexión…"
+msgstr "Retrying connection…"
+
+msgid "LAN disponible · cambiando ruta…"
+msgstr "LAN available · switching route…"
+
+msgid "No se pudo cambiar a LAN"
+msgstr "Couldn’t switch to LAN"
+
+msgid "El túnel SSH no pudo iniciarse. Revisa el log del perfil en ~/.MyDGX/logs."
+msgstr "The SSH tunnel couldn’t start. Check the profile’s log in ~/.MyDGX/logs."
+
+msgid "Túneles externos disponibles · %s"
+msgstr "External tunnels available · %s"
+
+msgid "Túnel activo · %s"
+msgstr "Tunnel active · %s"
+
+msgid "Conexión fallida"
+msgstr "Connection failed"
+
+msgid "Túnel detenido · %s"
+msgstr "Tunnel stopped · %s"
+
+msgid "Túnel detenido"
+msgstr "Tunnel stopped"
+
+msgid "Actualizando…"
+msgstr "Refreshing…"
+
+msgid "Open WebUI no disponible"
+msgstr "Open WebUI unavailable"
+
+msgid "ComfyUI no disponible"
+msgstr "ComfyUI unavailable"
+
+msgid "%s no responde en el puerto %s del DGX. Revisa en Perfiles que el puerto web coincida con el que usa la app."
+msgstr "%s is not responding on DGX port %s. Check in Profiles that the web port matches the one the app uses."
+
+msgid "%s no tiene un puerto web válido"
+msgstr "%s has no valid web port"
+
+msgid "Espera a que termine la operación en curso para abrir %s"
+msgstr "Wait for the current operation to finish to open %s"
+
+msgid "%s no disponible"
+msgstr "%s unavailable"
+
+msgid "%s no responde en el puerto %s. Comprueba que su start.sh use MYDGX_APP_PORT y que el puerto local esté libre en este equipo."
+msgstr "%s does not respond on port %s. Check that its start.sh uses MYDGX_APP_PORT and that the local port is free on this computer."
+
+msgid "No se puede copiar la contraseña del dashboard: solo está disponible hasta el primer inicio de sesión, o no se pudo leer por SSH."
+msgstr "Cannot copy the dashboard password: it is only available until the first login, or it could not be read over SSH."
+
+msgid "Contraseña del dashboard copiada · se borra en 60 s"
+msgstr "Dashboard password copied · cleared in 60 s"
+
+msgid "Contraseña copiada"
+msgstr "Password copied"
+
+msgid "No se encontró ningún terminal. Indica uno en Preferencias."
+msgstr "No terminal was found. Set one in Preferences."
+
+msgid "El gateway no publica modelos: no hay ningún perfil cargado."
+msgstr "The gateway isn’t publishing any models: no profile is loaded."
+
+msgid "El gateway de MyDGX no responde por el túnel."
+msgstr "The MyDGX gateway isn’t responding through the tunnel."
+
+msgid "No hay ningún modelo de texto cargado. Carga un perfil con un modelo de chat."
+msgstr "No text model is loaded. Load a profile with a chat model."
+
+msgid "Ningún modelo de texto llega a %dk de contexto (cargados: %s). Sube el contexto del perfil o carga otro modelo."
+msgstr "No text model reaches %dk of context (loaded: %s). Increase the profile’s context or load another model."
+
+msgid "Los modelos con contexto suficiente no admiten tool calling (llama.cpp sin --jinja)."
+msgstr "Models with enough context don’t support tool calling (llama.cpp without --jinja)."
+
+msgid "%s no se puede abrir: %s"
+msgstr "%s can’t be opened: %s"
+
+msgid "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh."
+msgstr "In Local project, select a MyDGX folder that contains start.sh."
+
+msgid "La operación SSH falló (código %d). Comprueba la clave y la regla sudoers limitada."
+msgstr "The SSH operation failed (code %d). Check the key and the limited sudoers rule."
+
+msgid "Error al apagar"
+msgstr "Couldn’t shut down"
+
+msgid "No se pudo confirmar la orden para %s."
+msgstr "Couldn’t confirm the command for %s."
+
+msgid "Apagando…"
+msgstr "Shutting down…"
+
+msgid "Apagado solicitado"
+msgstr "Shutdown requested"
+
+msgid "Esperando confirmación de %s."
+msgstr "Waiting for confirmation from %s."
+
+msgid "Equipo apagado"
+msgstr "Device off"
+
+msgid "%s dejó de responder por SSH."
+msgstr "%s stopped responding over SSH."
+
+msgid "Apagado no confirmado"
+msgstr "Shutdown not confirmed"
+
+msgid "%s continúa respondiendo por SSH."
+msgstr "%s is still responding over SSH."
+
+msgid "Error al reiniciar"
+msgstr "Couldn’t restart"
+
+msgid "Reiniciando…"
+msgstr "Restarting…"
+
+msgid "Reinicio solicitado"
+msgstr "Restart requested"
+
+msgid "Esperando a que %s vuelva a responder."
+msgstr "Waiting for %s to respond again."
+
+msgid "Reinicio no confirmado"
+msgstr "Restart not confirmed"
+
+msgid "Reiniciado"
+msgstr "Restarted"
+
+msgid "Equipo reiniciado"
+msgstr "Device restarted"
+
+msgid "%s vuelve a responder por SSH."
+msgstr "%s is responding over SSH again."
+
+msgid "Sin respuesta tras reiniciar"
+msgstr "No response after restart"
+
+msgid "%s no ha vuelto a responder por SSH en 5 minutos."
+msgstr "%s hasn't responded over SSH for 5 minutes."
+
+msgid "No se puede arrancar el perfil: %s"
+msgstr "Can’t start the profile: %s"
+
+msgid "Recuperando seguimiento · intento %d/10"
+msgstr "Resuming tracking · attempt %d/10"
+
+msgid "No se pudo cargar el perfil: %s"
+msgstr "Couldn’t load the profile: %s"
+
+msgid "La carga del perfil no terminó en 30 minutos."
+msgstr "The profile didn’t finish loading within 30 minutes."
+
+msgid "Error al cargar %s"
+msgstr "Couldn’t load %s"
+
+msgid "Modelo apagado: %s"
+msgstr "Model stopped: %s"
+
+msgid "Perfil detenido: %s"
+msgstr "Profile stopped: %s"
+
+msgid "Perfil detenido"
+msgstr "Profile stopped"
+
+msgid "%s se detuvo en %s."
+msgstr "%s stopped on %s."
+
+msgid "Preparando perfil · %d%%"
+msgstr "Preparing profile · %d%%"
+
+msgid "Perfil cargado"
+msgstr "Profile loaded"
+
+msgid "Error al cargar el perfil"
+msgstr "Couldn’t load the profile"
+
+msgid "Perfil en cola"
+msgstr "Profile queued"
+
+msgid "Modelo cargado"
+msgstr "Model loaded"
+
+msgid "Cargando modelo"
+msgstr "Loading model"
+
+msgid "Instalando modelo"
+msgstr "Installing model"
+
+msgid "Descargando modelo"
+msgstr "Downloading model"
+
+msgid "Comprobando modelos"
+msgstr "Checking models"
+
+msgid "Error al cargar perfil"
+msgstr "Couldn’t load profile"
+
+msgid "%s está listo en %s."
+msgstr "%s is ready on %s."
+
+msgid "%s en %s."
+msgstr "%s on %s."
+
+msgid "MyDGX no desplegado"
+msgstr "MyDGX not deployed"
+
+msgid "El túnel con %s funciona, pero la API MyDGX no responde."
+msgstr "The tunnel to %s works, but the MyDGX API isn’t responding."
+
+msgid "%s no responde por API ni SSH."
+msgstr "%s isn’t responding over API or SSH."
+
+msgid "Conexión restablecida"
+msgstr "Connection reestablished"
+
+msgid "MyDGX vuelve a responder en %s."
+msgstr "MyDGX is responding again on %s."
+
+msgid "Equipo desconectado"
+msgstr "Device disconnected"
+
+msgid "Se perdió o detuvo la conexión con %s."
+msgstr "The connection to %s was lost or stopped."
+
+msgid "%s ha dejado de responder por API y SSH."
+msgstr "%s stopped responding over API and SSH."
+
+msgid "Spark saturado"
+msgstr "Spark saturated"
+
+msgid "%s se está quedando sin memoria; para un modelo o cancela el trabajo de ComfyUI."
+msgstr "%s is running out of memory; stop a model or cancel the ComfyUI job."
+
+msgid "%s responde por SSH, pero la API de MyDGX no contesta a tiempo."
+msgstr "%s answers over SSH, but the MyDGX API is not replying in time."
+
+msgid "La clave SSH no existe o sus permisos permiten acceso a otros usuarios; usa chmod 600."
+msgstr "The SSH key doesn’t exist or its permissions allow access by other users; use chmod 600."
+
+msgid "Sin SSH configurado"
+msgstr "No SSH configured"
+
+msgid "Equipos"
+msgstr "Devices"
+
+msgid "Mismo formato que MyDGXTray en macOS (~/.MyDGX/config). Puedes copiar ese archivo y la clave SSH desde el Mac."
+msgstr "Same format as MyDGXTray on macOS (~/.MyDGX/config). You can copy that file and the SSH key from the Mac."
+
+msgid "Añadir equipo"
+msgstr "Add device"
+
+msgid "No se pudo leer ~/.MyDGX/config"
+msgstr "~/.MyDGX/config could not be read"
+
+msgid "Equipo activo"
+msgstr "Active device"
+
+msgid "Editar"
+msgstr "Edit"
+
+msgid "Eliminar"
+msgstr "Remove"
+
+msgid "¿Eliminar %s?"
+msgstr "Delete %s?"
+
+msgid "Se quitará de la lista de equipos. La clave API guardada y la clave SSH no se borran."
+msgstr "It will be removed from the device list. The saved API key and the SSH key are not deleted."
+
+msgid "Elegir…"
+msgstr "Choose…"
+
+msgid "Editar %s"
+msgstr "Edit %s"
+
+msgid "Guardar"
+msgstr "Save"
+
+msgid "General"
+msgstr "General"
+
+msgid "Alias"
+msgstr "Alias"
+
+msgid "Intervalo de actualización (s)"
+msgstr "Refresh interval (s)"
+
+msgid "Primero se prueba el host de la red local y, si no responde, el de internet."
+msgstr "The local network host is tried first and, if it does not respond, the internet one."
+
+msgid "Host en la red local"
+msgstr "Local network host"
+
+msgid "Puerto SSH en la red local"
+msgstr "Local network SSH port"
+
+msgid "Usuario"
+msgstr "User"
+
+msgid "Host público (opcional)"
+msgstr "Public host (optional)"
+
+msgid "Puerto SSH público"
+msgstr "Public SSH port"
+
+msgid "Clave privada SSH"
+msgstr "SSH private key"
+
+msgid "Túnel SSH"
+msgstr "SSH tunnel"
+
+msgid "Redirige a este equipo la API, Open WebUI, ComfyUI, el gateway y el DGX Dashboard."
+msgstr "Forwards the API, Open WebUI, ComfyUI, the gateway and the DGX Dashboard to this computer."
+
+msgid "Usar túnel SSH"
+msgstr "Use SSH tunnel"
+
+msgid "Puerto local de la API"
+msgstr "Local API port"
+
+msgid "Puerto local de Open WebUI"
+msgstr "Local Open WebUI port"
+
+msgid "Puerto local de ComfyUI"
+msgstr "Local ComfyUI port"
+
+msgid "Puerto local del gateway"
+msgstr "Local gateway port"
+
+msgid "Puerto local del DGX Dashboard"
+msgstr "Local DGX Dashboard port"
+
+msgid "Acceso directo sin túnel"
+msgstr "Direct access without tunnel"
+
+msgid "Solo se usa con el túnel desactivado."
+msgstr "Only used when the tunnel is off."
+
+msgid "Protocolo"
+msgstr "Protocol"
+
+msgid "Host de la API"
+msgstr "API host"
+
+msgid "Puerto de la API"
+msgstr "API port"
+
+msgid "URL de Open WebUI (opcional)"
+msgstr "Open WebUI URL (optional)"
+
+msgid "Certificado CA (opcional)"
+msgstr "CA certificate (optional)"
+
+msgid "Clave API de MyDGX"
+msgstr "MyDGX API key"
+
+msgid "Se guarda en el llavero de GNOME. Si falta, la extensión la importa por SSH desde el .env del DGX."
+msgstr "Stored in the GNOME keyring. If it is missing, the extension imports it over SSH from the DGX's .env."
+
+msgid "Estado"
+msgstr "Status"
+
+msgid "Comprobando…"
+msgstr "Checking…"
+
+msgid "Nueva clave (vacío = sin cambios)"
+msgstr "New key (empty = unchanged)"
+
+msgid "Importar por SSH"
+msgstr "Import over SSH"
+
+msgid "Borrar"
+msgstr "Delete"
+
+msgid "Proyecto"
+msgstr "Project"
+
+msgid "Proyecto local: clon de MyDGX con start.sh, necesario para Claude Code y OpenCode."
+msgstr "Local project: a MyDGX clone with start.sh, needed for Claude Code and OpenCode."
+
+msgid "Proyecto local"
+msgstr "Local project"
+
+msgid "Directorio remoto"
+msgstr "Remote directory"
+
+msgid "Guardada"
+msgstr "Saved"
+
+msgid "No configurada"
+msgstr "Not set"
+
+msgid "Importando por SSH…"
+msgstr "Importing over SSH…"
+
+msgid "El equipo no responde por SSH."
+msgstr "The device does not respond over SSH."
+
+msgid "No se encontró MYDGX_API_KEY en el .env del DGX."
+msgstr "MYDGX_API_KEY was not found in the DGX's .env."
+
+msgid "Clave API importada y guardada."
+msgstr "API key imported and saved."
+
+msgid "Clave API borrada."
+msgstr "API key deleted."
+
+msgid "%s guardado."
+msgstr "%s saved."
+
+msgid "Barra superior"
+msgstr "Top bar"
+
+msgid "Mostrar GPU y RAM junto al icono"
+msgstr "Show GPU and RAM next to the icon"
+
+msgid "Terminal"
+msgstr "Terminal"
+
+msgid "Para la terminal SSH y los agentes de código. Vacío: se detecta GNOME Console, GNOME Terminal, Ptyxis o x-terminal-emulator. El script a ejecutar se añade al final del comando."
+msgstr "For the SSH terminal and the coding agents. Empty: GNOME Console, GNOME Terminal, Ptyxis or x-terminal-emulator is detected. The script to run is appended to the command."
+
+msgid "Comando del terminal (p. ej. gnome-terminal --)"
+msgstr "Terminal command (e.g. gnome-terminal --)"
+
+msgid "Terminal guardado."
+msgstr "Terminal saved."
+
+msgid "Archivos"
+msgstr "Files"
+
+msgid "Configuración: ~/.MyDGX/config · Hosts SSH conocidos: ~/.MyDGX/known_hosts · Logs del túnel: ~/.MyDGX/logs"
+msgstr "Configuration: ~/.MyDGX/config · Known SSH hosts: ~/.MyDGX/known_hosts · Tunnel logs: ~/.MyDGX/logs"
+
+msgid "Abrir la carpeta ~/.MyDGX"
+msgstr "Open the ~/.MyDGX folder"
+
+msgid "Acerca de"
+msgstr "About"
+
+msgid "Versión %s · extensión de GNOME Shell"
+msgstr "Version %s · GNOME Shell extension"

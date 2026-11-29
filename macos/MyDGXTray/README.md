@@ -4,6 +4,10 @@ Cliente nativo de barra de menús para un equipo con MyDGX. Muestra GPU y memori
 abre el dashboard, Open WebUI y SSH, activa perfiles de inferencia y permite un
 apagado remoto confirmado.
 
+En Linux (Debian 13, GNOME 46–48) hay una extensión de GNOME Shell con el mismo menú y la misma
+configuración: [MyDGX Tray para GNOME](../../linux/README.es.md)
+([English](../../linux/README.md)).
+
 ## Vista de la aplicación
 
 ### Menú de la barra

@@ -1,0 +1,109 @@
+.mydgx-panel {
+  spacing: 6px;
+}
+
+.mydgx-panel-icon {
+  icon-size: 18px;
+}
+
+.mydgx-panel-label {
+  font-feature-settings: "tnum";
+}
+
+.mydgx-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(0, 0, 0, 0.45);
+}
+
+.mydgx-dot-ok {
+  background-color: #76b900;
+}
+
+.mydgx-dot-busy {
+  background-color: #f5a623;
+}
+
+.mydgx-dot-error {
+  background-color: #e01b24;
+}
+
+.mydgx-dot-off {
+  background-color: #9a9996;
+}
+
+.mydgx-header-box {
+  spacing: 4px;
+  padding: 2px 0;
+}
+
+.mydgx-header-title {
+  font-weight: bold;
+}
+
+.mydgx-header-memory {
+  font-size: 0.9em;
+  font-feature-settings: "tnum";
+}
+
+.mydgx-header-error {
+  font-size: 0.85em;
+  color: #ff7b63;
+  max-width: 300px;
+}
+
+.mydgx-bar {
+  height: 6px;
+  border-radius: 3px;
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.mydgx-bar-fill {
+  border-radius: 3px;
+  background-color: #76b900;
+}
+
+.mydgx-bar-warning {
+  background-color: #f5a623;
+}
+
+.mydgx-bar-critical {
+  background-color: #e01b24;
+}
+
+.mydgx-bar-benchmark {
+  background-color: #33d17a;
+}
+
+.mydgx-info {
+  font-size: 0.92em;
+}
+
+.mydgx-info:insensitive {
+  color: inherit;
+}
+
+.mydgx-strong {
+  font-weight: bold;
+}
+
+.mydgx-dim {
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.mydgx-busy {
+  color: #f5c211;
+}
+
+.mydgx-error {
+  color: #ff7b63;
+}
+
+.mydgx-wrap {
+  max-width: 320px;
+}
+
+.mydgx-dialog .message-dialog-description {
+  max-width: 34em;
+}

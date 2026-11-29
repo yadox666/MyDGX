@@ -149,6 +149,10 @@ Para el día a día:
   *Preferencias*.
 - **Idioma:** la app está en español e inglés.
 
+**En Linux:** el mismo menú está disponible como extensión de GNOME Shell para Debian 13 (GNOME 46–48):
+**[MyDGX Tray para GNOME](linux/README.es.md)**. Lee el mismo `~/.MyDGX/config`, así que un Spark ya
+configurado desde el Mac funciona tal cual.
+
 Guía completa, con permisos, claves SSH propias, acceso remoto y solución de
 problemas: **[Inicio rápido con MyDGXTray](docs/es/quickstart.md)**. Sin Mac, o para
 desarrollar, sigue la [instalación manual](#instalación-manual-linux-o-desarrollo).
@@ -1011,6 +1015,7 @@ Modelo completo en [Seguridad](docs/es/seguridad.md).
 - [Conversión segura a modo servidor](docs/es/modo-servidor.md)
 - [MyDGXTray para macOS](macos/MyDGXTray/README.md)
 - [Campos configurables de MyDGXTray](macos/MyDGXTray/PREFERENCIAS.md)
+- [MyDGX Tray para GNOME (Debian 13 y Linux)](linux/README.es.md)
 
 ## Estado del proyecto
 

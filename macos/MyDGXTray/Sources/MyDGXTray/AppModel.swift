@@ -2770,6 +2770,7 @@ final class AppModel: ObservableObject {
         guard await selectSSHEndpoint(profile) else { return -1 }
         try validateSSHCredentials(profile)
         var arguments = sshBaseArguments(profile)
+        arguments += ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
         arguments.append(remoteTarget(profile))
         arguments += remoteArguments
 
@@ -2787,9 +2788,19 @@ final class AppModel: ObservableObject {
                 try process.run()
             } catch {
                 continuation.resume(throwing: error)
+                return
+            }
+            // ConnectTimeout only covers the TCP connect; a session stalled after it (for example through
+            // the router's NAT loopback) would otherwise block refresh() forever via sshIsUnavailable().
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.sshCommandTimeout) {
+                if process.isRunning {
+                    process.terminate()
+                }
             }
         }
     }
+
+    private static let sshCommandTimeout: TimeInterval = 30
 }
 
 enum RemoteActionError: LocalizedError {

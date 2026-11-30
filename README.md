@@ -1008,6 +1008,7 @@ Full model in [Security](docs/en/seguridad.md).
 - [Configuration: variables, secrets and optional services](docs/en/configuracion.md)
 - [Full API reference](docs/en/api.md)
 - [Security and threat model](docs/en/seguridad.md)
+- [Model security: download checks, SUSPICIOUS mark and pinned templates](docs/en/seguridad-modelos.md)
 - [MyDGX assistant and its API](docs/en/asistente-mydgx.md)
 - [Reproducible benchmarks and API](docs/en/benchmarks.md)
 - [OpenAI Gateway clients](docs/en/gateway-clientes.md)
@@ -1019,9 +1020,12 @@ Full model in [Security](docs/en/seguridad.md).
 
 ## Project status
 
-MyDGX is under active development. The interface can be tried on macOS, but
-GPU, DGX OS and systemd operations must be validated on real GB10 hardware before
-being used in production.
+MyDGX is under active development. It is developed and tested on an NVIDIA DGX
+Spark running DGX OS, where all the [benchmarks](docs/en/modelos-probados.md)
+were measured. The ASUS, HP, Lenovo and Dell systems are detected and branded,
+but they have not been tested on real hardware yet: reports from owners are
+welcome in [Issues](https://github.com/yadox666/MyDGX/issues). The interface can
+also be tried on macOS, without the GPU, DGX OS and systemd features.
 
 The screenshots on this page were generated with each vendor's identity
 view in a development environment; unavailable services appear

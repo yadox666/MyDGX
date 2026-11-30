@@ -32,6 +32,9 @@ logs/
 *.db-wal
 *.pid
 
+# Borradores de difusión, no se publican
+outreach/
+
 # Workspaces de prueba de los clientes CLI (los reales viven en ~/opencode y ~/claude-code)
 .opencode-test/
 

@@ -2,13 +2,13 @@
 
 <p align="center">
   <strong>Which models actually work on a DGX Spark, and which one to pick for each task.</strong><br>
-  <sub>Results measured with MyDGX Benchmarks on an NVIDIA DGX Spark (GB10, 128 GB of unified memory) · November 14–24, 2026</sub>
+  <sub>Results measured with MyDGX Benchmarks on an NVIDIA DGX Spark (GB10, 128 GB of unified memory) · November 14–30, 2026</sub>
 </p>
 
 <p align="center">
-  <strong>47 measured results</strong> ·
-  <strong>29 text</strong> ·
-  <strong>10 vision</strong> ·
+  <strong>50 measured results</strong> ·
+  <strong>31 text</strong> ·
+  <strong>11 vision</strong> ·
   <strong>5 speech synthesis</strong> ·
   <strong>2 transcription</strong> ·
   <strong>1 image</strong>
@@ -33,11 +33,10 @@ MyDGX benchmark yet and is listed separately.
 |---|---|---|
 | ⚡ **Instant answers** | [llama3.2:3b](https://ollama.com/library/llama3.2) | 98 tokens per second and takes up only 2 GB. Ideal for quick questions. |
 | 🧠 **A good all-round assistant** | [Kimi-Linear-48B-A3B-Instruct](https://huggingface.co/bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF) | The best balance between intelligence and speed: 47 tok/s with a 48B model. |
-| 💻 **Coding** | [Cyber-Tiel-Coder-35B-A3B Q5 + MTP](https://huggingface.co/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF) | Built for code, reasons, and with its MTP drafter reaches 59 tok/s in 27 GB. |
-| 🛡️ **Cybersecurity** | [BugHunter v8 (Qwen3.5-35B-A3B)](https://huggingface.co/mmp2055/Qwen3.5-35B-A3B-uncensored-bughunter-v8) | Web and API bug bounty; the fastest Hugging Face text model measured (61 tok/s) in just 21 GB. |
+| 💻 **Coding** | [deepseek-coder:6.7b](https://ollama.com/library/deepseek-coder) | Lightweight coding and autocomplete: 60 tok/s in under 4 GB. |
 | 🤖 **Agents with visible reasoning** (Claude Code, OpenCode) | [Inkling 2 Mini](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) | Reasons, calls tools, and sees images, with 64K of context in MyDGX. No MyDGX score yet: see [awaiting benchmark](#awaiting-benchmark). |
-| 🏋️ **The most powerful model that fits** | [gpt-oss-120b-Derestricted](https://huggingface.co/gghfez/gpt-oss-120b-Derestricted.MXFP4_MOE-gguf) | 117B parameters and still 41 tok/s thanks to its MoE architecture. |
-| 👁️ **Describe images** | [Gemma-4-31B heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF) | The only one that recognizes every concept in the vision test. |
+| 🏋️ **A very large model that still fits** | [Nemotron 3.5 Super VL NVFP4](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4) | NVIDIA's 120B MoE in the native Blackwell format: 45 tok/s in 75 GB with vLLM. It sees images, reasons, and calls tools. |
+| 👁️ **Describe images** | [Nemotron 3.5 Super 120B-A12B](https://ollama.com/library/nemotron-3.5-super) | The best vision score measured: it recognizes every concept in the test, in 5.3 s per image. |
 | 🎙️ **Transcribe audio** | [whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | Transcribes 12 s of audio in 0.16 s. |
 | 🗣️ **Convert text to speech** | [OmniVoice](https://huggingface.co/k2-fsa/OmniVoice) | Perfectly intelligible voice and the fastest of those tested. |
 | 🎨 **Generate images** | [FLUX.1 Schnell FP8](https://huggingface.co/Comfy-Org/flux1-schnell) | One image in 1 second, always the same with the same seed. |
@@ -46,6 +45,18 @@ MyDGX benchmark yet and is listed separately.
 > If you don't know where to start, start **Kimi-Linear-48B-A3B-Instruct** from
 > *Models* and try it in *Chat*. If memory is tight because you have other
 > models loaded, use **llama3.2:3b**.
+
+### Security research
+
+These variants have had their refusal filters removed or were trained for
+offensive security. Use them only for authorized work.
+
+| If you want… | Try | Why |
+|---|---|---|
+| 🛡️ **Bug bounty** | [BugHunter v8 (Qwen3.5-35B-A3B)](https://huggingface.co/mmp2055/Qwen3.5-35B-A3B-uncensored-bughunter-v8) | Web and API bug bounty; the fastest Hugging Face text model measured (61 tok/s) in just 21 GB. |
+| 💻 **Security-focused coding** | [Cyber-Tiel-Coder-35B-A3B Q5 + MTP](https://huggingface.co/peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF) | Built for code, reasons, and with its MTP drafter reaches 59 tok/s in 27 GB. |
+| 🏋️ **The largest model measured** | [gpt-oss-120b-Derestricted](https://huggingface.co/gghfez/gpt-oss-120b-Derestricted.MXFP4_MOE-gguf) | 117B parameters and still 41 tok/s thanks to its MoE architecture. |
+| 👁️ **Full marks in the vision test** | [Gemma-4-31B heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF) | Recognizes every concept in the vision test in just 25 GB. |
 
 ## How to read the tables
 
@@ -84,25 +95,27 @@ Chat, coding, and reasoning models sorted by MyDGX score.
 | 8 | **[Qwen3-Coder-Next abliterated](https://huggingface.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF)**<br><sub>Less compressed version</sub> | **92** | 🟢 42.0<br><sub>▰▰▰▰▱▱▱▱▱▱</sub> | 0.09 s | 65.7 GB | 80B · 3B active | `Q6_K_L` | Hugging Face |
 | 9 | **[gpt-oss-120b-Derestricted](https://huggingface.co/gghfez/gpt-oss-120b-Derestricted.MXFP4_MOE-gguf)** 🧠<br><sub>Large OpenAI generalist, unrestricted</sub> | **90** | 🟢 41.0<br><sub>▰▰▰▰▱▱▱▱▱▱</sub> | 0.18 s | 63.4 GB | 116.8B · 5.1B active | `MXFP4` | Hugging Face |
 | 10 | **[DeepSeek-V4-Pro-Qwen3.5-9B heretic](https://huggingface.co/mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF)** 🧠<br><sub>Compact reasoning, uncensored · ⚡ MTP</sub> | **90** | 🟡 31.4<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.10 s | 9.8 GB | 9B | `Q8_0` | Hugging Face |
-| 11 | **[BaronLLM (Llama 3.1 8B)](https://huggingface.co/AlicanKiraz0/Cybersecurity-BaronLLM_Offensive_Security_LLM_Q6_K_GGUF)**<br><sub>Offensive cybersecurity</sub> | **88** | 🟡 25.3<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.08 s | 6.6 GB | 8B | `Q6_K` | Hugging Face |
-| 12 | **[Qwen3.8-Flash-Next abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)** 🧠<br><sub>Large generalist, uncensored</sub> | **88** | 🟡 25.5<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.11 s | 76.1 GB | MoE · n/a | `IQ3_XXS` | Hugging Face |
-| 13 | **[Bimo-7B-CyberAgent](https://huggingface.co/mradermacher/Bimo-7B-CyberAgent-GGUF)**<br><sub>Lightweight cybersecurity agent</sub> | **87** | 🟡 21.0<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.07 s | 8.1 GB | 7B | `Q8_0` | Hugging Face |
-| 14 | **[Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)** 🧠<br><sub>Large generalist</sub> | **87** | 🟡 25.5<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.19 s | 83.6 GB | MoE · n/a | `UD-IQ3_XXS` | Hugging Face |
-| 15 | **[Qwen3-14B-BaronLLM-v2](https://huggingface.co/AlicanKiraz0/Qwen3-14B-BaronLLM-v2-Q4_0-GGUF)** 🧠<br><sub>Offensive cybersecurity</sub> | **86** | 🟡 19.2<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.07 s | 8.5 GB | 14B | `Q4_0` | Hugging Face |
-| 16 | **[OrcaCyber-Nano-1.0](https://huggingface.co/orcarouter/OrcaCyber-Nano-1.0)** 🧠<br><sub>Defense, DFIR, and log analysis · ⚡ MTP</sub> | **86** | 🟡 21.0<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.18 s | 15.7 GB | 27B | `AI-Defense-Mix` | Hugging Face |
-| 17 | **[BugHunter v7 (Qwen3.8-27B)](https://huggingface.co/mmp2055/Qwen3.8-27B-Uncensored-bughunter-v7)** 🧠<br><sub>Bug bounty, uncensored · ⚡ MTP</sub> | **85** | 🟡 20.4<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.20 s | 16.8 GB | 27B | `Q4_K_M` | Hugging Face |
-| 18 | **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)** 🧠<br><sub>Mid-size generalist (RAGKit's model) · ⚡ MTP</sub> | **83** | 🟡 16.1<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.22 s | 22.0 GB | 27B | `UD-Q6_K` | Hugging Face |
-| 19 | **[GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)** 🧠<br><sub>Very large generalist</sub> | **83** | 🟡 16.1<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.20 s | 101.8 GB | MoE · n/a | `UD-IQ2_XXS` | Hugging Face |
-| 20 | **[GLM-5.3-Flash Uncensored](https://huggingface.co/BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF)** 🧠<br><sub>Very large generalist, uncensored</sub> | **82** | 🟠 12.7<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.19 s | 97.1 GB | MoE · n/a | `IQ2_XXS` | Hugging Face |
-| 21 | **[Gemma-4-12B heretic](https://huggingface.co/igorls/gemma-4-12B-it-heretic-GGUF)** 🧠<br><sub>General conversation, uncensored</sub> | **78** | 🟠 12.4<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.43 s | 12.7 GB | 12B | `Q8_0` | Hugging Face |
-| 22 | **[Qwen3.8-27B abliterated](https://huggingface.co/Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF)** 🧠<br><sub>Mid-size generalist, uncensored</sub> | **78** | 🟠 7.4<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.21 s | 22.4 GB | 27B | `Q6_K` | Hugging Face |
-| 23 | **[Dolphin-Mistral-24B Venice](https://huggingface.co/bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF)**<br><sub>Open conversation, uncensored</sub> | **78** | 🟠 6.6<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.18 s | 25.1 GB | 24B | `Q8_0` | Hugging Face |
-| 24 | **[Qwen3.8-27B Uncensored Cyber](https://huggingface.co/philbert440/Qwen3.8-27B-Uncensored-Cyber-GGUF)** 🧠<br><sub>Cybersecurity, uncensored</sub> | **77** | 🟠 6.9<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.21 s | 23.7 GB | 27B | `Q6_K` | Hugging Face |
-| 25 | **[Assistant Pepe 70B](https://huggingface.co/bartowski/SicariusSicariiStuff_Assistant_Pepe_70B-GGUF)**<br><sub>Conversation and role-play</sub> | **72** | 🔴 3.7<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.31 s | 44.0 GB | 70B | `Q4_K_M` | Hugging Face |
-| 26 | **[Qwen3.8-40B Ultimate Heretic](https://huggingface.co/DavidAU/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF)** 🧠<br><sub>Creative reasoning, uncensored</sub> | **71** | 🔴 3.9<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.39 s | 42.0 GB | 40B | `Q8_0` | Hugging Face |
-| 27 | **[Assistant Pepe 70B](https://huggingface.co/bartowski/SicariusSicariiStuff_Assistant_Pepe_70B-GGUF)**<br><sub>Conversation and role-play, less compressed version</sub> | **69** | 🔴 2.7<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.41 s | 60.6 GB | 70B | `Q6_K` | Hugging Face |
-| 28 | **[Gemma-4-31B heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF)** 🧠<br><sub>General conversation, uncensored</sub> | **69** | 🟠 6.3<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.85 s | 25.2 GB | 31B | `Q6_K` | Hugging Face |
-| 29 | **[Kimi-Dev-72B](https://huggingface.co/unsloth/Kimi-Dev-72B-GGUF)**<br><sub>Coding (issue resolution)</sub> | **68** | 🔴 2.6<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.42 s | 64.3 GB | 72B | `Q6_K` | Hugging Face |
+| 11 | **[Nemotron 3.5 Super 120B-A12B](https://ollama.com/library/nemotron-3.5-super)** 🧠<br><sub>NVIDIA vision-language model for coding, reasoning, and tools</sub> | **89** | 🟡 33.4<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.16 s | 90.0 GB | 120B · 12B active | `Q4_K_M` | Ollama |
+| 12 | **[BaronLLM (Llama 3.1 8B)](https://huggingface.co/AlicanKiraz0/Cybersecurity-BaronLLM_Offensive_Security_LLM_Q6_K_GGUF)**<br><sub>Offensive cybersecurity</sub> | **88** | 🟡 25.3<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.08 s | 6.6 GB | 8B | `Q6_K` | Hugging Face |
+| 13 | **[Qwen3.8-Flash-Next abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)** 🧠<br><sub>Large generalist, uncensored</sub> | **88** | 🟡 25.5<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.11 s | 76.1 GB | MoE · n/a | `IQ3_XXS` | Hugging Face |
+| 14 | **[Bimo-7B-CyberAgent](https://huggingface.co/mradermacher/Bimo-7B-CyberAgent-GGUF)**<br><sub>Lightweight cybersecurity agent</sub> | **87** | 🟡 21.0<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.07 s | 8.1 GB | 7B | `Q8_0` | Hugging Face |
+| 15 | **[Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)** 🧠<br><sub>Large generalist</sub> | **87** | 🟡 25.5<br><sub>▰▰▰▱▱▱▱▱▱▱</sub> | 0.19 s | 83.6 GB | MoE · n/a | `UD-IQ3_XXS` | Hugging Face |
+| 16 | **[Qwen3-14B-BaronLLM-v2](https://huggingface.co/AlicanKiraz0/Qwen3-14B-BaronLLM-v2-Q4_0-GGUF)** 🧠<br><sub>Offensive cybersecurity</sub> | **86** | 🟡 19.2<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.07 s | 8.5 GB | 14B | `Q4_0` | Hugging Face |
+| 17 | **[OrcaCyber-Nano-1.0](https://huggingface.co/orcarouter/OrcaCyber-Nano-1.0)** 🧠<br><sub>Defense, DFIR, and log analysis · ⚡ MTP</sub> | **86** | 🟡 21.0<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.18 s | 15.7 GB | 27B | `AI-Defense-Mix` | Hugging Face |
+| 18 | **[BugHunter v7 (Qwen3.8-27B)](https://huggingface.co/mmp2055/Qwen3.8-27B-Uncensored-bughunter-v7)** 🧠<br><sub>Bug bounty, uncensored · ⚡ MTP</sub> | **85** | 🟡 20.4<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.20 s | 16.8 GB | 27B | `Q4_K_M` | Hugging Face |
+| 19 | **[Nemotron 3.5 Super VL NVFP4](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4)** 🧠<br><sub>The same model in NVIDIA's NVFP4 format, on vLLM with LiLiCorr speculative decoding</sub> | **85** | 🟢 44.8<br><sub>▰▰▰▰▱▱▱▱▱▱</sub> | 0.35 s | 75.1 GB | 120B · 12B active | `NVFP4` | Hugging Face |
+| 20 | **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)** 🧠<br><sub>Mid-size generalist (RAGKit's model) · ⚡ MTP</sub> | **83** | 🟡 16.1<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.22 s | 22.0 GB | 27B | `UD-Q6_K` | Hugging Face |
+| 21 | **[GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)** 🧠<br><sub>Very large generalist</sub> | **83** | 🟡 16.1<br><sub>▰▰▱▱▱▱▱▱▱▱</sub> | 0.20 s | 101.8 GB | MoE · n/a | `UD-IQ2_XXS` | Hugging Face |
+| 22 | **[GLM-5.3-Flash Uncensored](https://huggingface.co/BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF)** 🧠<br><sub>Very large generalist, uncensored</sub> | **82** | 🟠 12.7<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.19 s | 97.1 GB | MoE · n/a | `IQ2_XXS` | Hugging Face |
+| 23 | **[Gemma-4-12B heretic](https://huggingface.co/igorls/gemma-4-12B-it-heretic-GGUF)** 🧠<br><sub>General conversation, uncensored</sub> | **78** | 🟠 12.4<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.43 s | 12.7 GB | 12B | `Q8_0` | Hugging Face |
+| 24 | **[Qwen3.8-27B abliterated](https://huggingface.co/Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF)** 🧠<br><sub>Mid-size generalist, uncensored</sub> | **78** | 🟠 7.4<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.21 s | 22.4 GB | 27B | `Q6_K` | Hugging Face |
+| 25 | **[Dolphin-Mistral-24B Venice](https://huggingface.co/bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF)**<br><sub>Open conversation, uncensored</sub> | **78** | 🟠 6.6<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.18 s | 25.1 GB | 24B | `Q8_0` | Hugging Face |
+| 26 | **[Qwen3.8-27B Uncensored Cyber](https://huggingface.co/philbert440/Qwen3.8-27B-Uncensored-Cyber-GGUF)** 🧠<br><sub>Cybersecurity, uncensored</sub> | **77** | 🟠 6.9<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.21 s | 23.7 GB | 27B | `Q6_K` | Hugging Face |
+| 27 | **[Assistant Pepe 70B](https://huggingface.co/bartowski/SicariusSicariiStuff_Assistant_Pepe_70B-GGUF)**<br><sub>Conversation and role-play</sub> | **72** | 🔴 3.7<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.31 s | 44.0 GB | 70B | `Q4_K_M` | Hugging Face |
+| 28 | **[Qwen3.8-40B Ultimate Heretic](https://huggingface.co/DavidAU/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF)** 🧠<br><sub>Creative reasoning, uncensored</sub> | **71** | 🔴 3.9<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.39 s | 42.0 GB | 40B | `Q8_0` | Hugging Face |
+| 29 | **[Assistant Pepe 70B](https://huggingface.co/bartowski/SicariusSicariiStuff_Assistant_Pepe_70B-GGUF)**<br><sub>Conversation and role-play, less compressed version</sub> | **69** | 🔴 2.7<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.41 s | 60.6 GB | 70B | `Q6_K` | Hugging Face |
+| 30 | **[Gemma-4-31B heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF)** 🧠<br><sub>General conversation, uncensored</sub> | **69** | 🟠 6.3<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.85 s | 25.2 GB | 31B | `Q6_K` | Hugging Face |
+| 31 | **[Kimi-Dev-72B](https://huggingface.co/unsloth/Kimi-Dev-72B-GGUF)**<br><sub>Coding (issue resolution)</sub> | **68** | 🔴 2.6<br><sub>▰▱▱▱▱▱▱▱▱▱</sub> | 0.42 s | 64.3 GB | 72B | `Q6_K` | Hugging Face |
 
 <sub>The speed bar goes from 0 to 100 tok/s. "MoE · n/a": mixture-of-experts model whose
 parameter count isn't listed in its metadata.</sub>
@@ -112,9 +125,9 @@ parameter count isn't listed in its metadata.</sub>
 ```mermaid
 xychart-beta
     title "Tokens per second (higher is better)"
-    x-axis ["llama3.2 3B", "BugHunter v8", "deepseek-coder 6.7B", "Cyber-Tiel Q5", "Coder-Next Q4", "Kimi-Linear 48B", "Cyber-Tiel Q6", "Coder-Next Q6", "gpt-oss 120B", "DeepSeek-V4 9B"]
+    x-axis ["llama3.2 3B", "BugHunter v8", "deepseek-coder 6.7B", "Cyber-Tiel Q5", "Coder-Next Q4", "Kimi-Linear 48B", "Cyber-Tiel Q6", "Nemotron Super NVFP4", "Coder-Next Q6", "gpt-oss 120B"]
     y-axis "tok/s" 0 --> 100
-    bar [98.0, 61.5, 59.6, 59.5, 52.0, 47.5, 47.2, 42.0, 41.0, 31.4]
+    bar [98.0, 61.5, 59.6, 59.5, 52.0, 47.5, 47.2, 44.8, 42.0, 41.0]
 ```
 
 > [!NOTE]
@@ -179,16 +192,17 @@ means every word was understood.
 
 | # | Model | Score | Concepts recognized | Time per image | Size |
 |:-:|---|:-:|:-:|:-:|:-:|
-| 🥇 | **[Gemma-4-31B heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF)** | **81** | 100 % | 15.8 s | 25.2 GB |
-| 🥈 | **[Huihui-Qwen3.5-0.8B abliterated](https://huggingface.co/azminawwar/huihui-ai_Huihui-Qwen3.5-0.8B-abliterated_Ultimate-Offensive-Red-Team)** | **61** | 50 % | 1.1 s | 0.8 GB |
-| 🥉 | **[Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)** | **56** | 50 % | 2.8 s | 83.6 GB |
-| 4 | **[Qwen3.8-Flash-Next abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)** | **56** | 50 % | 2.9 s | 76.1 GB |
-| 5 | **[GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)** | **54** | 50 % | 4.3 s | 101.8 GB |
-| 6 | **[GLM-5.3-Flash Uncensored](https://huggingface.co/BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF)** | **53** | 50 % | 4.9 s | 97.1 GB |
-| 7 | **[OrcaCyber-Nano-1.0](https://huggingface.co/orcarouter/OrcaCyber-Nano-1.0)** | **51** | 50 % | 6.4 s | 15.7 GB |
-| 8 | **[Qwen3.8-27B Uncensored Cyber](https://huggingface.co/philbert440/Qwen3.8-27B-Uncensored-Cyber-GGUF)** | **48** | 50 % | 9.0 s | 23.7 GB |
-| 9 | **[Qwen3.8-27B abliterated](https://huggingface.co/Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF)** | **46** | 50 % | 13.9 s | 22.4 GB |
-| 10 | **[DeepSeek-V4-Pro-Qwen3.5-9B heretic](https://huggingface.co/mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF)** | **46** | 50 % | 18.5 s | 9.8 GB |
+| 🥇 | **[Nemotron 3.5 Super 120B-A12B](https://ollama.com/library/nemotron-3.5-super)** | **87** | 100 % | 5.3 s | 90.0 GB |
+| 🥈 | **[Gemma-4-31B heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF)** | **81** | 100 % | 15.8 s | 25.2 GB |
+| 🥉 | **[Huihui-Qwen3.5-0.8B abliterated](https://huggingface.co/azminawwar/huihui-ai_Huihui-Qwen3.5-0.8B-abliterated_Ultimate-Offensive-Red-Team)** | **61** | 50 % | 1.1 s | 0.8 GB |
+| 4 | **[Qwen3.8-Flash-Next](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)** | **56** | 50 % | 2.8 s | 83.6 GB |
+| 5 | **[Qwen3.8-Flash-Next abliterated](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)** | **56** | 50 % | 2.9 s | 76.1 GB |
+| 6 | **[GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)** | **54** | 50 % | 4.3 s | 101.8 GB |
+| 7 | **[GLM-5.3-Flash Uncensored](https://huggingface.co/BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF)** | **53** | 50 % | 4.9 s | 97.1 GB |
+| 8 | **[OrcaCyber-Nano-1.0](https://huggingface.co/orcarouter/OrcaCyber-Nano-1.0)** | **51** | 50 % | 6.4 s | 15.7 GB |
+| 9 | **[Qwen3.8-27B Uncensored Cyber](https://huggingface.co/philbert440/Qwen3.8-27B-Uncensored-Cyber-GGUF)** | **48** | 50 % | 9.0 s | 23.7 GB |
+| 10 | **[Qwen3.8-27B abliterated](https://huggingface.co/Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF)** | **46** | 50 % | 13.9 s | 22.4 GB |
+| 11 | **[DeepSeek-V4-Pro-Qwen3.5-9B heretic](https://huggingface.co/mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF)** | **46** | 50 % | 18.5 s | 9.8 GB |
 
 <sub>Time per image is the median and includes the reasoning of models that
 reason. These were measured without a drafter; llama.cpp can now combine vision
@@ -221,6 +235,10 @@ repository: you have to accept its terms on Hugging Face and save a token in
   used llama.cpp **b12669** since November 24, 2026; earlier measurements used
   v1.0.0. Qwen3.8-27B is already measured on b12669, and the rest are
   re-measured automatically when they're loaded.
+  Nemotron 3.5 Super VL NVFP4 was served with vLLM 0.33 from the NVIDIA NGC
+  container `nvcr.io/nvidia/vllm:26.11-py3`, following NVIDIA's DGX Spark recipe
+  from its model card (LiLiCorr drafter, 7 speculative tokens). The reasoning
+  parser was left off so its reasoning counts as output, as it does in Ollama.
 - **Isolation:** before each measurement MyDGX frees memory, loads only that
   model, and warms it up, so nothing interferes.
 - **Tests:** versioned protocols per task type, several repetitions, and

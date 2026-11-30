@@ -1,1 +1,4 @@
 dist/
+# Copied by scripts/stage-assets.sh (install.sh, make pack, package-release.sh).
+mydgx-tray@yadox666.github.io/images/
+mydgx-tray@yadox666.github.io/source/

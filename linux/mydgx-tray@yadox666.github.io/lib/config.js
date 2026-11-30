@@ -12,9 +12,51 @@ export const RUN_DIR = GLib.build_filenamev([SUPPORT_DIR, 'run']);
 export const LOGS_DIR = GLib.build_filenamev([SUPPORT_DIR, 'logs']);
 export const BIN_DIR = GLib.build_filenamev([SUPPORT_DIR, 'bin']);
 export const KEYS_DIR = GLib.build_filenamev([SUPPORT_DIR, 'keys']);
+export const BACKUPS_DIR = GLib.build_filenamev([SUPPORT_DIR, 'backups']);
+export const SOURCE_DIR = GLib.build_filenamev([SUPPORT_DIR, 'source']);
 export const SETTINGS_PATH = GLib.build_filenamev([SUPPORT_DIR, 'gnome-extension.json']);
 
 export const MANAGED_PROFILE_IDS = new Set(['mydgx-default', 'mydgx-quick']);
+
+// Same values as ConnectionKind in MyDGXTray.
+export const KINDS = ['local', 'lan', 'axforge', 'remote'];
+
+export function kindLabel(kind) {
+    switch (kind) {
+    case 'local': return _('Local');
+    case 'axforge': return 'AxForge';
+    case 'remote': return _('Remoto');
+    default: return _('Red local');
+    }
+}
+
+/** The empty first-run profile, which the setup assistant replaces. */
+export function isUnconfigured(connection) {
+    return connection.kind !== 'axforge' && !connection.ssh?.host;
+}
+
+/**
+ * Rented AxForge machines get a new host key on every rental, so their keys live in a
+ * per-profile file that is discarded when the session starts and when the machine powers off.
+ */
+export function sessionKnownHosts(id) {
+    const safe = String(id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48);
+    return GLib.build_filenamev([RUN_DIR, `known-hosts-${safe}`]);
+}
+
+export function knownHostsFor(connection) {
+    return connection.kind === 'axforge' ? sessionKnownHosts(connection.id) : KNOWN_HOSTS;
+}
+
+export function forgetSessionHostKeys(connection) {
+    if (connection.kind !== 'axforge')
+        return;
+    try {
+        Gio.File.new_for_path(sessionKnownHosts(connection.id)).delete(null);
+    } catch {
+        // Not there yet.
+    }
+}
 
 const SAFE_HOST = /^[A-Za-z0-9._:-]+$/;
 const SAFE_USER = /^[A-Za-z0-9._-]+$/;
@@ -26,7 +68,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export function ensureSupportLayout() {
-    for (const dir of [SUPPORT_DIR, CREDENTIALS_DIR, RUN_DIR, LOGS_DIR, BIN_DIR, KEYS_DIR])
+    for (const dir of [SUPPORT_DIR, CREDENTIALS_DIR, RUN_DIR, LOGS_DIR, BIN_DIR, KEYS_DIR, BACKUPS_DIR])
         GLib.mkdir_with_parents(dir, 0o700);
 }
 
@@ -90,6 +132,7 @@ export function normalizeConnection(raw) {
     return {
         ...base,
         ...value,
+        kind: KINDS.includes(value.kind) ? value.kind : base.kind,
         tunnel: {...defaultTunnel(), ...(value.tunnel ?? {})},
         ssh: {...base.ssh, ...(value.ssh ?? {})},
         deployment: {...base.deployment, ...(value.deployment ?? {})},
@@ -290,7 +333,7 @@ export function isDeploySource(path) {
 }
 
 export function defaultSettings() {
-    return {terminalCommand: '', showPanelLabel: true};
+    return {terminalCommand: '', showPanelLabel: true, language: 'system', checkUpdates: true};
 }
 
 export function loadSettings() {
@@ -306,6 +349,23 @@ export function loadSettings() {
 
 export function saveSettings(settings) {
     writePrivateFile(SETTINGS_PATH, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+const PREFS_REQUEST_PATH = GLib.build_filenamev([RUN_DIR, 'prefs-request']);
+
+/** The menu asks Preferences to open the assistant ('wizard') or the General page ('general'). */
+export function requestPrefsPage(page) {
+    writePrivateFile(PREFS_REQUEST_PATH, `${page}\n`);
+}
+
+export function takePrefsRequest() {
+    const value = (readTextFile(PREFS_REQUEST_PATH) ?? '').trim();
+    try {
+        Gio.File.new_for_path(PREFS_REQUEST_PATH).delete(null);
+    } catch {
+        // Nothing requested.
+    }
+    return ['wizard', 'general'].includes(value) ? value : null;
 }
 
 export function fileExists(path) {

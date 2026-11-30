@@ -4,9 +4,12 @@ import Gio from 'gi://Gio';
 import * as Config from './config.js';
 import {MyDGXClient, abortProbes, getJSON, httpReachable} from './api.js';
 import {readApiKey, writeApiKey} from './credentials.js';
+import * as Jobs from './jobs.js';
 import * as Ssh from './ssh.js';
+import {launchScript} from './terminal.js';
+import * as Updater from './updater.js';
 import {_, fmt, formatGB} from './i18n.js';
-import {findProgram, killAll, shellQuote, sleep, spawnDetached, waitForExit, wakeAll} from './process.js';
+import {killAll, shellQuote, sleep, spawnDetached, waitForExit, wakeAll} from './process.js';
 
 const State = {
     CONNECTED: 'connected',
@@ -33,14 +36,6 @@ export const CODING_AGENT_MIN_CONTEXT = 32768;
 export const CODING_AGENTS = [
     {id: 'claude', title: 'Claude Code'},
     {id: 'opencode', title: 'OpenCode'},
-];
-
-const TERMINALS = [
-    ['kgx', ['--']],
-    ['gnome-terminal', ['--']],
-    ['ptyxis', ['--']],
-    ['x-terminal-emulator', ['-e']],
-    ['xterm', ['-e']],
 ];
 
 const API_KEY_CACHE_SECONDS = 60;
@@ -145,8 +140,14 @@ function errorMessage(error) {
 }
 
 export class TrayModel {
-    constructor({notify, launchURI, clipboard}) {
+    constructor({notify, launchURI, clipboard, version = '0', applyLanguage = null}) {
         this._notifyFn = notify;
+        this._version = version;
+        this._applyLanguage = applyLanguage;
+        this.job = null;
+        this.updateRelease = null;
+        this._stopJobWatch = null;
+        this._updateTimer = 0;
         this._launchURI = launchURI;
         this._clipboard = clipboard;
         this._listeners = new Set();
@@ -209,12 +210,107 @@ export class TrayModel {
             this.lastError = errorMessage(error);
         }
         this.settings = Config.loadSettings();
+        this._applyLanguage?.(this.settings.language);
+        for (const connection of this.config.connections)
+            Config.forgetSessionHostKeys(connection);
         this._watchFiles();
+        this._watchJobs();
+        this._scheduleUpdateCheck(20);
         this._loop().catch(error => console.error(`MyDGX: ${errorMessage(error)}`));
+    }
+
+    // ---- background jobs and updates ----------------------------------------------------------
+
+    _watchJobs() {
+        this.job = Jobs.readJob();
+        try {
+            this._stopJobWatch = Jobs.watchJob(job => this._jobChanged(job));
+        } catch (error) {
+            console.warn(`MyDGX: cannot watch jobs: ${errorMessage(error)}`);
+        }
+    }
+
+    _jobChanged(job) {
+        const previous = this.job;
+        this.job = job;
+        const finished = previous?.state === 'running' && job && job.state !== 'running' &&
+            job.startedAt === previous.startedAt;
+        if (finished)
+            this._jobFinished(job);
+        this._changed();
+    }
+
+    _jobFinished(job) {
+        if (job.state === 'cancelled')
+            return;
+        if (job.state === 'failed') {
+            const title = job.kind === 'backup' ? _('Falló la copia de seguridad')
+                : (job.kind === 'setup' ? _('La instalación se detuvo') : _('Error de despliegue'));
+            this.lastError = job.error;
+            this._notify(title, job.error ?? fmt(_('Revisa Preferencias para ver el diagnóstico de %s.'), job.alias));
+            return;
+        }
+        if (job.kind === 'backup') {
+            this.statusMessage = job.phase;
+            this._notify(_('Copia de seguridad completada'), job.result ?? job.phase);
+            return;
+        }
+        if (job.kind === 'setup') {
+            this._notify(_('MyDGX instalado'), fmt(_('MyDGX está preparado en %s.'), job.alias));
+            this._userStopped = false;
+            this.requestRefresh();
+            return;
+        }
+        this._notify(_('Despliegue completado'), fmt(_('MyDGX está preparado en %s.'), job.alias));
+        const connection = this.connection;
+        if (job.profileID === connection.id && connection.tunnel.enabled && !this.tunnelRunning)
+            this.startConnection().catch(error => console.error(`MyDGX: ${errorMessage(error)}`));
+        else
+            this.requestRefresh();
+    }
+
+    get jobRunning() {
+        return this.job?.state === 'running';
+    }
+
+    _scheduleUpdateCheck(seconds) {
+        if (this._updateTimer)
+            GLib.source_remove(this._updateTimer);
+        this._updateTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
+            this._updateTimer = 0;
+            this._checkForUpdates().finally(() => {
+                if (!this._destroyed)
+                    this._scheduleUpdateCheck(24 * 3600);
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    async _checkForUpdates() {
+        if (this.settings.checkUpdates === false)
+            return;
+        try {
+            const {release, available} = await Updater.check(this._version);
+            this.updateRelease = available ? release : null;
+            Updater.writeState({release: this.updateRelease, current: this._version});
+            this._changed();
+        } catch {
+            // Offline: try again tomorrow.
+        }
+    }
+
+    /** True while every profile is the empty first-run placeholder: the menu offers the assistant. */
+    get needsSetup() {
+        return !this.apiReachable && this.config.connections.every(Config.isUnconfigured);
     }
 
     destroy() {
         this._destroyed = true;
+        this._stopJobWatch?.();
+        this._stopJobWatch = null;
+        if (this._updateTimer)
+            GLib.source_remove(this._updateTimer);
+        this._updateTimer = 0;
         for (const monitor of this._monitors)
             monitor.cancel();
         this._monitors = [];
@@ -346,7 +442,7 @@ export class TrayModel {
 
     /** ok, busy, error or off: the colour of the dot next to the panel icon. */
     get statusLevel() {
-        if (this.operationInProgress || this.pendingProfileName || this.benchmarkSuite)
+        if (this.operationInProgress || this.jobRunning || this.pendingProfileName || this.benchmarkSuite)
             return 'busy';
         if (this.overview)
             return 'ok';
@@ -446,6 +542,7 @@ export class TrayModel {
     async _reloadFromDisk() {
         const previousRevision = this.settings.credentialsRevision;
         this.settings = Config.loadSettings();
+        this._applyLanguage?.(this.settings.language);
         if (this.settings.credentialsRevision !== previousRevision)
             this._apiKeys.clear();
         const text = Config.readTextFile(Config.CONFIG_PATH);
@@ -1226,26 +1323,8 @@ export class TrayModel {
         });
     }
 
-    _terminalArgv(script) {
-        const custom = (this.settings.terminalCommand ?? '').trim();
-        if (custom) {
-            const [, argv] = GLib.shell_parse_argv(custom);
-            return [...argv, script];
-        }
-        for (const [name, prefix] of TERMINALS) {
-            const path = findProgram(name);
-            if (path)
-                return [path, ...prefix, script];
-        }
-        throw new Error(_('No se encontró ningún terminal. Indica uno en Preferencias.'));
-    }
-
     _launchScript(name, body) {
-        Config.ensureSupportLayout();
-        const path = GLib.build_filenamev([Config.BIN_DIR, name]);
-        Config.writePrivateFile(path, `#!/bin/bash\n${body}\n`);
-        GLib.chmod(path, 0o700);
-        spawnDetached(this._terminalArgv(path));
+        launchScript(name, body, this.settings);
     }
 
     openSSH() {
@@ -1599,6 +1678,8 @@ export class TrayModel {
             return;
         this._lastConnectionState = state;
         const alias = this.connection.alias;
+        if (state === State.POWERED_OFF)
+            Config.forgetSessionHostKeys(this.connection);
         if (previous === null) {
             if (state === State.UNDEPLOYED) {
                 this._notify(_('MyDGX no desplegado'),

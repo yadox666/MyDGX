@@ -7,8 +7,16 @@ import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/ex
 
 import * as Config from './lib/config.js';
 import {deleteApiKey, hasApiKey, writeApiKey} from './lib/credentials.js';
-import {_, fmt, setGettext} from './lib/i18n.js';
+import * as DevicePhoto from './lib/devicephoto.js';
+import * as Jobs from './lib/jobs.js';
+import * as LocalCopies from './lib/localcopies.js';
+import {_, activeLanguage, fmt, setGettext, setLanguage, systemLanguage} from './lib/i18n.js';
+import {shellQuote} from './lib/process.js';
 import * as Ssh from './lib/ssh.js';
+import {launchScript} from './lib/terminal.js';
+import * as Updater from './lib/updater.js';
+import {JobProgress, deviceImage} from './lib/widgets.js';
+import {NetworkImportDialog, SetupWizard} from './wizard.js';
 
 Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
 Gio._promisify(Gtk.FileDialog.prototype, 'select_folder', 'select_folder_finish');
@@ -48,6 +56,9 @@ function describe(connection) {
 export default class MyDGXPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         setGettext(text => this.gettext(text));
+        this._settings = Config.loadSettings();
+        setLanguage(this._settings.language, this.path);
+        this._shownLanguage = activeLanguage();
         window.set_default_size(760, 820);
         window.search_enabled = false;
         this._window = window;
@@ -57,9 +68,63 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             this._config = null;
             this._loadError = error.message;
         }
-        this._settings = Config.loadSettings();
         window.add(this._buildDevicesPage());
-        window.add(this._buildGeneralPage());
+        this._generalPage = this._buildGeneralPage();
+        window.add(this._generalPage);
+        // The setup assistant saves the profile from its background job.
+        this._configMonitor = Gio.File.new_for_path(Config.CONFIG_PATH).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        this._configMonitor.connect('changed', () => this._reloadConfig());
+        window.connect('close-request', () => {
+            this._configMonitor?.cancel();
+            return false;
+        });
+        const request = Config.takePrefsRequest();
+        if (request === 'general')
+            window.visible_page = this._generalPage;
+        else if (request === 'wizard' || (this._config && this._config.connections.every(Config.isUnconfigured)))
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                this._openWizard();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _reloadConfig() {
+        if (this._reloadId)
+            return;
+        this._reloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+            this._reloadId = 0;
+            try {
+                const text = Config.readTextFile(Config.CONFIG_PATH);
+                if (text !== null && text !== Config.serializeConfig(this._config ?? {})) {
+                    this._config = Config.parseConfig(text);
+                    this._refreshDevices();
+                }
+            } catch {
+                // A half-written file; the next change event reloads it.
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _openWizard() {
+        new SetupWizard({
+            parent: this._window,
+            extensionDir: this.path,
+            config: () => this._config ?? Config.defaultConfig(),
+            language: () => this._settings.language,
+            toast: message => this._toast(message),
+        }).present();
+    }
+
+    _openNetworkImport() {
+        new NetworkImportDialog({
+            parent: this._window,
+            config: () => this._config ?? Config.defaultConfig(),
+            onImport: config => {
+                this._save(config);
+            },
+            toast: message => this._toast(message),
+        }).present();
     }
 
     _toast(message) {
@@ -87,7 +152,25 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             css_classes: ['flat'],
         });
         add.connect('clicked', () => this._editConnection(null));
-        this._devicesGroup.header_suffix = add;
+        const wizard = new Gtk.Button({
+            icon_name: 'tools-check-spelling-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: _('Asistente de instalación Spark: añadir e instalar otro Spark'),
+            css_classes: ['flat'],
+        });
+        wizard.connect('clicked', () => this._openWizard());
+        const search = new Gtk.Button({
+            icon_name: 'system-search-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: _('Buscar DGX en la red local'),
+            css_classes: ['flat'],
+        });
+        search.connect('clicked', () => this._openNetworkImport());
+        const buttons = new Gtk.Box({spacing: 4});
+        buttons.append(wizard);
+        buttons.append(search);
+        buttons.append(add);
+        this._devicesGroup.header_suffix = buttons;
         page.add(this._devicesGroup);
         this._deviceRows = [];
         this._refreshDevices();
@@ -111,7 +194,9 @@ export default class MyDGXPreferences extends ExtensionPreferences {
         for (const connection of this._config.connections) {
             const row = new Adw.ActionRow({
                 title: GLib.markup_escape_text(connection.alias, -1),
-                subtitle: GLib.markup_escape_text(describe(connection), -1),
+                subtitle: GLib.markup_escape_text(
+                    `${Config.kindLabel(connection.kind)} · ${DevicePhoto.displayName(connection)}\n${describe(connection)}`, -1),
+                subtitle_lines: 2,
             });
             const radio = new Gtk.CheckButton({
                 active: connection.id === this._config.activeConnectionID,
@@ -134,6 +219,7 @@ export default class MyDGXPreferences extends ExtensionPreferences {
                 }
             });
             row.add_prefix(radio);
+            row.add_prefix(deviceImage(this.path, connection, 40));
             row.activatable_widget = radio;
 
             const edit = new Gtk.Button({
@@ -150,7 +236,6 @@ export default class MyDGXPreferences extends ExtensionPreferences {
                 valign: Gtk.Align.CENTER,
                 tooltip_text: _('Eliminar'),
                 css_classes: ['flat'],
-                sensitive: this._config.connections.length > 1,
             });
             remove.connect('clicked', () => this._confirmDelete(connection));
             row.add_suffix(remove);
@@ -161,9 +246,13 @@ export default class MyDGXPreferences extends ExtensionPreferences {
     }
 
     _confirmDelete(connection) {
+        const isLast = this._config.connections.length === 1;
+        let body = _('Se quitará de la lista de equipos. La clave API guardada y la clave SSH no se borran.');
+        if (isLast)
+            body += `\n\n${_('Es el único perfil: se sustituirá por uno vacío que puedes volver a configurar.')}`;
         const dialog = new Adw.AlertDialog({
             heading: fmt(_('¿Eliminar %s?'), connection.alias),
-            body: _('Se quitará de la lista de equipos. La clave API guardada y la clave SSH no se borran.'),
+            body,
         });
         dialog.add_response('cancel', _('Cancelar'));
         dialog.add_response('delete', _('Eliminar'));
@@ -173,6 +262,8 @@ export default class MyDGXPreferences extends ExtensionPreferences {
                 return;
             const config = clone(this._config);
             config.connections = config.connections.filter(c => c.id !== connection.id);
+            if (config.connections.length === 0)
+                config.connections = [Config.defaultConnection()];
             if (config.activeConnectionID === connection.id)
                 config.activeConnectionID = config.connections[0].id;
             try {
@@ -241,10 +332,26 @@ export default class MyDGXPreferences extends ExtensionPreferences {
         toolbar.content = page;
         dialog.child = toolbar;
 
+        const photo = new Adw.PreferencesGroup();
+        const photoBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6, halign: Gtk.Align.CENTER});
+        photoBox.append(deviceImage(this.path, original, 110));
+        photoBox.append(new Gtk.Label({label: DevicePhoto.displayName(original), css_classes: ['heading']}));
+        if (original.detectedDeviceModel)
+            photoBox.append(new Gtk.Label({label: _('Equipo detectado'), css_classes: ['caption', 'success']}));
+        photo.add(photoBox);
+        page.add(photo);
+
         const general = new Adw.PreferencesGroup({title: _('General')});
         const alias = entryRow(_('Alias'), original.alias);
+        const kind = new Adw.ComboRow({
+            title: _('Tipo'),
+            subtitle: _('AxForge: máquina alquilada; su huella SSH se olvida al iniciar sesión y al apagarse.'),
+            model: Gtk.StringList.new(Config.KINDS.map(Config.kindLabel)),
+        });
+        kind.selected = Math.max(0, Config.KINDS.indexOf(original.kind));
         const refresh = spinRow(_('Intervalo de actualización (s)'), original.refreshIntervalSeconds, 1, 3600);
         general.add(alias);
+        general.add(kind);
         general.add(refresh);
         page.add(general);
 
@@ -311,20 +418,84 @@ export default class MyDGXPreferences extends ExtensionPreferences {
         keyGroup.add(keyEntry);
         page.add(keyGroup);
 
+        const bundled = Jobs.bundledSourceVersion(this.path);
         const project = new Adw.PreferencesGroup({
-            title: _('Proyecto'),
+            title: _('Despliegue'),
             description: _('Proyecto local: clon de MyDGX con start.sh, necesario para Claude Code y OpenCode.'),
         });
-        const source = entryRow(_('Proyecto local'), original.deployment.sourcePath);
+        const source = entryRow(bundled
+            ? fmt(_('Proyecto local (vacío: versión %s incluida)'), bundled)
+            : _('Proyecto local'), original.deployment.sourcePath);
         this._browseButton(source, true);
         const remoteDir = entryRow(_('Directorio remoto'), original.deployment.remoteDirectory);
         project.add(source);
         project.add(remoteDir);
+        const actionRow = (title, subtitle, label) => {
+            const row = new Adw.ActionRow({title, subtitle});
+            const button = new Gtk.Button({label, valign: Gtk.Align.CENTER});
+            row.add_suffix(button);
+            project.add(row);
+            return button;
+        };
+        const firstDeploy = actionRow(_('Primer despliegue completo…'),
+            _('Prepara un Spark nuevo en Terminal; sudo solicitará la contraseña directamente'), _('Abrir'));
+        const deploy = actionRow(_('Guardar y desplegar…'),
+            _('Sincroniza el proyecto, prepara MyDGX y reinicia sus servicios. Sigue aunque cierres Preferencias.'),
+            _('Desplegar'));
+        deploy.add_css_class('suggested-action');
+        const gitHub = actionRow(_('Actualizar desde GitHub (main)…'),
+            _('Despliega en Terminal el último commit de origin/main, con copia de seguridad y vuelta atrás'), _('Abrir'));
+        const deployProgress = new JobProgress(['deploy'], original.id);
+        project.add(deployProgress.row);
         page.add(project);
+
+        const backupGroup = new Adw.PreferencesGroup({
+            title: _('Copia de seguridad'),
+            description: _('Guarda MyDGX y los datos de Open WebUI en ~/.MyDGX/backups.'),
+        });
+        const backup = new Gtk.Button({label: _('Copia de Seguridad DGX'), valign: Gtk.Align.CENTER});
+        const backupRow = new Adw.ActionRow({title: _('Copia de Seguridad DGX')});
+        backupRow.add_suffix(backup);
+        const openBackups = new Gtk.Button({icon_name: 'folder-open-symbolic', valign: Gtk.Align.CENTER,
+            css_classes: ['flat'], tooltip_text: _('Abrir la carpeta de copias')});
+        openBackups.connect('clicked', () => {
+            Config.ensureSupportLayout();
+            new Gtk.FileLauncher({file: Gio.File.new_for_path(Config.BACKUPS_DIR)}).launch(this._window, null, null);
+        });
+        backupRow.add_suffix(openBackups);
+        backupGroup.add(backupRow);
+        const backupProgress = new JobProgress(['backup'], original.id);
+        backupGroup.add(backupProgress.row);
+        page.add(backupGroup);
+
+        const syncActions = job => {
+            const busy = Jobs.isRunning(job);
+            const c = (() => {
+                try {
+                    return collect();
+                } catch {
+                    return original;
+                }
+            })();
+            const hasHost = Boolean(c.ssh.host);
+            deploy.sensitive = !busy && hasHost && Jobs.canDeploy(c, this.path);
+            firstDeploy.sensitive = !busy && hasHost && Jobs.canDeploy(c, this.path);
+            gitHub.sensitive = !busy && hasHost && Jobs.gitHubUpdateSource(c) !== null;
+            backup.sensitive = !busy && hasHost;
+        };
+        deployProgress.onChange(syncActions);
+        backupProgress.onChange(syncActions);
+        for (const row of [host, source])
+            row.connect('changed', () => syncActions(Jobs.readJob()));
+        dialog.connect('closed', () => {
+            deployProgress.destroy();
+            backupProgress.destroy();
+        });
 
         const collect = () => {
             const c = clone(original);
             c.alias = alias.text.trim();
+            c.kind = Config.KINDS[kind.selected] ?? 'lan';
             c.refreshIntervalSeconds = Math.round(refresh.value);
             c.ssh = {
                 ...c.ssh,
@@ -402,28 +573,45 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             await updateKeyStatus();
         });
 
+        let saved = !isNew;
+        // Saves the profile without closing the dialog (deploy and backup act on the saved profile).
+        const persist = async () => {
+            const c = collect();
+            // Only changed paths, so a profile whose stick is unplugged can still be edited.
+            if (c.ssh.identityFile && c.ssh.identityFile !== original.ssh.identityFile)
+                c.ssh.identityFile = LocalCopies.copyPrivateKey(c.ssh.identityFile, c.id);
+            if (c.caCertificatePath && c.caCertificatePath !== original.caCertificatePath)
+                c.caCertificatePath = LocalCopies.copyCertificate(c.caCertificatePath, c.id);
+            identity.text = c.ssh.identityFile;
+            ca.text = c.caCertificatePath;
+            Config.validateConnection(c);
+            const config = this._config ? clone(this._config) : Config.defaultConfig();
+            if (!saved) {
+                if (!this._config)
+                    config.connections = [];
+                config.connections.push(c);
+                if (config.connections.length === 1)
+                    config.activeConnectionID = c.id;
+            } else {
+                config.connections = config.connections.map(item => (item.id === c.id ? c : item));
+            }
+            Config.validateConfig(config);
+            const newKey = keyEntry.text.trim();
+            if (newKey) {
+                await writeApiKey(c.apiKeyAccount, newKey, `MyDGX API key · ${c.alias}`);
+                bumpCredentialsRevision();
+                keyEntry.text = '';
+            }
+            this._save(config);
+            saved = true;
+            Object.assign(original, clone(c));
+            return c;
+        };
+
         cancel.connect('clicked', () => dialog.close());
         save.connect('clicked', async () => {
             try {
-                const c = collect();
-                Config.validateConnection(c);
-                const config = this._config ? clone(this._config) : Config.defaultConfig();
-                if (isNew) {
-                    if (!this._config)
-                        config.connections = [];
-                    config.connections.push(c);
-                    if (config.connections.length === 1)
-                        config.activeConnectionID = c.id;
-                } else {
-                    config.connections = config.connections.map(item => (item.id === c.id ? c : item));
-                }
-                Config.validateConfig(config);
-                const newKey = keyEntry.text.trim();
-                if (newKey) {
-                    await writeApiKey(c.apiKeyAccount, newKey, `MyDGX API key · ${c.alias}`);
-                    bumpCredentialsRevision();
-                }
-                this._save(config);
+                const c = await persist();
                 dialog.close();
                 this._toast(fmt(_('%s guardado.'), c.alias));
             } catch (error) {
@@ -431,7 +619,189 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             }
         });
 
+        deploy.connect('clicked', () => {
+            let c;
+            try {
+                c = collect();
+                Config.validateConnection(c);
+            } catch (error) {
+                this._toast(error.message);
+                return;
+            }
+            this._confirm({
+                heading: fmt(_('¿Desplegar MyDGX en %s?'), c.alias),
+                body: fmt(_('Se sincronizará %s con %s, excluyendo secretos, datos y dependencias locales. Después se preparará y reiniciará MyDGX.'),
+                    Jobs.sourceDescription(c, this.path), c.deployment.remoteDirectory),
+                confirm: _('Guardar y desplegar'),
+            }, async () => {
+                try {
+                    const profile = await persist();
+                    Jobs.startJob(this.path, {kind: 'deploy', profile, language: this._settings.language});
+                    this._toast(_('Despliegue iniciado; consulta el progreso en esta sección.'));
+                } catch (error) {
+                    this._toast(error.message);
+                }
+            });
+        });
+
+        backup.connect('clicked', async () => {
+            try {
+                const profile = await persist();
+                Jobs.startJob(this.path, {kind: 'backup', profile, language: this._settings.language});
+            } catch (error) {
+                this._toast(error.message);
+            }
+        });
+
+        firstDeploy.connect('clicked', async () => {
+            try {
+                const profile = await persist();
+                const sourceDir = await Jobs.deploymentSource(profile, this.path);
+                this._terminalDeployment(profile, sourceDir, ['--repair', '--interactive'],
+                    `mydgx-first-deploy-${profile.id}.sh`,
+                    _('Primer despliegue terminado. MyDGX Tray importará la clave API y conectará automáticamente.'));
+                this._toast(_('Primer despliegue abierto en Terminal'));
+            } catch (error) {
+                this._toast(error.message);
+            }
+        });
+
+        gitHub.connect('clicked', () => {
+            let c;
+            try {
+                c = collect();
+            } catch (error) {
+                this._toast(error.message);
+                return;
+            }
+            this._confirm({
+                heading: fmt(_('¿Actualizar %s desde GitHub?'), c.alias),
+                body: _('Se desplegará el último commit de main en origin, no los cambios locales sin publicar. Se hace copia de seguridad, se reinician los servicios y, si algo falla, se restaura la versión anterior.'),
+                confirm: _('Guardar y actualizar'),
+            }, async () => {
+                try {
+                    const profile = await persist();
+                    const sourceDir = Jobs.gitHubUpdateSource(profile);
+                    if (!sourceDir)
+                        throw new Error(_('Indica en Proyecto local un clon git de MyDGX'));
+                    this._terminalDeployment(profile, sourceDir, ['--github', 'main', '--interactive'],
+                        `mydgx-github-deploy-${profile.id}.sh`, _('Actualización desde GitHub terminada.'));
+                    this._toast(_('Actualización abierta en Terminal.'));
+                } catch (error) {
+                    this._toast(error.message);
+                }
+            });
+        });
+
+        syncActions(Jobs.readJob());
         dialog.present(this._window);
+    }
+
+    _confirm({heading, body, confirm}, onConfirm) {
+        const dialog = new Adw.AlertDialog({heading, body});
+        dialog.add_response('cancel', _('Cancelar'));
+        dialog.add_response('ok', confirm);
+        dialog.set_response_appearance('ok', Adw.ResponseAppearance.SUGGESTED);
+        dialog.connect('response', (_dialog, response) => {
+            if (response === 'ok')
+                onConfirm();
+        });
+        dialog.present(this._window);
+    }
+
+    _buildUpdatesGroup() {
+        const current = this.metadata['version-name'] ?? '0';
+        const group = new Adw.PreferencesGroup({
+            title: _('Actualizaciones'),
+            description: fmt(_('Las versiones se descargan de GitHub (%s) y se verifican con SHA-256.'), Updater.REPOSITORY),
+        });
+        const auto = new Adw.SwitchRow({
+            title: _('Buscar actualizaciones automáticamente'),
+            active: this._settings.checkUpdates !== false,
+        });
+        auto.connect('notify::active', () => {
+            this._settings = {...Config.loadSettings(), checkUpdates: auto.active};
+            Config.saveSettings(this._settings);
+        });
+        const row = new Adw.ActionRow({title: fmt(_('Versión %s'), current), subtitle_lines: 3});
+        const notes = new Gtk.Button({label: _('Novedades'), valign: Gtk.Align.CENTER, css_classes: ['flat'], visible: false});
+        const button = new Gtk.Button({label: _('Buscar actualizaciones'), valign: Gtk.Align.CENTER});
+        const progress = new Gtk.ProgressBar({valign: Gtk.Align.CENTER, width_request: 120, visible: false});
+        row.add_suffix(progress);
+        row.add_suffix(notes);
+        row.add_suffix(button);
+        group.add(auto);
+        group.add(row);
+
+        let release = null;
+        const show = (found, message) => {
+            release = found;
+            notes.visible = Boolean(found);
+            button.label = found ? fmt(_('Descargar e instalar %s'), found.version) : _('Buscar actualizaciones');
+            if (found)
+                button.add_css_class('suggested-action');
+            else
+                button.remove_css_class('suggested-action');
+            row.subtitle = GLib.markup_escape_text(message, -1);
+        };
+        const saved = Updater.readState();
+        if (saved?.release && saved.current === current && Updater.compareVersions(saved.release.version, current) > 0)
+            show(saved.release, fmt(_('Hay una versión nueva: %s. GNOME Shell la cargará al volver a iniciar sesión; la configuración no cambia.'), saved.release.version));
+
+        notes.connect('clicked', () => {
+            if (release)
+                new Gtk.UriLauncher({uri: release.pageURL}).launch(this._window, null, null);
+        });
+        button.connect('clicked', async () => {
+            button.sensitive = false;
+            try {
+                if (!release) {
+                    row.subtitle = _('Buscando actualizaciones…');
+                    const result = await Updater.check(current);
+                    Updater.writeState({release: result.available ? result.release : null, current});
+                    if (result.available)
+                        show(result.release, fmt(_('Hay una versión nueva: %s. GNOME Shell la cargará al volver a iniciar sesión; la configuración no cambia.'), result.release.version));
+                    else
+                        show(null, _('MyDGX Tray está al día.'));
+                } else {
+                    progress.visible = true;
+                    row.subtitle = _('Descargando…');
+                    await Updater.install(release, current, fraction => {
+                        progress.fraction = fraction;
+                        if (fraction >= 0.8)
+                            row.subtitle = _('Verificando e instalando…');
+                    });
+                    Updater.writeState({release: null, current: release.version});
+                    show(null, fmt(_('MyDGX Tray %s instalado. Cierra la sesión y vuelve a entrar para cargarlo.'), release.version));
+                }
+            } catch (error) {
+                row.subtitle = GLib.markup_escape_text(error.message, -1);
+            }
+            progress.visible = false;
+            button.sensitive = true;
+        });
+        return group;
+    }
+
+    /** Same launcher as MyDGXTray: start.sh deploy in a terminal, waiting for a key at the end. */
+    _terminalDeployment(profile, sourceDir, args, name, completion) {
+        if (!Ssh.hasSSH(profile))
+            throw new Error(_('Completa host, usuario y puerto SSH del perfil.'));
+        Ssh.validateIdentity(profile);
+        const command = [`${sourceDir}/start.sh`, 'deploy', `${profile.ssh.user}@${profile.ssh.host}`,
+            '-p', String(profile.ssh.port), '-i', Config.expandHome(profile.ssh.identityFile), ...args]
+            .map(shellQuote).join(' ');
+        launchScript(name, [
+            'set -euo pipefail',
+            `export MYDGX_LANGUAGE=${activeLanguage()}`,
+            `export MYDGX_KNOWN_HOSTS=${shellQuote(Config.knownHostsFor(profile))}`,
+            `cd ${shellQuote(sourceDir)}`,
+            command,
+            'echo',
+            `echo ${shellQuote(completion)}`,
+            `read -r -n 1 -p ${shellQuote(_('Pulsa una tecla para cerrar…'))}`,
+            'echo',
+        ].join('\n'), this._settings);
     }
 
     // ---- general ------------------------------------------------------------------------------
@@ -449,7 +819,30 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             Config.saveSettings(this._settings);
         });
         appearance.add(label);
+
+        const languageNames = {es: 'Español', en: 'English'};
+        const language = new Adw.ComboRow({
+            title: _('Idioma'),
+            model: Gtk.StringList.new([
+                fmt(_('Idioma del sistema (%s)'), languageNames[systemLanguage()]),
+                languageNames.es,
+                languageNames.en,
+            ]),
+        });
+        const languages = ['system', 'es', 'en'];
+        language.selected = Math.max(0, languages.indexOf(this._settings.language ?? 'system'));
+        language.connect('notify::selected', () => {
+            this._settings = {...Config.loadSettings(), language: languages[language.selected]};
+            Config.saveSettings(this._settings);
+            setLanguage(this._settings.language);
+            language.subtitle = activeLanguage() === this._shownLanguage
+                ? ''
+                : _('El menú cambia de idioma al momento; Preferencias, al volver a abrirla.');
+        });
+        appearance.add(language);
         page.add(appearance);
+
+        page.add(this._buildUpdatesGroup());
 
         const terminal = new Adw.PreferencesGroup({
             title: _('Terminal'),

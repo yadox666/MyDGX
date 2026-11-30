@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds po/en.po for the GNOME extension.
+"""Builds po/en.po and locale/en.json for the GNOME extension.
 
 Spanish is the source language, as in MyDGXTray. English translations come from the macOS
 app (Resources/en.lproj/Localizable.strings) when the string matches, and otherwise from
@@ -17,6 +17,8 @@ EXTENSION = ROOT / "mydgx-tray@yadox666.github.io"
 MAC_STRINGS = ROOT.parent / "macos/MyDGXTray/Resources/en.lproj/Localizable.strings"
 EXTRA = ROOT / "po/en-extra.json"
 OUTPUT = ROOT / "po/en.po"
+# Read by lib/i18n.js so the language can be chosen in Preferences, independently of the session.
+CATALOG = EXTENSION / "locale/en.json"
 
 STRINGS_LINE = re.compile(r'^"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)";', re.M)
 JS_CALL = re.compile(r"\b_\(\s*'((?:[^'\\]|\\.)*)'\s*\)")
@@ -83,6 +85,9 @@ def main() -> int:
         lines += [f'msgid "{po_escape(msgid)}"', f'msgstr "{po_escape(msgstr)}"', ""]
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.write_text("\n".join(lines), encoding="utf-8")
+    CATALOG.parent.mkdir(parents=True, exist_ok=True)
+    CATALOG.write_text(json.dumps(dict(entries), ensure_ascii=False, indent=0, sort_keys=True) + "\n",
+                       encoding="utf-8")
     print(f"{OUTPUT.relative_to(ROOT)}: {len(entries)} translated, {len(missing)} missing")
     for msgid in missing:
         print(f"  missing: {json.dumps(msgid, ensure_ascii=False)}")

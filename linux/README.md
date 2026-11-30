@@ -7,8 +7,9 @@ A GNOME Shell extension with the same features and look as
 profiles, shortcuts to the Dashboard, Open WebUI, ComfyUI and web apps, coding agents, and DGX
 shutdown and reboot.
 
-Works with GNOME Shell 46, 47 and 48 (Debian 13 ships GNOME 48). The interface is in Spanish and
-switches to English when the session language is English.
+Works with GNOME Shell 46, 47 and 48 (Debian 13 ships GNOME 48). The interface is in Spanish or
+English: Settings › General › Language follows the session language by default (English for any
+language other than Spanish).
 
 ![MyDGX Tray in GNOME Shell: menu with the "Start another profile" submenu open](../docs/images/mydgx-gnome.png)
 
@@ -18,10 +19,15 @@ menu; it is the same on macOS and GNOME.
 ## Installation
 
 ```bash
-sudo apt install openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext
+sudo apt install openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext \
+  rsync avahi-utils python3 git
 cd linux
 ./install.sh
 ```
+
+`rsync` is needed to deploy MyDGX on the DGX, `avahi-utils` to discover it on the network, and `git`
+to bundle the MyDGX source into the extension. `gnome-session-inhibit` (package `gnome-session-bin`,
+already part of GNOME) keeps the computer awake during long deployments and installations.
 
 `install.sh` copies the extension to `~/.local/share/gnome-shell/extensions/mydgx-tray@yadox666.github.io`
 and enables it. On Wayland, GNOME Shell only detects new extensions at login: if the script says so,
@@ -73,20 +79,44 @@ The SSH tunnel stays up when the extension is disabled (GNOME disables extension
 locks). To close it, use **Shut down device › Stop connection and tunnel** in the
 menu.
 
+## Setup assistant, deployment and backups
+
+Like the macOS app, Settings has:
+
+- **Spark Setup Assistant** (also in the menu while there is no configured device): discovers the DGX
+  on the network (Avahi), checks its fingerprint, creates or imports an SSH key, authorizes it with the
+  user's password, inspects the device and installs MyDGX. It can also prepare an OEMDATA USB drive for
+  the NVIDIA first boot.
+- **Find DGX devices on the local network** (button above the device list): imports every DGX that already accepts your keys as a profile.
+- **Profile types** (local, LAN, AxForge, remote). AxForge profiles keep their host keys only for the
+  session: they are forgotten when the extension starts and when the device powers off.
+- **Save and deploy** with the MyDGX source bundled in the extension (or your local checkout), and
+  **Update from GitHub (main)** in a terminal.
+- **DGX backup** to `~/.MyDGX/backups/<profile>/<date>`, readable only by you.
+- **Updates**: checks the `tray-v*` GitHub Releases, verifies the `.sha256` and installs the new
+  version, which takes effect at the next login.
+
+Deployments, backups and installations run in a separate process (`jobrunner.js`): they keep going if
+you close Settings or GNOME disables the extension when the screen locks, and the menu shows their
+progress. The sudo password is passed through a pipe and is never written to disk.
+
 ## Differences from macOS
 
-Not included in the extension: the first-run setup assistant, deploying or updating MyDGX on the DGX,
-backups, AxForge, automatic app updates, "Open at login" (the extension starts with the session) and
-"Quit".
+Not included: "Open at login" (the extension starts with the session) and "Quit". Updates are only
+applied at the next login, because GNOME Shell cannot reload an extension on Wayland.
 
 ## Development and tests
 
 ```bash
 make check        # JS and JSON syntax, regenerates po/en.po
-make test         # 50 gjs tests against a fake API (temporary HOME, ~/.MyDGX untouched)
-make prefs-test   # builds the preferences window and its dialogs
+make test         # gjs tests against a fake API (temporary HOME, ~/.MyDGX untouched)
+make prefs-test   # builds the preferences window, its dialogs and the setup assistant
 make pack         # installable zip in dist/
+make release      # dist/MyDGXTray-<version>-gnome.zip + .sha256 for the tray-v<version> release
 ```
+
+`make release` requires a clean tree (or `MYDGX_ALLOW_DIRTY=1`) because it bundles `git archive HEAD`
+as the MyDGX source. Upload both files to the same GitHub Release as the macOS zip.
 
 Against a real DGX (temporary HOME under `/tmp`, removed at the end):
 

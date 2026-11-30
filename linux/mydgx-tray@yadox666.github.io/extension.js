@@ -10,8 +10,10 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as ShellConfig from 'resource:///org/gnome/shell/misc/config.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import * as Config from './lib/config.js';
 import * as Dialogs from './lib/dialogs.js';
-import {_, fmt, formatBytes, formatGB, setGettext} from './lib/i18n.js';
+import * as Jobs from './lib/jobs.js';
+import {_, fmt, formatBytes, formatGB, setGettext, setLanguage} from './lib/i18n.js';
 import {
     CODING_AGENTS, TrayModel, isProfileReadOnly, profileAvailabilitySuffix, profilePlanFailure,
     profileSize, quickModelLabel,
@@ -185,6 +187,21 @@ class MyDGXIndicator extends PanelMenu.Button {
         this._header.update(model);
         this.menu.addMenuItem(this._header);
 
+        if (model.needsSetup) {
+            this._separator();
+            this._action(this.menu, _('Asistente de instalación Spark…'), 'tools-check-spelling-symbolic',
+                () => this._openPreferences('wizard'));
+        }
+
+        const job = model.job;
+        if (job?.state === 'running') {
+            this._separator();
+            this._action(this.menu, `${Jobs.title(job.kind)} · ${job.alias}`, 'emblem-synchronizing-symbolic',
+                () => this._openPreferences(job.kind === 'setup' ? 'wizard' : null));
+            this.menu.addMenuItem(new ProgressItem(Math.round((job.progress ?? 0) * 100)));
+            this._info(this.menu, `${job.phase ?? ''} · ${Math.round((job.progress ?? 0) * 100)}%`);
+        }
+
         const suite = model.benchmarkSuite;
         if (suite) {
             this._separator();
@@ -241,8 +258,23 @@ class MyDGXIndicator extends PanelMenu.Button {
         this._separator();
 
         this._action(this.menu, _('Actualizar ahora'), 'view-refresh-symbolic', () => model.requestRefresh());
+        if (model.updateRelease) {
+            this._action(this.menu, fmt(_('Actualización disponible: %s…'), model.updateRelease.version),
+                'software-update-available-symbolic', () => this._openPreferences('general'));
+        }
         this._action(this.menu, _('Preferencias…'), 'preferences-system-symbolic',
-            () => this._extension.openPreferences());
+            () => this._openPreferences(null));
+    }
+
+    _openPreferences(page) {
+        if (page) {
+            try {
+                Config.requestPrefsPage(page);
+            } catch {
+                // Preferences opens on its first page.
+            }
+        }
+        this._extension.openPreferences();
     }
 
     _buildProfiles() {
@@ -417,6 +449,8 @@ export default class MyDGXExtension extends Extension {
         this._gicon = Gio.FileIcon.new(this.dir.get_child('icons').get_child('nvidia.png'));
         this._source = null;
         this._model = new TrayModel({
+            version: this.metadata['version-name'] ?? '0',
+            applyLanguage: language => setLanguage(language, this.path),
             notify: (title, body) => this._notify(title, body),
             launchURI: uri => Gio.AppInfo.launch_default_for_uri(uri, global.create_app_launch_context(0, -1)),
             clipboard: {

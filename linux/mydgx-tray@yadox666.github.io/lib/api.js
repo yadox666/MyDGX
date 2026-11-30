@@ -46,7 +46,8 @@ export class MyDGXClient {
         this._base = baseURL(connection);
         this._apiKey = apiKey;
         this._session = new Soup.Session({timeout: 15, user_agent: USER_AGENT});
-        const ca = expandHome(connection.caCertificatePath ?? '');
+        // Plain http (through the SSH tunnel) has no TLS to pin, so a stale CA path must not block it.
+        const ca = this._base.startsWith('https:') ? expandHome(connection.caCertificatePath ?? '') : '';
         if (ca) {
             try {
                 this._session.tls_database = Gio.TlsFileDatabase.new(ca);

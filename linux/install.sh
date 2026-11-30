@@ -45,9 +45,14 @@ if command -v msgfmt >/dev/null 2>&1 && [[ -f "$HERE/po/en.po" ]]; then
   msgfmt -o "$SOURCE/locale/en/LC_MESSAGES/mydgx-tray.mo" "$HERE/po/en.po"
 fi
 
+command -v rsync >/dev/null 2>&1 || say "Para desplegar desde Preferencias instala rsync: sudo apt install rsync"
+command -v avahi-browse >/dev/null 2>&1 || say "Para que el asistente encuentre el Spark en la red instala avahi-utils: sudo apt install avahi-utils"
+
 mkdir -p "$(dirname "$TARGET")"
 rm -rf -- "$TARGET"
 cp -R "$SOURCE" "$TARGET"
+# Device photos and the committed MyDGX code, so a Spark can be installed without another checkout.
+"$HERE/scripts/stage-assets.sh" "$TARGET" --source || say "AVISO: no se pudieron copiar las fotos ni el código de MyDGX." >&2
 mkdir -p "$HOME/.MyDGX"
 chmod 700 "$HOME/.MyDGX"
 

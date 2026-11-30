@@ -7,8 +7,9 @@ Extensión de GNOME Shell con la misma funcionalidad y aspecto que
 perfiles de modelos, accesos a Dashboard, Open WebUI, ComfyUI y web apps, agentes de código,
 apagado y reinicio del DGX.
 
-Compatible con GNOME Shell 46, 47 y 48 (Debian 13 trae GNOME 48). Textos en español, con traducción
-al inglés según el idioma de la sesión.
+Compatible con GNOME Shell 46, 47 y 48 (Debian 13 trae GNOME 48). Interfaz en español o en inglés:
+Preferencias › General › Idioma sigue por defecto el idioma de la sesión (inglés para cualquier idioma
+que no sea el español).
 
 ![MyDGX Tray en GNOME Shell: menú con el submenú «Arrancar otro perfil» abierto](../docs/images/mydgx-gnome.png)
 
@@ -18,10 +19,16 @@ bloque del menú; es el mismo en macOS y en GNOME.
 ## Instalación
 
 ```bash
-sudo apt install openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext
+sudo apt install openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext \
+  rsync avahi-utils python3 git
 cd linux
 ./install.sh
 ```
+
+`rsync` hace falta para desplegar MyDGX en el DGX, `avahi-utils` para descubrirlo en la red y `git`
+para empaquetar el código de MyDGX dentro de la extensión. `gnome-session-inhibit` (paquete
+`gnome-session-bin`, ya incluido en GNOME) evita que el equipo se suspenda durante despliegues e
+instalaciones largas.
 
 `install.sh` copia la extensión a `~/.local/share/gnome-shell/extensions/mydgx-tray@yadox666.github.io`
 y la activa. En Wayland, GNOME Shell solo detecta extensiones nuevas al iniciar sesión: si el script lo
@@ -74,20 +81,45 @@ El túnel SSH sigue activo cuando la extensión se desactiva (GNOME desactiva la
 pantalla). Para cerrarlo, usa **Apagar equipo › Detener conexión y túnel** en el
 menú.
 
+## Asistente, despliegue y copias de seguridad
+
+Como en la app de macOS, Preferencias incluye:
+
+- **Asistente de instalación Spark** (también en el menú mientras no haya ningún equipo configurado):
+  descubre el DGX en la red (Avahi), comprueba su huella, crea o importa una clave SSH, la autoriza con
+  la contraseña del usuario, inspecciona el equipo e instala MyDGX. También prepara un USB OEMDATA
+  para el primer arranque de NVIDIA.
+- **Buscar DGX en la red local** (botón de la lista de equipos): importa como perfiles los DGX que ya aceptan tus claves.
+- **Tipos de perfil** (local, LAN, AxForge, remoto). Los perfiles AxForge guardan sus huellas solo
+  durante la sesión: se olvidan al arrancar la extensión y al apagar el equipo.
+- **Guardar y desplegar** con el código de MyDGX incluido en la extensión (o tu copia local), y
+  **Actualizar desde GitHub (main)** en un terminal.
+- **Copia de seguridad del DGX** en `~/.MyDGX/backups/<perfil>/<fecha>`, legible solo por ti.
+- **Actualizaciones**: consulta las releases `tray-v*` de GitHub, verifica el `.sha256` e instala la
+  versión nueva, que se aplica al iniciar sesión de nuevo.
+
+Los despliegues, copias e instalaciones corren en un proceso aparte (`jobrunner.js`): siguen aunque
+cierres Preferencias o GNOME desactive la extensión al bloquear la pantalla, y el menú muestra su
+progreso. La contraseña de sudo viaja por una tubería y nunca se escribe en disco.
+
 ## Diferencias con macOS
 
-No están en la extensión: el asistente de primera configuración, desplegar o actualizar MyDGX en el DGX,
-copias de seguridad, AxForge, la actualización automática de la app, «Abrir al iniciar sesión» (la
-extensión arranca con la sesión) y «Salir».
+No están: «Abrir al iniciar sesión» (la extensión arranca con la sesión) y «Salir». Las
+actualizaciones se aplican al volver a iniciar sesión, porque GNOME Shell no puede recargar una
+extensión en Wayland.
 
 ## Desarrollo y pruebas
 
 ```bash
 make check        # sintaxis JS y JSON, regenera po/en.po
-make test         # 50 pruebas con gjs contra una API falsa (HOME temporal, sin tocar ~/.MyDGX)
-make prefs-test   # construye la ventana de preferencias y sus diálogos
+make test         # pruebas con gjs contra una API falsa (HOME temporal, sin tocar ~/.MyDGX)
+make prefs-test   # construye la ventana de preferencias, sus diálogos y el asistente
 make pack         # zip instalable en dist/
+make release      # dist/MyDGXTray-<versión>-gnome.zip + .sha256 para la release tray-v<versión>
 ```
+
+`make release` exige un árbol limpio (o `MYDGX_ALLOW_DIRTY=1`) porque incluye `git archive HEAD` como
+código de MyDGX. Sube ambos ficheros a la misma release de GitHub que el zip de macOS.
 
 Contra un DGX real (HOME temporal en `/tmp`, se borra al terminar):
 

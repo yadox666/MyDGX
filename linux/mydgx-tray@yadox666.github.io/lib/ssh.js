@@ -1,7 +1,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import {KNOWN_HOSTS, RUN_DIR, expandHome} from './config.js';
+import {RUN_DIR, expandHome, knownHostsFor} from './config.js';
 import {_} from './i18n.js';
 import {findProgram, runCommand, shellQuote} from './process.js';
 
@@ -62,7 +62,7 @@ export function baseArguments(connection, endpoint) {
     const args = [
         '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=15',
-        '-o', `UserKnownHostsFile=${KNOWN_HOSTS}`,
+        '-o', `UserKnownHostsFile=${knownHostsFor(connection)}`,
         '-o', 'StrictHostKeyChecking=accept-new',
         '-p', String(endpoint?.port ?? connection.ssh.port),
     ];

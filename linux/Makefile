@@ -3,7 +3,7 @@ EXT := $(UUID)
 MO := $(EXT)/locale/en/LC_MESSAGES/mydgx-tray.mo
 JS := $(shell find $(EXT) -name '*.js')
 
-.PHONY: all po check test prefs-test live-test install uninstall pack clean
+.PHONY: all po check test prefs-test live-test install uninstall pack release clean
 
 all: $(MO)
 
@@ -53,8 +53,14 @@ uninstall:
 
 pack: $(MO)
 	mkdir -p dist
+	./scripts/stage-assets.sh $(EXT) --source
+	rm -f dist/$(UUID).shell-extension.zip
 	cd $(EXT) && zip -qr ../dist/$(UUID).shell-extension.zip . -x '*.DS_Store'
 	@echo "dist/$(UUID).shell-extension.zip"
+
+# MyDGXTray-<version>-gnome.zip + .sha256 for the tray-v<version> GitHub Release (used by the updater).
+release:
+	./scripts/package-release.sh
 
 clean:
 	rm -rf dist

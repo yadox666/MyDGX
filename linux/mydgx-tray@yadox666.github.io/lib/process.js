@@ -42,6 +42,128 @@ export function runCommand(argv, {timeoutSeconds = 30, captureStdout = false} = 
     });
 }
 
+function launcherFor(flags, {env = null, cwd = null} = {}) {
+    const launcher = new Gio.SubprocessLauncher({flags});
+    for (const [name, value] of Object.entries(env ?? {}))
+        launcher.setenv(name, value, true);
+    if (cwd)
+        launcher.set_cwd(cwd);
+    return launcher;
+}
+
+/**
+ * Like runCommand, but keeps stderr (ssh reports why it failed there) and can feed stdin,
+ * so a password goes through a pipe and never through argv or a file.
+ */
+export function execute(argv, {input = null, env = null, cwd = null, timeoutSeconds = 30} = {}) {
+    return new Promise((resolve, reject) => {
+        const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE |
+            (input === null ? Gio.SubprocessFlags.NONE : Gio.SubprocessFlags.STDIN_PIPE);
+        let proc;
+        try {
+            proc = launcherFor(flags, {env, cwd}).spawnv(argv);
+        } catch (error) {
+            reject(error);
+            return;
+        }
+        running.add(proc);
+        let timer = 0;
+        if (timeoutSeconds > 0) {
+            timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, timeoutSeconds, () => {
+                timer = 0;
+                proc.force_exit();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+        proc.communicate_utf8_async(input, null, (p, result) => {
+            if (timer)
+                GLib.source_remove(timer);
+            running.delete(p);
+            try {
+                const [, stdout, stderr] = p.communicate_utf8_finish(result);
+                const status = p.get_if_exited() ? p.get_exit_status() : -1;
+                resolve({status, stdout: stdout ?? '', stderr: stderr ?? ''});
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+}
+
+/**
+ * Runs a long command and hands every output line to onLine (rsync redraws its progress
+ * with \r, so both separators count). Output is also appended to logStream when given.
+ * Returns {proc, done}; done resolves to the exit status.
+ */
+export function stream(argv, {input = null, env = null, cwd = null, logStream = null, onLine = null} = {}) {
+    const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE |
+        (input === null ? Gio.SubprocessFlags.NONE : Gio.SubprocessFlags.STDIN_PIPE);
+    const proc = launcherFor(flags, {env, cwd}).spawnv(argv);
+    running.add(proc);
+    if (input !== null) {
+        const stdin = proc.get_stdin_pipe();
+        stdin.write_bytes_async(new GLib.Bytes(new TextEncoder().encode(input)), GLib.PRIORITY_DEFAULT, null,
+            (s, result) => {
+                try {
+                    s.write_bytes_finish(result);
+                } catch {
+                    // The process exited before reading it; its status reports the failure.
+                }
+                s.close_async(GLib.PRIORITY_DEFAULT, null, null);
+            });
+    }
+    const decoder = new TextDecoder();
+    const stdout = proc.get_stdout_pipe();
+    let pending = '';
+    const done = new Promise(resolve => {
+        const finish = () => {
+            if (pending.trim())
+                onLine?.(pending);
+            proc.wait_async(null, (p, result) => {
+                try {
+                    p.wait_finish(result);
+                } catch {
+                    // Status below.
+                }
+                running.delete(p);
+                resolve(p.get_if_exited() ? p.get_exit_status() : -1);
+            });
+        };
+        const read = () => {
+            stdout.read_bytes_async(16384, GLib.PRIORITY_DEFAULT, null, (s, result) => {
+                let bytes;
+                try {
+                    bytes = s.read_bytes_finish(result);
+                } catch {
+                    finish();
+                    return;
+                }
+                if (bytes.get_size() === 0) {
+                    finish();
+                    return;
+                }
+                if (logStream) {
+                    try {
+                        logStream.write_bytes(bytes, null);
+                    } catch {
+                        // A full disk must not stop the deployment.
+                    }
+                }
+                pending += decoder.decode(bytes.toArray(), {stream: true});
+                const parts = pending.split(/\r\n|\r|\n/);
+                pending = parts.pop();
+                for (const line of parts) {
+                    if (line.trim())
+                        onLine?.(line);
+                }
+                read();
+            });
+        };
+        read();
+    });
+    return {proc, done};
+}
+
 /** Starts a process the caller does not wait for (terminals, the tunnel's ssh). */
 export function spawnDetached(argv, {stdoutPath = null} = {}) {
     const launcher = new Gio.SubprocessLauncher({

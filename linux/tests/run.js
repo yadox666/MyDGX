@@ -8,9 +8,14 @@ import System from 'system';
 import * as Config from '../mydgx-tray@yadox666.github.io/lib/config.js';
 import * as Credentials from '../mydgx-tray@yadox666.github.io/lib/credentials.js';
 import * as Api from '../mydgx-tray@yadox666.github.io/lib/api.js';
+import * as LocalCopies from '../mydgx-tray@yadox666.github.io/lib/localcopies.js';
 import * as Model from '../mydgx-tray@yadox666.github.io/lib/model.js';
 import * as Proc from '../mydgx-tray@yadox666.github.io/lib/process.js';
 import * as Ssh from '../mydgx-tray@yadox666.github.io/lib/ssh.js';
+import * as I18n from '../mydgx-tray@yadox666.github.io/lib/i18n.js';
+import * as Jobs from '../mydgx-tray@yadox666.github.io/lib/jobs.js';
+import * as Setup from '../mydgx-tray@yadox666.github.io/lib/setup.js';
+import * as Updater from '../mydgx-tray@yadox666.github.io/lib/updater.js';
 import {fmt, formatGB} from '../mydgx-tray@yadox666.github.io/lib/i18n.js';
 
 if (!GLib.get_home_dir().includes('mydgx-test'))
@@ -330,10 +335,208 @@ async function testModel() {
     model.destroy();
 }
 
+function testLocalCopies() {
+    const home = GLib.get_home_dir();
+    const usb = GLib.build_filenamev([home, '..', `usb-${GLib.uuid_string_random()}`]);
+    GLib.mkdir_with_parents(usb, 0o755);
+    const key = GLib.build_filenamev([usb, 'id']);
+    const ca = GLib.build_filenamev([usb, 'ca.pem']);
+    GLib.spawn_command_line_sync(`ssh-keygen -q -t ed25519 -N "" -C test -f ${key}`);
+    GLib.spawn_command_line_sync(`chmod 644 ${key}`);
+    GLib.spawn_command_line_sync(
+        `openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -out ${ca} -days 1 -subj /CN=test`);
+    const fails = (fn, needle) => {
+        try {
+            fn();
+            return false;
+        } catch (error) {
+            return error.message.includes(needle);
+        }
+    };
+
+    const copied = LocalCopies.copyPrivateKey(key, 'P1');
+    check('USB key is copied into ~/.MyDGX/keys', copied === GLib.build_filenamev([Config.KEYS_DIR, 'P1']), copied);
+    check('copied key is 0600', Gio_mode(copied) === 0o600, Gio_mode(copied)?.toString(8));
+    check('public key is copied too', GLib.file_test(`${copied}.pub`, GLib.FileTest.EXISTS));
+
+    const homeKey = GLib.build_filenamev([home, 'own-key']);
+    GLib.spawn_command_line_sync(`cp ${key} ${homeKey}`);
+    GLib.spawn_command_line_sync(`chmod 600 ${homeKey}`);
+    check('private key in home stays in place', LocalCopies.copyPrivateKey('~/own-key', 'P2') === '~/own-key');
+    check('public key is rejected as private key', fails(() => LocalCopies.copyPrivateKey(`${key}.pub`, 'P3'), '.pub'));
+    check('missing key reports the path', fails(() => LocalCopies.copyPrivateKey('/media/NO NAME/gone', 'P4'), '/media/NO NAME/gone'));
+
+    check('private key is rejected as CA', fails(() => LocalCopies.copyCertificate(key, 'P1'), 'SSH'));
+    check('non-certificate is rejected as CA', fails(() => LocalCopies.copyCertificate(`${key}.pub`, 'P1'), 'PEM'));
+    const cert = LocalCopies.copyCertificate(ca, 'P1');
+    check('CA is copied into ~/.MyDGX/certificates', cert === GLib.build_filenamev([LocalCopies.CERTIFICATES_DIR, 'P1.pem']), cert);
+
+    const tunneled = Config.defaultConnection();
+    tunneled.tunnel.enabled = true;
+    tunneled.caCertificatePath = key;
+    let threw = false;
+    try {
+        new Api.MyDGXClient(tunneled, null).abort();
+    } catch {
+        threw = true;
+    }
+    check('stale CA path does not block plain http', !threw);
+    GLib.spawn_command_line_sync(`rm -rf ${usb}`);
+}
+
+function testLanguage() {
+    const extensionDir = GLib.build_filenamev([GLib.get_current_dir(), 'mydgx-tray@yadox666.github.io']);
+    I18n.setLanguage('en', extensionDir);
+    check('english catalog', I18n._('Conectar') === 'Connect', I18n._('Conectar'));
+    check('active language en', I18n.activeLanguage() === 'en');
+    I18n.setLanguage('es');
+    check('spanish source text', I18n._('Conectar') === 'Conectar');
+    I18n.setLanguage('system');
+    check('system language resolves', ['es', 'en'].includes(I18n.activeLanguage()));
+    I18n.setLanguage('es');
+}
+
+function testKinds() {
+    const axforge = Config.normalizeConnection({...Config.defaultConnection(), kind: 'axforge'});
+    check('axforge kind kept', axforge.kind === 'axforge');
+    check('unknown kind becomes lan', Config.normalizeConnection({kind: 'moon'}).kind === 'lan');
+    const args = Ssh.baseArguments(axforge, null);
+    check('axforge session known_hosts', args.includes(`UserKnownHostsFile=${Config.sessionKnownHosts(axforge.id)}`));
+    Config.ensureSupportLayout();
+    Config.writePrivateFile(Config.sessionKnownHosts(axforge.id), 'x\n');
+    Config.forgetSessionHostKeys(axforge);
+    check('session keys forgotten', !Config.fileExists(Config.sessionKnownHosts(axforge.id)));
+    check('placeholder is unconfigured', Config.isUnconfigured(Config.defaultConnection()));
+    check('axforge never unconfigured', !Config.isUnconfigured(axforge));
+    Config.requestPrefsPage('wizard');
+    check('prefs request taken once', Config.takePrefsRequest() === 'wizard' && Config.takePrefsRequest() === null);
+}
+
+function testSetup() {
+    check('guess asus', Setup.guessDevice('gx10-1a2b').brand === 'ASUS');
+    check('guess hp word', Setup.guessDevice('HP Z').brand === 'HP' && Setup.guessDevice('chpx').brand === 'NVIDIA');
+    check('pretty product', Setup.prettyProduct('NVIDIA_DGX_Spark', 'NVIDIA') === 'DGX Spark');
+    check('placeholder product', Setup.prettyProduct('Default string', 'ASUS') === null);
+    const facts = Setup.parseFacts('vendor=ASUSTeK COMPUTER INC.\nproduct=Ascent GX10\nos=Ubuntu 24.04\ndgx=DGX OS 7.2\nsudo=0\nmydgx=1\nservice=1\n');
+    const device = Setup.factsDevice(facts);
+    check('facts device', device.brand === 'ASUS' && device.model === 'Ascent GX10', JSON.stringify(device));
+    check('facts flags', !facts.sudoWithoutPassword && facts.mydgxInstalled && facts.mydgxRunning);
+    check('system description', Setup.systemDescription(facts) === 'DGX OS 7.2 · Ubuntu 24.04');
+    check('banner hint', Setup.systemHint('SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13') === 'Ubuntu 24.04 · DGX OS 7');
+    const parsed = Setup.parseAddress('spark.local:65022');
+    check('address with port', parsed.host === 'spark.local' && parsed.ports[0] === 65022);
+    check('address port field', Setup.parseAddress('10.0.0.5', '2222').ports[0] === 2222);
+    let threw = false;
+    try {
+        Setup.parseAddress('bad host;rm');
+    } catch {
+        threw = true;
+    }
+    check('address rejected', threw);
+    const existing = Config.defaultConnection();
+    existing.alias = 'Spark';
+    check('unique alias', Setup.uniqueAlias('Spark', [existing]) === 'Spark 2');
+    existing.ssh.host = '192.168.1.10';
+    existing.apiHost = '192.168.1.10';
+    const verified = Config.defaultConnection();
+    verified.alias = 'New';
+    verified.ssh = {...verified.ssh, host: '192.168.1.20', port: 22, user: 'nvidia', identityFile: '~/.MyDGX/keys/x'};
+    verified.apiHost = '192.168.1.20';
+    const merged = Setup.mergeProfile(existing, verified);
+    check('merge keeps id and moves IP', merged.id === existing.id && merged.ssh.host === '192.168.1.20' &&
+        merged.apiHost === '192.168.1.20' && merged.ssh.user === 'nvidia');
+    const usb = GLib.build_filenamev([GLib.get_home_dir(), 'media', 'OEMDATA']);
+    GLib.mkdir_with_parents(usb, 0o755);
+    Setup.writeOEMDataSeed(usb);
+    check('oemdata seed', (Config.readTextFile(`${usb}/user-data`) ?? '').startsWith('#cloud-config') &&
+        (Config.readTextFile(`${usb}/meta-data`) ?? '').startsWith('instance-id: mydgx-'));
+    threw = false;
+    try {
+        Setup.writeOEMDataSeed(GLib.get_home_dir());
+    } catch {
+        threw = true;
+    }
+    check('oemdata needs the label', threw);
+    const key = GLib.build_filenamev([GLib.get_home_dir(), 'id_test.pub']);
+    Config.writePrivateFile(key, 'ssh-ed25519 AAAA test\n');
+    threw = null;
+    try {
+        Setup.checkPrivateKeyText(key);
+    } catch (error) {
+        threw = error;
+    }
+    check('public key rejected', threw?.message === Setup.Errors.publicKeyChosen().message);
+    const device2 = {name: 'spark-9f', connectionHost: '192.168.1.77', host: 'spark-9f.local', port: 22};
+    const imported = Setup.importedProfile(device2, {activeConnectionID: existing.id, connections: [existing]});
+    check('imported profile', imported.ssh.host === '192.168.1.77' && imported.tunnel.enabled &&
+        imported.tunnel.localAPIPort === 28088, JSON.stringify(imported.tunnel));
+}
+
+function testUpdater() {
+    check('compare versions', Updater.compareVersions('0.4.10', '0.4.9') > 0 && Updater.compareVersions('1.0', '1.0.0') === 0);
+    const asset = (name, url) => ({name, browser_download_url: url});
+    const releases = [
+        {tag_name: 'tray-v0.5.0', html_url: 'https://github.com/x/r/0.5.0', draft: false, prerelease: false,
+            assets: [asset('MyDGXTray-0.5.0-gnome.zip', 'https://x/0.5.0.zip'), asset('MyDGXTray-0.5.0-gnome.zip.sha256', 'https://x/0.5.0.sha')]},
+        {tag_name: 'tray-v0.6.0', html_url: 'https://github.com/x/r/0.6.0', draft: false, prerelease: false,
+            assets: [asset('MyDGXTray-0.6.0-macos-universal.zip', 'https://x/mac.zip')]},
+        {tag_name: 'tray-v0.7.0', html_url: 'https://github.com/x/r/0.7.0', draft: false, prerelease: true,
+            assets: [asset('MyDGXTray-0.7.0-gnome.zip', 'https://x/0.7.zip'), asset('MyDGXTray-0.7.0-gnome.zip.sha256', 'https://x/0.7.sha')]},
+        {tag_name: 'tray-v0.8.0', html_url: 'http://github.com/x/r/0.8.0', draft: false, prerelease: false,
+            assets: [asset('MyDGXTray-0.8.0-gnome.zip', 'http://x/0.8.zip'), asset('MyDGXTray-0.8.0-gnome.zip.sha256', 'http://x/0.8.sha')]},
+    ];
+    const newest = Updater.newestRelease(releases);
+    check('newest gnome release', newest?.version === '0.5.0', JSON.stringify(newest));
+}
+
+async function waitForJob(seconds) {
+    for (let i = 0; i < seconds * 5; i++) {
+        const job = Jobs.readJob();
+        if (job && job.state !== 'running')
+            return job;
+        await Proc.sleep(200);
+    }
+    return Jobs.readJob();
+}
+
+async function testJobs() {
+    const extensionDir = GLib.build_filenamev([GLib.get_current_dir(), 'mydgx-tray@yadox666.github.io']);
+    Config.writePrivateFile(Jobs.JOB_PATH, JSON.stringify({kind: 'deploy', state: 'running', pid: 999999999, alias: 'x'}));
+    const stale = Jobs.readJob();
+    check('dead runner reported as failed', stale.state === 'failed' || !GLib.file_test('/proc/self', GLib.FileTest.EXISTS));
+
+    const fake = GLib.build_filenamev([GLib.get_home_dir(), 'fake-ext']);
+    const tree = GLib.build_filenamev([GLib.get_home_dir(), 'fake-tree']);
+    GLib.mkdir_with_parents(`${fake}/source`, 0o700);
+    GLib.mkdir_with_parents(tree, 0o700);
+    Config.writePrivateFile(`${tree}/start.sh`, '#!/bin/bash\n');
+    GLib.chmod(`${tree}/start.sh`, 0o755);
+    await Proc.execute(['tar', '-czf', `${fake}/source/MyDGX-Dashboard.tar.gz`, '-C', tree, '.']);
+    Config.writePrivateFile(`${fake}/source/VERSION`, '9.9.9 (abc)\n');
+    const profile = Config.defaultConnection();
+    check('bundled version', Jobs.bundledSourceVersion(fake) === '9.9.9 (abc)');
+    check('can deploy bundled', Jobs.canDeploy(profile, fake) && !Jobs.canDeploy(profile, tree));
+    const source = await Jobs.deploymentSource(profile, fake);
+    check('bundled source unpacked', source === Config.SOURCE_DIR && Config.isDeploySource(source));
+    check('setup phases', Jobs.setupPhases().length === 8);
+
+    const unreachable = Config.defaultConnection();
+    unreachable.alias = 'Nowhere';
+    unreachable.ssh = {...unreachable.ssh, host: '127.0.0.1', port: 1, user: 'nvidia', identityFile: ''};
+    Config.writePrivateFile(Jobs.JOB_PATH, '');
+    Jobs.startJob(extensionDir, {kind: 'backup', profile: unreachable, language: 'es'});
+    const job = await waitForJob(20);
+    check('runner reports failure', job?.state === 'failed' && job.kind === 'backup' && job.alias === 'Nowhere',
+        JSON.stringify(job));
+    check('runner error message', (job?.error ?? '').includes('SSH'), job?.error);
+}
+
 const loop = new GLib.MainLoop(null, false);
 (async () => {
     for (const [name, test] of [['config', testConfig], ['helpers', testHelpers], ['process', testProcess],
-        ['credentials', testCredentials], ['client', testClient], ['model', testModel]]) {
+        ['credentials', testCredentials], ['client', testClient], ['localcopies', testLocalCopies],
+        ['model', testModel], ['language', testLanguage], ['kinds', testKinds], ['setup', testSetup],
+        ['updater', testUpdater], ['jobs', testJobs]]) {
         printerr(`# ${name}`);
         await test();
     }

@@ -910,7 +910,8 @@ Docling se instala por defecto con Open WebUI y lee los documentos que se suben 
 chats y bases de conocimiento: PDF con tablas y columnas, páginas escaneadas (OCR en
 GPU), Word, PowerPoint, Excel e imágenes. Funciona en el contenedor oficial CUDA 13,
 solo escucha en `127.0.0.1:5001` con una clave local que solo conoce Open WebUI, y
-Docker lo vuelve a arrancar tras un reinicio. Si un administrador ya eligió otro motor
+funciona bajo demanda: no arranca con el DGX, así que arráncalo antes de subir
+documentos. Con `MYDGX_DOCLING_AUTOSTART=1`, Docker lo arranca en cada inicio. Si un administrador ya eligió otro motor
 de extracción en Open WebUI, el deployment lo respeta. Puede desactivarse con
 `MYDGX_INSTALL_DOCLING=0`, que devuelve el lector integrado de Open WebUI, o fijar una
 imagen mediante
@@ -918,7 +919,7 @@ imagen mediante
 Docling aparece en **Motores** y como modelo de OCR en **Modelos**: al detenerlo desde
 ahí se descargan sus modelos de OCR y se libera su memoria (hasta 24 GB), y sigue
 detenido tras reiniciar o desplegar hasta que lo vuelvas a arrancar con la misma
-configuración.
+configuración. Un deployment nunca arranca un Docling detenido.
 
 ComfyUI se instala con PyTorch CUDA 13 y ajustes seguros para la memoria
 unificada del GB10. El deployment descarga FLUX.1 Schnell FP8 y Wan 2.1 T2V

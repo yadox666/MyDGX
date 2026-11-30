@@ -5222,22 +5222,23 @@ class ProfileApiTests(unittest.TestCase):
         self.assertTrue(all(token in cmdline for token in tokens))
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    def test_docling_script_keeps_a_user_stop_across_deploys(self) -> None:
+    def test_docling_script_runs_on_demand_and_keeps_a_user_stop_across_deploys(self) -> None:
         script = Path(__file__).resolve().parents[1] / "scripts" / "install-docling.sh"
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             bin_dir, root, log = base / "bin", base / "docling", base / "docker.log"
             bin_dir.mkdir()
             state = base / "state"
-            state.write_text("running\n")
+            state.write_text("absent\n")
             (bin_dir / "docker").write_text(
                 "#!/usr/bin/env bash\n"
                 f'echo "$*" >>"{log}"\n'
                 'case "$1" in\n'
-                f'  inspect) cat "{state}" ;;\n'
+                f'  inspect) grep -qx absent "{state}" && exit 1; cat "{state}" ;;\n'
                 f'  stop) echo exited >"{state}" ;;\n'
                 f'  start|run) echo running >"{state}" ;;\n'
                 f'  create) echo created >"{state}" ;;\n'
+                f'  rm) echo absent >"{state}" ;;\n'
                 "esac\n"
             )
             (bin_dir / "curl").write_text("#!/usr/bin/env bash\nexit 0\n")
@@ -5248,25 +5249,40 @@ class ProfileApiTests(unittest.TestCase):
             env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "MYDGX_LANGUAGE": "en"}
             image = "quay.io/docling-project/docling-serve-cu130@sha256:abc"
 
-            def run(*arguments: str, force: str = "0") -> subprocess.CompletedProcess[str]:
+            def run(*arguments: str, force: str = "0", **extra: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    ["bash", str(script), *arguments], env={**env, "MYDGX_FORCE_INSTALL": force},
+                    ["bash", str(script), *arguments], env={**env, "MYDGX_FORCE_INSTALL": force, **extra},
                     capture_output=True, text=True, timeout=60, check=False,
                 )
 
             self.assertEqual(run("stop", str(root)).returncode, 1)
-            self.assertEqual(run("install", str(root), image).returncode, 0)
-            self.assertEqual(run("status", str(root)).stdout.strip(), "running")
+            installed = run("install", str(root), image)
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertIn("installed and stopped", installed.stdout)
+            self.assertEqual(run("status", str(root)).stdout.strip(), "created")
+            self.assertIn("create --name mydgx-docling --restart no", log.read_text())
+            self.assertNotIn("run -d", log.read_text())
+            self.assertEqual((root / "autostart").read_text().strip(), "0")
+
+            started = run("start", str(root))
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertEqual(state.read_text().strip(), "running")
+            log.write_text("")
+            redeployed = run("install", str(root), image)
+            self.assertEqual(redeployed.returncode, 0, redeployed.stderr)
+            self.assertEqual(state.read_text().strip(), "running")
+            self.assertIn("update --restart no mydgx-docling", log.read_text())
+
             self.assertEqual(run("stop", str(root)).returncode, 0)
             self.assertTrue((root / "stopped").is_file())
             log.write_text("")
-            deployed = run("install", str(root), image, force="1")
-            self.assertEqual(deployed.returncode, 0, deployed.stderr)
-            self.assertIn("stays stopped", deployed.stdout)
+            forced = run("install", str(root), image, force="1", MYDGX_DOCLING_AUTOSTART="1")
+            self.assertEqual(forced.returncode, 0, forced.stderr)
+            self.assertIn("installed and stopped", forced.stdout)
             self.assertNotIn("run -d", log.read_text())
+            self.assertIn("--restart unless-stopped", log.read_text())
             self.assertEqual(state.read_text().strip(), "created")
-            started = run("start", str(root))
-            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertEqual(run("start", str(root)).returncode, 0)
             self.assertFalse((root / "stopped").exists())
             self.assertEqual(state.read_text().strip(), "running")
             self.assertEqual(oct((root / "docling.env").stat().st_mode & 0o777), "0o600")

@@ -443,6 +443,7 @@ type ServiceModel = {
   running: boolean;
   reachable: boolean;
   stopped_by_user: boolean;
+  starts_on_boot: boolean;
   size: number;
   estimated: boolean;
   memory_limit: number;
@@ -2157,6 +2158,7 @@ type ServingEngine = {
   capabilities: string[];
   models: string[];
   containers?: Array<Record<string, unknown>>;
+  starts_on_boot?: boolean;
 };
 
 type HfRemoteFile = {
@@ -4908,8 +4910,10 @@ function ModelsView({
                 extra={!model.running ? <div className="model-health-note incomplete">
                   <Info size={13} />
                   <div>
-                    <strong>{model.stopped_by_user ? t("Detenido para ahorrar memoria") : t("El contenedor no está en marcha")}</strong>
-                    <small>{model.stopped_by_user ? `${t("Sigue detenido tras reiniciar el DGX o volver a desplegar.")} ` : ""}{t(model.impact)}</small>
+                    <strong>{model.stopped_by_user ? t("Detenido para ahorrar memoria") : !model.starts_on_boot ? t("Bajo demanda") : t("El contenedor no está en marcha")}</strong>
+                    <small>{!model.starts_on_boot
+                      ? `${t("No arranca con el DGX: arráncalo antes de subir documentos a Open WebUI.")} `
+                      : model.stopped_by_user ? `${t("Sigue detenido tras reiniciar el DGX o volver a desplegar.")} ` : ""}{t(model.impact)}</small>
                   </div>
                 </div> : undefined}
                 actions={<button
@@ -6777,9 +6781,11 @@ function EnginesView({ notify }: { notify: (message: string, error?: boolean) =>
         <small>{engine.endpoint || engine.binary || t("Sin endpoint configurado")} · {engine.managed ? t("Gestionado por MyDGX") : t("Solo descubrimiento")}</small>
         {engine.essential && <small className="engine-protection"><ShieldCheck size={12} />{" "}{t("Protegido: necesario para MyDGX, el gateway, perfiles o chatbot.")}</small>}
         {engine.controllable && <div className="engine-actions">
-          <small>{engine.running
-            ? t("Opcional · al detenerlo queda desactivado también tras reiniciar el DGX, hasta que lo vuelvas a arrancar aquí.")
-            : t("Desactivado · «Arrancar motor» lo levanta y lo vuelve a activar en el arranque del DGX.")}</small>
+          <small>{engine.starts_on_boot === false
+            ? t("Bajo demanda · no arranca con el DGX; arráncalo aquí o en Modelos cuando lo necesites y detenlo para liberar memoria.")
+            : engine.running
+              ? t("Opcional · al detenerlo queda desactivado también tras reiniciar el DGX, hasta que lo vuelvas a arrancar aquí.")
+              : t("Desactivado · «Arrancar motor» lo levanta y lo vuelve a activar en el arranque del DGX.")}</small>
           <button
             className={engine.running ? "danger" : "primary-action"}
             disabled={busy === engine.id || (!engine.running && !engine.installed)}

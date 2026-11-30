@@ -218,7 +218,7 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/engines` | Discovered engines (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper, SearXNG, Docling OCR), their status and whether they can be controlled. |
-| POST | `/api/engines/{engine_id}/action` | Persistently enables or disables ComfyUI, Whisper, SearXNG or Docling OCR (`docling`: stopping its container unloads the OCR models and it stays stopped after reboots and deploys). Body: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` if a loaded profile uses the engine. |
+| POST | `/api/engines/{engine_id}/action` | Persistently enables or disables ComfyUI, Whisper, SearXNG or Docling OCR (`docling`: stopping its container unloads the OCR models and it does not start on boot unless `MYDGX_DOCLING_AUTOSTART=1`, and a user stop survives deploys). Body: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` if a loaded profile uses the engine. |
 | GET | `/api/memory-mode` | Optional services, which ones are stopped by memory mode, and free memory. |
 | POST | `/api/memory-mode/services/{service_id}` | Stops or starts an optional service (`comfyui`, `whisper`, `tts`, `open-webui`, `searxng`, `docling`). Body: `action`, `confirm` = `"<action> <service_id>"`. |
 | POST | `/api/memory-mode/release` | Frees memory: stops services, unloads Ollama and optionally stops profiles. Body: `services`, `release_ollama`, `stop_profiles`, `confirm` = `"liberar memoria"`. |

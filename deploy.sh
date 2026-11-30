@@ -18,6 +18,7 @@ OPENWEBUI_VERSION="${MYDGX_OPENWEBUI_VERSION:-0.13.4}"
 INSTALL_SEARXNG="${MYDGX_INSTALL_SEARXNG:-1}"
 SEARXNG_IMAGE="${MYDGX_SEARXNG_IMAGE:-searxng/searxng@sha256:048e613ce4a7ddc35dfb05a0b8ede795a054187b3c3b89518adc37d5e03a8297}"
 INSTALL_DOCLING="${MYDGX_INSTALL_DOCLING:-1}"
+DOCLING_AUTOSTART="${MYDGX_DOCLING_AUTOSTART:-}"
 DOCLING_IMAGE="${MYDGX_DOCLING_IMAGE:-quay.io/docling-project/docling-serve-cu130@sha256:7a1eeffd31244ddc86195fae01e7cfa17d34699b90a426413927d027b2c7f3f1}"
 INSTALL_COMFYUI="${MYDGX_INSTALL_COMFYUI:-1}"
 COMFYUI_REF="${MYDGX_COMFYUI_REF:-46659e65e95920e5d29cae011b43b02699c0bfd3}"
@@ -286,6 +287,8 @@ fi
   die "MYDGX_SEARXNG_IMAGE no es válida." "MYDGX_SEARXNG_IMAGE is not valid."
 [[ "$DOCLING_IMAGE" =~ ^[A-Za-z0-9._/:@+-]+$ ]] ||
   die "MYDGX_DOCLING_IMAGE no es válida." "MYDGX_DOCLING_IMAGE is not valid."
+[[ -z "$DOCLING_AUTOSTART" || "$DOCLING_AUTOSTART" =~ ^[01]$ ]] ||
+  die "MYDGX_DOCLING_AUTOSTART debe valer 0 o 1." "MYDGX_DOCLING_AUTOSTART must be 0 or 1."
 [[ "$COMFYUI_REF" =~ ^[A-Za-z0-9._/-]+$ ]] ||
   die "MYDGX_COMFYUI_REF no es válida." "MYDGX_COMFYUI_REF is not valid."
 if [[ "$INSTALL_SEARXNG" == "1" && "$INSTALL_OPENWEBUI" != "1" ]]; then
@@ -782,6 +785,8 @@ install_duckdns="${25}"
 sudo_password_stdin="${26:-0}"
 install_docling="${27:-0}"
 docling_image="${28:-}"
+docling_autostart="${29:-__MYDGX_EMPTY__}"
+[[ "$docling_autostart" == "__MYDGX_EMPTY__" ]] && docling_autostart=""
 if [[ "$install_duckdns" == "0" &&
       -f /etc/systemd/system/mydgx-duckdns.timer ]]; then
   install_duckdns=1
@@ -835,6 +840,8 @@ fi
   { say "La imagen remota de SearXNG no es válida." "Remote SearXNG image is not valid." >&2; exit 1; }
 [[ "$install_docling" == "0" || "$docling_image" =~ ^[A-Za-z0-9._/:@+-]+$ ]] ||
   { say "La imagen remota de Docling no es válida." "Remote Docling image is not valid." >&2; exit 1; }
+[[ -z "$docling_autostart" || "$docling_autostart" =~ ^[01]$ ]] ||
+  { say "El arranque automático remoto de Docling no es válido." "Remote Docling autostart is not valid." >&2; exit 1; }
 [[ "$comfyui_ref" =~ ^[A-Za-z0-9._/-]+$ ]] ||
   { say "La revisión remota de ComfyUI no es válida." "Remote ComfyUI revision is not valid." >&2; exit 1; }
 if [[ "$install_searxng" == "1" &&
@@ -1694,6 +1701,7 @@ PY
   if [[ "$install_docling" == "1" && "${docker_ready:-0}" == "1" ]]; then
     log "Instalando Docling para leer PDF, escaneos y Office en Open WebUI" "Installing Docling to read PDFs, scans, and Office files in Open WebUI"
     MYDGX_FORCE_INSTALL="$([[ "$deploy_mode" == "full" ]] && printf 1 || printf 0)" \
+    MYDGX_DOCLING_AUTOSTART="$docling_autostart" \
       ./scripts/install-docling.sh install "$docling_root" "$docling_image"
     docling_url="http://127.0.0.1:5001"
   elif [[ "$install_docling" == "1" ]]; then
@@ -2108,6 +2116,7 @@ remote_args=(
   "$SUDO_PASSWORD_STDIN"
   "$INSTALL_DOCLING"
   "$DOCLING_IMAGE"
+  "${DOCLING_AUTOSTART:-__MYDGX_EMPTY__}"
 )
 if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
   printf '%s\n' "$sudo_password" |

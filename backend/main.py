@@ -8202,6 +8202,13 @@ def docling_stopped_by_user() -> bool:
     return (DOCLING_ROOT / "stopped").is_file()
 
 
+def docling_starts_on_boot() -> bool:
+    try:
+        return (DOCLING_ROOT / "autostart").read_text(encoding="utf-8").strip() == "1"
+    except OSError:
+        return False
+
+
 def docling_image() -> str:
     try:
         image = (DOCLING_ROOT / "image").read_text(encoding="utf-8").strip()
@@ -8246,6 +8253,7 @@ async def docling_service_model() -> dict[str, Any] | None:
         "running": state == "running",
         "reachable": reachable,
         "stopped_by_user": await asyncio.to_thread(docling_stopped_by_user),
+        "starts_on_boot": await asyncio.to_thread(docling_starts_on_boot),
         "size": measured or DOCLING_MEMORY_LIMIT,
         "estimated": not measured,
         "memory_limit": DOCLING_MEMORY_LIMIT,
@@ -24801,6 +24809,7 @@ async def discover_serving_engines() -> list[dict[str, Any]]:
             "controllable": True,
             "essential": False,
             "installed_marker": str(DOCLING_ROOT / "enabled"),
+            "starts_on_boot": docling_starts_on_boot(),
         },
         {
             "id": "riva",

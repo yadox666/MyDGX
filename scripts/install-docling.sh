@@ -52,14 +52,25 @@ wait_for_health() {
   fail "Docling no respondió en http://127.0.0.1:$PORT/health." "Docling did not answer at http://127.0.0.1:$PORT/health."
 }
 
-# --restart unless-stopped: Docker restarts it after a reboot, so it needs no privileged systemd
-# unit, and a container stopped from Engines stays stopped.
+# Docling runs on demand: started from Engines or Models, never at boot. MYDGX_DOCLING_AUTOSTART=1
+# lets Docker start it with the DGX (unless-stopped), without a privileged systemd unit.
+autostart="${MYDGX_DOCLING_AUTOSTART:-}"
+[[ -n "$autostart" || ! -f "$ROOT/autostart" ]] || autostart="$(tr -d '\r\n' <"$ROOT/autostart")"
+autostart="${autostart:-0}"
+[[ "$autostart" =~ ^[01]$ ]] || fail "MYDGX_DOCLING_AUTOSTART debe valer 0 o 1." "MYDGX_DOCLING_AUTOSTART must be 0 or 1."
+restart_policy="no"
+[[ "$autostart" == "0" ]] || restart_policy="unless-stopped"
+
+apply_restart_policy() {
+  "${docker_command[@]}" update --restart "$restart_policy" "$NAME" >/dev/null
+}
+
 create_container() {
   "${docker_command[@]}" image inspect "$IMAGE" >/dev/null 2>&1 || "${docker_command[@]}" pull "$IMAGE"
   "${docker_command[@]}" rm -f "$NAME" >/dev/null 2>&1 || true
   "${docker_command[@]}" "$@" \
     --name "$NAME" \
-    --restart unless-stopped \
+    --restart "$restart_policy" \
     --gpus all \
     --cap-drop ALL \
     --security-opt no-new-privileges \
@@ -74,7 +85,7 @@ env_file="$ROOT/docling.env"
 case "$ACTION" in
   remove)
     "${docker_command[@]}" rm -f "$NAME" >/dev/null 2>&1 || true
-    rm -f "$ROOT/enabled" "$ROOT/stopped"
+    rm -f "$ROOT/enabled" "$ROOT/stopped" "$ROOT/autostart"
     exit 0
     ;;
   status)
@@ -98,7 +109,7 @@ case "$ACTION" in
     case "$(container_state)" in
       running) ;;
       absent) create_container run -d ;;
-      *) "${docker_command[@]}" start "$NAME" >/dev/null ;;
+      *) apply_restart_policy; "${docker_command[@]}" start "$NAME" >/dev/null ;;
     esac
     wait_for_health
     exit 0
@@ -139,24 +150,35 @@ installed_fingerprint=""
 state="$(container_state)"
 touch "$ROOT/enabled"
 chmod 0600 "$ROOT/enabled"
+printf '%s\n' "$autostart" >"$ROOT/autostart"
+chmod 0600 "$ROOT/autostart"
 
-# Stopped from Engines or Models to free memory: deploying refreshes the container but leaves it stopped.
-if [[ -f "$ROOT/stopped" ]]; then
-  if [[ "$force_install" == "1" || "$fingerprint" != "$installed_fingerprint" || "$state" == "absent" ]]; then
+save_fingerprint() {
+  printf '%s\n' "$fingerprint" >"$ROOT/.install-fingerprint"
+  chmod 0600 "$ROOT/.install-fingerprint"
+}
+
+refresh=0
+[[ "$force_install" == "1" || "$fingerprint" != "$installed_fingerprint" || "$state" == "absent" ]] && refresh=1
+
+# Deploying never starts a stopped Docling: not after a stop from Engines or Models, and not at
+# all unless it starts with the DGX. A Docling that is running keeps running.
+if [[ -f "$ROOT/stopped" || ( "$autostart" == "0" && "$state" != "running" ) ]]; then
+  if [[ "$refresh" == "1" ]]; then
     create_container create
-    printf '%s\n' "$fingerprint" >"$ROOT/.install-fingerprint"
-    chmod 0600 "$ROOT/.install-fingerprint"
+    save_fingerprint
+  else
+    apply_restart_policy
   fi
-  say "Docling sigue detenido; arráncalo desde Motores o Modelos." "Docling stays stopped; start it from Engines or Models."
+  say "Docling instalado y detenido; arráncalo desde Motores o Modelos cuando lo necesites." "Docling is installed and stopped; start it from Engines or Models when you need it."
   exit 0
 fi
-rm -f "$ROOT/stopped"
 
-if [[ "$force_install" == "0" && "$fingerprint" == "$installed_fingerprint" && "$state" == "running" ]]; then
+if [[ "$refresh" == "0" && "$state" == "running" ]]; then
+  apply_restart_policy
   say "Docling ya está disponible en http://127.0.0.1:$PORT." "Docling is already available at http://127.0.0.1:$PORT."
   exit 0
 fi
 create_container run -d
-printf '%s\n' "$fingerprint" >"$ROOT/.install-fingerprint"
-chmod 0600 "$ROOT/.install-fingerprint"
+save_fingerprint
 wait_for_health

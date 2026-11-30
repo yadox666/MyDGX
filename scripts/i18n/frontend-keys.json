@@ -2043,5 +2043,8 @@
   "Servicio Docling de OCR de documentos",
   "Sigue detenido tras reiniciar el DGX o volver a desplegar.",
   "¿Detener {name}? Se descargan sus modelos de OCR y se libera su memoria. {impact}",
-  "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo."
+  "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo.",
+  "Bajo demanda · no arranca con el DGX; arráncalo aquí o en Modelos cuando lo necesites y detenlo para liberar memoria.",
+  "Bajo demanda",
+  "No arranca con el DGX: arráncalo antes de subir documentos a Open WebUI."
 ]

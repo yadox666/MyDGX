@@ -62,7 +62,7 @@ deploy_from_github() {
   local origin
   origin="$(git -C "$ROOT" remote get-url origin 2>/dev/null)" ||
     die "El repositorio no tiene remoto origin." "The repository has no origin remote."
-  say "Descargando $ref desde $origin…" "Downloading $ref from $origin…"
+  say "Descargando ${ref} desde ${origin}…" "Downloading ${ref} from ${origin}…"
   git -C "$ROOT" fetch --quiet --prune --tags origin ||
     die "No se pudo descargar origin." "Could not fetch origin."
   local commit kind

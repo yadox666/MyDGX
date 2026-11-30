@@ -36,9 +36,6 @@ msgstr "Online"
 msgid "Offline"
 msgstr "Offline"
 
-msgid "Detener conexión y túnel"
-msgstr "Stop connection and tunnel"
-
 msgid "Iniciar conexión y túnel"
 msgstr "Start connection and tunnel"
 
@@ -47,6 +44,9 @@ msgstr "Connect"
 
 msgid "Apagar equipo"
 msgstr "Shut down device"
+
+msgid "Detener conexión y túnel"
+msgstr "Stop connection and tunnel"
 
 msgid "Apagar…"
 msgstr "Shut down…"

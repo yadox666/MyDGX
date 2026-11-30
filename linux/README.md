@@ -70,7 +70,8 @@ If the config points to an SSH key (`ssh.identityFile`), copy it to the same pat
   ```
 
 The SSH tunnel stays up when the extension is disabled (GNOME disables extensions when the screen
-locks). To close it, use **Stop connection and tunnel** in the menu.
+locks). To close it, use **Shut down device › Stop connection and tunnel** in the
+menu.
 
 ## Differences from macOS
 

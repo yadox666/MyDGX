@@ -71,7 +71,8 @@ Si el config apunta a una clave SSH (`ssh.identityFile`), cópiala también al m
   ```
 
 El túnel SSH sigue activo cuando la extensión se desactiva (GNOME desactiva las extensiones al bloquear la
-pantalla). Para cerrarlo, usa **Detener conexión y túnel** en el menú.
+pantalla). Para cerrarlo, usa **Apagar equipo › Detener conexión y túnel** en el
+menú.
 
 ## Diferencias con macOS
 

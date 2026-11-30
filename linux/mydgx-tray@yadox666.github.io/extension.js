@@ -215,17 +215,24 @@ class MyDGXIndicator extends PanelMenu.Button {
             }
         }
 
-        const toggleLabel = model.tunnelRunning
-            ? _('Detener conexión y túnel')
-            : (connection.tunnel.enabled ? _('Iniciar conexión y túnel') : _('Conectar'));
-        this._action(this.menu, toggleLabel,
-            model.tunnelRunning ? 'network-offline-symbolic' : 'network-wired-symbolic',
-            () => (model.tunnelRunning ? model.stopManagedTunnel() : model.startConnection()),
-            model.canToggleConnection);
+        if (!model.tunnelRunning) {
+            this._action(this.menu,
+                connection.tunnel.enabled ? _('Iniciar conexión y túnel') : _('Conectar'),
+                'network-wired-symbolic', () => model.startConnection(), model.canToggleConnection);
+        }
 
-        const power = this._submenu(_('Apagar equipo'), 'system-shutdown-symbolic', model.canShutdown);
-        this._action(power.menu, _('Apagar…'), 'system-shutdown-symbolic', () => this._confirmShutdown());
-        this._action(power.menu, _('Reiniciar…'), 'system-reboot-symbolic', () => this._confirmReboot());
+        const canDisconnect = model.tunnelRunning && model.canToggleConnection;
+        const power = this._submenu(_('Apagar equipo'), 'system-shutdown-symbolic',
+            model.canShutdown || canDisconnect);
+        if (model.tunnelRunning) {
+            this._action(power.menu, _('Detener conexión y túnel'), 'network-offline-symbolic',
+                () => model.stopManagedTunnel(), canDisconnect);
+            power.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        }
+        this._action(power.menu, _('Apagar…'), 'system-shutdown-symbolic', () => this._confirmShutdown(),
+            model.canShutdown);
+        this._action(power.menu, _('Reiniciar…'), 'system-reboot-symbolic', () => this._confirmReboot(),
+            model.canShutdown);
 
         this._separator();
         this._buildProfiles();

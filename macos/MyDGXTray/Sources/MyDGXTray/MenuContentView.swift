@@ -102,41 +102,46 @@ struct MenuContentView: View {
             .disabled(model.operationInProgress)
         }
 
-        Button {
-            if model.tunnelRunning {
-                model.stopManagedTunnel()
-            } else {
+        if !model.tunnelRunning {
+            Button {
                 model.startConnection()
+            } label: {
+                Label(
+                    model.configuration.activeConnection.tunnel.enabled
+                        ? String(localized: "Iniciar conexión y túnel")
+                        : String(localized: "Conectar"),
+                    systemImage: "network"
+                )
             }
-        } label: {
-            Label(
-                model.tunnelRunning
-                    ? String(localized: "Detener conexión y túnel")
-                    : (
-                        model.configuration.activeConnection.tunnel.enabled
-                            ? String(localized: "Iniciar conexión y túnel")
-                            : String(localized: "Conectar")
-                    ),
-                systemImage: model.tunnelRunning ? "network.slash" : "network"
-            )
+            .disabled(!model.canToggleConnection)
         }
-        .disabled(!model.canToggleConnection)
 
         Menu {
+            if model.tunnelRunning {
+                Button {
+                    model.stopManagedTunnel()
+                } label: {
+                    Label("Detener conexión y túnel", systemImage: "network.slash")
+                }
+                .disabled(!model.canToggleConnection)
+                Divider()
+            }
             Button {
                 confirmShutdown()
             } label: {
                 Label("Apagar…", systemImage: "power")
             }
+            .disabled(!model.canShutdown)
             Button {
                 confirmReboot()
             } label: {
                 Label("Reiniciar…", systemImage: "arrow.clockwise")
             }
+            .disabled(!model.canShutdown)
         } label: {
             Label("Apagar equipo", systemImage: "power")
         }
-        .disabled(!model.canShutdown)
+        .disabled(!model.canShutdown && !(model.tunnelRunning && model.canToggleConnection))
 
         Divider()
 

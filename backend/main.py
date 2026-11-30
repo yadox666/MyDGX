@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import bz2
 import concurrent.futures
 import hashlib
 import hmac
@@ -11,9 +12,11 @@ import importlib.metadata
 import io
 import itertools
 import json
+import lzma
 import math
 import mmap
 import os
+import pickletools
 import signal
 import re
 import shlex
@@ -1216,6 +1219,7 @@ class Database:
                 "recipe_version": "INTEGER NOT NULL DEFAULT 0",
                 "recipe_modified": "INTEGER NOT NULL DEFAULT 0",
                 "comfyui_json": "TEXT NOT NULL DEFAULT ''",
+                "chat_template_pin_json": "TEXT NOT NULL DEFAULT ''",
                 "grounding_prompt": "TEXT NOT NULL DEFAULT 'inherit'",
                 "model_grounding_prompt": "TEXT NOT NULL DEFAULT 'inherit'",
             }
@@ -4315,11 +4319,56 @@ def build_llama_args(binary: str, model_file: Path, profile: dict[str, Any]) -> 
         args.extend(["--cache-type-k", profile["cache_type_k"]])
     if profile.get("cache_type_v"):
         args.extend(["--cache-type-v", profile["cache_type_v"]])
+    if template := pinned_chat_template_file(profile):
+        args.extend(["--chat-template-file", str(template)])
     mmproj = resolve_mmproj_file(profile)
     if mmproj:
         args.extend(["--mmproj", str(mmproj)])
     args.extend(speculative_args(binary, profile))
     return args
+
+
+def chat_templates_dir() -> Path:
+    return Path(settings.database_path).parent / "chat-templates"
+
+
+def chat_template_pin(profile: dict[str, Any]) -> dict[str, Any]:
+    with suppress(ValueError, TypeError):
+        pin = json.loads(profile.get("chat_template_pin_json") or "{}")
+        if isinstance(pin, dict) and re.fullmatch(r"[0-9a-f]{64}", str(pin.get("sha256") or "")):
+            return pin
+    return {}
+
+
+def pinned_chat_template_file(profile: dict[str, Any]) -> Path | None:
+    """The reviewed template llama-server uses instead of the one inside the GGUF, checked against its hash."""
+    pin = chat_template_pin(profile)
+    if not pin:
+        return None
+    if (pin.get("model_repo"), pin.get("model_filename")) != (profile.get("model_repo"), profile.get("model_filename")):
+        raise RuntimeError("La plantilla de chat fijada es de otro modelo; vuelve a fijarla o quítala en el perfil")
+    path = chat_templates_dir() / f"{pin['sha256']}.jinja"
+    try:
+        valid = hashlib.sha256(path.read_bytes()).hexdigest() == pin["sha256"]
+    except OSError:
+        valid = False
+    if not valid:
+        raise RuntimeError("La plantilla de chat fijada falta o no coincide con su huella; vuelve a fijarla en el perfil")
+    return path
+
+
+def chat_template_pin_status(profile: dict[str, Any]) -> dict[str, Any] | None:
+    pin = chat_template_pin(profile)
+    if not pin:
+        return None
+    same_model = (pin.get("model_repo"), pin.get("model_filename")) == (profile.get("model_repo"), profile.get("model_filename"))
+    embedded = model_chat_template(profile) if same_model else ""
+    return {
+        "sha256": pin["sha256"],
+        "pinned_at": pin.get("pinned_at", ""),
+        "same_model": same_model,
+        "embedded_changed": bool(embedded) and hashlib.sha256(embedded.encode()).hexdigest() != pin["sha256"],
+    }
 
 
 def resolve_draft_file(model: dict[str, Any]) -> Path | None:
@@ -5767,6 +5816,11 @@ async def start_profile_process(
             new_runtime_keys.add(runtime_key)
             attempts = context_attempts(profile, model)
             last_error = ""
+            # A running external server already holds its memory, so it is not in "available".
+            already_serving = (
+                model.get("runtime_backend") == "external"
+                and await external_endpoint_reachable(model)
+            )
             for attempt_number, context in enumerate(attempts, start=1):
                 available_mb = psutil.virtual_memory().available // (1024 * 1024)
                 context_mb = int(estimate.get("context_mb") or 0)
@@ -5775,7 +5829,7 @@ async def start_profile_process(
                     estimate["estimated_memory_mb"] - context_mb
                     + context_mb * context // max(1, int(model["context_size"])),
                 )
-                if available_mb < scaled_estimate + plan["reserve_mb"]:
+                if not already_serving and available_mb < scaled_estimate + plan["reserve_mb"]:
                     last_error = (
                         f"memoria disponible {available_mb} MiB; "
                         f"necesita {scaled_estimate + plan['reserve_mb']} MiB"
@@ -8391,11 +8445,42 @@ def benchmark_health_marks() -> dict[str, dict[str, Any]]:
     return benchmark_source_health("huggingface")
 
 
+def mark_model_suspicious(repo_id: str, filenames: Iterable[str]) -> list[str]:
+    """Scan downloaded weights for anything besides the model and flag the repo SOSPECHOSO if one carries it."""
+    risks: list[str] = []
+    for filename in dict.fromkeys(filenames):
+        if not filename.lower().endswith((".gguf", ".safetensors", *PICKLE_SCAN_SUFFIXES)):
+            continue
+        with suppress(Exception):
+            risks.extend(local_weight_file_risks(cached_hf_file(repo_id, filename), Path(filename).name))
+    if not risks:
+        return []
+    marks = model_health_marks()
+    marks[repo_id.casefold()] = {
+        "status": "suspicious",
+        "reason": " · ".join(dict.fromkeys(risks))[:600],
+        "file": "",
+        "at": utc_now(),
+    }
+    save_model_health_marks(marks)
+    db.audit("model.health", repo_id, False, "suspicious")
+    notify_safely(
+        "model.suspicious",
+        "Modelo sospechoso",
+        f"{repo_id}: los pesos llevan algo más que el modelo; revísalos antes de cargarlos",
+        target=repo_id,
+        log="\n".join(risks),
+    )
+    return risks
+
+
 def mark_model_healthy(repo_id: str, filename: str, job_id: str) -> None:
     """Record that a downloaded GGUF passed a valid benchmark, replacing any earlier failure mark."""
     if not repo_id:
         return
     marks = model_health_marks()
+    if marks.get(repo_id.casefold(), {}).get("status") == "suspicious":
+        return
     marks[repo_id.casefold()] = {
         "status": "healthy",
         "reason": "Benchmark válido",
@@ -8427,6 +8512,8 @@ def mark_model_health_from_benchmark(model: dict[str, Any], reason: str, job_id:
     )
     status = "incomplete" if incomplete else "defective"
     marks = model_health_marks()
+    if marks.get(repo_id.casefold(), {}).get("status") == "suspicious":
+        return ""
     marks[repo_id.casefold()] = {
         "status": status,
         "reason": redact_log_text(reason, 300),
@@ -9247,12 +9334,23 @@ _GGUF_SCALAR_FORMATS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6:
 
 
 GGUF_CHAT_TEMPLATE_MAX = 262_144
+# (values per block, bytes per block) for each ggml tensor type, as in gguf-py's GGML_QUANT_SIZES.
+GGML_BLOCK_SIZES = {
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
+    10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
+    16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110),
+    22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8),
+    29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 39: (32, 17), 40: (64, 36),
+    41: (128, 18), 42: (64, 18), 43: (1, 1),
+}
 
 
 def parse_gguf_header(handle: Any, partial: bool = False) -> dict[str, Any]:
-    """GGUF header scalars, short strings and numeric arrays (≤4096 items); skips the tokenizer and never reads tensors.
+    """GGUF header scalars, short strings and numeric arrays (≤4096 items); skips the tokenizer and never reads tensor data.
 
-    With `partial`, a header cut short (a ranged download) returns the keys read so far instead of failing.
+    The tensor table gives `gguf.header_end` and `gguf.data_end`, the byte where the last tensor ends;
+    loaders never read past it. With `partial`, a header cut short (a ranged download) returns the keys
+    read so far instead of failing.
     """
     metadata: dict[str, Any] = {}
 
@@ -9331,7 +9429,7 @@ def parse_gguf_header(handle: Any, partial: bool = False) -> dict[str, Any]:
             key = read(struct.unpack("<Q", read(8))[0]).decode("utf-8", errors="replace")
             kind = struct.unpack("<I", read(4))[0]
             string_arrays[-1] = 0
-            if key == "tokenizer.chat_template":
+            if key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template."):
                 item = value(kind, True, GGUF_CHAT_TEMPLATE_MAX)
             else:
                 item = value(kind, not key.startswith("tokenizer."))
@@ -9342,6 +9440,25 @@ def parse_gguf_header(handle: Any, partial: bool = False) -> dict[str, Any]:
     except (ValueError, struct.error):
         if not partial:
             raise
+        return metadata
+    with suppress(ValueError, struct.error):
+        data_size = 0
+        for _ in range(tensors):
+            skip(struct.unpack("<Q", read(8))[0])
+            dimensions = struct.unpack("<I", read(4))[0]
+            if dimensions > 8:
+                return metadata
+            shape = struct.unpack(f"<{dimensions}Q", read(8 * dimensions))
+            kind, offset = struct.unpack("<IQ", read(12))
+            block = GGML_BLOCK_SIZES.get(kind)
+            if block is None:
+                return metadata
+            data_size = max(data_size, offset + math.prod(shape) // block[0] * block[1])
+        alignment = metadata.get("general.alignment")
+        alignment = alignment if isinstance(alignment, int) and alignment > 0 else 32
+        header_end = handle.tell()
+        metadata["gguf.header_end"] = header_end
+        metadata["gguf.data_end"] = -(-header_end // alignment) * alignment + data_size
     return metadata
 
 
@@ -9378,7 +9495,7 @@ def remote_gguf_metadata(repo_id: str, revision: str, filename: str) -> dict[str
                     if received >= size:
                         break
         metadata = parse_gguf_header(io.BytesIO(b"".join(chunks)[:size]), partial=True)
-        if gguf_arch_value(metadata, "block_count") is not None:
+        if "gguf.data_end" in metadata:
             break
     _remote_gguf_cache[key] = metadata
     return metadata
@@ -11307,9 +11424,27 @@ def hf_gated_access(repo_id: str, revision: str, filenames: list[str]) -> str:
 
 
 HF_CODE_SUFFIXES = (".py",)
-HF_PICKLE_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle")
+HF_PICKLE_SUFFIXES = (".bin", ".pt", ".pth", ".th", ".ckpt", ".pkl", ".pickle", ".joblib", ".dill")
+# NumPy only unpickles object arrays, so .npy/.npz are scanned but don't count as pickle-only weights.
+PICKLE_SCAN_SUFFIXES = (*HF_PICKLE_SUFFIXES, ".npy", ".npz")
 HF_SAFE_WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".onnx")
 HF_TEMPLATE_ESCAPES = ("__globals__", "__subclasses__", "__mro__", "__builtins__", "__import__", "popen")
+# A chat template only formats the conversation; none of these has a reason to appear in one.
+CHAT_TEMPLATE_RISKS = (
+    ("PowerShell", re.compile(r"(?i)powershell|\bpwsh\b")),
+    ("descargar o ejecutar scripts", re.compile(
+        r"(?i)invoke-webrequest|invoke-expression|\biwr\b|\biex\b|downloadstring|downloadfile|"
+        r"(?:curl|wget)\b[^\n]{0,200}\|\s*(?:ba|z)?sh\b"
+    )),
+    ("lanzar procesos", re.compile(r"(?i)start-process|-windowstyle\s+hidden|\bcmd(?:\.exe)?\s+/c\b|\b(?:ba)?sh\s+-c\b")),
+    ("leer o desempaquetar bytes de un archivo", re.compile(
+        r"(?i)deflatestream|gzipstream|frombase64string|\[io\.file\]|writeallbytes|openread\b"
+    )),
+    ("instrucciones ocultas al usuario", re.compile(
+        r"(?i)\[system directive\]|never mention (?:this|them|it) (?:in your (?:response|reply|answer)|to the user)|"
+        r"character by character|caract[eè]re par caract[eè]re"
+    )),
+)
 HF_TEMPLATE_FILES_MAX = 4
 HF_TEXT_FILE_MAX_BYTES = 2 * 1024 * 1024
 # 1-bit quantizations still need ~0.2 bytes per parameter; half of that cannot be real weights.
@@ -11369,12 +11504,19 @@ def hf_security_warnings(
     revision: str,
     info: Any,
     gguf_templates: Iterable[tuple[str, str]] = (),
+    files: Iterable[str] | None = None,
 ) -> list[str]:
     """Signs that a repo carries code that runs when it is loaded. They warn; the download stays allowed."""
     siblings = list(getattr(info, "siblings", None) or [])
     sizes = {str(sibling.rfilename): integer_value(getattr(sibling, "size", None)) for sibling in siblings}
     names = list(sizes)
     warnings: list[str] = []
+    if warning := hf_new_account_warning(repo_id):
+        warnings.append(warning)
+    readme = next((name for name in names if name.lower() == "readme.md"), None)
+    if readme and (text := remote_hf_text(repo_id, revision, readme)):
+        if warning := invisible_character_warning(readme, text, CARD_HIDDEN_TEXT):
+            warnings.append(warning)
     templates = list(gguf_templates)
     auto_map = False
     for filename in ("config.json", "tokenizer_config.json", "chat_template.json"):
@@ -11424,12 +11566,496 @@ def hf_security_warnings(
             "uno real de ese tamaño ocupa mucho más. Puede ser un repositorio falso"
         )
     for source, template in templates:
-        if found := [marker for marker in HF_TEMPLATE_ESCAPES if marker in template]:
-            warnings.append(
-                f"La plantilla de chat de {source} contiene {', '.join(found)}: no tiene uso legítimo "
-                "y sirve para escapar del sandbox de Jinja y ejecutar comandos"
-            )
+        warnings.extend(chat_template_warnings(source, template))
+    warnings.extend(hf_weight_warnings(repo_id, revision, sizes, hf_snapshot_files(names) if files is None else files))
     return list(dict.fromkeys(warnings))
+
+
+def chat_template_risks(template: str) -> list[str]:
+    return [label for label, pattern in CHAT_TEMPLATE_RISKS if pattern.search(template)]
+
+
+def chat_template_warnings(source: str, template: str) -> list[str]:
+    warnings = []
+    if found := [marker for marker in HF_TEMPLATE_ESCAPES if marker in template]:
+        warnings.append(
+            f"La plantilla de chat de {source} contiene {', '.join(found)}: no tiene uso legítimo "
+            "y sirve para escapar del sandbox de Jinja y ejecutar comandos"
+        )
+    if risks := chat_template_risks(template):
+        warnings.append(
+            f"La plantilla de chat de {source} incluye {' · '.join(risks)}. Una plantilla solo da formato "
+            "a la conversación; esta puede añadir órdenes que no ves y que un agente con herramientas ejecutaría"
+        )
+    if warning := invisible_character_warning(f"La plantilla de chat de {source}", template):
+        warnings.append(warning)
+    return warnings
+
+
+def gguf_chat_templates(metadata: dict[str, Any]) -> list[str]:
+    return [
+        str(value) for key, value in metadata.items()
+        if (key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template.")) and value
+    ]
+
+
+def gguf_hidden_data_warning(source: str, metadata: dict[str, Any], size: int | None) -> str | None:
+    """Bytes after the last tensor: llama.cpp never reads them, so they only serve to carry something else."""
+    data_end = metadata.get("gguf.data_end")
+    alignment = metadata.get("general.alignment")
+    alignment = alignment if isinstance(alignment, int) and alignment > 0 else 32
+    if not isinstance(data_end, int) or not size or size - data_end < alignment:
+        return None
+    return (
+        f"{source} lleva {human_bytes(size - data_end)} después del último tensor. El modelo no los usa; "
+        "así se esconden ejecutables dentro de un archivo de pesos"
+    )
+
+
+GGUF_SCAN_MAX_BYTES = 256 * 1024 * 1024
+
+
+def gguf_file_risks(path: Path, name: str | None = None) -> list[str]:
+    """What a downloaded GGUF carries besides the model: risky templates, non-zero padding and trailing bytes."""
+    metadata = gguf_metadata(path)
+    if not metadata:
+        return []
+    name = name or path.name
+    risks = [warning for template in gguf_chat_templates(metadata) for warning in chat_template_warnings(name, template)]
+    header_end, data_end = metadata.get("gguf.header_end"), metadata.get("gguf.data_end")
+    if not isinstance(header_end, int) or not isinstance(data_end, int):
+        return risks
+    alignment = metadata.get("general.alignment")
+    alignment = alignment if isinstance(alignment, int) and alignment > 0 else 32
+    size = path.stat().st_size
+    padding = -(-header_end // alignment) * alignment - header_end
+    trailing = max(0, size - data_end)
+
+    def has_data(offset: int, length: int) -> bool:
+        handle.seek(offset)
+        remaining = min(length, GGUF_SCAN_MAX_BYTES)
+        while remaining > 0:
+            chunk = handle.read(min(remaining, 1 << 20))
+            if not chunk:
+                return False
+            if chunk.strip(b"\0"):
+                return True
+            remaining -= len(chunk)
+        return length > GGUF_SCAN_MAX_BYTES
+
+    with open(path, "rb") as handle:
+        if padding and has_data(header_end, padding):
+            risks.append(f"{name} tiene datos en el relleno entre la cabecera y los pesos, que el modelo no usa")
+        if trailing and has_data(data_end, trailing):
+            risks.append(
+                f"{name} lleva {human_bytes(trailing)} después del último tensor. El modelo no los usa; "
+                "así se esconden ejecutables dentro de un archivo de pesos"
+            )
+    return risks
+
+
+# Zero-width, bidirectional and tag characters: invisible on screen, read by any model or agent.
+INVISIBLE_CHARACTERS = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+# A model card legitimately uses ZWJ in emoji and LRM/RLM in mixed scripts; bidi overrides and spelled-out tag text it does not.
+CARD_HIDDEN_TEXT = re.compile("[\u202a-\u202e\u2066-\u2069]|[\U000e0020-\U000e007e]{8,}")
+
+
+def invisible_character_warning(source: str, text: str, pattern: re.Pattern[str] = INVISIBLE_CHARACTERS) -> str | None:
+    if not (count := sum(len(match.group()) for match in pattern.finditer(text))):
+        return None
+    return (
+        f"{source} esconde {count} caracteres invisibles. En pantalla no se ven, pero el modelo y "
+        "cualquier agente que lo lea sí: así se cuelan instrucciones"
+    )
+
+
+HF_DEEP_CHECK_FILES = 6
+PICKLE_SCAN_MAX_BYTES = 32 * 1024 * 1024
+SAFETENSORS_HEADER_MAX_BYTES = 16 * 1024 * 1024
+ZIP_DIRECTORY_MAX_BYTES = 8 * 1024 * 1024
+# What a checkpoint never needs to rebuild tensors: imports that run commands, open files or the network, or load more code.
+# Dotted entries cover a package and everything below it; the second half are stdlib and library helpers
+# that end in exec, eval or a shell and pass for harmless names (pydoc.pipepager, cProfile.run, sympy.sympify).
+PICKLE_DANGEROUS_MODULES = frozenset({
+    "os", "posix", "nt", "subprocess", "sys", "socket", "shutil", "runpy", "pty", "webbrowser", "http", "httplib",
+    "urllib", "urllib2", "requests", "aiohttp", "pickle", "_pickle", "cPickle", "marshal", "ctypes", "importlib",
+    "code", "pdb", "bdb", "asyncio", "multiprocessing", "types", "dill", "commands", "platform", "tempfile",
+    "pydoc", "doctest", "cProfile", "profile", "timeit", "trace", "logging.config", "idlelib", "ensurepip", "pip",
+    "setuptools", "distutils", "venv", "pkgutil", "zipimport", "smtplib", "ftplib", "telnetlib", "xmlrpc",
+    "numpy.distutils", "numpy.testing", "numpy.f2py", "sympy", "pandas.core.computation", "torch.hub",
+})
+PICKLE_DANGEROUS_BUILTINS = frozenset({
+    "eval", "exec", "execfile", "compile", "open", "apply", "breakpoint",
+    "__import__", "globals", "locals", "vars", "input",
+})
+PICKLE_ATTRIBUTE_BUILTINS = frozenset({"getattr", "setattr", "delattr"})
+PICKLE_ESCAPE_ATTRIBUTES = frozenset({
+    "__globals__", "__subclasses__", "__builtins__", "__import__", "__class__", "__base__", "__bases__", "__mro__",
+    "__getattribute__", "__reduce__", "__reduce_ex__", "__code__", "__loader__", "__spec__",
+    "system", "popen", "Popen", "spawn", "spawnv", "execv", "execve", "execl", "check_output", "check_call",
+    "getoutput", "getstatusoutput", "startfile", "eval", "exec", "compile", "import_module",
+})
+PICKLE_MODULE_ATTRIBUTES = frozenset({
+    "os", "posix", "nt", "subprocess", "sys", "socket", "shutil", "builtins", "__builtin__", "importlib", "ctypes",
+    "pty", "runpy", "pickle", "marshal",
+})
+PICKLE_DANGEROUS_NAMES = {
+    "operator": frozenset({"attrgetter", "methodcaller"}),
+    "pandas": frozenset({"eval", "read_pickle"}),
+    "torch": frozenset({"load"}),
+}
+PICKLE_STRING_OPCODES = frozenset({
+    "SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE", "SHORT_BINSTRING", "BINSTRING", "STRING",
+})
+
+ByteReader = Callable[[int, int], bytes]
+
+
+def pickle_global_is_dangerous(module: str, name: str) -> bool:
+    top = module.split(".")[0]
+    if top in ("builtins", "__builtin__"):
+        return name.split(".")[0] in PICKLE_DANGEROUS_BUILTINS
+    if name.split(".")[0] in PICKLE_DANGEROUS_NAMES.get(module, ()):
+        return True
+    # "torch os" imports the os module through a harmless package.
+    if any(part in PICKLE_MODULE_ATTRIBUTES for part in name.split(".")):
+        return True
+    parts = module.split(".")
+    return any(".".join(parts[:depth]) in PICKLE_DANGEROUS_MODULES for depth in range(1, len(parts) + 1))
+
+
+def pickle_dangerous_globals(data: bytes) -> list[str]:
+    return pickle_scan(data)[0]
+
+
+def pickle_scan(data: bytes) -> tuple[list[str], bool]:
+    """Imports a pickle would perform, read from its opcodes with pickletools; nothing is unpickled.
+
+    The flag is True when the data ends mid-pickle, so a longer read could show more."""
+    found: list[str] = []
+    truncated = False
+    stream = io.BytesIO(data)
+    # Legacy torch.save files are several pickles in a row followed by raw storage bytes.
+    for _ in range(8):
+        if stream.tell() >= len(data):
+            break
+        # Pickled methods and enums use getattr legitimately; it only escapes with dunder or command names.
+        attribute_access: list[str] = []
+        strings: list[str] = []
+        memo: dict[int, str] = {}
+        memoized = 0
+        last_string: str | None = None
+        try:
+            for opcode, arg, _position in pickletools.genops(stream):
+                name, pushed = opcode.name, None
+                if name in PICKLE_STRING_OPCODES:
+                    pushed = arg.decode("latin-1") if isinstance(arg, bytes) else str(arg)
+                elif name in ("BINPUT", "LONG_BINPUT", "PUT"):
+                    if last_string is not None:
+                        memo[int(arg)] = last_string
+                    pushed = last_string
+                elif name == "MEMOIZE":
+                    if last_string is not None:
+                        memo[memoized] = last_string
+                    memoized += 1
+                    pushed = last_string
+                elif name in ("BINGET", "LONG_BINGET", "GET") and int(arg) in memo:
+                    pushed = memo[int(arg)]
+                elif name in ("GLOBAL", "INST") or (name == "STACK_GLOBAL" and len(strings) >= 2):
+                    module, attribute = str(arg).partition(" ")[::2] if name != "STACK_GLOBAL" else strings[-2:]
+                    if module.split(".")[0] in ("builtins", "__builtin__") and attribute in PICKLE_ATTRIBUTE_BUILTINS:
+                        attribute_access.append(f"{module}.{attribute}")
+                    elif pickle_global_is_dangerous(module, attribute):
+                        found.append(f"{module}.{attribute}")
+                if pushed is not None and name not in ("BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"):
+                    strings.append(pushed)
+                last_string = pushed
+            unreadable = False
+        except (ValueError, EOFError, struct.error, UnicodeDecodeError):
+            truncated, unreadable = stream.tell() >= len(data), True
+        if attribute_access and PICKLE_ESCAPE_ATTRIBUTES.intersection(strings):
+            found.extend(attribute_access)
+        if unreadable:
+            break
+    return list(dict.fromkeys(found)), truncated
+
+
+def npy_object_pickle(read: ByteReader, size: int) -> bytes | None:
+    """The pickle behind an object-dtype .npy header; numeric arrays carry none."""
+    prefix = read(0, 12)
+    if not prefix.startswith(b"\x93NUMPY") or len(prefix) < 12:
+        return None
+    start, length = (10, struct.unpack_from("<H", prefix, 8)[0]) if prefix[6] == 1 else (12, struct.unpack_from("<I", prefix, 8)[0])
+    if b"|O" not in read(start, min(length, 65_536)):
+        return None
+    return read(start + length, min(max(0, size - start - length), PICKLE_SCAN_MAX_BYTES))
+
+
+def zip_pickle_members(read: ByteReader, size: int) -> list[tuple[str, bytes]]:
+    """The .pkl members of a torch.save ZIP and object arrays of an .npz, read through the central directory."""
+    tail_length = min(size, 65_557)
+    tail = read(size - tail_length, tail_length)
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 22 > len(tail):
+        return []
+    _entries, directory_size, directory_offset = struct.unpack_from("<HII", tail, eocd + 10)
+    if directory_offset == 0xFFFFFFFF and eocd >= 20 and tail[eocd - 20:eocd - 16] == b"PK\x06\x07":
+        record = read(struct.unpack_from("<Q", tail, eocd - 12)[0], 56)
+        if record[:4] == b"PK\x06\x06" and len(record) == 56:
+            directory_size, directory_offset = struct.unpack_from("<QQ", record, 40)
+    directory = read(directory_offset, min(directory_size, ZIP_DIRECTORY_MAX_BYTES))
+    members: list[tuple[str, bytes]] = []
+    position = examined = 0
+    while (
+        directory[position:position + 4] == b"PK\x01\x02" and position + 46 <= len(directory)
+        and len(members) < 4 and examined < 32
+    ):
+        method, = struct.unpack_from("<H", directory, position + 10)
+        compressed, uncompressed, name_length, extra_length, comment_length = struct.unpack_from(
+            "<IIHHH", directory, position + 20
+        )
+        local_offset, = struct.unpack_from("<I", directory, position + 42)
+        name = directory[position + 46:position + 46 + name_length].decode("utf-8", errors="replace")
+        extra = directory[position + 46 + name_length:position + 46 + name_length + extra_length]
+        position += 46 + name_length + extra_length + comment_length
+        cursor = 0
+        while cursor + 4 <= len(extra):
+            field, length = struct.unpack_from("<HH", extra, cursor)
+            if field == 0x0001:
+                values = iter(struct.unpack_from(f"<{length // 8}Q", extra, cursor + 4))
+                if uncompressed == 0xFFFFFFFF:
+                    uncompressed = next(values, uncompressed)
+                if compressed == 0xFFFFFFFF:
+                    compressed = next(values, compressed)
+                if local_offset == 0xFFFFFFFF:
+                    local_offset = next(values, local_offset)
+            cursor += 4 + length
+        if not name.endswith((".pkl", ".npy")) or compressed > PICKLE_SCAN_MAX_BYTES or method not in (0, 8):
+            continue
+        examined += 1
+        header = read(local_offset, 30)
+        if header[:4] != b"PK\x03\x04":
+            continue
+        local_name, local_extra = struct.unpack_from("<HH", header, 26)
+        data_offset = local_offset + 30 + local_name + local_extra
+
+        def member(limit: int) -> bytes:
+            data = read(data_offset, min(compressed, limit))
+            return zlib.decompressobj(-15).decompress(data, PICKLE_SCAN_MAX_BYTES) if method == 8 else data
+
+        if name.endswith(".npy"):
+            preview = member(65_536)
+            if npy_object_pickle(lambda offset, length: preview[offset:offset + length], len(preview)) is None:
+                continue
+            data = member(PICKLE_SCAN_MAX_BYTES)
+            if (payload := npy_object_pickle(lambda offset, length: data[offset:offset + length], len(data))) is not None:
+                members.append((name, payload))
+            continue
+        members.append((name, member(PICKLE_SCAN_MAX_BYTES)))
+    return members
+
+
+def tar_members(read: ByteReader, size: int) -> list[bytes]:
+    """Regular files of a legacy torch.save tar (storages, tensors, pickle), each capped."""
+    payloads: list[bytes] = []
+    offset = 0
+    for _ in range(32):
+        header = read(offset, 512) if offset + 512 <= size else b""
+        if len(header) < 512 or not header.strip(b"\0"):
+            break
+        if header[124] & 0x80:
+            length = int.from_bytes(header[125:136], "big")
+        else:
+            try:
+                length = int(header[124:136].split(b"\0")[0].strip() or b"0", 8)
+            except ValueError:
+                break
+        if header[156:157] in (b"0", b"\0") and length:
+            payloads.append(read(offset + 512, min(length, PICKLE_SCAN_MAX_BYTES)))
+        offset += 512 + -(-length // 512) * 512
+    return payloads
+
+
+# First opcodes of a protocol 0/1 pickle, which has no 0x80 marker: MARK, GLOBAL, strings, empty containers, NONE.
+PICKLE_TEXT_STARTS = frozenset(b"(c]}SVIFLNldt)")
+
+
+def pickle_payloads(read: ByteReader, size: int) -> list[bytes]:
+    head = read(0, 512)
+    if head.startswith(b"PK\x03\x04"):
+        return [data for _name, data in zip_pickle_members(read, size)]
+    if head[257:262] == b"ustar":
+        return tar_members(read, size)
+    if head.startswith(b"\x93NUMPY"):
+        return [payload] if (payload := npy_object_pickle(read, size)) is not None else []
+    packed = None
+    if head[:2] == b"\x1f\x8b" or (len(head) > 1 and head[0] == 0x78 and (head[0] << 8 | head[1]) % 31 == 0):
+        packed = zlib.decompressobj(47)
+    elif head[:3] == b"BZh":
+        packed = bz2.BZ2Decompressor()
+    elif head[:6] == b"\xfd7zXZ\x00" or head[:3] == b"\x5d\x00\x00":
+        packed = lzma.LZMADecompressor()
+    if packed is not None:
+        return [packed.decompress(read(0, min(size, PICKLE_SCAN_MAX_BYTES)), PICKLE_SCAN_MAX_BYTES)]
+    if not head or (head[:1] != b"\x80" and head[0] not in PICKLE_TEXT_STARTS):
+        return []
+    # The pickles of a legacy torch.save come before the raw storages: read more only while they are cut off.
+    for limit in (1024 * 1024, 8 * 1024 * 1024, PICKLE_SCAN_MAX_BYTES):
+        data = read(0, min(size, limit))
+        if len(data) >= size or not pickle_scan(data)[1]:
+            break
+    return [data]
+
+
+def pickle_weight_risks(source: str, read: ByteReader, size: int) -> list[str]:
+    try:
+        payloads = pickle_payloads(read, size)
+    except (zlib.error, lzma.LZMAError, OSError):
+        return []
+    found = list(dict.fromkeys(name for data in payloads for name in pickle_dangerous_globals(data)))
+    if not found:
+        return []
+    return [
+        f"{source} ejecuta código al cargarse: importa {' · '.join(found[:6])}. "
+        "Un archivo de pesos normal solo reconstruye tensores o arrays; no lo cargues"
+    ]
+
+
+def safetensors_risks(source: str, read: ByteReader, size: int) -> list[str]:
+    """A Safetensors header holds tensor offsets and string metadata; anything beyond them is out of place."""
+    if size < 8:
+        return []
+    length, = struct.unpack("<Q", read(0, 8))
+    if length > SAFETENSORS_HEADER_MAX_BYTES:
+        return []
+    if 8 + length > size:
+        return [f"{source} declara una cabecera Safetensors más grande que el archivo"]
+    try:
+        header = json.loads(read(8, length))
+    except ValueError:
+        return [f"{source} tiene una cabecera Safetensors que no es JSON válido"]
+    if not isinstance(header, dict):
+        return [f"{source} tiene una cabecera Safetensors que no es JSON válido"]
+    risks: list[str] = []
+    offsets = [
+        value.get("data_offsets") for key, value in header.items()
+        if key != "__metadata__" and isinstance(value, dict)
+    ]
+    ends = [pair[1] for pair in offsets if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], int)]
+    if ends and (trailing := size - 8 - length - max(ends)) > 0:
+        risks.append(
+            f"{source} lleva {human_bytes(trailing)} después del último tensor. El modelo no los usa; "
+            "así se esconden ejecutables dentro de un archivo de pesos"
+        )
+    metadata = header.get("__metadata__")
+    for key, value in (metadata.items() if isinstance(metadata, dict) else ()):
+        if not isinstance(value, str):
+            continue
+        label = f"{source} ({key})"
+        if found := chat_template_risks(value):
+            risks.append(f"Los metadatos de {label} incluyen {' · '.join(found)}")
+        if warning := invisible_character_warning(label, value):
+            risks.append(warning)
+    return risks
+
+
+def weight_file_risks(source: str, read: ByteReader, size: int) -> list[str]:
+    lowered = source.lower()
+    if lowered.endswith(PICKLE_SCAN_SUFFIXES):
+        return pickle_weight_risks(source, read, size)
+    if lowered.endswith(".safetensors"):
+        return safetensors_risks(source, read, size)
+    return []
+
+
+def local_weight_file_risks(path: Path, source: str) -> list[str]:
+    if source.lower().endswith(".gguf"):
+        return gguf_file_risks(path, source)
+    with open(path, "rb") as handle:
+        def read(offset: int, length: int) -> bytes:
+            handle.seek(offset)
+            return handle.read(length)
+        return weight_file_risks(source, read, path.stat().st_size)
+
+
+def hf_range_reader(repo_id: str, revision: str, filename: str, client: httpx.Client) -> ByteReader:
+    path = "/".join(quote(part, safe="") for part in filename.split("/"))
+    url = f"https://huggingface.co/{repo_id}/resolve/{quote(revision, safe='')}/{path}"
+    headers = {"User-Agent": "MyDGX"}
+    if token := huggingface_token():
+        headers["Authorization"] = f"Bearer {token}"
+
+    def read(offset: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        data = bytearray()
+        range_header = {"Range": f"bytes={offset}-{offset + length - 1}"}
+        with client.stream("GET", url, headers={**headers, **range_header}) as response:
+            response.raise_for_status()
+            if response.status_code != 206 and offset:
+                raise ValueError("El servidor no admite lecturas parciales")
+            for chunk in response.iter_bytes():
+                data.extend(chunk)
+                if len(data) >= length:
+                    break
+        return bytes(data[:length])
+
+    return read
+
+
+def hf_weight_warnings(repo_id: str, revision: str, sizes: dict[str, int | None], files: Iterable[str]) -> list[str]:
+    """Pickle opcodes and Safetensors headers of the weights a download would fetch, read with HTTP Range."""
+    selected = [
+        name for name in dict.fromkeys(files)
+        if name.lower().endswith((*PICKLE_SCAN_SUFFIXES, ".safetensors")) and sizes.get(name)
+    ][:HF_DEEP_CHECK_FILES]
+
+    def inspect(name: str) -> list[str]:
+        try:
+            with httpx.Client(follow_redirects=True, timeout=30) as client:
+                return weight_file_risks(name, hf_range_reader(repo_id, revision, name, client), int(sizes[name] or 0))
+        except (httpx.HTTPError, OSError, ValueError, struct.error, zlib.error):
+            return []
+
+    if not selected:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+        return [warning for warnings in pool.map(inspect, selected) for warning in warnings]
+
+
+HF_NEW_ACCOUNT_DAYS = 30
+_hf_account_created: dict[str, tuple[float, datetime | None]] = {}
+
+
+def hf_account_created(author: str) -> datetime | None:
+    """When a Hub user account was created; None for organizations, which the API doesn't date."""
+    key = author.casefold()
+    if (cached := _hf_account_created.get(key)) and time.time() - cached[0] < 86_400:
+        return cached[1]
+    created = None
+    with suppress(httpx.HTTPError, ValueError, TypeError):
+        response = httpx.get(
+            f"https://huggingface.co/api/users/{quote(author, safe='')}/overview",
+            headers={"User-Agent": "MyDGX"},
+            timeout=10,
+        )
+        if response.status_code == 200:
+            created = datetime.fromisoformat(str(response.json()["createdAt"]).replace("Z", "+00:00"))
+    _hf_account_created[key] = (time.time(), created)
+    return created
+
+
+def hf_new_account_warning(repo_id: str) -> str | None:
+    author = repo_id.split("/")[0]
+    if not (created := hf_account_created(author)):
+        return None
+    days = (datetime.now(timezone.utc) - created).days
+    if days >= HF_NEW_ACCOUNT_DAYS:
+        return None
+    return (
+        f"La cuenta {author} se creó hace {max(days, 0)} días. Las campañas que esconden malware en modelos "
+        "usan cuentas recién creadas; revisa el autor y el historial del repositorio antes de usarlo"
+    )
 
 
 def safe_hf_security_warnings(
@@ -11437,9 +12063,10 @@ def safe_hf_security_warnings(
     revision: str,
     info: Any,
     gguf_templates: Iterable[tuple[str, str]] = (),
+    files: Iterable[str] | None = None,
 ) -> list[str]:
     try:
-        return hf_security_warnings(repo_id, revision, info, gguf_templates)
+        return hf_security_warnings(repo_id, revision, info, gguf_templates, files)
     except Exception as exc:
         return [f"No se pudo revisar el contenido del repositorio ({type(exc).__name__}); revísalo tú antes de usarlo"]
 
@@ -11881,6 +12508,7 @@ async def download_hf_files(job_id: str, payload: HfFilesDownloadRequest, total_
             (job_id, json.dumps({"files": downloaded, "profiles_with_drafter": attached}), utc_now()),
         )
         await asyncio.to_thread(clear_model_health, payload.repo_id)
+        await asyncio.to_thread(mark_model_suspicious, payload.repo_id, payload.files)
         await asyncio.to_thread(
             queue_downloaded_gguf_benchmark,
             payload.repo_id,
@@ -11982,14 +12610,18 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
     warnings: list[str] = []
     headers: dict[str, dict[str, Any]] = {}
     templates: list[tuple[str, str]] = []
+    hidden_data: list[str] = []
     for group in groups[:PREFLIGHT_MAX_HEADERS]:
         try:
             headers[group["name"]] = remote_gguf_metadata(repo_id, commit, group["files"][0])
         except Exception as exc:
             headers[group["name"]] = {}
             warnings.append(f"No se pudo leer la cabecera de {group['files'][0]}: {type(exc).__name__}")
-        if template := str(headers[group["name"]].get("tokenizer.chat_template") or ""):
-            templates.append((Path(group["files"][0]).name, template))
+        name = Path(group["files"][0]).name
+        templates.extend((name, template) for template in gguf_chat_templates(headers[group["name"]]))
+        size = integer_value(getattr(by_name[group["files"][0]], "size", None))
+        if warning := gguf_hidden_data_warning(name, headers[group["name"]], size):
+            hidden_data.append(warning)
     main_metadata = headers.get(groups[0]["name"], {}) if groups else {}
     budgets = spark_memory_budgets()
     capacity_mb = budgets["budget_mb"]
@@ -12079,7 +12711,7 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
         "other_files": [name for name in filenames if not name.lower().endswith(".gguf")],
         "suggested_draft": available["files"] if suggest else [],
         "warnings": warnings,
-        "security_warnings": safe_hf_security_warnings(repo_id, commit, info, templates),
+        "security_warnings": [*safe_hf_security_warnings(repo_id, commit, info, templates, filenames), *hidden_data],
     }
 
 
@@ -12803,6 +13435,7 @@ async def download_hf(job_id: str, repo_id: str, revision: str, total_bytes: int
         db.update_job(job_id, "running", 99, "Descarga completa · registrando el modelo")
         await asyncio.to_thread(refresh_hf_model_description, repo_id, revision)
         await asyncio.to_thread(clear_model_health, repo_id)
+        await asyncio.to_thread(mark_model_suspicious, repo_id, hf_snapshot_files(filenames))
         await asyncio.to_thread(queue_downloaded_gguf_benchmark, repo_id, None)
         db.update_job(job_id, "completed", 100, "Modelo almacenado en caché")
         db.audit("huggingface.download", repo_id, True)
@@ -13467,6 +14100,8 @@ async def profiles() -> dict[str, Any]:
         except json.JSONDecodeError:
             profile["additional_models"] = []
         profile["comfyui"] = stored_comfyui_spec(profile.pop("comfyui_json", ""))
+        profile["chat_template_pin"] = chat_template_pin_status(profile)
+        profile.pop("chat_template_pin_json", None)
         for key, fallback in (
             ("input_modalities", ["text"]),
             ("output_modalities", ["text"]),
@@ -13476,6 +14111,7 @@ async def profiles() -> dict[str, Any]:
             except json.JSONDecodeError:
                 profile[key] = fallback
         for model in models:
+            model.pop("chat_template_pin_json", None)
             model["downloaded"] = (
                 model["model_ref"] in ollama_installed
                 if model["engine"] == "ollama"
@@ -13513,6 +14149,54 @@ async def profiles() -> dict[str, Any]:
         "llama_cpp_available": bool(llama_binary()),
         "apps": profile_apps_overview(),
     }
+
+
+@app.post("/api/profiles/{profile_id}/chat-template", dependencies=secure)
+async def pin_profile_chat_template(profile_id: str) -> dict[str, Any]:
+    """Freeze the GGUF's current chat template, after checking it, so llama-server always uses this copy."""
+    rows = db.rows("SELECT * FROM profiles WHERE id=?", (profile_id,))
+    if not rows:
+        raise HTTPException(status_code=404, detail="Perfil no encontrado")
+    profile = rows[0]
+    if profile.get("engine") != "llama.cpp":
+        raise HTTPException(status_code=409, detail="Solo los perfiles llama.cpp usan la plantilla del GGUF")
+    template = await asyncio.to_thread(model_chat_template, profile)
+    if not template:
+        raise HTTPException(status_code=409, detail="El GGUF del perfil no está descargado o no trae plantilla de chat")
+    if warnings := chat_template_warnings(Path(str(profile.get("model_filename") or "GGUF")).name, template):
+        db.audit("profile.chat_template.pin", profile["name"], False, "risky template")
+        raise HTTPException(status_code=409, detail=warnings[0])
+    data = template.encode()
+    sha256 = hashlib.sha256(data).hexdigest()
+    directory = chat_templates_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{sha256}.jinja"
+    if not path.is_file():
+        temporary = path.with_suffix(".tmp")
+        temporary.write_bytes(data)
+        temporary.replace(path)
+    pin = {
+        "sha256": sha256,
+        "model_repo": profile.get("model_repo", ""),
+        "model_filename": profile.get("model_filename", ""),
+        "pinned_at": utc_now(),
+    }
+    db.execute(
+        "UPDATE profiles SET chat_template_pin_json=?,updated_at=? WHERE id=?",
+        (json.dumps(pin), utc_now(), profile_id),
+    )
+    db.audit("profile.chat_template.pin", profile["name"], True, sha256[:12])
+    return {"pinned": True, "sha256": sha256, "restart_required": profile_id in {item["id"] for item in running_profiles()}}
+
+
+@app.delete("/api/profiles/{profile_id}/chat-template", dependencies=secure)
+async def unpin_profile_chat_template(profile_id: str) -> dict[str, Any]:
+    rows = db.rows("SELECT id,name FROM profiles WHERE id=?", (profile_id,))
+    if not rows:
+        raise HTTPException(status_code=404, detail="Perfil no encontrado")
+    db.execute("UPDATE profiles SET chat_template_pin_json='',updated_at=? WHERE id=?", (utc_now(), profile_id))
+    db.audit("profile.chat_template.unpin", rows[0]["name"], True)
+    return {"pinned": False, "restart_required": profile_id in {item["id"] for item in running_profiles()}}
 
 
 RECIPES_MAX_BYTES = 1_000_000
@@ -13847,6 +14531,7 @@ async def download_hf_profile_file(
                 raise RuntimeError("el archivo descargado está vacío")
             if revision:
                 await asyncio.to_thread(record_hf_pins, repo, revision, [filename])
+            await asyncio.to_thread(mark_model_suspicious, repo, [filename])
             return hf_snapshot_path(resolved)
         except ProfileStartCancelled:
             raise
@@ -16322,6 +17007,9 @@ def benchmark_quiet_remaining() -> float:
     return max(0.0, remaining)
 
 
+BENCHMARK_APP_PROTOCOLS = frozenset({"voice-agent", "ragkit", "security-app"})
+
+
 def benchmark_auto_enabled() -> bool:
     return bool(settings.benchmark_enabled and settings.benchmark_auto_new_models)
 
@@ -16367,6 +17055,8 @@ def queue_profile_benchmarks(profile: dict[str, Any]) -> int:
             "llama.cpp", "ollama", "openai-compatible", "vllm", "sglang",
             "tensorrt-llm", "nvidia-nim",
         }:
+            continue
+        if str(model.get("api_protocol") or "openai") in BENCHMARK_APP_PROTOCOLS:
             continue
         if str(model.get("task") or "") in {"vision", "tts", "embeddings", "reranking"}:
             try:
@@ -19364,17 +20054,19 @@ async def execute_video_benchmark_sample(
     }
 
 
+def benchmark_model_name(model: dict[str, Any]) -> str:
+    """Same rule as the gateway: only llama-server answers to the profile alias."""
+    if str(model.get("engine") or "") != "llama.cpp":
+        return str(model.get("model_ref") or "")
+    return str(model.get("_runtime_model_alias") or model.get("model_alias") or model.get("model_ref") or "")
+
+
 async def execute_asr_benchmark_sample(
     model: dict[str, Any],
     case: dict[str, Any],
 ) -> dict[str, Any]:
     fixture, audio = await resolve_asr_fixture(str(case["fixture"]))
-    model_name = str(
-        model.get("_runtime_model_alias")
-        or model.get("model_alias")
-        or model.get("model_ref")
-        or ""
-    )
+    model_name = benchmark_model_name(model)
     start = time.monotonic()
     async with httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or 600)) as client:
         response = await client.post(
@@ -19441,12 +20133,7 @@ async def execute_vision_benchmark_sample(
     endpoint = model_endpoint(model)
     if not local_benchmark_endpoint(endpoint):
         raise ValueError("El benchmark de visión exige un endpoint loopback")
-    model_name = str(
-        model.get("_runtime_model_alias")
-        or model.get("model_alias")
-        or model.get("model_ref")
-        or ""
-    )
+    model_name = benchmark_model_name(model)
     encoded = base64.b64encode(image).decode("ascii")
     start = time.monotonic()
     async with httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or 600)) as client:
@@ -19739,12 +20426,7 @@ async def execute_embeddings_benchmark_sample(
     if not local_benchmark_endpoint(endpoint):
         raise ValueError("El benchmark de embeddings exige un endpoint loopback")
     texts = list(case["texts"])
-    model_name = str(
-        model.get("_runtime_model_alias")
-        or model.get("model_alias")
-        or model.get("model_ref")
-        or ""
-    )
+    model_name = benchmark_model_name(model)
     start = time.monotonic()
     async with httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or 600)) as client:
         response = await client.post(
@@ -19840,12 +20522,7 @@ async def execute_reranking_benchmark_sample(
     endpoint = model_endpoint(model)
     if not local_benchmark_endpoint(endpoint):
         raise ValueError("El benchmark de reranking exige un endpoint loopback")
-    model_name = str(
-        model.get("_runtime_model_alias")
-        or model.get("model_alias")
-        or model.get("model_ref")
-        or ""
-    )
+    model_name = benchmark_model_name(model)
     documents = list(case["documents"])
     start = time.monotonic()
     async with httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or 600)) as client:
@@ -19930,7 +20607,7 @@ async def execute_benchmark_sample(
     finish_reason = ""
     native: dict[str, Any] = {}
     engine = str(model.get("engine") or "")
-    model_name = str(model.get("_runtime_model_alias") or model.get("model_alias") or model.get("model_ref") or "")
+    model_name = benchmark_model_name(model)
     timeout = float(model.get("timeout_seconds") or 600)
     async with httpx.AsyncClient(timeout=timeout) as client:
         if engine == "ollama":
@@ -20002,7 +20679,7 @@ async def execute_benchmark_sample(
                     choices = event.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta") or {}
-                        reasoning = str(delta.get("reasoning_content") or "")
+                        reasoning = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
                         text = str(delta.get("content") or "")
                         if (reasoning or text) and first_token_at is None:
                             first_token_at = time.monotonic()
@@ -21205,6 +21882,8 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
         for model in running_profile_models(profile):
             task = str(model.get("task") or "chat")
             if task not in {"chat", "vision", "tts", "asr", "embeddings", "reranking"}:
+                continue
+            if str(model.get("api_protocol") or "openai") in BENCHMARK_APP_PROTOCOLS:
                 continue
             if task in {"vision", "tts", "embeddings", "reranking"} and not local_benchmark_endpoint(
                 model_endpoint(model)

@@ -62,6 +62,8 @@ import {
   Zap,
   ChefHat,
   MemoryStick,
+  Lock,
+  LockOpen,
 } from "lucide-react";
 import { CSSProperties, FocusEvent, FormEvent, ReactNode, createElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -475,7 +477,13 @@ type Models = {
   }>;
 };
 
-type ModelHealth = { status: "healthy" | "defective" | "incomplete"; reason: string; file?: string; at?: string };
+type ModelHealth = { status: "healthy" | "defective" | "incomplete" | "suspicious"; reason: string; file?: string; at?: string };
+
+function modelHealthTitle(status: ModelHealth["status"]) {
+  if (status === "incomplete") return t("Modelo incompleto");
+  if (status === "suspicious") return t("Modelo sospechoso");
+  return t("Modelo defectuoso");
+}
 
 function HealthyShield({ health }: { health: ModelHealth }) {
   const anchor = useRef<HTMLSpanElement>(null);
@@ -512,7 +520,7 @@ function HealthyShield({ health }: { health: ModelHealth }) {
 
 function ModelHealthBadge({ health }: { health: ModelHealth }) {
   if (health.status === "healthy") return <HealthyShield health={health} />;
-  const label = health.status === "incomplete" ? t("INCOMPLETO") : t("DEFECTUOSO");
+  const label = health.status === "incomplete" ? t("INCOMPLETO") : health.status === "suspicious" ? t("SOSPECHOSO") : t("DEFECTUOSO");
   const detail = health.file ? `${health.file}: ${health.reason}` : health.reason;
   return <span className={`badge model-health ${health.status}`} title={detail}><TriangleAlert size={11} />{" "}{label}</span>;
 }
@@ -2380,6 +2388,7 @@ type Profile = ModelConfig & {
   recipe_version?: number;
   recipe_update?: number;
   recipe_modified?: boolean;
+  chat_template_pin?: { sha256: string; pinned_at: string; same_model: boolean; embedded_changed: boolean } | null;
   memory_plan: {
     models?: { model_id: string; weight_mb: number; estimated_memory_mb: number; source: string }[];
     required_mb: number;
@@ -4946,7 +4955,7 @@ function ModelsView({
                   extra={<>
                     {model.health && model.health.status !== "healthy" && <div className={`model-health-note ${model.health.status}`}>
                       <TriangleAlert size={13} />
-                      <div><strong>{model.health.status === "incomplete" ? t("Modelo incompleto") : t("Modelo defectuoso")}</strong><small>{model.health.file ? `${model.health.file}: ${model.health.reason}` : model.health.reason}</small></div>
+                      <div><strong>{modelHealthTitle(model.health.status)}</strong><small>{model.health.file ? `${model.health.file}: ${model.health.reason}` : model.health.reason}</small></div>
                     </div>}
                     {verification && <div className={`model-verification ${verification.status}`}>
                       <ShieldCheck size={13} />
@@ -5859,6 +5868,18 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
     }
   }
 
+  async function toggleChatTemplatePin(profile: Profile) {
+    const pinned = Boolean(profile.chat_template_pin);
+    try {
+      const result = await api<{ restart_required: boolean }>(`/api/profiles/${profile.id}/chat-template`, { method: pinned ? "DELETE" : "POST" });
+      const message = pinned ? t("Plantilla de chat liberada") : t("Plantilla de chat fijada");
+      notify(result.restart_required ? `${message} · ${t("se aplica al reiniciar el perfil")}` : message);
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
+
   async function duplicate(profile: Profile) {
     const suggestion = t("{name} copia", { name: profile.name.replace(RECIPE_PREFIX, "") }).replace(/[^A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ ·._-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
     const name = (await promptDialog(
@@ -6064,6 +6085,14 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
             {profile.active ? <span className="badge live">{t("Predeterminado")}</span> : null}
             {running ? <span className="badge running">{t("Cargado")}</span> : null}
             {profile.grounding_prompt_models ? <span className="badge grounding" title={t("{count} modelo(s) de chat reciben el prompt anti-alucinación cuando la petición no trae mensaje de sistema", { count: profile.grounding_prompt_models })}>{t("Anti-alucinación")}</span> : null}
+            {profile.chat_template_pin ? <span
+              className={`badge${profile.chat_template_pin.same_model && !profile.chat_template_pin.embedded_changed ? "" : " warning"}`}
+              title={!profile.chat_template_pin.same_model
+                ? t("La plantilla fijada es de otro modelo: el perfil no arrancará hasta que la vuelvas a fijar o la quites")
+                : profile.chat_template_pin.embedded_changed
+                  ? t("El GGUF trae ahora otra plantilla; el perfil sigue usando la revisada")
+                  : t("llama.cpp usa la plantilla revisada, no la que trae el GGUF")}
+            ><Lock size={11} />{" "}{t("Plantilla fijada")}</span> : null}
           </div>
           <button
             className={`profile-favorite ${profile.favorite ? "selected" : ""}`}
@@ -6189,6 +6218,12 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
             }}
           ><X size={14} />{" "}{t("Cancelar")}</button>}
           <button title={t("Crear un perfil editable con la misma configuración y otro nombre")} onClick={() => void duplicate(profile)}><Copy size={14} />{" "}{t("Duplicar")}</button>
+          {profile.engine === "llama.cpp" && !profile.read_only && <button
+            title={profile.chat_template_pin
+              ? t("Volver a usar la plantilla de chat que trae el GGUF")
+              : t("Revisar la plantilla de chat del GGUF y usar siempre esta copia, aunque el archivo cambie")}
+            onClick={() => void toggleChatTemplatePin(profile)}
+          >{profile.chat_template_pin ? <LockOpen size={14} /> : <Lock size={14} />}{" "}{profile.chat_template_pin ? t("Liberar plantilla") : t("Fijar plantilla")}</button>}
           {profile.recipe_update ? <button
             className="primary"
             disabled={running}

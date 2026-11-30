@@ -226,7 +226,8 @@ enum SparkSetup {
     }
 
     /// Rejects public keys and non-key files before any connection is attempted.
-    static func inspectPrivateKey(at path: String) async throws -> PrivateKeyInfo {
+    /// Reads the file only, so it also works on a key whose permissions ssh-keygen would refuse.
+    static func checkPrivateKeyText(at path: String) throws {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 64 * 1024,
               let head = try? String(contentsOf: url, encoding: .utf8) else {
@@ -239,6 +240,11 @@ enum SparkSetup {
         guard text.hasPrefix("-----BEGIN"), text.contains("PRIVATE KEY-----") else {
             throw SetupError.notPrivateKey
         }
+    }
+
+    static func inspectPrivateKey(at path: String) async throws -> PrivateKeyInfo {
+        try checkPrivateKeyText(at: path)
+        let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
         let listed = try await run("/usr/bin/ssh-keygen", ["-l", "-f", url.path], timeout: 10)
         guard listed.status == 0,
               let fingerprint = fingerprintSet([listed.output]).first else {

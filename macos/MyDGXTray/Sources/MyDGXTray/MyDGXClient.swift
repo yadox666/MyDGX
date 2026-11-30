@@ -9,7 +9,10 @@ final class MyDGXClient {
     init(configuration: MyDGXConfiguration) throws {
         self.configuration = configuration
         apiKey = try CredentialStore.read(account: configuration.apiKeyAccount)
-        let delegate = try CertificateDelegate(certificatePath: configuration.caCertificatePath)
+        // Plain http (through the SSH tunnel) has no TLS to pin, so a stale CA path must not block it.
+        let delegate = try CertificateDelegate(
+            certificatePath: configuration.scheme == "https" ? configuration.caCertificatePath : ""
+        )
         session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
     }
 

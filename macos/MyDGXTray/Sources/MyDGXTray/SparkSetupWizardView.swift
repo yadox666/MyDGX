@@ -409,6 +409,14 @@ private struct ConnectStepView: View {
                                 Button("Elegir…") { wizard.chooseExistingKey() }
                             }
                         }
+                        if wizard.existingKeyCopied {
+                            GridRow {
+                                Color.clear.frame(width: 1, height: 1)
+                                Text("Copiada a ~/.MyDGX/keys con permisos 0600. Ya puedes retirar el USB.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         if let error = wizard.existingKeyError {
                             GridRow {
                                 Color.clear.frame(width: 1, height: 1)

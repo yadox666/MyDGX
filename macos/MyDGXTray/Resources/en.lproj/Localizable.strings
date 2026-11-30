@@ -112,7 +112,7 @@
 "Cancelar" = "Cancel";
 "Cargando modelo" = "Loading model";
 "Cerrar" = "Close";
-"Certificado CA" = "CA certificate";
+"Certificado CA del servidor HTTPS" = "HTTPS server CA certificate";
 "Clave" = "Key";
 "Clave API (vacío conserva la actual)" = "API key (leave empty to keep current)";
 "Clave API importada · conectando…" = "API key imported · connecting…";
@@ -155,6 +155,7 @@
 "Copia de seguridad" = "Backup";
 "Copia de Seguridad DGX" = "DGX backup";
 "Copia guardada · %@" = "Saved backup · %@";
+"Copiada a ~/.MyDGX/keys con permisos 0600. Ya puedes retirar el USB." = "Copied to ~/.MyDGX/keys with 0600 permissions. You can remove the USB drive now.";
 "Copiar" = "Copy";
 "Copiar contraseña del dashboard" = "Copy dashboard password";
 "Copiar MyDGX" = "Copy MyDGX";
@@ -189,6 +190,7 @@
 "Ejecutando benchmarks · %lld%%" = "Running benchmarks · %lld%%";
 "El alias del equipo no es válido." = "The device alias isn’t valid.";
 "El certificado CA configurado no es válido." = "The configured CA certificate is invalid.";
+"El certificado CA debe ser un certificado PEM o DER." = "The CA certificate must be a PEM or DER certificate.";
 "El despliegue falló (código %d). Revisa ~/.MyDGX/logs." = "The deployment failed (code %d). Check ~/.MyDGX/logs.";
 "El directorio remoto de despliegue no es válido." = "The remote deployment directory is invalid.";
 "El equipo remoto necesita permisos sudo no interactivos para los comandos de instalación autorizados." = "The remote device needs non-interactive sudo permissions for the authorized install commands.";
@@ -239,11 +241,13 @@
 "Error al reiniciar" = "Couldn’t restart";
 "Error de conexión" = "Connection error";
 "Error de despliegue" = "Deployment error";
+"Es el único perfil: se sustituirá por uno vacío que puedes configurar a mano o con el asistente." = "It’s the only profile: it will be replaced by an empty one that you can set up by hand or with the assistant.";
 "Es normal en un alquiler nuevo (AxForge) o en un equipo reinstalado. Si no es tu caso, cancela: alguien podría estar interceptando la conexión.\n\nGuardada: %@\nActual: %@\n\nCompara la actual con la que muestra la consola del proveedor o del equipo antes de sustituirla." = "This is expected on a new rental (AxForge) or a reinstalled machine. Otherwise, cancel: someone could be intercepting the connection.\n\nStored: %@\nCurrent: %@\n\nCompare the current one with the fingerprint shown by the provider or machine console before replacing it.";
 "Escribe el usuario que creaste al encender el Spark por primera vez." = "Enter the user name you created when you first started the Spark.";
 "Escribe la contraseña del Spark para autorizar este Mac la primera vez." = "Enter the Spark’s password to authorize this Mac the first time.";
 "Escribe una IP (192.168.1.50) o un nombre (spark-1a2b.local)." = "Enter an IP (192.168.1.50) or a name (spark-1a2b.local).";
 "Escuchando anuncios Bonjour…" = "Listening for Bonjour announcements…";
+"Ese archivo es una clave privada SSH, no un certificado. Elígelo en SSH › Clave privada y deja vacío el certificado CA." = "That file is an SSH private key, not a certificate. Choose it under SSH › Private key and leave the CA certificate empty.";
 "Ese archivo no es una clave SSH privada. Elige, por ejemplo, ~/.ssh/id_ed25519." = "That file isn’t a private SSH key. Choose one such as ~/.ssh/id_ed25519.";
 "Espera a que termine la operación en curso para abrir %@" = "Wait for the current operation to finish to open %@";
 "Esperando a que %@ vuelva a responder." = "Waiting for %@ to respond again.";
@@ -398,6 +402,7 @@
 "No se puede arrancar el perfil: %@" = "Can’t start the profile: %@";
 "No se puede copiar la contraseña del dashboard: solo está disponible hasta el primer inicio de sesión, o no se pudo leer por SSH." = "Cannot copy the dashboard password: it is only available until the first login, or it could not be read over SSH.";
 "No se puede escribir en %@. Mueve MyDGXTray a Aplicaciones y vuelve a intentarlo." = "Can’t write to %@. Move MyDGXTray to Applications and try again.";
+"No se puede leer %@. Conecta el disco donde está o elige otra copia." = "Can’t read %@. Connect the drive it’s on or choose another copy.";
 "No se sobrescribirá %@ porque no es un archivo regular seguro." = "%@ won't be overwritten because it isn't a safe regular file.";
 "Nombre" = "Name";
 "Novedades" = "What’s new";
@@ -507,6 +512,7 @@
 "Sincronizando proyecto" = "Syncing project";
 "Sistema" = "System";
 "Sobrescribir" = "Overwrite";
+"Solo el certificado público de la CA (.pem o .crt). La clave SSH va en SSH › Clave privada." = "Only the CA’s public certificate (.pem or .crt). The SSH key goes under SSH › Private key.";
 "Solo hace falta para Reinstalar. Conectar no instala nada en el Spark." = "Only needed for Reinstall. Connect doesn't install anything on the Spark.";
 "Solo si el Spark aún no acepta tu clave" = "Only if the Spark doesn’t accept your key yet";
 "Spark saturado" = "Spark saturated";

@@ -75,7 +75,7 @@ struct SettingsView: View {
                         Image(systemName: "minus")
                             .frame(width: 24, height: 14)
                     }
-                    .disabled(draft.connections.count <= 1 || selectedProfile == nil)
+                    .disabled(selectedProfile == nil)
                     .help("Eliminar perfil")
                     Spacer()
                 }
@@ -293,11 +293,16 @@ struct SettingsView: View {
                     set: { apiKeys[profile.wrappedValue.id] = $0.isEmpty ? nil : $0 }
                 ))
                 TextField("Identificador de credencial", text: profile.apiKeyAccount)
-                pathField(
-                    title: String(localized: "Certificado CA"),
-                    value: profile.caCertificatePath,
-                    canChooseDirectories: false
-                )
+                if profile.wrappedValue.scheme == "https" {
+                    pathField(
+                        title: String(localized: "Certificado CA del servidor HTTPS"),
+                        value: profile.caCertificatePath,
+                        canChooseDirectories: false
+                    )
+                    Text("Solo el certificado público de la CA (.pem o .crt). La clave SSH va en SSH › Clave privada.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text("Las API keys se guardan en ~/.MyDGX/credentials con permisos 0600 y no se escriben en config.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -478,11 +483,7 @@ struct SettingsView: View {
     }
 
     private func deleteProfile() {
-        guard let selectedID,
-              let profile = selectedProfile,
-              draft.connections.count > 1 else {
-            return
-        }
+        guard let selectedID, let profile = selectedProfile else { return }
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = String(localized: "¿Eliminar \(profile.alias)?")
@@ -490,6 +491,9 @@ struct SettingsView: View {
         El equipo se quitará de MyDGX inmediatamente. \
         No se borrarán claves SSH, copias de seguridad ni datos del equipo remoto.
         """)
+        if draft.connections.count == 1 {
+            alert.informativeText += "\n\n" + String(localized: "Es el único perfil: se sustituirá por uno vacío que puedes configurar a mano o con el asistente.")
+        }
         let deleteButton = alert.addButton(withTitle: String(localized: "Eliminar equipo"))
         deleteButton.hasDestructiveAction = true
         alert.addButton(withTitle: String(localized: "Cancelar"))
@@ -504,6 +508,9 @@ struct SettingsView: View {
             }
         }
         draft.connections.removeAll(where: { $0.id == selectedID })
+        if draft.connections.isEmpty {
+            draft.connections = model.configuration.connections
+        }
         if draft.activeConnectionID == selectedID
             || !draft.connections.contains(where: { $0.id == draft.activeConnectionID }) {
             draft.activeConnectionID = model.configuration.activeConnectionID
@@ -513,9 +520,34 @@ struct SettingsView: View {
         show(String(localized: "\(profile.alias) eliminado"))
     }
 
+    /// Only paths changed since the last save are checked, so a profile whose stick is unplugged does not block the rest.
+    private func copyChangedFiles() throws {
+        for index in draft.connections.indices {
+            let profile = draft.connections[index]
+            let saved = model.configuration.connections.first { $0.id == profile.id }
+            do {
+                if !profile.caCertificatePath.isEmpty, profile.caCertificatePath != saved?.caCertificatePath {
+                    draft.connections[index].caCertificatePath = try LocalCopies.certificate(
+                        from: profile.caCertificatePath, profileID: profile.id
+                    )
+                }
+                if !profile.ssh.identityFile.isEmpty, profile.ssh.identityFile != saved?.ssh.identityFile {
+                    try SparkSetup.checkPrivateKeyText(at: profile.ssh.identityFile)
+                    draft.connections[index].ssh.identityFile = try LocalCopies.privateKey(
+                        from: profile.ssh.identityFile, profileID: profile.id
+                    )
+                }
+            } catch {
+                selectedID = profile.id
+                throw ProfileFileError(alias: profile.alias, reason: error.localizedDescription)
+            }
+        }
+    }
+
     @discardableResult
     private func save() -> Bool {
         do {
+            try copyChangedFiles()
             _ = try draft.validated()
             for (id, key) in apiKeys where !key.isEmpty {
                 guard let account = draft.connections.first(where: { $0.id == id })?.apiKeyAccount else { continue }
@@ -637,4 +669,11 @@ struct UpdateRow: View {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         Task { await updater.install(release) }
     }
+}
+
+private struct ProfileFileError: LocalizedError {
+    let alias: String
+    let reason: String
+
+    var errorDescription: String? { "\(alias): \(reason)" }
 }

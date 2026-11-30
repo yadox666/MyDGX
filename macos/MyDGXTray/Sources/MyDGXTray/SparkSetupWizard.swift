@@ -99,6 +99,7 @@ final class SparkSetupWizard: ObservableObject {
     @Published private(set) var existingKeyInfo: SparkSetup.PrivateKeyInfo?
     @Published private(set) var existingKeyUnlocked = false
     @Published private(set) var existingKeyError: String?
+    @Published private(set) var existingKeyCopied = false
     @Published var alias = ""
     @Published private(set) var connectChecklist: [ChecklistItem] = []
     @Published private(set) var connecting = false
@@ -797,11 +798,17 @@ final class SparkSetupWizard: ObservableObject {
         existingKeyInfo = nil
         existingKeyUnlocked = false
         existingKeyError = nil
+        existingKeyCopied = false
         keyPassphrase = ""
         Task {
             do {
-                let info = try await SparkSetup.inspectPrivateKey(at: url.path)
+                // ssh-keygen and ssh refuse a key others can read, as on a FAT USB stick.
+                try SparkSetup.checkPrivateKeyText(at: url.path)
+                let path = try LocalCopies.privateKey(from: url.path, profileID: profileID)
+                let info = try await SparkSetup.inspectPrivateKey(at: path)
                 guard existingKeyPath == url.path else { return }
+                existingKeyPath = path
+                existingKeyCopied = path != url.path
                 existingKeyInfo = info
                 existingKeyUnlocked = info.encrypted ? await SparkSetup.agentHasKey(info.fingerprint) : false
             } catch {

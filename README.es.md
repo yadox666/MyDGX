@@ -906,6 +906,20 @@ SearXNG se instala por defecto con Open WebUI, solo escucha en
 cuando Docker está operativo y cambia automáticamente a una instalación nativa
 aislada cuando el proveedor no permite ejecutar el daemon.
 
+Docling se instala por defecto con Open WebUI y lee los documentos que se suben a
+chats y bases de conocimiento: PDF con tablas y columnas, páginas escaneadas (OCR en
+GPU), Word, PowerPoint, Excel e imágenes. Funciona en el contenedor oficial CUDA 13,
+solo escucha en `127.0.0.1:5001` con una clave local que solo conoce Open WebUI, y
+Docker lo vuelve a arrancar tras un reinicio. Si un administrador ya eligió otro motor
+de extracción en Open WebUI, el deployment lo respeta. Puede desactivarse con
+`MYDGX_INSTALL_DOCLING=0`, que devuelve el lector integrado de Open WebUI, o fijar una
+imagen mediante
+`MYDGX_DOCLING_IMAGE=quay.io/docling-project/docling-serve-cu130@sha256:DIGEST`.
+Docling aparece en **Motores** y como modelo de OCR en **Modelos**: al detenerlo desde
+ahí se descargan sus modelos de OCR y se libera su memoria (hasta 24 GB), y sigue
+detenido tras reiniciar o desplegar hasta que lo vuelvas a arrancar con la misma
+configuración.
+
 ComfyUI se instala con PyTorch CUDA 13 y ajustes seguros para la memoria
 unificada del GB10. El deployment descarga FLUX.1 Schnell FP8 y Wan 2.1 T2V
 1.3B desde los repositorios oficiales de Comfy-Org, valida sus SHA-256 y conecta
@@ -915,7 +929,7 @@ con `MYDGX_INSTALL_COMFYUI=0`, descargar el runtime sin modelos mediante
 
 ![Workflow «MyDGX - Imagen Flux» en ComfyUI con FLUX.1 Schnell, imágenes generadas y cola de trabajos](docs/images/comfyui-flux-workflow.png)
 
-Todo lo que se descarga queda fijado: la imagen de SearXNG por digest, ComfyUI y
+Todo lo que se descarga queda fijado: las imágenes de SearXNG y Docling por digest, ComfyUI y
 llama.cpp por commit, Open WebUI y Ollama por versión, el instalador de Ollama y
 el archivo de Hashcat por SHA-256 y el repositorio de NodeSource por la huella de
 su clave. Si un proveedor cambia algo, el deployment se detiene en lugar de

@@ -37,6 +37,7 @@ import {
   RefreshCw,
   Rocket,
   RotateCw,
+  ScanText,
   Search,
   Server,
   Settings,
@@ -429,6 +430,29 @@ type MemoryEstimate = {
   cache_type: string;
 };
 
+/** A model served by an optional MyDGX service (Docling OCR): starting or stopping it controls the service. */
+type ServiceModel = {
+  id: string;
+  name: string;
+  model_id: string;
+  engine: string;
+  task: "ocr";
+  runtime: string;
+  runtime_version: string;
+  state: string;
+  running: boolean;
+  reachable: boolean;
+  stopped_by_user: boolean;
+  size: number;
+  estimated: boolean;
+  memory_limit: number;
+  ocr_engine: string;
+  languages: string[];
+  endpoint: string;
+  image: string;
+  impact: string;
+};
+
 type Models = {
   ollama: Array<Record<string, unknown>>;
   running: Array<Record<string, unknown>>;
@@ -441,6 +465,7 @@ type Models = {
     size: number;
     estimated: boolean;
   }>;
+  service_models?: ServiceModel[];
   assistant_model: string | null;
   huggingface: Array<{
     repo_id: string;
@@ -2716,7 +2741,10 @@ const LOCAL_MODEL_SECTIONS = [
   { key: "image", sourceLabel: t("Imagen"), title: t("Generación de imagen"), managed: true },
   { key: "video", sourceLabel: t("Vídeo"), title: t("Generación de vídeo"), managed: true },
   { key: "audio", sourceLabel: t("Voz / audio"), title: t("Voz y audio"), managed: true },
+  { key: "ocr", sourceLabel: t("OCR"), title: t("OCR de documentos"), managed: true },
 ] as const;
+
+const OCR_CATEGORY = { label: t("OCR"), icon: ScanText, color: "#d9734e" };
 
 function parametersFromName(name: string): string {
   const moe = name.match(/(\d+(?:\.\d+)?)B[-_ ]A(\d+(?:\.\d+)?)B/i);
@@ -2746,9 +2774,9 @@ function HuggingFaceIcon({ size = 26 }: { size?: number }) {
 }
 
 function LocalModelCard({
-  source, name, path, loaded, assistant, badges, specs, meta, size, total, estimated, memory, actions, extra, categoryHint,
+  source, name, path, loaded, assistant, badges, specs, meta, size, total, estimated, memory, actions, extra, categoryHint, category: fixedCategory,
 }: {
-  source: "ollama" | "huggingface" | "runtime";
+  source: "ollama" | "huggingface" | "runtime" | "service";
   name: string;
   path?: string;
   loaded: boolean;
@@ -2763,26 +2791,27 @@ function LocalModelCard({
   actions?: ReactNode;
   extra?: ReactNode;
   categoryHint: string;
+  category?: { label: string; icon: typeof Gauge; color: string };
 }) {
-  const category = localModelCategory(categoryHint);
+  const category = fixedCategory ?? localModelCategory(categoryHint);
   const CategoryIcon = category.icon;
   const visible = specs.filter((spec) => spec.value !== undefined && spec.value !== null && String(spec.value).trim() !== "");
   return <Card className={`local-card ${loaded ? "is-loaded" : "is-unloaded"} ${assistant ? "is-assistant" : ""}`}>
     <div className="lc-head" style={{ "--category": category.color } as CSSProperties}>
       <div className={`lc-icon ${source}`}>
-        {source === "huggingface" ? <HuggingFaceIcon size={30} /> : source === "ollama" ? <Bot size={20} /> : <Activity size={20} />}
+        {source === "huggingface" ? <HuggingFaceIcon size={30} /> : source === "ollama" ? <Bot size={20} /> : source === "service" ? <ScanText size={20} /> : <Activity size={20} />}
         <span className="lc-category-dot" title={category.label}><CategoryIcon size={10} /></span>
       </div>
       <div className="lc-title">
         <div className="lc-name-row">
           <strong title={path || name}>{name}</strong>
-          <span className={`badge ${loaded ? "live" : "local"}`}>{loaded ? t("Cargado") : t("En disco")}</span>
+          <span className={`badge ${loaded ? "live" : "local"}`}>{loaded ? t("Cargado") : source === "service" ? t("Detenido") : t("En disco")}</span>
           {badges}
         </div>
         {path && path !== name && <small className="lc-path" title={path}>{path}</small>}
         <div className="lc-tags">
           <span className="lc-tag category"><CategoryIcon size={11} /> {category.label}</span>
-          <span className="lc-tag">{source === "huggingface" ? t("Hugging Face") : source === "ollama" ? t("Ollama") : t("Runtime")}</span>
+          <span className="lc-tag">{source === "huggingface" ? t("Hugging Face") : source === "ollama" ? t("Ollama") : source === "service" ? t("Servicio Docker") : t("Runtime")}</span>
           {meta && <span className="lc-meta">{meta}</span>}
         </div>
       </div>
@@ -2794,7 +2823,7 @@ function LocalModelCard({
           label={loaded ? t("Memoria") : t("Memoria al encender")}
           detail={[t("{size} en disco", { size: bytes(size) }), memory.context_size ? t("{n}K contexto", { n: Math.round(memory.context_size / 1024) }) : "", memory.cache_type ? `KV ${memory.cache_type}` : ""].filter(Boolean).join(" · ")}
         />
-        : <ModelSizeGauge size={size} total={total} estimated={estimated} label={source === "runtime" ? t("Memoria") : t("Tamaño")} />}
+        : <ModelSizeGauge size={size} total={total} estimated={estimated} label={source === "service" && !loaded ? t("Memoria máxima") : source === "runtime" || source === "service" ? t("Memoria") : t("Tamaño")} />}
     </div>
     {visible.length > 0 && <dl className="lc-specs">
       {visible.map((spec) => <span key={spec.label}><dt>{spec.label}</dt><dd title={spec.title || String(spec.value)}>{spec.value}</dd></span>)}
@@ -2869,6 +2898,7 @@ const MEMORY_RUNTIME_LABELS: Record<string, string> = {
   "open-webui": t("Interfaz Open WebUI"),
   gateway: t("Gateway API OpenAI compatible"),
   searxng: t("Buscador SearXNG"),
+  docling: t("Servicio Docling de OCR de documentos"),
 };
 
 function measuredMemorySegments(
@@ -2941,7 +2971,7 @@ function unifiedMemorySegments(
         const name = String(model.name);
         return { name, bytes: Number(model.size_vram ?? model.size ?? 0) };
       }),
-    ...(models?.runtime_models ?? [])
+    ...[...(models?.runtime_models ?? []), ...(models?.service_models ?? []).filter((model) => model.running)]
       .filter((model) => !telemetryNames.has(model.name.toLocaleLowerCase()))
       .map((model) => ({
         name: model.name,
@@ -4169,6 +4199,7 @@ function ModelsView({
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [showAllFileGroups, setShowAllFileGroups] = useState(false);
   const [quickBusy, setQuickBusy] = useState<string | null>(null);
+  const [serviceBusy, setServiceBusy] = useState<string | null>(null);
   const [downloadBusy, setDownloadBusy] = useState<string | null>(null);
   const downloads = useDownloadTracker(jobs, refresh);
   const ollamaInstalled = useMemo(
@@ -4556,6 +4587,26 @@ function ModelsView({
     }
   }
 
+  async function serviceAction(model: ServiceModel, operation: "start" | "stop") {
+    if (operation === "stop" && !await confirmDialog(
+      t("¿Detener {name}? Se descargan sus modelos de OCR y se libera su memoria. {impact}", { name: model.name, impact: t(model.impact) }),
+      { tone: "danger", confirmLabel: t("Detener") },
+    )) return;
+    setServiceBusy(model.id);
+    try {
+      await api(`/api/engines/${encodeURIComponent(model.id)}/action`, {
+        method: "POST",
+        body: JSON.stringify({ action: operation, confirm: `${operation} ${model.id}` }),
+      });
+      notify(operation === "start" ? t("{name} arrancado", { name: model.name }) : t("{name} detenido", { name: model.name }));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setServiceBusy(null);
+      refresh();
+    }
+  }
+
   async function remove(kind: "ollama" | "huggingface", name: string) {
     if (!await confirmDialog(t("¿Eliminar {name}? Esta acción libera sus archivos locales.", { name: name }), { tone: "danger", confirmLabel: t("Eliminar") })) return;
     try {
@@ -4601,21 +4652,33 @@ function ModelsView({
     localModelCategory(localModelCategoryHint(source, model)).label;
   const runtimeCategoryLabel = (model: Models["runtime_models"][number]) =>
     localModelCategory(`${model.name} ${model.model_id} ${model.engine} ${model.runtime}`).label;
+  const serviceModels = models?.service_models ?? [];
+  const matchesServiceFilter = (model: ServiceModel) => {
+    const searchable = `${model.name} ${model.model_id} ${model.engine} ${model.runtime} ${model.ocr_engine} ocr`.toLowerCase();
+    if (localQuery.trim() && !searchable.includes(localQuery.trim().toLowerCase())) return false;
+    return localFilter === "all" || (localFilter === "loaded" && model.running);
+  };
+  const serviceCount = (sourceLabel: string, running?: boolean) => sourceLabel === OCR_CATEGORY.label
+    ? serviceModels.filter((model) => matchesServiceFilter(model) && (running === undefined || model.running === running)).length
+    : 0;
   const visibleModelSections = LOCAL_MODEL_SECTIONS.map((section) => ({
     ...section,
-    count: (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === section.sourceLabel).length
+    count: serviceCount(section.sourceLabel)
+      + (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === section.sourceLabel).length
       + (models?.ollama ?? []).filter((model) => matchesLocalFilter("ollama", model) && localCategoryLabel("ollama", model) === section.sourceLabel).length
       + (models?.huggingface ?? []).filter((model) => matchesLocalFilter("huggingface", model as unknown as Record<string, unknown>) && localCategoryLabel("huggingface", model as unknown as Record<string, unknown>) === section.sourceLabel).length,
   })).filter((section) => section.count > 0);
   const modelGroupCount = (sourceLabel: string, loadedGroup: boolean) => (
-    (loadedGroup ? (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === sourceLabel).length : 0)
+    serviceCount(sourceLabel, loadedGroup)
+    + (loadedGroup ? (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === sourceLabel).length : 0)
     + (models?.ollama ?? []).filter((model) => isActiveOllama(model) === loadedGroup && matchesLocalFilter("ollama", model) && localCategoryLabel("ollama", model) === sourceLabel).length
     + (models?.huggingface ?? []).filter((model) => isActiveHuggingFace(model) === loadedGroup && matchesLocalFilter("huggingface", model as unknown as Record<string, unknown>) && localCategoryLabel("huggingface", model as unknown as Record<string, unknown>) === sourceLabel).length
   );
   const localModelCount = (models?.ollama.length ?? 0) + (models?.huggingface.length ?? 0);
   const loadedModelCount = (models?.ollama ?? []).filter(isOllamaLoaded).length
     + (models?.huggingface ?? []).filter((model) => model.loaded).length
-    + (models?.runtime_models ?? []).length;
+    + (models?.runtime_models ?? []).length
+    + serviceModels.filter((model) => model.running).length;
   const totalMemory = overview?.metrics.memory_total ?? 0;
   const visibleLocalModelCount = (models?.ollama ?? []).filter((model) => matchesLocalFilter("ollama", model)).length
     + (models?.huggingface ?? []).filter((model) => matchesLocalFilter("huggingface", model as unknown as Record<string, unknown>)).length;
@@ -4787,7 +4850,7 @@ function ModelsView({
             ] as Array<[LocalModelFilter, string]>).map(([value, label]) => (
               <button className={localFilter === value ? "active" : ""} key={value} onClick={() => setLocalFilter(value)} type="button" disabled={value !== "all" && filterCount(value) === 0 && localFilter !== value}>{label}<b>{filterCount(value)}</b></button>
             ))}
-            <label className={`local-model-search${searchStateClass(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length)}`} data-count={searchCountLabel(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length)}>
+            <label className={`local-model-search${searchStateClass(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}`} data-count={searchCountLabel(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}>
               <Search size={14} />
               <input
                 aria-label={t("Buscar modelos instalados")}
@@ -4819,6 +4882,50 @@ function ModelsView({
                   <span>{category.count}</span>
                 </div>
               <div className={`model-category-cards ${loadedGroup ? "is-active" : "is-available"}`}>
+            {category.sourceLabel === OCR_CATEGORY.label && serviceModels.filter((model) => model.running === loadedGroup && matchesServiceFilter(model)).map((model) => (
+              <LocalModelCard
+                key={`service:${model.id}`}
+                source="service"
+                name={model.name}
+                path={model.model_id}
+                loaded={model.running}
+                category={OCR_CATEGORY}
+                badges={<>
+                  <span className="badge runtime">{model.engine}</span>
+                  {model.running && !model.reachable && <span className="badge warning" title={t("El contenedor está en marcha pero todavía no responde: Docling tarda unos segundos en cargar sus modelos.")}>{t("Arrancando")}</span>}
+                </>}
+                categoryHint="ocr"
+                meta={model.runtime_version ? `${model.runtime} ${model.runtime_version}` : model.runtime}
+                specs={[
+                  { label: t("Motor OCR"), value: model.ocr_engine },
+                  { label: t("Idiomas"), value: model.languages.join(", ") },
+                  { label: t("Límite de memoria"), value: bytes(model.memory_limit) },
+                  { label: t("Uso"), value: t("Open WebUI · PDF, escaneos y Office") },
+                ]}
+                size={model.size}
+                total={totalMemory}
+                estimated={model.estimated}
+                extra={!model.running ? <div className="model-health-note incomplete">
+                  <Info size={13} />
+                  <div>
+                    <strong>{model.stopped_by_user ? t("Detenido para ahorrar memoria") : t("El contenedor no está en marcha")}</strong>
+                    <small>{model.stopped_by_user ? `${t("Sigue detenido tras reiniciar el DGX o volver a desplegar.")} ` : ""}{t(model.impact)}</small>
+                  </div>
+                </div> : undefined}
+                actions={<button
+                  className={`button compact ${model.running ? "danger" : "primary"}`}
+                  type="button"
+                  disabled={serviceBusy === model.id}
+                  onClick={() => void serviceAction(model, model.running ? "stop" : "start")}
+                  title={model.running
+                    ? t("Detiene Docling y sus modelos de OCR para liberar memoria")
+                    : t("Arranca Docling con su configuración: EasyOCR, español e inglés, y el mismo contenedor")}
+                >
+                  {model.running ? <Square size={13} /> : <Play size={13} />}
+                  {" "}{serviceBusy === model.id ? t("Procesando…") : model.running ? t("Detener") : t("Arrancar")}
+                </button>}
+              />
+            ))}
             {loadedGroup && (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === category.sourceLabel).map((model) => (
               <LocalModelCard
                 key={`${model.engine}:${model.name}`}

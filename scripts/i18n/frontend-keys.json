@@ -2028,5 +2028,20 @@
   "{count} desactivado(s): no arrancan ni cuentan en memoria",
   "Hay un proyector visual elegido: llama.cpp solo combina la visión con la especulativa MTP, así que el arranque seguirá sin este drafter. Elige «Sin visión» para usarlo.",
   "Este drafter no es MTP: al activarlo se pierde la visión y el modelo arrancará solo con texto. Para recuperarla, elige un drafter MTP o vuelve a elegir el proyector visual.",
-  "Acepta imágenes: el proyector visual se carga al encender"
+  "Acepta imágenes: el proyector visual se carga al encender",
+  "Arranca Docling con su configuración: EasyOCR, español e inglés, y el mismo contenedor",
+  "Detenido para ahorrar memoria",
+  "Detiene Docling y sus modelos de OCR para liberar memoria",
+  "El contenedor está en marcha pero todavía no responde: Docling tarda unos segundos en cargar sus modelos.",
+  "El contenedor no está en marcha",
+  "Memoria máxima",
+  "Motor OCR",
+  "OCR",
+  "OCR de documentos",
+  "Open WebUI · PDF, escaneos y Office",
+  "Servicio Docker",
+  "Servicio Docling de OCR de documentos",
+  "Sigue detenido tras reiniciar el DGX o volver a desplegar.",
+  "¿Detener {name}? Se descargan sus modelos de OCR y se libera su memoria. {impact}",
+  "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo."
 ]

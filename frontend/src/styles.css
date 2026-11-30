@@ -581,6 +581,7 @@ input { height: 36px; padding: 0 11px; }
 .model-icon.hf { background: color-mix(in srgb, #ffd21e 16%, var(--surface)); border: 1px solid color-mix(in srgb, #ff9d0b 22%, transparent); }
 .lc-icon.ollama { color: var(--text); background: var(--surface-soft); border: 1px solid var(--border); }
 .lc-icon.runtime { color: var(--accent-strong); background: var(--accent-soft); }
+.lc-icon.service { color: #d9734e; background: color-mix(in srgb, #d9734e 14%, var(--surface)); border: 1px solid color-mix(in srgb, #d9734e 25%, transparent); }
 .lc-category-dot { position: absolute; right: -5px; bottom: -5px; width: 20px; height: 20px; display: grid; place-items: center; border: 2px solid var(--surface); border-radius: 50%; background: var(--category); color: #fff; }
 .lc-title { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .lc-name-row { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }

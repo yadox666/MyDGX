@@ -906,6 +906,18 @@ SearXNG is installed by default with Open WebUI, listens only on
 when Docker is working and automatically switches to an isolated native installation
 when the provider does not allow running the daemon.
 
+Docling is installed by default with Open WebUI and reads the documents uploaded to
+chats and knowledge bases: PDFs with tables and columns, scanned pages (GPU OCR),
+Word, PowerPoint, Excel and images. It runs in the official CUDA 13 container, listens
+only on `127.0.0.1:5001` with a local key that only Open WebUI knows, and Docker
+restarts it after a reboot. If an admin already chose another extraction engine in
+Open WebUI, the deployment leaves it as is. It can be disabled with
+`MYDGX_INSTALL_DOCLING=0`, which brings back Open WebUI's built-in reader, or pinned
+through `MYDGX_DOCLING_IMAGE=quay.io/docling-project/docling-serve-cu130@sha256:DIGEST`.
+Docling appears in **Engines** and as an OCR model in **Models**: stopping it there
+unloads its OCR models and frees their memory (up to 24 GB), and it stays stopped after
+reboots and deployments until you start it again with the same configuration.
+
 ComfyUI is installed with PyTorch CUDA 13 and safe settings for the GB10's unified
 memory. The deployment downloads FLUX.1 Schnell FP8 and Wan 2.1 T2V
 1.3B from the official Comfy-Org repositories, validates their SHA-256 and automatically
@@ -915,7 +927,7 @@ with `MYDGX_INSTALL_COMFYUI=0`, download the runtime without models through
 
 ![«MyDGX - Imagen Flux» workflow in ComfyUI with FLUX.1 Schnell, generated images and job queue](docs/images/comfyui-flux-workflow.png)
 
-Everything that is downloaded is pinned: the SearXNG image by digest, ComfyUI and
+Everything that is downloaded is pinned: the SearXNG and Docling images by digest, ComfyUI and
 llama.cpp by commit, Open WebUI and Ollama by version, the Ollama installer and
 the Hashcat archive by SHA-256 and the NodeSource repository by its key
 fingerprint. If a provider changes something, the deployment stops instead of

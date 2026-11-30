@@ -17,6 +17,8 @@ INSTALL_OPENWEBUI="${MYDGX_INSTALL_OPENWEBUI:-1}"
 OPENWEBUI_VERSION="${MYDGX_OPENWEBUI_VERSION:-0.13.4}"
 INSTALL_SEARXNG="${MYDGX_INSTALL_SEARXNG:-1}"
 SEARXNG_IMAGE="${MYDGX_SEARXNG_IMAGE:-searxng/searxng@sha256:048e613ce4a7ddc35dfb05a0b8ede795a054187b3c3b89518adc37d5e03a8297}"
+INSTALL_DOCLING="${MYDGX_INSTALL_DOCLING:-1}"
+DOCLING_IMAGE="${MYDGX_DOCLING_IMAGE:-quay.io/docling-project/docling-serve-cu130@sha256:7a1eeffd31244ddc86195fae01e7cfa17d34699b90a426413927d027b2c7f3f1}"
 INSTALL_COMFYUI="${MYDGX_INSTALL_COMFYUI:-1}"
 COMFYUI_REF="${MYDGX_COMFYUI_REF:-46659e65e95920e5d29cae011b43b02699c0bfd3}"
 INSTALL_COMFYUI_MODELS="${MYDGX_INSTALL_COMFYUI_MODELS:-1}"
@@ -270,6 +272,7 @@ fi
    "$INSTALL_CONTAINERS" =~ ^[01]$ &&
    "$INSTALL_OPENWEBUI" =~ ^[01]$ &&
    "$INSTALL_SEARXNG" =~ ^[01]$ &&
+   "$INSTALL_DOCLING" =~ ^[01]$ &&
    "$INSTALL_COMFYUI" =~ ^[01]$ &&
    "$INSTALL_COMFYUI_MODELS" =~ ^[01]$ &&
    "$INSTALL_HASHCAT" =~ ^[01]$ &&
@@ -281,10 +284,15 @@ fi
   die "MYDGX_OPENWEBUI_VERSION no es válida." "MYDGX_OPENWEBUI_VERSION is not valid."
 [[ "$SEARXNG_IMAGE" =~ ^[A-Za-z0-9._/:@+-]+$ ]] ||
   die "MYDGX_SEARXNG_IMAGE no es válida." "MYDGX_SEARXNG_IMAGE is not valid."
+[[ "$DOCLING_IMAGE" =~ ^[A-Za-z0-9._/:@+-]+$ ]] ||
+  die "MYDGX_DOCLING_IMAGE no es válida." "MYDGX_DOCLING_IMAGE is not valid."
 [[ "$COMFYUI_REF" =~ ^[A-Za-z0-9._/-]+$ ]] ||
   die "MYDGX_COMFYUI_REF no es válida." "MYDGX_COMFYUI_REF is not valid."
 if [[ "$INSTALL_SEARXNG" == "1" && "$INSTALL_OPENWEBUI" != "1" ]]; then
   die "SearXNG requiere MYDGX_INSTALL_OPENWEBUI=1." "SearXNG requires MYDGX_INSTALL_OPENWEBUI=1."
+fi
+if [[ "$INSTALL_DOCLING" == "1" && ( "$INSTALL_OPENWEBUI" != "1" || "$INSTALL_CONTAINERS" != "1" ) ]]; then
+  die "Docling requiere MYDGX_INSTALL_OPENWEBUI=1 y MYDGX_INSTALL_CONTAINERS=1." "Docling requires MYDGX_INSTALL_OPENWEBUI=1 and MYDGX_INSTALL_CONTAINERS=1."
 fi
 if [[ "$INSTALL_COMFYUI_MODELS" == "1" && "$INSTALL_COMFYUI" != "1" ]]; then
   die "MYDGX_INSTALL_COMFYUI_MODELS=1 requiere MYDGX_INSTALL_COMFYUI=1." "MYDGX_INSTALL_COMFYUI_MODELS=1 requires MYDGX_INSTALL_COMFYUI=1."
@@ -772,6 +780,8 @@ comfyui_public_url="${24}"
 [[ "$comfyui_public_url" == "__MYDGX_EMPTY__" ]] && comfyui_public_url=""
 install_duckdns="${25}"
 sudo_password_stdin="${26:-0}"
+install_docling="${27:-0}"
+docling_image="${28:-}"
 if [[ "$install_duckdns" == "0" &&
       -f /etc/systemd/system/mydgx-duckdns.timer ]]; then
   install_duckdns=1
@@ -797,6 +807,7 @@ valid_switch "$force_llama_build" &&
   valid_switch "$install_containers" &&
   valid_switch "$install_openwebui" &&
   valid_switch "$install_searxng" &&
+  valid_switch "$install_docling" &&
   valid_switch "$install_comfyui" &&
   valid_switch "$install_comfyui_models" &&
   valid_switch "$install_hashcat" &&
@@ -822,6 +833,8 @@ if [[ -n "$comfyui_public_url" ]]; then
 fi
 [[ "$searxng_image" =~ ^[A-Za-z0-9._/:@+-]+$ ]] ||
   { say "La imagen remota de SearXNG no es válida." "Remote SearXNG image is not valid." >&2; exit 1; }
+[[ "$install_docling" == "0" || "$docling_image" =~ ^[A-Za-z0-9._/:@+-]+$ ]] ||
+  { say "La imagen remota de Docling no es válida." "Remote Docling image is not valid." >&2; exit 1; }
 [[ "$comfyui_ref" =~ ^[A-Za-z0-9._/-]+$ ]] ||
   { say "La revisión remota de ComfyUI no es válida." "Remote ComfyUI revision is not valid." >&2; exit 1; }
 if [[ "$install_searxng" == "1" &&
@@ -1152,6 +1165,7 @@ chmod +x \
   "$app_root/scripts/install-openwebui.sh" \
   "$app_root/scripts/install-searxng.sh" \
   "$app_root/scripts/searxng-container.sh" \
+  "$app_root/scripts/install-docling.sh" \
   "$app_root/scripts/install-whisper.sh" \
   "$app_root/scripts/install-whisper-native.sh" \
   "$app_root/scripts/install-tts.sh" \
@@ -1432,7 +1446,8 @@ component_state() {
       "$HOME/.local/share/mydgx/comfyui/.requested-ref" \
       "$HOME/.local/share/mydgx/comfyui/comfyui.env" \
       "$HOME/.local/share/mydgx/searxng/.install-fingerprint" \
-      "$HOME/.local/share/mydgx/searxng/settings.yml"; do
+      "$HOME/.local/share/mydgx/searxng/settings.yml" \
+      "$HOME/.local/share/mydgx/docling/.install-fingerprint"; do
       [[ -f "$state_file" ]] && sha256sum "$state_file"
     done
     "${docker_command[@]}" image inspect --format '{{.Id}}' mydgx-whisper:20250625 2>/dev/null || true
@@ -1674,6 +1689,18 @@ PY
       "$([[ "${docker_ready:-0}" == "1" ]] && printf container || printf native)"
     searxng_query_url="http://127.0.0.1:8888/search"
   fi
+  docling_root="$HOME/.local/share/mydgx/docling"
+  docling_url=""
+  if [[ "$install_docling" == "1" && "${docker_ready:-0}" == "1" ]]; then
+    log "Instalando Docling para leer PDF, escaneos y Office en Open WebUI" "Installing Docling to read PDFs, scans, and Office files in Open WebUI"
+    MYDGX_FORCE_INSTALL="$([[ "$deploy_mode" == "full" ]] && printf 1 || printf 0)" \
+      ./scripts/install-docling.sh install "$docling_root" "$docling_image"
+    docling_url="http://127.0.0.1:5001"
+  elif [[ "$install_docling" == "1" ]]; then
+    say "Docker no está disponible; Open WebUI seguirá con su lector de documentos integrado." "Docker is not available; Open WebUI keeps its built-in document reader." >&2
+  elif [[ -f "$docling_root/enabled" ]]; then
+    ./scripts/install-docling.sh remove "$docling_root" || true
+  fi
   comfyui_workflow=""
   comfyui_nodes=""
   if [[ "$install_comfyui" == "1" ]]; then
@@ -1689,7 +1716,9 @@ PY
     "$comfyui_workflow" \
     "$comfyui_nodes" \
     "$tool_api_key" \
-    "$mydgx_port"
+    "$mydgx_port" \
+    "$docling_url" \
+    "$([[ -n "$docling_url" ]] && printf '%s' "$docling_root/.api-key")"
 fi
 
 component_state_after="$(component_state)"
@@ -2077,6 +2106,8 @@ remote_args=(
   "${COMFYUI_PUBLIC_URL:-__MYDGX_EMPTY__}"
   "$INSTALL_DUCKDNS"
   "$SUDO_PASSWORD_STDIN"
+  "$INSTALL_DOCLING"
+  "$DOCLING_IMAGE"
 )
 if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
   printf '%s\n' "$sudo_password" |

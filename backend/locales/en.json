@@ -1327,5 +1327,6 @@
   "Pega en el mensaje el texto que quieres anonimizar": "Paste the text you want to anonymize in the message",
   "El texto supera el límite de Privacy Filter": "The text exceeds the Privacy Filter limit",
   "Privacy Filter no pudo procesar el texto": "Privacy Filter could not process the text",
-  "Privacy Filter devolvió una respuesta inválida": "Privacy Filter returned an invalid response"
+  "Privacy Filter devolvió una respuesta inválida": "Privacy Filter returned an invalid response",
+  "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo.": "Open WebUI stops reading scanned PDFs, images and Office documents until you start it again."
 }

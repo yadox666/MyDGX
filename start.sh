@@ -21,6 +21,8 @@ WHISPER_LOG_FILE="$LOG_DIR/whisper.log"
 OLLAMA_LOG_FILE="$LOG_DIR/ollama.log"
 SEARXNG_ROOT="$HOME/.local/share/mydgx/searxng"
 SEARXNG_RUNNER="$ROOT/scripts/searxng-container.sh"
+DOCLING_ROOT="$HOME/.local/share/mydgx/docling"
+DOCLING_RUNNER="$ROOT/scripts/install-docling.sh"
 DGX_TEST_SCRIPT="$ROOT/scripts/dgx-spark-health-check.sh"
 DGX_TEST_CONFIG_DIR="$ROOT/config/dgx-health-check"
 DGX_TEST_CONFIG_EXAMPLE="$DGX_TEST_CONFIG_DIR/dgx-spark.env.example"
@@ -579,7 +581,7 @@ start_whisper() {
 
 engine_action() {
   local engine="${1:-}" action="${2:-}"
-  [[ "$engine" == "comfyui" || "$engine" == "whisper" || "$engine" == "searxng" ]] || {
+  [[ "$engine" =~ ^(comfyui|whisper|searxng|docling)$ ]] || {
     say "Motor opcional no gestionable: $engine" "Unmanageable optional engine: $engine" >&2
     exit 2
   }
@@ -587,6 +589,11 @@ engine_action() {
     say "Acción de motor no permitida: $action" "Engine action not allowed: $action" >&2
     exit 2
   }
+  if [[ "$engine" == "docling" ]]; then
+    [[ -x "$DOCLING_RUNNER" ]] || { say "Falta $DOCLING_RUNNER" "Missing $DOCLING_RUNNER" >&2; exit 1; }
+    "$DOCLING_RUNNER" "$action" "$DOCLING_ROOT"
+    return
+  fi
   local unit=""
   [[ "$engine" == "comfyui" ]] && unit="mydgx-comfyui"
   [[ "$engine" == "whisper" ]] && unit="mydgx-whisper"

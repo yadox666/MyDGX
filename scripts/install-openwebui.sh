@@ -17,6 +17,8 @@ COMFYUI_WORKFLOW_FILE="${5:-}"
 COMFYUI_NODES_FILE="${6:-}"
 MYDGX_TOOL_API_KEY="${7:-}"
 MYDGX_PORT="${8:-8088}"
+DOCLING_URL="${9:-}"
+DOCLING_KEY_FILE="${10:-}"
 
 fail() {
   printf 'ERROR: %s\n' "$(pick "$@")" >&2
@@ -41,6 +43,10 @@ fail() {
   fail "La credencial de herramientas no es válida." "The tool credential is not valid."
 [[ "$MYDGX_PORT" =~ ^[0-9]+$ ]] && ((MYDGX_PORT >= 1 && MYDGX_PORT <= 65535)) ||
   fail "El puerto de MyDGX no es válido." "The MyDGX port is not valid."
+[[ -z "$DOCLING_URL" || "$DOCLING_URL" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] ||
+  fail "La URL local de Docling no es válida." "The local Docling URL is not valid."
+[[ -z "$DOCLING_URL" || ( "$DOCLING_KEY_FILE" == /* && -f "$DOCLING_KEY_FILE" && ! -L "$DOCLING_KEY_FILE" ) ]] ||
+  fail "Falta la clave local de Docling." "The local Docling key is missing."
 
 OPENWEBUI_ROOT="$HOME/.local/share/mydgx/open-webui"
 VENV="$OPENWEBUI_ROOT/venv"
@@ -96,7 +102,9 @@ fi
   "$COMFYUI_WORKFLOW_FILE" \
   "$COMFYUI_NODES_FILE" \
   "$MYDGX_TOOL_API_KEY" \
-  "$MYDGX_PORT" <<'PY'
+  "$MYDGX_PORT" \
+  "$DOCLING_URL" \
+  "$DOCLING_KEY_FILE" <<'PY'
 import json
 import os
 import pathlib
@@ -110,6 +118,8 @@ from contextlib import closing
 CHAT_DEFAULTS_VERSION = "1"
 # Bump when the image defaults below change.
 IMAGE_DEFAULTS_VERSION = "1"
+# Bump when the document defaults below change.
+DOCUMENT_DEFAULTS_VERSION = "1"
 # Open WebUI generates through the gateway alias, so the model chosen in MyDGX → Engines applies here too.
 IMAGE_CONNECTION_ID = "mydgx-gateway"
 IMAGE_MODEL = "comfyui-image"
@@ -226,6 +236,46 @@ def apply_image_defaults(database: pathlib.Path, gateway_url: str) -> None:
         connection.commit()
 
 
+LEGACY_DOCLING_URL = "http://docling:5001"
+LOCAL_DOCLING_URLS = {"http://127.0.0.1:5001", "http://localhost:5001"}
+# Docling's default RapidOCR misreads Spanish digits; forcing OCR would also re-read digital PDFs.
+DOCLING_PARAMS = {"ocr_engine": "easyocr", "ocr_lang": ["es", "en"]}
+
+
+def apply_document_defaults(database: pathlib.Path, docling_url: str, docling_key: str, switch_engine: bool) -> None:
+    """Point Open WebUI at the local Docling; an engine or server the admin chose stays as it is."""
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "config" not in tables:
+            return
+
+        def read(key: str):
+            row = connection.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+            try:
+                return json.loads(row[0]) if row else None
+            except ValueError:
+                return None
+
+        def write(key: str, value) -> None:
+            connection.execute("UPDATE config SET value=? WHERE key=?", (json.dumps(value), key))
+
+        engine = str(read("rag.content_extraction_engine") or "")
+        current_url = str(read("rag.docling_server_url") or "").rstrip("/")
+        ours = current_url in LOCAL_DOCLING_URLS or current_url in {"", LEGACY_DOCLING_URL}
+        if docling_url:
+            if ours:
+                write("rag.docling_server_url", docling_url)
+                write("rag.docling_api_key", docling_key)
+                if not read("rag.docling_params"):
+                    write("rag.docling_params", DOCLING_PARAMS)
+                if switch_engine and engine == "":
+                    write("rag.content_extraction_engine", "docling")
+        elif engine == "docling" and current_url in LOCAL_DOCLING_URLS:
+            # Without the container every upload would fail; fall back to the built-in reader.
+            write("rag.content_extraction_engine", "")
+        connection.commit()
+
+
 env_path = pathlib.Path(sys.argv[1])
 data_dir = pathlib.Path(sys.argv[2])
 gateway_port = int(sys.argv[3])
@@ -234,6 +284,8 @@ comfyui_workflow_file = sys.argv[5]
 comfyui_nodes_file = sys.argv[6]
 tool_api_key = sys.argv[7]
 mydgx_port = int(sys.argv[8])
+docling_url = sys.argv[9]
+docling_key = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8").strip() if docling_url else ""
 existing: dict[str, str] = {}
 if env_path.is_file():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -350,6 +402,25 @@ if searxng_query_url:
         with_web_search(json_object(existing.get("DEFAULT_MODEL_METADATA"))), separators=(",", ":")
     )
 database = data_dir / "webui.db"
+document_keys = {"CONTENT_EXTRACTION_ENGINE", "DOCLING_SERVER_URL", "DOCLING_API_KEY", "DOCLING_PARAMS", "MYDGX_DOCUMENT_DEFAULTS"}
+if database.is_file():
+    apply_document_defaults(
+        database,
+        docling_url,
+        docling_key,
+        switch_engine=existing.get("MYDGX_DOCUMENT_DEFAULTS") != DOCUMENT_DEFAULTS_VERSION,
+    )
+if docling_url:
+    values.update({
+        "CONTENT_EXTRACTION_ENGINE": "docling",
+        "DOCLING_SERVER_URL": docling_url,
+        "DOCLING_API_KEY": docling_key,
+        "DOCLING_PARAMS": json.dumps(DOCLING_PARAMS, separators=(",", ":")),
+        "MYDGX_DOCUMENT_DEFAULTS": DOCUMENT_DEFAULTS_VERSION,
+    })
+else:
+    for key in document_keys:
+        values.pop(key, None)
 if existing.get("MYDGX_CHAT_DEFAULTS") != CHAT_DEFAULTS_VERSION and database.is_file():
     apply_chat_defaults(database, bool(searxng_query_url))
 values["MYDGX_CHAT_DEFAULTS"] = CHAT_DEFAULTS_VERSION

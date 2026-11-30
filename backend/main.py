@@ -7840,6 +7840,7 @@ MEMORY_RUNTIME_PATTERNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("ollama", "Ollama", ("ollama", "serve")),
     ("gateway", "Gateway API", ("backend.gateway:app",)),
     ("searxng", "SearXNG", ("searx",)),
+    ("docling", "Docling OCR", ("docling-serve", "run")),
 )
 _comfyui_freed_at = 0.0
 
@@ -8173,6 +8174,89 @@ async def whisper_loaded_runtime_models() -> list[dict[str, Any]]:
     ]
 
 
+DOCLING_URL = "http://127.0.0.1:5001"
+DOCLING_ROOT = Path.home() / ".local/share/mydgx/docling"
+DOCLING_CONTAINER = "mydgx-docling"
+DOCLING_MEMORY_LIMIT = 24 * 1024**3
+# Same values as DOCLING_PARAMS in scripts/install-openwebui.sh.
+DOCLING_OCR = {"engine": "EasyOCR", "languages": ["es", "en"]}
+DOCLING_IMPACT = "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo."
+
+
+def docling_installed() -> bool:
+    return (DOCLING_ROOT / "enabled").is_file()
+
+
+def docling_container_state() -> str:
+    """Docker state of the Docling container (running, exited, created…), absent or not-installed."""
+    if not docling_installed():
+        return "not-installed"
+    if not shutil.which("docker"):
+        return "absent"
+    result = run_command(["docker", "inspect", "-f", "{{.State.Status}}", DOCLING_CONTAINER], 10)
+    state = result.stdout.strip()
+    return state if result.returncode == 0 and state else "absent"
+
+
+def docling_stopped_by_user() -> bool:
+    return (DOCLING_ROOT / "stopped").is_file()
+
+
+def docling_image() -> str:
+    try:
+        image = (DOCLING_ROOT / "image").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return image if re.fullmatch(r"[A-Za-z0-9._/:@+-]+", image) else ""
+
+
+def docling_memory_bytes() -> int:
+    return sum(
+        int(runtime["bytes"]) for runtime in memory_runtime_processes() if runtime["kind"] == "docling"
+    )
+
+
+async def docling_service_model() -> dict[str, Any] | None:
+    """Docling as an OCR model: active while its container runs, available while stopped."""
+    state = await asyncio.to_thread(docling_container_state)
+    if state == "not-installed":
+        return None
+    reachable, version = False, ""
+    if state == "running":
+        try:
+            async with httpx.AsyncClient(timeout=2) as client:
+                reachable = (await client.get(f"{DOCLING_URL}/health")).status_code < 500
+                if reachable:
+                    response = await client.get(f"{DOCLING_URL}/version")
+                    if response.status_code < 400:
+                        version = payload_version(response.json(), ["docling-serve"]) or ""
+        except (httpx.HTTPError, ValueError):
+            pass
+    measured = await asyncio.to_thread(docling_memory_bytes) if state == "running" else 0
+    image = await asyncio.to_thread(docling_image)
+    return {
+        "id": "docling",
+        "name": "Docling OCR",
+        "model_id": image.split("@", 1)[0] or "docling-serve",
+        "engine": "docling",
+        "task": "ocr",
+        "runtime": "docling-serve",
+        "runtime_version": version,
+        "state": state,
+        "running": state == "running",
+        "reachable": reachable,
+        "stopped_by_user": await asyncio.to_thread(docling_stopped_by_user),
+        "size": measured or DOCLING_MEMORY_LIMIT,
+        "estimated": not measured,
+        "memory_limit": DOCLING_MEMORY_LIMIT,
+        "ocr_engine": DOCLING_OCR["engine"],
+        "languages": DOCLING_OCR["languages"],
+        "endpoint": DOCLING_URL,
+        "image": image,
+        "impact": DOCLING_IMPACT,
+    }
+
+
 def hf_repo_contains_any_file(model: dict[str, Any], filenames: set[str]) -> bool:
     if not filenames:
         return False
@@ -8253,10 +8337,11 @@ async def models() -> dict[str, Any]:
         model["assistant"] = bool(
             assistant_reference and assistant_reference.casefold() == name.casefold()
         )
-    huggingface, comfyui_files, runtime_models = await asyncio.gather(
+    huggingface, comfyui_files, runtime_models, docling = await asyncio.gather(
         asyncio.to_thread(local_hf_models),
         comfyui_loaded_model_files(),
         whisper_loaded_runtime_models(),
+        docling_service_model(),
     )
     assistant_hf_repo = ""
     if assistant_reference and assistant_reference.startswith("profile:"):
@@ -8328,6 +8413,7 @@ async def models() -> dict[str, Any]:
         "running": running,
         "huggingface": huggingface,
         "runtime_models": runtime_models,
+        "service_models": [docling] if docling else [],
         "assistant_model": assistant_reference,
     }
 
@@ -21307,6 +21393,11 @@ OPTIONAL_SERVICES: dict[str, dict[str, str]] = {
         "unit": "mydgx-searxng",
         "impact": "La búsqueda web del chat y de Open WebUI deja de funcionar.",
     },
+    "docling": {
+        "name": "Docling OCR",
+        "unit": DOCLING_CONTAINER,
+        "impact": DOCLING_IMPACT,
+    },
     "gateway": {
         "name": "Gateway API",
         "unit": "mydgx-gateway",
@@ -21358,10 +21449,14 @@ def running_profile_pids() -> dict[str, list[int]]:
 
 
 def optional_service_installed(service_id: str) -> bool:
+    if service_id == "docling":
+        return docling_installed()
     return Path(f"/etc/systemd/system/{OPTIONAL_SERVICES[service_id]['unit']}.service").is_file()
 
 
 def optional_service_active(service_id: str) -> bool:
+    if service_id == "docling":
+        return docling_container_state() == "running"
     if not shutil.which("systemctl"):
         return False
     result = run_command(["systemctl", "is-active", OPTIONAL_SERVICES[service_id]["unit"]], 5)
@@ -21379,9 +21474,12 @@ async def set_optional_service(service_id: str, action: Literal["start", "stop"]
             await release_whisper_models()
         elif service_id == "tts":
             await release_tts_models()
-    result = await asyncio.to_thread(
-        run_command, ["sudo", "-n", "systemctl", action, spec["unit"]], 120,
+    command = (
+        [str(ROOT / "start.sh"), "engine", "docling", action]
+        if service_id == "docling"
+        else ["sudo", "-n", "systemctl", action, spec["unit"]]
     )
+    result = await asyncio.to_thread(run_command, command, 240 if service_id == "docling" else 120)
     success = result.returncode == 0
     detail = (result.stderr or result.stdout).strip()[:500]
     db.audit(f"memory_mode.service.{action}", spec["unit"], success, detail)
@@ -22688,7 +22786,7 @@ ASSISTANT_ACTION_TOOLS = {
     "favorite_huggingface_model", "cancel_job", "control_service",
     "control_engine", "profile_app_action", "release_memory", "restore_memory",
 }
-ASSISTANT_CONTROLLABLE_ENGINES = ("comfyui", "whisper", "searxng")
+ASSISTANT_CONTROLLABLE_ENGINES = ("comfyui", "whisper", "searxng", "docling")
 _assistant_pending_actions: dict[str, dict[str, Any]] = {}
 
 
@@ -24690,6 +24788,21 @@ async def discover_serving_engines() -> list[dict[str, Any]]:
             "unit": "mydgx-searxng",
         },
         {
+            "id": "docling",
+            "name": "Docling OCR",
+            "binary": None,
+            "package": None,
+            "endpoint": DOCLING_URL,
+            "probe": "/health",
+            "version_probe": "/version",
+            "version_paths": ["docling-serve"],
+            "capabilities": ["ocr", "documents", "open-webui"],
+            "managed": True,
+            "controllable": True,
+            "essential": False,
+            "installed_marker": str(DOCLING_ROOT / "enabled"),
+        },
+        {
             "id": "riva",
             "name": "NVIDIA Riva",
             "binary": None,
@@ -24765,13 +24878,16 @@ async def discover_serving_engines() -> list[dict[str, Any]]:
                 except (OSError, subprocess.TimeoutExpired):
                     continue
         internal_keys = {
-            "probe", "version_probe", "version_paths", "version_commands", "version_timeout",
+            "probe", "version_probe", "version_paths", "version_commands", "version_timeout", "installed_marker",
         }
         unit = engine.get("unit")
         unit_installed = bool(unit) and Path(f"/etc/systemd/system/{unit}.service").is_file()
+        marker_installed = bool(engine.get("installed_marker")) and Path(engine["installed_marker"]).is_file()
         return {
             **{key: value for key, value in engine.items() if key not in internal_keys},
-            "installed": bool(engine.get("binary") or engine.get("package") or reachable or unit_installed),
+            "installed": bool(
+                engine.get("binary") or engine.get("package") or reachable or unit_installed or marker_installed
+            ),
             "reachable": reachable,
             "running": reachable,
             "controllable": bool(engine.get("controllable")),
@@ -24851,7 +24967,7 @@ def profiles_using_engine(engine_id: str) -> list[str]:
 
 @app.post("/api/engines/{engine_id}/action", dependencies=secure)
 async def engine_action(engine_id: str, payload: EngineActionRequest) -> dict[str, Any]:
-    controllable = {"comfyui", "whisper", "searxng"}
+    controllable = {"comfyui", "whisper", "searxng", "docling"}
     if engine_id not in controllable:
         raise HTTPException(
             status_code=400,

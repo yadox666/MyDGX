@@ -6,6 +6,7 @@ import json
 import math
 import pickle
 import re
+import shutil
 import sqlite3
 import hashlib
 import os
@@ -5150,6 +5151,125 @@ class ProfileApiTests(unittest.TestCase):
             [call.args[0][-3:] for call in command.call_args_list if "engine" in call.args[0]],
             [["engine", "searxng", "stop"], ["engine", "searxng", "start"]],
         )
+
+    def test_docling_can_be_stopped_and_started_from_engines(self) -> None:
+        state = {"id": "docling", "name": "Docling OCR", "installed": True, "running": False}
+        with (
+            patch(
+                "backend.main.run_command",
+                return_value=SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+            ) as command,
+            patch("backend.main.discover_serving_engines", new=AsyncMock(return_value=[state])),
+            patch("backend.main.profiles_using_engine", return_value=[]),
+            TestClient(app) as client,
+        ):
+            stopped = client.post("/api/engines/docling/action", json={"action": "stop", "confirm": "stop docling"})
+            started = client.post("/api/engines/docling/action", json={"action": "start", "confirm": "start docling"})
+            unconfirmed = client.post("/api/engines/docling/action", json={"action": "stop", "confirm": "stop"})
+        self.assertEqual((stopped.status_code, started.status_code, unconfirmed.status_code), (200, 200, 400))
+        self.assertEqual(
+            [call.args[0][-3:] for call in command.call_args_list if "engine" in call.args[0]],
+            [["engine", "docling", "stop"], ["engine", "docling", "start"]],
+        )
+
+    def test_docling_is_an_ocr_model_active_when_running_and_available_when_stopped(self) -> None:
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(main_module, "DOCLING_ROOT", root):
+                self.assertIsNone(asyncio.run(main_module.docling_service_model()))
+                (root / "enabled").touch()
+                (root / "image").write_text("quay.io/docling-project/docling-serve-cu130@sha256:abc\n")
+                (root / "stopped").touch()
+                with patch("backend.main.docling_container_state", return_value="exited"):
+                    stopped = asyncio.run(main_module.docling_service_model())
+                docling_runtime = {"kind": "docling", "bytes": 11 * gib}
+                other_runtime = {"kind": "searxng", "bytes": gib}
+                with (
+                    patch("backend.main.docling_container_state", return_value="running"),
+                    patch("backend.main.memory_runtime_processes", return_value=[docling_runtime, other_runtime]),
+                    patch.object(main_module, "DOCLING_URL", "http://127.0.0.1:9"),
+                ):
+                    running = asyncio.run(main_module.docling_service_model())
+        self.assertEqual((stopped["task"], stopped["running"], stopped["stopped_by_user"]), ("ocr", False, True))
+        self.assertEqual((stopped["size"], stopped["estimated"]), (24 * gib, True))
+        self.assertEqual(stopped["model_id"], "quay.io/docling-project/docling-serve-cu130")
+        self.assertEqual((stopped["ocr_engine"], stopped["languages"]), ("EasyOCR", ["es", "en"]))
+        self.assertTrue(running["running"])
+        self.assertEqual((running["size"], running["estimated"]), (11 * gib, False))
+        self.assertNotIn("api_key", json.dumps(running).lower())
+
+    def test_memory_mode_controls_docling_through_its_container(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(main_module, "DOCLING_ROOT", root),
+                patch(
+                    "backend.main.run_command",
+                    return_value=SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+                ) as command,
+            ):
+                with self.assertRaises(HTTPException):
+                    asyncio.run(main_module.set_optional_service("docling", "stop"))
+                (root / "enabled").touch()
+                asyncio.run(main_module.set_optional_service("docling", "stop"))
+                with patch("backend.main.docling_container_state", return_value="running"):
+                    self.assertTrue(main_module.optional_service_active("docling"))
+        self.assertEqual(command.call_args.args[0][-3:], ["engine", "docling", "stop"])
+        self.assertNotIn("systemctl", command.call_args.args[0])
+        tokens = next(item[2] for item in main_module.MEMORY_RUNTIME_PATTERNS if item[0] == "docling")
+        cmdline = "/opt/app-root/bin/python /opt/app-root/bin/docling-serve run"
+        self.assertTrue(all(token in cmdline for token in tokens))
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_docling_script_keeps_a_user_stop_across_deploys(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "scripts" / "install-docling.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            bin_dir, root, log = base / "bin", base / "docling", base / "docker.log"
+            bin_dir.mkdir()
+            state = base / "state"
+            state.write_text("running\n")
+            (bin_dir / "docker").write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >>"{log}"\n'
+                'case "$1" in\n'
+                f'  inspect) cat "{state}" ;;\n'
+                f'  stop) echo exited >"{state}" ;;\n'
+                f'  start|run) echo running >"{state}" ;;\n'
+                f'  create) echo created >"{state}" ;;\n'
+                "esac\n"
+            )
+            (bin_dir / "curl").write_text("#!/usr/bin/env bash\nexit 0\n")
+            if not shutil.which("sha256sum"):
+                (bin_dir / "sha256sum").write_text('#!/usr/bin/env bash\nshasum -a 256 "$@"\n')
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "MYDGX_LANGUAGE": "en"}
+            image = "quay.io/docling-project/docling-serve-cu130@sha256:abc"
+
+            def run(*arguments: str, force: str = "0") -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", str(script), *arguments], env={**env, "MYDGX_FORCE_INSTALL": force},
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+
+            self.assertEqual(run("stop", str(root)).returncode, 1)
+            self.assertEqual(run("install", str(root), image).returncode, 0)
+            self.assertEqual(run("status", str(root)).stdout.strip(), "running")
+            self.assertEqual(run("stop", str(root)).returncode, 0)
+            self.assertTrue((root / "stopped").is_file())
+            log.write_text("")
+            deployed = run("install", str(root), image, force="1")
+            self.assertEqual(deployed.returncode, 0, deployed.stderr)
+            self.assertIn("stays stopped", deployed.stdout)
+            self.assertNotIn("run -d", log.read_text())
+            self.assertEqual(state.read_text().strip(), "created")
+            started = run("start", str(root))
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertFalse((root / "stopped").exists())
+            self.assertEqual(state.read_text().strip(), "running")
+            self.assertEqual(oct((root / "docling.env").stat().st_mode & 0o777), "0o600")
 
     def test_memory_map_merges_docker_client_and_container_of_one_service(self) -> None:
         def entry(pid: int, kind: str, size: int) -> dict[str, Any]:

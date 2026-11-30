@@ -217,10 +217,10 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 
 | Método | Ruta | Para qué |
 |---|---|---|
-| GET | `/api/engines` | Motores descubiertos (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper, SearXNG), su estado y si se pueden controlar. |
-| POST | `/api/engines/{engine_id}/action` | Activa o desactiva ComfyUI, Whisper o SearXNG de forma persistente. Cuerpo: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` si un perfil cargado usa el motor. |
+| GET | `/api/engines` | Motores descubiertos (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper, SearXNG, Docling OCR), su estado y si se pueden controlar. |
+| POST | `/api/engines/{engine_id}/action` | Activa o desactiva ComfyUI, Whisper, SearXNG o Docling OCR de forma persistente (`docling`: detener su contenedor descarga los modelos de OCR y sigue detenido tras reiniciar o desplegar). Cuerpo: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` si un perfil cargado usa el motor. |
 | GET | `/api/memory-mode` | Servicios opcionales, cuáles están parados por el modo memoria y memoria libre. |
-| POST | `/api/memory-mode/services/{service_id}` | Para o arranca un servicio opcional (`comfyui`, `whisper`, `tts`, `open-webui`, `searxng`). Cuerpo: `action`, `confirm` = `"<action> <service_id>"`. |
+| POST | `/api/memory-mode/services/{service_id}` | Para o arranca un servicio opcional (`comfyui`, `whisper`, `tts`, `open-webui`, `searxng`, `docling`). Cuerpo: `action`, `confirm` = `"<action> <service_id>"`. |
 | POST | `/api/memory-mode/release` | Libera memoria: para servicios, descarga Ollama y opcionalmente detiene perfiles. Cuerpo: `services`, `release_ollama`, `stop_profiles`, `confirm` = `"liberar memoria"`. |
 | POST | `/api/memory-mode/restore` | Vuelve a arrancar lo que paró el modo memoria. Cuerpo: `confirm` = `"restaurar servicios"`. |
 

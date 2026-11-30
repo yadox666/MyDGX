@@ -2127,5 +2127,20 @@
   "Recomendados": "Recommended",
   "Seleccionar": "Select",
   "Selección rápida": "Quick selection",
-  "ComfyUI, Whisper y TTS CUDA: no hacen falta para servir modelos LLM. Los perfiles, el gateway y Open WebUI siguen en marcha.": "ComfyUI, Whisper, and TTS CUDA: not needed to serve LLM models. Profiles, the gateway, and Open WebUI keep running."
+  "ComfyUI, Whisper y TTS CUDA: no hacen falta para servir modelos LLM. Los perfiles, el gateway y Open WebUI siguen en marcha.": "ComfyUI, Whisper, and TTS CUDA: not needed to serve LLM models. Profiles, the gateway, and Open WebUI keep running.",
+  "Arranca Docling con su configuración: EasyOCR, español e inglés, y el mismo contenedor": "Starts Docling with its configuration: EasyOCR, Spanish and English, and the same container",
+  "Detenido para ahorrar memoria": "Stopped to save memory",
+  "Detiene Docling y sus modelos de OCR para liberar memoria": "Stops Docling and its OCR models to free memory",
+  "El contenedor está en marcha pero todavía no responde: Docling tarda unos segundos en cargar sus modelos.": "The container is running but not answering yet: Docling takes a few seconds to load its models.",
+  "El contenedor no está en marcha": "The container is not running",
+  "Memoria máxima": "Maximum memory",
+  "Motor OCR": "OCR engine",
+  "OCR": "OCR",
+  "OCR de documentos": "Document OCR",
+  "Open WebUI · PDF, escaneos y Office": "Open WebUI · PDFs, scans and Office",
+  "Servicio Docker": "Docker service",
+  "Servicio Docling de OCR de documentos": "Docling document OCR service",
+  "Sigue detenido tras reiniciar el DGX o volver a desplegar.": "It stays stopped after rebooting the DGX or deploying again.",
+  "¿Detener {name}? Se descargan sus modelos de OCR y se libera su memoria. {impact}": "Stop {name}? Its OCR models are unloaded and their memory is freed. {impact}",
+  "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo.": "Open WebUI stops reading scanned PDFs, images and Office documents until you start it again."
 }

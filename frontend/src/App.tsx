@@ -9271,6 +9271,93 @@ function HealthCenterPanel({ health, loading, onRefresh, notify }: {
   </div>;
 }
 
+type OpenPort = {
+  protocol: "tcp" | "udp";
+  port: number;
+  addresses: string[];
+  exposure: "local" | "network";
+  application: string | null;
+  process: string | null;
+  user: string | null;
+  container: string | null;
+  service: string | null;
+  known: string | null;
+};
+
+type OpenPortsSnapshot = { ports: OpenPort[]; complete: boolean; error: string | null; checked_at: string };
+
+const OPEN_PORTS_REFRESH_MS = 3_000;
+
+function OpenPortsCard() {
+  const [snapshot, setSnapshot] = useState<OpenPortsSnapshot | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [scope, setScope] = useState<"all" | "network" | "local">("all");
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      if (document.hidden) return;
+      api<OpenPortsSnapshot>("/api/system/ports")
+        .then((data) => { if (!cancelled) { setSnapshot(data); setFailed(false); } })
+        .catch(() => { if (!cancelled) setFailed(true); });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, OPEN_PORTS_REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+  }, []);
+  const ports = snapshot?.ports ?? [];
+  const needle = query.trim().toLowerCase();
+  const visible = ports.filter((item) => (scope === "all" || item.exposure === scope) && (!needle || [
+    String(item.port), item.protocol, item.application, item.process, item.container, item.service, item.user, ...item.addresses,
+  ].some((value) => value?.toLowerCase().includes(needle))));
+  const networkCount = ports.filter((item) => item.exposure === "network").length;
+  return (
+    <Card className="open-ports-card">
+      <div className="open-ports-head">
+        <div className="card-kicker"><Plug size={16} />{" "}{t("Puertos abiertos")}</div>
+        <span className={`open-ports-live ${failed ? "stale" : ""}`}>
+          <StatusDot online={!failed && Boolean(snapshot)} />
+          {failed ? t("Sin conexión") : snapshot ? t("En vivo · {time}", { time: new Date(snapshot.checked_at).toLocaleTimeString(locale) }) : t("Leyendo…")}
+        </span>
+      </div>
+      <div className="open-ports-tools">
+        <div className="tabs compact">
+          <button className={scope === "all" ? "active" : ""} onClick={() => setScope("all")}>{t("Todos")} <b className="tab-count">{ports.length}</b></button>
+          <button className={scope === "network" ? "active" : ""} onClick={() => setScope("network")}>{t("Expuestos en red")} <b className="tab-count">{networkCount}</b></button>
+          <button className={scope === "local" ? "active" : ""} onClick={() => setScope("local")}>{t("Solo local")} <b className="tab-count">{ports.length - networkCount}</b></button>
+        </div>
+        <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Filtrar por puerto o aplicación")} aria-label={t("Filtrar por puerto o aplicación")} />
+      </div>
+      {snapshot && !snapshot.complete && <p className="muted">{t("El sistema no permite leer los sockets: {error}", { error: snapshot.error ?? "" })}</p>}
+      <div className="open-ports-table">
+        <table>
+          <thead>
+            <tr><th>{t("Puerto")}</th><th>{t("Aplicación")}</th><th>{t("Proceso")}</th><th>{t("Escucha en")}</th></tr>
+          </thead>
+          <tbody>
+            {visible.map((item) => (
+              <tr key={`${item.protocol}-${item.port}`}>
+                <td><strong>{item.port}</strong><small>{item.protocol.toUpperCase()}</small></td>
+                <td>
+                  <strong>{item.application ?? t("Desconocida")}</strong>
+                  <small>{item.container ? t("Contenedor Docker") : item.service ? "MyDGX" : item.known && !item.process ? t("Servicio del sistema") : !item.process ? t("Proceso de otro usuario") : ""}</small>
+                </td>
+                <td>{item.process ? <><code>{item.process}</code>{item.user && <small>{item.user}</small>}</> : <small>—</small>}</td>
+                <td>
+                  <span className={`badge ${item.exposure === "network" ? "warning" : ""}`}>{item.exposure === "network" ? t("Red") : t("Local")}</span>
+                  <small>{item.addresses.join(", ")}</small>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {snapshot && !visible.length && <p className="muted">{ports.length ? t("Ningún puerto coincide con el filtro.") : t("No hay puertos a la escucha.")}</p>}
+      </div>
+    </Card>
+  );
+}
+
 function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "overview" }: { config: Config | null; jobs: Job[]; overview: Overview | null; notify: (message: string, error?: boolean) => void; onOpenLab: () => void; initialTab?: "overview" | "health" }) {
   const [systemTab, setSystemTab] = useState<"overview" | "health" | "backups">(initialTab);
   const [healthCenter, setHealthCenter] = useState<HealthCenter | null>(null);
@@ -9508,6 +9595,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
             {!services.length && <p className="muted">{t("No se detectaron servicios administrados.")}</p>}
           </div>
         </Card>
+        <OpenPortsCard />
         <Card className="integrity-card">
           <div className="card-kicker">
             {integrity?.healthy ? <CheckCircle2 size={16} /> : <TriangleAlert size={16} />}

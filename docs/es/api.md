@@ -238,6 +238,7 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | GET | `/api/system/health-center/report` | Genera un informe JSON redactado: sin logs crudos, hostname, red ni credenciales; incluye plataforma no identificativa, estado de colectores y solo la evidencia coincidente. |
 | GET | `/api/system/readiness` | Comprobación de que MyDGX y el sistema están listos, con avisos y recomendaciones. |
 | GET | `/api/system/versions` | Versiones de sistema, kernel, CUDA, driver y runtimes. |
+| GET | `/api/system/ports` | Puertos TCP a la escucha y UDP enlazados con la aplicación que los usa: contenedor Docker, servicio de MyDGX, nombre y usuario del proceso o servicio conocido del sistema. `exposure` es `local` si todas las direcciones son de loopback y `network` en otro caso. Nunca devuelve argumentos de línea de comandos. |
 | GET | `/api/system/integrity` | Integridad de kernel, DKMS, paquetes NVIDIA, llama.cpp y servicios. |
 | GET | `/api/system/clock-cap` | Límite de reloj del GB10: si este equipo es un GB10, si el programa instalado está presente y si el límite de GPU a 2200 MHz y CPU a 2808 MHz está activo y guardado para el próximo arranque. |
 | PUT | `/api/system/clock-cap` | Aplica o quita ese límite ahora y tras reiniciar. No reinicia y no cambia el kernel. Cuerpo: `enabled` y `confirm` = `"APLICAR LIMITE GB10"` o `"QUITAR LIMITE GB10"`. `400` si el equipo o la confirmación no valen, `409` si el programa no está instalado, `502` si el cambio no quedó aplicado. |

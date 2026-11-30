@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
-from unittest.mock import AsyncMock, mock_open, patch
+from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import httpx
 from fastapi import HTTPException
@@ -924,6 +924,53 @@ class DatabaseTests(unittest.TestCase):
 
 
 class CollectorTests(unittest.TestCase):
+    def test_open_ports_name_the_owner_and_exposure_without_command_arguments(self) -> None:
+        def sock(kind, ip, port, status="NONE", pid=None, raddr=()):
+            return SimpleNamespace(type=kind, laddr=SimpleNamespace(ip=ip, port=port), raddr=raddr, status=status, pid=pid)
+
+        tcp, udp = main_module.socket.SOCK_STREAM, main_module.socket.SOCK_DGRAM
+        connections = [
+            sock(tcp, "0.0.0.0", 22, "LISTEN"),
+            sock(tcp, "::", 22, "LISTEN"),
+            sock(tcp, "127.0.0.1", 5001, "LISTEN"),
+            sock(tcp, "127.0.0.1", 9100, "LISTEN", pid=42),
+            sock(tcp, "192.168.1.200", 44000, "ESTABLISHED", pid=42, raddr=("192.168.1.10", 50000)),
+            sock(udp, "0.0.0.0", 45000),
+            sock(udp, "0.0.0.0", 5353),
+        ]
+        process = MagicMock()
+        process.name.return_value = "python3"
+        process.username.return_value = "nvidia"
+        process.cmdline.return_value = ["python3", "/opt/tool/server.py", "--api-key", "SECRET_VALUE"]
+        docker = MagicMock(returncode=0, stdout="mydgx-docling\t127.0.0.1:5001->5001/tcp\n")
+        main_module._docker_port_cache = (None, {})
+        with (
+            patch("backend.main.psutil.net_connections", return_value=connections),
+            patch("backend.main.psutil.Process", return_value=process),
+            patch("backend.main.reserved_app_ports", return_value={}),
+            patch("backend.main.shutil.which", return_value="/usr/bin/docker"),
+            patch("backend.main.run_command", return_value=docker),
+        ):
+            result = main_module.listening_ports()
+        main_module._docker_port_cache = (None, {})
+
+        ports = {(item["protocol"], item["port"]): item for item in result["ports"]}
+        self.assertEqual(set(ports), {("tcp", 22), ("tcp", 5001), ("tcp", 9100), ("udp", 5353)})
+        self.assertEqual(ports[("tcp", 22)]["application"], "SSH")
+        self.assertEqual(ports[("tcp", 22)]["exposure"], "network")
+        self.assertEqual(ports[("tcp", 22)]["addresses"], ["0.0.0.0", "::"])
+        self.assertEqual(ports[("tcp", 5001)]["application"], "mydgx-docling")
+        self.assertEqual(ports[("tcp", 5001)]["exposure"], "local")
+        self.assertEqual(ports[("tcp", 9100)]["process"], "python3 server.py")
+        self.assertEqual(ports[("tcp", 9100)]["user"], "nvidia")
+        self.assertNotIn("SECRET_VALUE", json.dumps(result))
+
+    def test_open_ports_report_when_sockets_cannot_be_read(self) -> None:
+        with patch("backend.main.psutil.net_connections", side_effect=main_module.psutil.AccessDenied()):
+            result = main_module.listening_ports()
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["ports"], [])
+
     def test_engine_version_parser_ignores_runtime_warnings(self) -> None:
         llama_output = (
             "load_backend: loaded CUDA backend\n"

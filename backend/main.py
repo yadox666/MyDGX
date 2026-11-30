@@ -25636,6 +25636,113 @@ async def services() -> list[dict[str, Any]]:
     return output
 
 
+WELL_KNOWN_PORTS = {
+    ("tcp", 22): "SSH", ("tcp", 25): "SMTP", ("udp", 53): "DNS", ("tcp", 53): "DNS",
+    ("udp", 67): "DHCP", ("udp", 68): "DHCP", ("tcp", 111): "rpcbind", ("udp", 111): "rpcbind",
+    ("udp", 123): "NTP", ("udp", 323): "chrony", ("tcp", 631): "CUPS", ("udp", 5353): "mDNS",
+    ("tcp", 2049): "NFS", ("tcp", 3389): "RDP", ("tcp", 5900): "VNC", ("udp", 41641): "Tailscale",
+}
+SCRIPT_INTERPRETERS = re.compile(r"(python[0-9.]*|node|bun|deno|java|ruby|perl)")
+EPHEMERAL_UDP_PORTS = range(32768, 61000)
+DOCKER_PORT_MAPPING = re.compile(r"(?:(\[[0-9a-f:]*\]|[0-9.]+):)?(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(tcp|udp)")
+_docker_port_cache: tuple[float | None, dict[tuple[str, int], str]] = (None, {})
+
+
+def docker_published_ports() -> dict[tuple[str, int], str]:
+    global _docker_port_cache
+    stamp, cached = _docker_port_cache
+    if (stamp is not None and time.monotonic() - stamp < 10) or not shutil.which("docker"):
+        return cached
+    published: dict[tuple[str, int], str] = {}
+    result = run_command(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"], 5)
+    for line in result.stdout.splitlines() if result.returncode == 0 else []:
+        name, _, ports = line.partition("\t")
+        for match in DOCKER_PORT_MAPPING.finditer(ports):
+            first = int(match.group(2))
+            last = min(int(match.group(3) or first), first + 255)
+            for port in range(first, last + 1):
+                published[(match.group(4), port)] = name.strip()
+    _docker_port_cache = (time.monotonic(), published)
+    return published
+
+
+def process_label(pid: int | None) -> tuple[str | None, str | None]:
+    if not pid:
+        return None, None
+    try:
+        process = psutil.Process(pid)
+        name = process.name()
+        user = process.username()
+        if SCRIPT_INTERPRETERS.fullmatch(name):
+            args = process.cmdline()
+            if len(args) > 2 and args[1] == "-m":
+                name = f"{name} -m {args[2]}"
+            elif len(args) > 1 and not args[1].startswith("-"):
+                name = f"{name} {Path(args[1]).name}"
+        return name, user
+    except (psutil.Error, OSError):
+        return None, None
+
+
+def address_is_loopback(address: str) -> bool:
+    return address.startswith("127.") or address in {"::1", "localhost"}
+
+
+def listening_ports() -> dict[str, Any]:
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except (psutil.AccessDenied, PermissionError, OSError) as error:
+        return {"ports": [], "complete": False, "error": str(error), "checked_at": utc_now()}
+    mydgx = {port: label for port, label in reserved_app_ports().items() if port not in TRAY_TUNNEL_DEFAULT_PORTS}
+    docker = docker_published_ports()
+    grouped: dict[tuple[str, int], dict[str, Any]] = {}
+    for connection in connections:
+        if not connection.laddr:
+            continue
+        protocol = "tcp" if connection.type == socket.SOCK_STREAM else "udp"
+        if protocol == "tcp" and connection.status != psutil.CONN_LISTEN:
+            continue
+        if protocol == "udp" and connection.raddr:
+            continue
+        address, port = connection.laddr.ip, connection.laddr.port
+        key = (protocol, port)
+        if protocol == "udp" and port in EPHEMERAL_UDP_PORTS and key not in docker and key not in WELL_KNOWN_PORTS:
+            continue
+        entry = grouped.setdefault(key, {"protocol": protocol, "port": port, "addresses": [], "pids": set()})
+        if address not in entry["addresses"]:
+            entry["addresses"].append(address)
+        if connection.pid:
+            entry["pids"].add(connection.pid)
+    ports: list[dict[str, Any]] = []
+    for (protocol, port), entry in grouped.items():
+        process, user = next(
+            (label for label in (process_label(pid) for pid in sorted(entry.pop("pids"))) if label[0]),
+            (None, None),
+        )
+        container = docker.get((protocol, port))
+        service = mydgx.get(port) if protocol == "tcp" else None
+        known = WELL_KNOWN_PORTS.get((protocol, port))
+        addresses = sorted(entry["addresses"])
+        ports.append({
+            **entry,
+            "addresses": addresses,
+            "exposure": "local" if all(address_is_loopback(address) for address in addresses) else "network",
+            "application": container or service or process or known,
+            "process": process,
+            "user": user,
+            "container": container,
+            "service": service,
+            "known": known,
+        })
+    ports.sort(key=lambda item: (item["port"], item["protocol"]))
+    return {"ports": ports, "complete": True, "error": None, "checked_at": utc_now()}
+
+
+@app.get("/api/system/ports", dependencies=secure)
+async def system_ports() -> dict[str, Any]:
+    return await asyncio.to_thread(listening_ports)
+
+
 @app.get("/api/system/health-center", dependencies=secure)
 async def system_health_center(refresh: bool = False) -> dict[str, Any]:
     sample, service_values, kernel_result, runtime_result = await asyncio.gather(

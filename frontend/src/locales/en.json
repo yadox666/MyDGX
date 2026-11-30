@@ -2145,5 +2145,22 @@
   "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo.": "Open WebUI stops reading scanned PDFs, images and Office documents until you start it again.",
   "Bajo demanda · no arranca con el DGX; arráncalo aquí o en Modelos cuando lo necesites y detenlo para liberar memoria.": "On demand · it does not start with the DGX; start it here or in Models when you need it and stop it to free memory.",
   "Bajo demanda": "On demand",
-  "No arranca con el DGX: arráncalo antes de subir documentos a Open WebUI.": "It does not start with the DGX: start it before uploading documents to Open WebUI."
+  "No arranca con el DGX: arráncalo antes de subir documentos a Open WebUI.": "It does not start with the DGX: start it before uploading documents to Open WebUI.",
+  "Puertos abiertos": "Open ports",
+  "Sin conexión": "Disconnected",
+  "En vivo · {time}": "Live · {time}",
+  "Leyendo…": "Reading…",
+  "Expuestos en red": "Network exposed",
+  "Solo local": "Local only",
+  "Filtrar por puerto o aplicación": "Filter by port or application",
+  "El sistema no permite leer los sockets: {error}": "The system does not allow reading sockets: {error}",
+  "Aplicación": "Application",
+  "Escucha en": "Listening on",
+  "Desconocida": "Unknown",
+  "Contenedor Docker": "Docker container",
+  "Servicio del sistema": "System service",
+  "Proceso de otro usuario": "Another user's process",
+  "Local": "Local",
+  "Ningún puerto coincide con el filtro.": "No port matches the filter.",
+  "No hay puertos a la escucha.": "No ports are listening."
 }

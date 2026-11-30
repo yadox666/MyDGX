@@ -1452,6 +1452,19 @@ select { height: 34px; min-width: 170px; padding: 0 30px 0 10px; }
 .service-control { min-height: 59px; display: grid; grid-template-columns: 9px 1fr auto; align-items: center; gap: 9px; border-top: 1px solid var(--border); }
 .service-control > div:nth-child(2) { display: flex; flex-direction: column; gap: 3px; }.service-control strong { font-size: calc(15px * var(--font-scale)); }.service-control small { color: var(--text-muted); font-size: calc(13px * var(--font-scale)); }
 .service-control > div:last-child { display: flex; gap: 5px; }.service-control button { padding: 5px 7px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 6px; background: transparent; font-size: calc(13px * var(--font-scale)); cursor: pointer; }
+.open-ports-card { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.open-ports-head, .open-ports-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.open-ports-live { display: inline-flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: calc(13px * var(--font-scale)); }
+.open-ports-live.stale { color: var(--amber); }
+.open-ports-tools input { min-width: 220px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface); font-size: calc(14px * var(--font-scale)); }
+.open-ports-table { max-height: 420px; overflow: auto; border-top: 1px solid var(--border); }
+.open-ports-table table { width: 100%; border-collapse: collapse; font-size: calc(14px * var(--font-scale)); }
+.open-ports-table th { position: sticky; top: 0; z-index: 1; padding: 8px 10px; color: var(--text-muted); background: var(--surface); font-size: calc(12px * var(--font-scale)); font-weight: 600; text-align: left; text-transform: uppercase; letter-spacing: .06em; }
+.open-ports-table td { padding: 8px 10px; border-top: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+.open-ports-table td > small { display: block; margin-top: 3px; color: var(--text-muted); font-size: calc(12px * var(--font-scale)); }
+.open-ports-table td code { font-size: calc(13px * var(--font-scale)); }
+.open-ports-table td .badge { margin: 0; }
+.open-ports-table .muted { padding: 12px 10px; }
 .integrity-card { display: flex; flex-direction: column; gap: 12px; }
 .integrity-state { padding: 12px; display: flex; flex-direction: column; gap: 4px; border-radius: 8px; background: var(--surface-soft); }
 .integrity-state.ok { box-shadow: inset 3px 0 var(--accent-strong); }

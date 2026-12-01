@@ -2,7 +2,7 @@
   "uuid": "mydgx-tray@yadox666.github.io",
   "name": "MyDGX Tray",
   "description": "Controla tu NVIDIA DGX Spark con MyDGX desde la barra superior: estado, túnel SSH, perfiles de modelos, accesos a Dashboard, Open WebUI y ComfyUI, apagado y reinicio.",
-  "shell-version": ["46", "47", "48"],
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
   "url": "https://github.com/yadox666/MyDGX",
   "gettext-domain": "mydgx-tray",
   "version-name": "0.4.7"

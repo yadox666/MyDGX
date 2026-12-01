@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs MyDGX Tray for the current user (GNOME Shell 46-48; Debian 13 ships 48).
+# Installs MyDGX Tray for the current user (GNOME Shell 46-51).
 #   ./install.sh               install or update and enable it
 #   ./install.sh --uninstall   disable and remove it (keeps ~/.MyDGX)
 set -euo pipefail
@@ -20,16 +20,20 @@ fi
 
 [[ -d "$SOURCE" ]] || { say "No se encuentra $SOURCE" >&2; exit 1; }
 
-if command -v gnome-shell >/dev/null 2>&1; then
-  version="$(gnome-shell --version | grep -oE '[0-9]+' | head -1)"
-  if [[ "$version" -lt 46 || "$version" -gt 48 ]]; then
-    say "AVISO: GNOME Shell $version no está en metadata.json (46-48); puede que no cargue." >&2
-  fi
-else
-  say "AVISO: gnome-shell no está instalado en este equipo." >&2
+if ! command -v gnome-shell >/dev/null 2>&1; then
+  say "MyDGX Tray es una extensión de GNOME Shell y este equipo no tiene GNOME Shell." >&2
+  say "Sin GNOME, instala MyDGX desde la terminal (README principal, «Despliegue en DGX OS o Ubuntu»):" >&2
+  say "  ./start.sh deploy USUARIO@SPARK --interactive" >&2
+  exit 1
+fi
+version="$(gnome-shell --version | grep -oE '[0-9]+' | head -1)"
+supported="$(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["shell-version"]))' "$SOURCE/metadata.json" 2>/dev/null || echo "46 47 48 49 50 51")"
+if [[ " $supported " != *" $version "* ]]; then
+  say "AVISO: GNOME Shell $version no está entre las versiones probadas ($supported); puede que no cargue." >&2
 fi
 
 missing=()
+command -v gjs >/dev/null 2>&1 || missing+=("gjs")
 command -v ssh >/dev/null 2>&1 || missing+=("openssh-client")
 [[ -e /usr/lib/x86_64-linux-gnu/girepository-1.0/Secret-1.typelib ||
    -e /usr/lib/aarch64-linux-gnu/girepository-1.0/Secret-1.typelib ||
@@ -37,7 +41,15 @@ command -v ssh >/dev/null 2>&1 || missing+=("openssh-client")
 command -v gnome-extensions >/dev/null 2>&1 || missing+=("gnome-shell (gnome-extensions)")
 if (( ${#missing[@]} )); then
   say "Paquetes recomendados que faltan: ${missing[*]}"
-  say "  sudo apt install openssh-client gir1.2-secret-1 gnome-shell-extension-prefs"
+  if command -v dnf >/dev/null 2>&1; then
+    say "  sudo dnf install gjs openssh-clients libsecret gnome-extensions-app rsync avahi-tools"
+  else
+    say "  sudo apt install gjs openssh-client gir1.2-secret-1 gnome-shell-extension-prefs rsync avahi-utils"
+  fi
+  if [[ " ${missing[*]} " == *" gjs "* ]]; then
+    say "Sin gjs el asistente no puede instalar MyDGX en el Spark; instálalo y vuelve a ejecutar ./install.sh." >&2
+    exit 1
+  fi
 fi
 
 if command -v msgfmt >/dev/null 2>&1 && [[ -f "$HERE/po/en.po" ]]; then
@@ -58,9 +70,19 @@ chmod 700 "$HOME/.MyDGX"
 
 if gnome-extensions enable "$UUID" 2>/dev/null; then
   say "MyDGX Tray instalado y activado en $TARGET"
+  say "Configura el Spark con: gnome-extensions prefs $UUID"
 else
+  # The running shell doesn't see a new extension until the next login (Wayland); listing it in
+  # enabled-extensions makes it start then without another command.
+  enabled="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+  if [[ -n "$enabled" && "$enabled" != *"'$UUID'"* ]]; then
+    updated="$(python3 -c 'import ast,sys; v=sys.argv[1].removeprefix("@as ").strip(); l=ast.literal_eval(v) if v else []; l.append(sys.argv[2]); print(str(l))' "$enabled" "$UUID" 2>/dev/null)" &&
+      gsettings set org.gnome.shell enabled-extensions "$updated" 2>/dev/null || true
+  fi
   say "MyDGX Tray instalado en $TARGET"
-  say "GNOME Shell solo detecta extensiones nuevas al iniciar sesión: cierra sesión, vuelve a entrar y ejecuta"
-  say "  gnome-extensions enable $UUID"
+  say ""
+  say "PASO OBLIGATORIO: GNOME Shell solo carga extensiones nuevas al iniciar sesión."
+  say "  1. Cierra sesión y vuelve a entrar."
+  say "  2. Aparecerá MyDGX en la barra superior; si no, ejecuta: gnome-extensions enable $UUID"
+  say "  3. Abre MyDGX › Asistente de instalación Spark… (o: gnome-extensions prefs $UUID)."
 fi
-say "Configura el equipo con: gnome-extensions prefs $UUID"

@@ -11300,5 +11300,56 @@ class RecoveryTests(unittest.TestCase):
                 backup_recovery.decrypt_secrets(forged, self.PASSPHRASE)
 
 
+class DeployScriptFirstRunTests(unittest.TestCase):
+    """A new user's first `start.sh deploy` must end in a clear next step, never a dead end."""
+
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def run_deploy(self, *arguments: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as home:
+            environment = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": home,
+                "MYDGX_LANGUAGE": "en",
+                # No AxForge helper or tray profile: exactly what a fresh clone sees.
+                "ARTIFEX_ROOT": str(Path(home) / "no-artifex"),
+            }
+            return subprocess.run(
+                ["bash", str(self.ROOT / "deploy.sh"), *arguments],
+                cwd=self.ROOT, env=environment, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=90,
+            )
+
+    def test_script_parses(self) -> None:
+        subprocess.run(["bash", "-n", str(self.ROOT / "deploy.sh")], check=True)
+
+    def test_missing_target_shows_the_first_run_command(self) -> None:
+        result = self.run_deploy()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("./start.sh deploy nvidia@spark-1a2b.local --interactive", result.stderr)
+
+    def test_missing_key_suggests_interactive_with_the_same_target(self) -> None:
+        result = self.run_deploy("nvidia@spark-test.invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("An SSH key is missing", result.stderr)
+        self.assertIn("./start.sh deploy nvidia@spark-test.invalid --interactive", result.stderr)
+
+    def test_unreachable_spark_says_ssh_was_not_found(self) -> None:
+        result = self.run_deploy("nvidia@127.0.0.1", "-p", "1", "--interactive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SSH not found on 127.0.0.1", result.stderr)
+        self.assertNotIn("does not accept the key", result.stderr)
+
+    def test_first_install_safeguards_stay_in_place(self) -> None:
+        script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("port_candidates+=(65022 2222)", script)
+        self.assertIn("-o DPkg::Lock::Timeout=600", script)
+        self.assertNotRegex(script, r"sudo -n (env [^\n]*)?apt-get (install|update)")
+        self.assertNotIn("--chmod=F600", script)
+        for component in ("ComfyUI", "SearXNG", "Docling", "Open WebUI", "Whisper"):
+            self.assertRegex(script, rf"optional_failed \"?{component}")
+        self.assertIn('deploy_mode="repair"', script)
+
+
 if __name__ == "__main__":
     unittest.main()

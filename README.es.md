@@ -149,7 +149,7 @@ Para el día a día:
   *Preferencias*.
 - **Idioma:** la app está en español e inglés.
 
-**En Linux:** el mismo menú está disponible como extensión de GNOME Shell para Debian 13 (GNOME 46–48):
+**En Linux:** el mismo menú está disponible como extensión de GNOME Shell para GNOME 46–51 (Ubuntu, Debian, Fedora):
 **[MyDGX Tray para GNOME](linux/README.es.md)**. Lee el mismo `~/.MyDGX/config`, así que un Spark ya
 configurado desde el Mac funciona tal cual.
 
@@ -835,9 +835,31 @@ para equipos permanentes.
 
 ## Despliegue en DGX OS o Ubuntu
 
+Desde un Mac o un Linux con `ssh`, `rsync` y `python3` (en macOS,
+`xcode-select --install` instala `python3`; no hace falta Node.js), clona el
+repositorio y haz el primer deployment con el usuario que creaste en el primer
+arranque del Spark y su nombre o IP:
+
 ```bash
-./start.sh deploy
+git clone https://github.com/yadox666/MyDGX.git
+cd MyDGX
+./start.sh deploy nvidia@spark-1a2b.local --interactive
 ```
+
+`--interactive` muestra la huella SSH del Spark para que la confirmes, pide la
+contraseña del Spark (una vez para SSH y otra para `sudo`) y, en un Spark sin MyDGX, instala también las
+dependencias del sistema. SSH se prueba en los puertos 22, 65022 y 2222; usa
+`-p PUERTO` para otro y `-i RUTA_CLAVE` para usar una clave SSH. El primer deployment
+tarda entre 20 y 40 minutos y termina con un resumen de los servicios instalados. Los
+siguientes usan el mismo comando; con una clave SSH autorizada en el Spark no piden la
+contraseña:
+
+```bash
+./start.sh deploy nvidia@spark-1a2b.local -i RUTA_CLAVE
+```
+
+Si MyDGXTray está configurado en este equipo, `./start.sh deploy` a secas usa su
+Spark activo.
 
 Para instalar opcionalmente un actualizador horario de DuckDNS, define
 `DUCKDNS_DOMAIN` y `DUCKDNS_TOKEN` únicamente en el `.env` del DGX y ejecuta:

@@ -205,7 +205,16 @@ if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
   exec </dev/null
 fi
 
-command -v python3 >/dev/null 2>&1 || die "Falta python3." "python3 is missing."
+# Only some options run python3 here. On a Mac without the Command Line Tools,
+# /usr/bin/python3 is a stub that opens an installer dialog and fails.
+python3() {
+  if [[ "$(uname -s)" == "Darwin" && "$(command -v python3)" == "/usr/bin/python3" ]] &&
+     ! xcode-select -p >/dev/null 2>&1; then
+    die "Esta opción necesita python3: instálalo con «xcode-select --install» y vuelve a ejecutar." "This option needs python3: install it with \"xcode-select --install\" and run again."
+  fi
+  command -v python3 >/dev/null 2>&1 || die "Falta python3." "python3 is missing."
+  command python3 "$@"
+}
 command -v rsync >/dev/null 2>&1 || die "Falta rsync." "rsync is missing."
 
 local_env="${MYDGX_DEPLOY_ENV_FILE:-$ROOT/.env}"
@@ -368,10 +377,26 @@ PY
   fi
 fi
 
+port_was_given=1
+if [[ -n "$host" && -n "$ssh_user" && -z "$ssh_port" ]]; then
+  ssh_port=22
+  port_was_given=0
+fi
+
 if [[ -z "$host" || -z "$ssh_port" || -z "$ssh_user" ||
       ( -z "$identity" && "$INTERACTIVE" != "1" ) ]]; then
-  [[ -f "$CONNECTION_HELPER" ]] ||
-    die "Define MYDGX_SSH_HOST, MYDGX_SSH_PORT, MYDGX_SSH_USER y MYDGX_SSH_IDENTITY." "Set MYDGX_SSH_HOST, MYDGX_SSH_PORT, MYDGX_SSH_USER, and MYDGX_SSH_IDENTITY."
+  if [[ ! -f "$CONNECTION_HELPER" ]]; then
+    if [[ -n "$host" && -n "$ssh_user" ]]; then
+      die "Falta una clave SSH. Indícala con -i RUTA_CLAVE o añade --interactive para entrar con la contraseña del Spark:
+  ./start.sh deploy $ssh_user@$host --interactive" "An SSH key is missing. Pass it with -i KEY_PATH or add --interactive to sign in with the Spark's password:
+  ./start.sh deploy $ssh_user@$host --interactive"
+    fi
+    die "Indica el Spark con USUARIO@HOST. La primera vez:
+  ./start.sh deploy nvidia@spark-1a2b.local --interactive
+(usa el usuario que creaste en el primer arranque y el nombre o la IP del Spark; -p PUERTO si SSH no está en el 22)." "Tell MyDGX which Spark to use with USER@HOST. The first time:
+  ./start.sh deploy nvidia@spark-1a2b.local --interactive
+(use the user you created on first boot and the Spark's name or IP; -p PORT if SSH isn't on 22)."
+  fi
   [[ -f "$AXFORGE_ENV" && ! -L "$AXFORGE_ENV" ]] ||
     die "No se encontró la configuración segura de AxForge." "AxForge secure configuration was not found."
   connection="$(
@@ -386,7 +411,7 @@ if [[ -z "$host" || -z "$ssh_port" || -z "$ssh_user" ||
 fi
 
 [[ -n "$host" && "$ssh_port" =~ ^[0-9]+$ && -n "$ssh_user" ]] ||
-  die "La configuración SSH de AxForge no es válida." "AxForge SSH configuration is not valid."
+  die "El host, el puerto o el usuario SSH no son válidos." "The SSH host, port or user is not valid."
 [[ "$host" =~ ^[A-Za-z0-9.:-]+$ && "$ssh_user" =~ ^[A-Za-z0-9._-]+$ ]] ||
   die "El host o usuario SSH contiene caracteres no permitidos." "SSH host or user contains disallowed characters."
 if [[ -n "$identity" ]]; then
@@ -469,6 +494,7 @@ mismatched_ports=""
 changed_ports=""
 previous_host_keys=""
 port_candidates=("$ssh_port")
+[[ "$port_was_given" == "1" ]] || port_candidates+=(65022 2222)
 [[ "$INTERACTIVE" == "1" ]] || port_candidates+=(22080 22081 22082 22083)
 for candidate in "${port_candidates[@]}"; do
   [[ "$candidate" =~ ^[0-9]+$ ]] || continue
@@ -537,9 +563,15 @@ if [[ -z "$selected_port" ]]; then
     die "La clave SSH de $host (puertos:$mismatched_ports) no coincide con MYDGX_SSH_HOST_FINGERPRINT. No continúes sin verificarla en el DGX." "SSH key for $host (ports:$mismatched_ports) does not match MYDGX_SSH_HOST_FINGERPRINT. Do not continue without verifying it on the DGX."
   [[ -z "$untrusted_ports" ]] ||
     die "La clave SSH de $host (puertos:$untrusted_ports) aún no es de confianza. Usa --interactive para confirmarla, fija MYDGX_SSH_HOST_FINGERPRINT=SHA256:... o, solo para alquileres efímeros, MYDGX_SSH_ACCEPT_NEW=1." "SSH key for $host (ports:$untrusted_ports) is not trusted yet. Use --interactive to confirm it, set MYDGX_SSH_HOST_FINGERPRINT=SHA256:..., or for ephemeral rentals only, MYDGX_SSH_ACCEPT_NEW=1."
-  if [[ "$INTERACTIVE" == "1" ]]; then
-    die "No se encontró SSH en $host:$ssh_port." "SSH not found on $host:$ssh_port."
+  ssh_answered=0
+  for candidate in $seen_ports; do
+    ssh-keyscan -T 3 -p "$candidate" "$host" 2>/dev/null | grep -q . && { ssh_answered=1; break; }
+  done
+  if [[ "$INTERACTIVE" == "1" || "$ssh_answered" == "0" ]]; then
+    die "No se encontró SSH en $host (puertos: $(echo $seen_ports)). Comprueba que el Spark está encendido y en la misma red, el nombre o la IP, y -p PUERTO si SSH usa otro." "SSH not found on $host (ports: $(echo $seen_ports)). Check that the Spark is on and on the same network, its name or IP, and -p PORT if SSH uses another one."
   fi
+  [[ -f "$CONNECTION_HELPER" ]] ||
+    die "$host no acepta la clave $identity (puertos: $(echo $seen_ports)). Usa --interactive para entrar con la contraseña o comprueba usuario, clave y -p PUERTO." "$host does not accept the key $identity (ports: $(echo $seen_ports)). Use --interactive to sign in with the password, or check the user, key and -p PORT."
   die "AxForge no acepta la identidad SSH en el puerto configurado ni en 22080-22083 (si la clave del host cambió, verifica y revisa $known_hosts_store)." "AxForge rejected the SSH identity on the configured port and on 22080-22083 (if the host key changed, verify it and review $known_hosts_store)."
 fi
 
@@ -739,9 +771,14 @@ rsync -az --delete \
 restore_database=0
 if [[ -n "$DATABASE_RESTORE" ]]; then
   say "Se sobrescribirá la base MyDGX remota con una copia verificada de $DATABASE_RESTORE." "Remote MyDGX database will be overwritten with a verified copy of $DATABASE_RESTORE."
-  rsync -a --chmod=F600 \
+  restore_copy="$(mktemp -d)"
+  (umask 077 && cp -- "$DATABASE_RESTORE" "$restore_copy/.mydgx-restore.db")
+  chmod 0600 "$restore_copy/.mydgx-restore.db"
+  rsync -a \
     -e "$rsync_ssh" \
-    "$DATABASE_RESTORE" "$ssh_user@$host:$REMOTE_STAGE/.mydgx-restore.db"
+    "$restore_copy/.mydgx-restore.db" "$ssh_user@$host:$REMOTE_STAGE/.mydgx-restore.db" ||
+    { rm -rf -- "$restore_copy"; die "No se pudo copiar la base de datos al DGX." "Could not copy the database to the DGX."; }
+  rm -rf -- "$restore_copy"
   restore_database=1
 fi
 
@@ -860,6 +897,12 @@ if [[ "$install_comfyui_models" == "1" && "$install_comfyui" != "1" ]]; then
   exit 1
 fi
 sudo_keepalive_pid=""
+if [[ "$deploy_mode" == "incremental" &&
+      ( "$interactive_mode" == "1" || "$sudo_password_stdin" == "1" ) &&
+      ! -f /etc/systemd/system/mydgx.service && ! -x "$HOME/$remote_dir/.venv/bin/python" ]]; then
+  say "Primera instalación de MyDGX en este equipo: se instalan también las dependencias del sistema (--repair)." "First MyDGX install on this machine: system dependencies are installed too (--repair)."
+  deploy_mode="repair"
+fi
 privileged_deploy=0
 [[ "$deploy_mode" == "full" || "$deploy_mode" == "repair" ]] &&
   privileged_deploy=1
@@ -930,6 +973,25 @@ if command -v docker >/dev/null 2>&1 &&
   docker_command=(sudo -n docker)
 fi
 
+# A Spark that just booted is often running unattended-upgrades: wait for the apt lock
+# instead of failing, and never stop at a debconf, conffile or needrestart prompt.
+apt_get() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    if sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+        -o DPkg::Lock::Timeout=600 \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold \
+        "$@" </dev/null; then
+      return 0
+    fi
+    ((attempt < 4)) || break
+    say "apt-get falló (¿actualizaciones automáticas de Ubuntu o red?); reintento $attempt/3 en 45 s…" "apt-get failed (Ubuntu's automatic updates or the network?); retry $attempt/3 in 45 s…" >&2
+    sleep 45
+  done
+  return 1
+}
+
 glib_runtime_package="libglib2.0-0"
 apt-cache show libglib2.0-0t64 >/dev/null 2>&1 &&
   glib_runtime_package="libglib2.0-0t64"
@@ -983,8 +1045,8 @@ for package in "${base_packages[@]}"; do
 done
 if [[ "$deploy_mode" == "full" ]]; then
   log "Modo completo: comprobando e instalando dependencias base" "Full mode: checking and installing base dependencies"
-  sudo -n apt-get update
-  sudo -n apt-get install -y "${base_packages[@]}"
+  apt_get update
+  apt_get install -y "${base_packages[@]}"
 elif ((${#missing_packages[@]})); then
   if [[ "$privileged_deploy" != "1" ]]; then
     say "Faltan dependencias del sistema: ${missing_packages[*]}" "Missing system dependencies: ${missing_packages[*]}" >&2
@@ -992,8 +1054,8 @@ elif ((${#missing_packages[@]})); then
     exit 1
   fi
   log "Instalando únicamente ${#missing_packages[@]} dependencias base ausentes" "Installing only ${#missing_packages[@]} missing base dependencies"
-  sudo -n apt-get update
-  sudo -n apt-get install -y "${missing_packages[@]}"
+  apt_get update
+  apt_get install -y "${missing_packages[@]}"
 else
   log "Dependencias base ya instaladas; se omiten apt update e instalación" "Base dependencies already installed; skipping apt update and install"
 fi
@@ -1041,8 +1103,8 @@ if ((node_major < 20)); then
     "Signed-By: /usr/share/keyrings/nodesource.gpg" |
     sudo -n tee /etc/apt/sources.list.d/nodesource.sources >/dev/null
   rm -f "$nodesource_key" "$nodesource_keyring"
-  sudo -n apt-get update
-  sudo -n apt-get install -y nodejs
+  apt_get update
+  apt_get install -y nodejs
 fi
 
 export PATH="/usr/local/cuda-13.0/bin:/usr/local/cuda/bin:$PATH"
@@ -1058,7 +1120,7 @@ if ((cuda_major < 13)); then
   }
   log "Instalando CUDA Toolkit 13 para GB10/sm_121" "Installing CUDA Toolkit 13 for GB10/sm_121"
   if apt-cache show cuda-toolkit-13-0 >/dev/null 2>&1; then
-    sudo -n apt-get install -y cuda-toolkit-13-0
+    apt_get install -y cuda-toolkit-13-0
   else
     say "No está disponible cuda-toolkit-13-0 en los repositorios de este DGX OS." "cuda-toolkit-13-0 is not available in this DGX OS repositories." >&2
     say "Configura primero el repositorio CUDA oficial compatible con tu versión de DGX OS." "Configure the official CUDA repository compatible with your DGX OS version first." >&2
@@ -1257,7 +1319,7 @@ if [[ "$install_containers" == "1" ]]; then
       say "Docker no está instalado; usa --repair --interactive." "Docker is not installed; use --repair --interactive." >&2
       exit 1
     }
-    sudo -n apt-get install -y docker.io
+    apt_get install -y docker.io
   fi
   if [[ -d /run/systemd/system ]] && systemctl show-environment >/dev/null 2>&1; then
     if [[ "$privileged_deploy" == "1" ]]; then
@@ -1276,7 +1338,7 @@ if [[ "$install_containers" == "1" ]]; then
       exit 1
     }
     if apt-cache show nvidia-container-toolkit >/dev/null 2>&1; then
-      sudo -n apt-get install -y nvidia-container-toolkit
+      apt_get install -y nvidia-container-toolkit
     else
       say "AVISO: nvidia-container-toolkit no está en los repositorios configurados." "WARNING: nvidia-container-toolkit is not in the configured repositories." >&2
       say "Los contenedores NIM, Riva, ComfyUI o vLLM con GPU requerirán instalarlo después." "NIM, Riva, ComfyUI, or vLLM GPU containers will require installing it later." >&2
@@ -1416,8 +1478,8 @@ PY
 )"
 if [[ "$dashboard_password_status" == "generated" ]]; then
   rm -f "$app_root/data/.dashboard-password-claimed"
-  log "Contraseña del dashboard generada; cópiala desde el menú de MyDGXTray (Copiar contraseña del dashboard) antes del primer inicio de sesión" \
-    "Dashboard password generated; copy it from the MyDGXTray menu (Copy dashboard password) before the first login"
+  log "Contraseña del dashboard generada; cópiala desde el menú de MyDGXTray (Copiar contraseña del dashboard) o léela por SSH como se indica al final" \
+    "Dashboard password generated; copy it from the MyDGXTray menu (Copy dashboard password) or read it over SSH as shown at the end"
 else
   log "Contraseña del dashboard ya configurada; se conserva" "Dashboard password already configured; keeping it"
 fi
@@ -1468,6 +1530,15 @@ component_state() {
 }
 component_state_before="$(component_state)"
 
+# Optional components never abort the deployment: MyDGX finishes without them and
+# System → Components installs them again.
+optional_failures=()
+optional_failed() {
+  optional_failures+=("$1")
+  say "AVISO: $1 no se pudo instalar o no respondió; MyDGX sigue sin él. Reinténtalo en Sistema → Componentes." \
+    "WARNING: $1 could not be installed or did not respond; MyDGX continues without it. Retry it from System → Components." >&2
+}
+
 if [[ "$install_whisper" == "1" ]]; then
   if [[ "${docker_ready:-0}" == "1" &&
         -d /run/systemd/system ]] &&
@@ -1475,11 +1546,11 @@ if [[ "$install_whisper" == "1" ]]; then
     if [[ "$privileged_deploy" == "1" ]]; then
       log "Instalando Whisper OpenAI-compatible en contenedor NVIDIA para GB10" "Installing OpenAI-compatible Whisper in NVIDIA container for GB10"
       MYDGX_FORCE_INSTALL="$([[ "$deploy_mode" == "full" ]] && printf 1 || printf 0)" \
-        ./scripts/install-whisper.sh "$app_root" "$whisper_base_image" "$whisper_model"
+        ./scripts/install-whisper.sh "$app_root" "$whisper_base_image" "$whisper_model" ||
+        optional_failed Whisper
     elif [[ ! -f /etc/systemd/system/mydgx-whisper.service ]] ||
          ! "${docker_command[@]}" image inspect mydgx-whisper:20250625 >/dev/null 2>&1; then
       say "Whisper necesita bootstrap; usa --repair --interactive." "Whisper needs bootstrap; use --repair --interactive." >&2
-      exit 1
     else
       whisper_source_fingerprint="$(
         {
@@ -1497,7 +1568,8 @@ if [[ "$install_whisper" == "1" ]]; then
         if sudo -n docker info >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
           log "Servicio Whisper modificado; reconstruyendo la imagen" "Whisper service changed; rebuilding image"
           MYDGX_FORCE_INSTALL=0 \
-            ./scripts/install-whisper.sh "$app_root" "$whisper_base_image" "$whisper_model"
+            ./scripts/install-whisper.sh "$app_root" "$whisper_base_image" "$whisper_model" ||
+            optional_failed Whisper
         else
           say "AVISO: el servicio Whisper cambió, pero no hay sudo sin contraseña para reconstruirlo; usa --repair." "WARNING: Whisper service changed, but passwordless sudo is unavailable to rebuild it; use --repair." >&2
         fi
@@ -1508,7 +1580,8 @@ if [[ "$install_whisper" == "1" ]]; then
   else
     log "Docker/systemd no disponible; instalando Whisper nativo sobre PyTorch CUDA" "Docker/systemd unavailable; installing native Whisper on PyTorch CUDA"
     MYDGX_FORCE_INSTALL="$([[ "$deploy_mode" == "full" ]] && printf 1 || printf 0)" \
-      ./scripts/install-whisper-native.sh "$app_root" "$whisper_model"
+      ./scripts/install-whisper-native.sh "$app_root" "$whisper_model" ||
+      optional_failed Whisper
   fi
   ./.venv/bin/python - "$app_root/.env" <<'PY'
 import pathlib
@@ -1611,7 +1684,8 @@ if [[ "$install_comfyui" == "1" ]]; then
     ./scripts/install-comfyui.sh \
     "$app_root" \
     "$comfyui_ref" \
-    "$install_comfyui_models"
+    "$install_comfyui_models" ||
+    optional_failed ComfyUI
 fi
 
 if [[ "$install_openwebui" == "1" ]]; then
@@ -1699,8 +1773,9 @@ PY
       ./scripts/install-searxng.sh \
       "$HOME/.local/share/mydgx/searxng" \
       "$searxng_image" \
-      "$([[ "${docker_ready:-0}" == "1" ]] && printf container || printf native)"
-    searxng_query_url="http://127.0.0.1:8888/search"
+      "$([[ "${docker_ready:-0}" == "1" ]] && printf container || printf native)" &&
+      searxng_query_url="http://127.0.0.1:8888/search" ||
+      optional_failed SearXNG
   fi
   docling_root="$HOME/.local/share/mydgx/docling"
   docling_url=""
@@ -1708,8 +1783,9 @@ PY
     log "Instalando Docling para leer PDF, escaneos y Office en Open WebUI" "Installing Docling to read PDFs, scans, and Office files in Open WebUI"
     MYDGX_FORCE_INSTALL="$([[ "$deploy_mode" == "full" ]] && printf 1 || printf 0)" \
     MYDGX_DOCLING_AUTOSTART="$docling_autostart" \
-      ./scripts/install-docling.sh install "$docling_root" "$docling_image"
-    docling_url="http://127.0.0.1:5001"
+      ./scripts/install-docling.sh install "$docling_root" "$docling_image" &&
+      docling_url="http://127.0.0.1:5001" ||
+      optional_failed Docling
   elif [[ "$install_docling" == "1" ]]; then
     say "Docker no está disponible; Open WebUI seguirá con su lector de documentos integrado." "Docker is not available; Open WebUI keeps its built-in document reader." >&2
   elif [[ -f "$docling_root/enabled" ]]; then
@@ -1732,7 +1808,8 @@ PY
     "$tool_api_key" \
     "$mydgx_port" \
     "$docling_url" \
-    "$([[ -n "$docling_url" ]] && printf '%s' "$docling_root/.api-key")"
+    "$([[ -n "$docling_url" ]] && printf '%s' "$docling_root/.api-key")" ||
+    optional_failed "Open WebUI"
 fi
 
 component_state_after="$(component_state)"
@@ -1836,15 +1913,15 @@ PY
   if [[ "$install_comfyui" == "1" &&
         -f /etc/systemd/system/mydgx-comfyui.service ]]; then
     if systemctl is-enabled --quiet mydgx-comfyui.service; then
-      sudo -n systemctl start mydgx-comfyui
+      sudo -n systemctl start mydgx-comfyui || true
       [[ "$component_restart_required" == "0" ]] ||
-        sudo -n systemctl restart mydgx-comfyui
+        sudo -n systemctl restart mydgx-comfyui || true
       for _ in {1..300}; do
         curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1 && break
         sleep 1
       done
       curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1 ||
-        { say "ComfyUI no respondió en el puerto 8188." "ComfyUI did not respond on port 8188." >&2; exit 1; }
+        optional_failed "ComfyUI"
     else
       log "ComfyUI permanece desactivado" "ComfyUI remains disabled"
     fi
@@ -1852,9 +1929,9 @@ PY
   if [[ "$install_searxng" == "1" &&
         -f /etc/systemd/system/mydgx-searxng.service ]]; then
     if systemctl is-enabled --quiet mydgx-searxng.service; then
-      sudo -n systemctl start mydgx-searxng
+      sudo -n systemctl start mydgx-searxng || true
       [[ "$component_restart_required" == "0" ]] ||
-        sudo -n systemctl restart mydgx-searxng
+        sudo -n systemctl restart mydgx-searxng || true
       for _ in {1..120}; do
         curl -fsS "http://127.0.0.1:8888/search?q=DGX&format=json" 2>/dev/null |
           jq -e '.results | type == "array"' >/dev/null 2>&1 && break
@@ -1862,28 +1939,28 @@ PY
       done
       curl -fsS "http://127.0.0.1:8888/search?q=DGX&format=json" 2>/dev/null |
         jq -e '.results | type == "array"' >/dev/null 2>&1 ||
-        { say "SearXNG no respondió con resultados JSON." "SearXNG did not respond with JSON results." >&2; exit 1; }
+        optional_failed "SearXNG"
     else
       log "SearXNG permanece desactivado" "SearXNG remains disabled"
     fi
   fi
   if [[ "$install_openwebui" == "1" ]]; then
-    sudo -n systemctl start open-webui
+    sudo -n systemctl start open-webui || true
     [[ "$component_restart_required" == "0" ]] ||
-      sudo -n systemctl restart open-webui
+      sudo -n systemctl restart open-webui || true
     for _ in {1..300}; do
       curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 && break
       sleep 1
     done
     curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 ||
-      { say "Open WebUI no respondió en el puerto 3000." "Open WebUI did not respond on port 3000." >&2; exit 1; }
+      optional_failed "Open WebUI"
   fi
   if [[ "$install_whisper" == "1" &&
         -f /etc/systemd/system/mydgx-whisper.service ]]; then
     if systemctl is-enabled --quiet mydgx-whisper.service; then
-      sudo -n systemctl start mydgx-whisper
+      sudo -n systemctl start mydgx-whisper || true
       [[ "$component_restart_required" == "0" ]] ||
-        sudo -n systemctl restart mydgx-whisper
+        sudo -n systemctl restart mydgx-whisper || true
       payload=""
       for _ in {1..180}; do
         payload="$(curl -fsS http://127.0.0.1:9000/health 2>/dev/null || true)"
@@ -1891,7 +1968,7 @@ PY
         sleep 1
       done
       printf '%s' "$payload" | jq -e '.status == "ok" and .cuda == true' >/dev/null ||
-        { say "Whisper no respondió con CUDA en el puerto 9000." "Whisper did not respond with CUDA on port 9000." >&2; exit 1; }
+        optional_failed "Whisper"
     else
       log "Whisper permanece desactivado" "Whisper remains disabled"
     fi
@@ -1914,12 +1991,12 @@ PY
     { say "El gateway MyDGX no respondió en el puerto ${gateway_port}." "MyDGX gateway did not respond on port ${gateway_port}." >&2; exit 1; }
   if [[ "$install_comfyui" == "1" ]]; then
     curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1 ||
-      { say "ComfyUI no respondió en el puerto 8188." "ComfyUI did not respond on port 8188." >&2; exit 1; }
+      optional_failed "ComfyUI"
   fi
   if [[ "$install_searxng" == "1" ]]; then
     curl -fsS "http://127.0.0.1:8888/search?q=DGX&format=json" 2>/dev/null |
       jq -e '.results | type == "array"' >/dev/null 2>&1 ||
-      { say "SearXNG no respondió con resultados JSON." "SearXNG did not respond with JSON results." >&2; exit 1; }
+      optional_failed "SearXNG"
   fi
   if [[ "$install_openwebui" == "1" ]]; then
     for _ in {1..300}; do
@@ -1927,7 +2004,7 @@ PY
       sleep 1
     done
     curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 ||
-      { say "Open WebUI no respondió en el puerto 3000." "Open WebUI did not respond on port 3000." >&2; exit 1; }
+      optional_failed "Open WebUI"
   fi
   if [[ "$install_whisper" == "1" ]]; then
     for _ in {1..180}; do
@@ -1936,7 +2013,7 @@ PY
       sleep 1
     done
     printf '%s' "$payload" | jq -e '.status == "ok" and .cuda == true' >/dev/null ||
-      { say "Whisper nativo no respondió con CUDA en el puerto 9000." "Native Whisper did not respond with CUDA on port 9000." >&2; exit 1; }
+      optional_failed "Whisper"
   fi
 fi
 
@@ -1960,7 +2037,8 @@ PY
       { say "ASSISTANT_MODEL no es una referencia Ollama válida." "ASSISTANT_MODEL is not a valid Ollama reference." >&2; exit 1; }
     if ! ollama show "$assistant_model" >/dev/null 2>&1; then
       log "Descargando modelo local del chatbot: $assistant_model" "Downloading local chatbot model: $assistant_model"
-      ollama pull "$assistant_model"
+      timeout 1800 ollama pull "$assistant_model" ||
+        optional_failed "$(pick "modelo del chatbot $assistant_model" "chatbot model $assistant_model")"
     fi
   fi
 fi
@@ -2097,6 +2175,12 @@ deploy_committed=1
 rm -rf -- "$backup_root" "$stage_root"
 stop_sudo_keepalive
 trap - EXIT
+if ((${#optional_failures[@]})); then
+  log "Componentes pendientes" "Pending components"
+  printf '%s\n' "${optional_failures[@]}" | sort -u | sed 's/^/- /'
+  say "MyDGX funciona sin ellos. Instálalos de nuevo desde Sistema → Componentes en el dashboard." \
+    "MyDGX works without them. Install them again from System → Components in the dashboard."
+fi
 REMOTE
 remote_args=(
   "$REMOTE_DIR"
@@ -2135,4 +2219,17 @@ if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
     ssh "${remote_ssh_args[@]}" "$ssh_user@$host" env MYDGX_LANGUAGE="$MYDGX_LANGUAGE" bash "$remote_runtime" "${remote_args[@]}"
 else
   ssh "${remote_ssh_args[@]}" "$ssh_user@$host" env MYDGX_LANGUAGE="$MYDGX_LANGUAGE" bash "$remote_runtime" "${remote_args[@]}"
+fi
+
+# The tray opens the tunnel and copies the password itself; a terminal user gets the commands.
+if [[ -t 1 ]]; then
+  ssh_target="-p $ssh_port${identity:+ -i $(printf '%q' "$identity")} $ssh_user@$host"
+  printf '\n'
+  say "==> Abrir MyDGX desde este equipo" "==> Open MyDGX from this machine"
+  say "1. Deja abierto este túnel SSH en otra terminal:" "1. Keep this SSH tunnel open in another terminal:"
+  printf '     ssh -N -L 8088:127.0.0.1:8088 -L 3000:127.0.0.1:3000 %s\n' "$ssh_target"
+  say "2. Abre http://127.0.0.1:8088 (dashboard) y http://127.0.0.1:3000 (Open WebUI)." "2. Open http://127.0.0.1:8088 (dashboard) and http://127.0.0.1:3000 (Open WebUI)."
+  say "3. Contraseña del dashboard:" "3. Dashboard password:"
+  printf "     ssh %s \"sed -n 's/^MYDGX_DASHBOARD_PASSWORD=//p' ~/%s/.env\"\n" "$ssh_target" "$REMOTE_DIR"
+  say "MyDGXTray (macOS) y la extensión de GNOME hacen esto solos." "MyDGXTray (macOS) and the GNOME extension do this for you."
 fi

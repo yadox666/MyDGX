@@ -899,6 +899,16 @@ Whisper is installed by default with the `turbo` model on
 `MYDGX_WHISPER_MODEL`, `MYDGX_WHISPER_BASE_IMAGE` or explicitly disabled
 with `MYDGX_INSTALL_WHISPER=0`.
 
+The CUDA speech runtime (TTS) is installed the same way and can be skipped with
+`MYDGX_INSTALL_TTS=0`. Versions, images and models of every optional component
+are pinned in `config/components.env`. The tray setup wizard lets a first
+install skip Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS or Hashcat;
+anything skipped, or left behind after updating MyDGX, can be installed later
+from **System → Components** in the dashboard with the same pinned versions.
+That panel needs the privileged installer, which a single
+`start.sh deploy ... --repair --interactive` puts in place; after that no
+password is needed.
+
 SearXNG is installed by default with Open WebUI, listens only on
 `127.0.0.1:8888` and needs no external keys. It can be disabled with
 `MYDGX_INSTALL_SEARXNG=0` or pinned to an image through

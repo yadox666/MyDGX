@@ -248,6 +248,8 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | POST | `/api/updates/apply` | Aplica actualizaciones APT. Requiere `ENABLE_SYSTEM_UPDATES=true`, 5 GB libres. Cuerpo: `confirm` = `"ACTUALIZAR MYDGX"`. Devuelve `job_id`. |
 | GET | `/api/updates/firmware` | Firmware pendiente según fwupd (dispositivo, versión actual y nueva, notas, si requiere reinicio), reinicio pendiente y estado de la ConnectX-7. Caché de 10 minutos; `?refresh=true` fuerza la consulta. |
 | POST | `/api/updates/firmware/apply` | Instala el firmware pendiente con `fwupdmgr update`, sin reiniciar. Requiere `ENABLE_FIRMWARE_UPDATES=true` y que no haya trabajos en curso. Cuerpo: `confirm` = `"ACTUALIZAR FIRMWARE"`. Devuelve `job_id`. |
+| GET | `/api/components` | Componentes opcionales de esta versión de MyDGX (Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat): `status` (`missing`, `outdated`, `installed`), versión instalada y fijada (de `config/components.env`), requisitos que faltan (`docker`, `systemd`, `helper`) y el trabajo `component.install` en curso. |
+| POST | `/api/components/{component_id}/install` | Instala o actualiza un componente a su versión fijada como trabajo `component.install`. Cuerpo: `confirm` = `"INSTALAR <ID>"` (por ejemplo `"INSTALAR WHISPER"`). Un trabajo cada vez; se rechaza durante el mantenimiento del sistema o si faltan requisitos (409). Devuelve `job_id`. |
 | POST | `/api/system/repair` | Repara runtime NVIDIA, DKMS y llama.cpp. Requiere `ENABLE_SYSTEM_UPDATES=true`. Cuerpo: `confirm` = `"REPARAR MYDGX"`. Devuelve `job_id`. |
 
 ## Gateway (`/v1`)

@@ -9,6 +9,13 @@ else
   say() { pick "$@"; printf '\n'; }
 fi
 
+# --units-only (re)writes the optional units for components installed later from the dashboard.
+# It runs from the root-owned copy and does not copy helpers or touch sudoers.
+UNITS_ONLY=0
+if [[ "${1:-}" == "--units-only" ]]; then
+  UNITS_ONLY=1
+  shift
+fi
 ROOT="${1:-}"
 SERVICE_USER="${2:-}"
 LLAMA_REF="${3:-b12669}"
@@ -42,6 +49,17 @@ NVME_SMART_READER="$ROOT/scripts/nvme-smart-reader.sh"
 DUCKDNS_UPDATER="$ROOT/scripts/duckdns-update.sh"
 CLOCK_CAP="$ROOT/scripts/gb10-clock-cap.sh"
 SOCKET_OWNERS="$ROOT/scripts/socket-owners.sh"
+COMPONENT_INSTALLER="$ROOT/scripts/component-installer.sh"
+ROOT_INSTALLERS=(
+  "$ROOT/scripts/install-whisper.sh"
+  "$ROOT/scripts/install-tts.sh"
+  "$ROOT/scripts/install-systemd.sh"
+  "$ROOT/scripts/lib/language.sh"
+)
+for root_file in "$COMPONENT_INSTALLER" "${ROOT_INSTALLERS[@]}"; do
+  [[ -f "$root_file" && ! -L "$root_file" ]] ||
+    fail "No se encontró el instalador de componentes: $root_file" "The component installer was not found: $root_file"
+done
 [[ -f "$CLOCK_CAP" && ! -L "$CLOCK_CAP" ]] ||
   fail "No se encontró el límite de reloj del GB10." "The GB10 clock cap program was not found."
 [[ -f "$SOCKET_OWNERS" && ! -L "$SOCKET_OWNERS" ]] ||
@@ -69,6 +87,7 @@ fi
 
 install -d -m 0755 /etc/mydgx
 SYSTEMD_STATE=/etc/mydgx/systemd-install.sha256
+if [[ "$UNITS_ONLY" == "0" ]]; then
 systemd_fingerprint="$(
   {
     for fingerprint_file in \
@@ -77,7 +96,11 @@ systemd_fingerprint="$(
       "$NVME_SMART_READER" \
       "$DUCKDNS_UPDATER" \
       "$CLOCK_CAP" \
-      "$SOCKET_OWNERS"; do
+      "$SOCKET_OWNERS" \
+      "$COMPONENT_INSTALLER" \
+      "$ROOT/scripts/install-whisper.sh" \
+      "$ROOT/scripts/install-tts.sh" \
+      "$ROOT/scripts/lib/language.sh"; do
       sha256sum "$fingerprint_file" | awk '{print $1}'
     done
     printf 'root=%s\nuser=%s\nllama=%s\nsearxng=%s\ncomfyui=%s\nduckdns=%s\n' \
@@ -133,6 +156,15 @@ install -o root -g root -m 0755 "$NVME_SMART_READER" /usr/local/libexec/mydgx-nv
 install -o root -g root -m 0755 "$DUCKDNS_UPDATER" /usr/local/libexec/mydgx-duckdns-update
 install -o root -g root -m 0755 "$CLOCK_CAP" /usr/local/libexec/mydgx-gb10-clock-cap
 install -o root -g root -m 0755 "$SOCKET_OWNERS" /usr/local/libexec/mydgx-socket-owners
+install -o root -g root -m 0755 "$COMPONENT_INSTALLER" /usr/local/libexec/mydgx-components
+install -d -o root -g root -m 0755 /usr/local/libexec/mydgx-installers /usr/local/libexec/mydgx-installers/lib
+install -o root -g root -m 0755 "$ROOT/scripts/install-whisper.sh" "$ROOT/scripts/install-tts.sh" \
+  "$ROOT/scripts/install-systemd.sh" /usr/local/libexec/mydgx-installers/
+install -o root -g root -m 0644 "$ROOT/scripts/lib/language.sh" /usr/local/libexec/mydgx-installers/lib/language.sh
+printf 'MYDGX_ROOT=%s\nMYDGX_SERVICE_USER=%s\nMYDGX_LANGUAGE=%s\n' \
+  "$ROOT" "$SERVICE_USER" "$([[ "${MYDGX_LANGUAGE:-en}" == "es" ]] && printf es || printf en)" \
+  >/etc/mydgx/components.env
+chmod 0644 /etc/mydgx/components.env
 
 apt_get="$(command -v apt-get || true)"
 systemctl_bin="$(command -v systemctl || true)"
@@ -152,8 +184,9 @@ Cmnd_Alias MYDGX_SERVICES = $systemctl_bin start mydgx, $systemctl_bin stop mydg
 Cmnd_Alias MYDGX_POWER = /usr/sbin/shutdown -h now, /usr/sbin/shutdown -r now
 Cmnd_Alias MYDGX_CLOCK_CAP = /usr/local/libexec/mydgx-gb10-clock-cap apply, /usr/local/libexec/mydgx-gb10-clock-cap clear
 Cmnd_Alias MYDGX_SOCKETS = /usr/local/libexec/mydgx-socket-owners ""
+Cmnd_Alias MYDGX_COMPONENTS = /usr/local/libexec/mydgx-components whisper, /usr/local/libexec/mydgx-components tts, /usr/local/libexec/mydgx-components units
 $firmware_alias
-$SERVICE_USER ALL=(root) NOPASSWD: MYDGX_APT, MYDGX_REPAIR, MYDGX_SERVICES, MYDGX_POWER, MYDGX_CLOCK_CAP, MYDGX_SOCKETS$firmware_grant
+$SERVICE_USER ALL=(root) NOPASSWD: MYDGX_APT, MYDGX_REPAIR, MYDGX_SERVICES, MYDGX_POWER, MYDGX_CLOCK_CAP, MYDGX_SOCKETS, MYDGX_COMPONENTS$firmware_grant
 EOF
 chmod 0440 /etc/sudoers.d/mydgx
 visudo -cf /etc/sudoers.d/mydgx >/dev/null || {
@@ -264,6 +297,7 @@ ReadWritePaths=$ROOT/data $ROOT/logs
 [Install]
 WantedBy=multi-user.target
 EOF
+fi
 
 if [[ "$ENABLE_SEARXNG" == "1" &&
       -x "$SEARXNG_RUNNER" &&
@@ -413,12 +447,14 @@ EOF
 fi
 
 systemctl daemon-reload
-systemctl enable --now mydgx-nvme-smart.timer
-systemctl start mydgx-nvme-smart.service
-systemctl enable --now mydgx.service mydgx-gateway.service
-if [[ "$ENABLE_DUCKDNS" == "1" ]]; then
-  systemctl enable --now mydgx-duckdns.timer
-  systemctl start mydgx-duckdns.service
+if [[ "$UNITS_ONLY" == "0" ]]; then
+  systemctl enable --now mydgx-nvme-smart.timer
+  systemctl start mydgx-nvme-smart.service
+  systemctl enable --now mydgx.service mydgx-gateway.service
+  if [[ "$ENABLE_DUCKDNS" == "1" ]]; then
+    systemctl enable --now mydgx-duckdns.timer
+    systemctl start mydgx-duckdns.service
+  fi
 fi
 if [[ -f /etc/systemd/system/mydgx-searxng.service ]]; then
   if [[ "$searxng_unit_existed" == "0" || "$searxng_unit_was_enabled" == "1" ]]; then
@@ -436,6 +472,10 @@ if [[ -f /etc/systemd/system/mydgx-comfyui.service ]]; then
 fi
 if [[ -f /etc/systemd/system/open-webui.service ]]; then
   systemctl enable open-webui.service
+fi
+if [[ "$UNITS_ONLY" == "1" ]]; then
+  say "Servicios de componentes actualizados." "Component services updated."
+  exit 0
 fi
 printf '%s\n' "$systemd_fingerprint" >"$SYSTEMD_STATE.new"
 chmod 0644 "$SYSTEMD_STATE.new"

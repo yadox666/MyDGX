@@ -13,6 +13,7 @@ ROOT="${1:?$(pick "Uso: install-whisper.sh APP_ROOT [BASE_IMAGE] [MODELO] [HF_HU
 BASE_IMAGE="${2:-nvcr.io/nvidia/pytorch:25.09-py3}"
 DEFAULT_MODEL="${3:-turbo}"
 HF_HUB_DIR="${4:-$(cd "$ROOT" && ./.venv/bin/python -c 'from backend.main import huggingface_cache_dir; print(huggingface_cache_dir().resolve())' 2>/dev/null || true)}"
+[[ "$HF_HUB_DIR" != "-" ]] || HF_HUB_DIR=""
 IMAGE="mydgx-whisper:20250625"
 UNIT="/etc/systemd/system/mydgx-whisper.service"
 
@@ -46,7 +47,7 @@ fingerprint="$(
   {
     printf 'base=%s\n' "$BASE_IMAGE"
     find "$ROOT/services/whisper" -maxdepth 1 -type f -print0 |
-      sort -z | xargs -0 sha256sum
+      LC_ALL=C sort -z | xargs -0 sha256sum
   } | sha256sum | cut -d' ' -f1
 )"
 installed_fingerprint="$(

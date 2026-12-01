@@ -6066,6 +6066,10 @@ async def lifespan(_: FastAPI):
             0,
             "Suite interrumpida; MyDGX restaurará los perfiles guardados",
         )
+    for stale in db.rows(
+        "SELECT id FROM jobs WHERE kind='component.install' AND status IN ('queued','running')"
+    ):
+        db.update_job(stale["id"], "failed", 0, "Instalación interrumpida al reiniciar MyDGX; vuelve a lanzarla")
     db.log(
         "info",
         "application",
@@ -26549,6 +26553,238 @@ class UpdateRequest(BaseModel):
     confirm: Literal["ACTUALIZAR MYDGX"]
 
 
+COMPONENT_PINS_FILE = ROOT / "config" / "components.env"
+COMPONENT_INSTALL_SCRIPT = ROOT / "scripts" / "install-component.sh"
+COMPONENT_HELPER = Path("/usr/local/libexec/mydgx-components")
+COMPONENT_HELPER_CONFIG = Path("/etc/mydgx/components.env")
+COMPONENT_DATA_ROOT = Path.home() / ".local/share/mydgx"
+COMPONENT_INSTALL_TIMEOUT_SECONDS = 4 * 3600
+COMPONENT_PROGRESS = re.compile(r"::progress (\d{1,3}) (.+)")
+COMPONENT_WHISPER_IMAGE = "mydgx-whisper:20250625"
+COMPONENT_TTS_IMAGE = "mydgx-tts:1"
+# needs: what the installer requires on the DGX ("helper" is the root helper installed by a
+# privileged deploy; the units of the other services are created through it when systemd runs).
+COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
+    "openwebui": {"name": "Open WebUI", "category": "chat", "needs": ()},
+    "searxng": {"name": "SearXNG", "category": "search", "needs": ()},
+    "docling": {"name": "Docling", "category": "ocr", "needs": ("docker",)},
+    "comfyui": {"name": "ComfyUI", "category": "image", "needs": ()},
+    "whisper": {"name": "Whisper", "category": "transcription", "needs": ("docker", "systemd", "helper")},
+    "tts": {"name": "MyDGX TTS", "category": "voice", "needs": ("docker", "systemd", "helper")},
+    "hashcat": {"name": "Hashcat", "category": "security", "needs": ()},
+}
+
+
+class ComponentInstallRequest(BaseModel):
+    confirm: str = Field(min_length=1, max_length=40)
+
+
+def component_pins() -> dict[str, str]:
+    pins: dict[str, str] = {}
+    with suppress(OSError):
+        for line in COMPONENT_PINS_FILE.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.strip().partition("=")
+            if separator and key.startswith("MYDGX_PIN_") and re.fullmatch(r"[A-Za-z0-9._/:@+-]+", value):
+                pins[key.removeprefix("MYDGX_PIN_").lower()] = value
+    return pins
+
+
+def component_marker(path: Path) -> str:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return value if re.fullmatch(r"[A-Za-z0-9._/:@+-]{1,200}", value) else ""
+
+
+def openwebui_installed_version() -> str:
+    site_packages = COMPONENT_DATA_ROOT / "open-webui" / "venv" / "lib"
+    for dist_info in sorted(site_packages.glob("python*/site-packages/open_webui-*.dist-info")):
+        version = dist_info.name.removeprefix("open_webui-").removesuffix(".dist-info")
+        if re.fullmatch(r"[A-Za-z0-9._+-]+", version):
+            return version
+    return ""
+
+
+def service_build_fingerprint(base_image: str, folder: Path, recursive: bool) -> str:
+    """Same digest the install-whisper.sh/install-tts.sh builds store as org.mydgx.fingerprint."""
+    if recursive:
+        files = [path for path in folder.rglob("*") if path.is_file() and "__pycache__" not in path.parts]
+    else:
+        files = [path for path in folder.iterdir() if path.is_file()]
+    lines = [f"base={base_image}\n"]
+    for path in sorted(files, key=lambda item: os.fsencode(str(item))):
+        name = str(path.relative_to(ROOT)) if recursive else str(path)
+        lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {name}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def docker_image_fingerprint(image: str) -> str | None:
+    """None when Docker can't be queried, "" when the image doesn't exist."""
+    if not shutil.which("docker"):
+        return None
+    result = run_command(
+        ["docker", "image", "inspect", "--format", '{{ index .Config.Labels "org.mydgx.fingerprint" }}', image],
+        15,
+    )
+    if result.returncode != 0:
+        return "" if "No such image" in result.stderr else None
+    value = result.stdout.strip()
+    return value if re.fullmatch(r"[0-9a-f]{64}", value) else ""
+
+
+def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, str, str, bool | None]:
+    """(installed, installed version, pinned version, up to date; None when it can't be checked)."""
+    data = COMPONENT_DATA_ROOT
+    if component_id == "openwebui":
+        version = openwebui_installed_version()
+        pinned = pins.get("openwebui_version", "")
+        installed = (data / "open-webui" / "venv" / "bin" / "open-webui").is_file()
+        return installed, version, pinned, (version == pinned) if version else None
+    if component_id == "searxng":
+        image = component_marker(data / "searxng" / "image")
+        pinned = pins.get("searxng_image", "")
+        installed = all((data / "searxng" / name).is_file() for name in ("enabled", "settings.yml", "image"))
+        return installed, image, pinned, image == pinned
+    if component_id == "docling":
+        image = docling_image()
+        pinned = pins.get("docling_image", "")
+        return docling_installed(), image, pinned, image == pinned
+    if component_id == "comfyui":
+        ref = component_marker(managed_comfyui_root() / ".requested-ref")
+        pinned = pins.get("comfyui_ref", "")
+        return managed_comfyui_enabled(), ref, pinned, ref == pinned
+    if component_id == "hashcat":
+        version = component_marker(data / "hashcat" / "VERSION")
+        pinned = pins.get("hashcat_version", "")
+        return bool(version), version, pinned, version == pinned
+    if component_id == "whisper":
+        image, unit, folder, recursive = COMPONENT_WHISPER_IMAGE, "mydgx-whisper", "whisper", False
+        pinned = f"{pins.get('whisper_model', '')} · {pins.get('whisper_base_image', '')}"
+        base = pins.get("whisper_base_image", "")
+    else:
+        image, unit, folder, recursive = COMPONENT_TTS_IMAGE, "mydgx-tts", "tts", True
+        pinned = pins.get("tts_base_image", "")
+        base = pinned
+    if not Path(f"/etc/systemd/system/{unit}.service").is_file():
+        return False, "", pinned, None
+    label = docker_image_fingerprint(image)
+    if label is None:
+        return True, image, pinned, None
+    if not label:
+        return False, "", pinned, None
+    try:
+        expected = service_build_fingerprint(base, ROOT / "services" / folder, recursive)
+    except OSError:
+        return True, image, pinned, None
+    return True, image, pinned, label == expected
+
+
+def component_requirements() -> dict[str, bool]:
+    helper = (
+        COMPONENT_HELPER.is_file()
+        and os.access(COMPONENT_HELPER, os.X_OK)
+        and COMPONENT_HELPER_CONFIG.is_file()
+    )
+    docker = bool(shutil.which("docker")) and run_command(["docker", "info", "--format", "{{.ID}}"], 15).returncode == 0
+    return {"docker": docker, "systemd": Path("/run/systemd/system").is_dir(), "helper": helper}
+
+
+def active_component_job() -> dict[str, Any] | None:
+    rows = db.rows(
+        """
+        SELECT id,target,status,progress,message FROM jobs
+        WHERE kind='component.install' AND status IN ('queued','running')
+        ORDER BY created_at DESC LIMIT 1
+        """
+    )
+    return dict(rows[0]) if rows else None
+
+
+def components_report() -> dict[str, Any]:
+    pins = component_pins()
+    requirements = component_requirements()
+    components = []
+    for component_id, spec in COMPONENT_CATALOG.items():
+        installed, version, pinned, current = component_versions(component_id, pins)
+        missing = [need for need in spec["needs"] if not requirements[need]]
+        # Services that run under systemd get their unit through the helper.
+        if component_id in {"openwebui", "searxng", "comfyui"} and requirements["systemd"] and not requirements["helper"]:
+            missing.append("helper")
+        if not installed:
+            status = "missing"
+        elif current is False:
+            status = "outdated"
+        else:
+            status = "installed"
+        components.append({
+            "id": component_id,
+            "name": spec["name"],
+            "category": spec["category"],
+            "status": status,
+            "installed_version": version,
+            "pinned_version": pinned,
+            "version_checked": current is not None,
+            "unmet": missing,
+        })
+    return {"components": components, "requirements": requirements, "job": active_component_job()}
+
+
+async def run_component_install(job_id: str, component_id: str) -> None:
+    name = COMPONENT_CATALOG[component_id]["name"]
+    log_path = ROOT / "logs" / f"component-{component_id}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        db.update_job(job_id, "running", 2, f"Preparando {name}")
+        with log_path.open("wb", buffering=0) as log:
+            process = await asyncio.create_subprocess_exec(
+                "bash", str(COMPONENT_INSTALL_SCRIPT), component_id,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=ROOT,
+                env=privacy_filter_env(MYDGX_LANGUAGE="es", MYDGX_FORCE_INSTALL="0"),
+                preexec_fn=_die_with_parent(os.getpid()),
+            )
+
+            async def follow() -> None:
+                assert process.stdout is not None
+                async for raw in process.stdout:
+                    log.write(raw)
+                    match = COMPONENT_PROGRESS.fullmatch(raw.decode("utf-8", "replace").strip())
+                    if match:
+                        progress = min(int(match.group(1)), 99)
+                        db.update_job(job_id, "running", progress, redact_log_text(match.group(2), 200))
+
+            try:
+                await asyncio.wait_for(follow(), timeout=COMPONENT_INSTALL_TIMEOUT_SECONDS)
+                returncode = await process.wait()
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise RuntimeError(f"{name}: la instalación agotó el tiempo") from None
+        if returncode != 0:
+            tail = [
+                line for line in log_tail(log_path, 30).splitlines()
+                if line.strip() and not line.startswith("::progress")
+            ]
+            detail = redact_log_text(tail[-1], 300) if tail else f"código {returncode}"
+            raise RuntimeError(f"{name}: {detail}")
+        db.update_job(job_id, "completed", 100, f"{name} instalado y al día")
+        db.audit("component.install", component_id, True)
+        notify_safely(
+            "component.installed", "Componente instalado", f"{name} instalado y al día",
+            target=component_id, level="info",
+        )
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, RuntimeError) else f"{type(exc).__name__}: instalación no completada"
+        db.update_job(job_id, "failed", 0, message)
+        db.audit("component.install", component_id, False, type(exc).__name__)
+        notify_safely(
+            "component.failed", "Instalación fallida", message, target=component_id, log=log_tail(log_path),
+        )
+
+
 class RepairRequest(BaseModel):
     confirm: Literal["REPARAR MYDGX"]
 
@@ -26634,6 +26870,41 @@ async def apply_updates(payload: UpdateRequest, background: BackgroundTasks) -> 
         raise HTTPException(status_code=409, detail="Se necesitan al menos 5 GB libres para actualizar")
     job_id = db.create_job("system.update", "apt")
     background.add_task(run_system_update, job_id)
+    return {"job_id": job_id}
+
+
+@app.get("/api/components", dependencies=secure)
+async def list_components() -> dict[str, Any]:
+    return await asyncio.to_thread(components_report)
+
+
+@app.post("/api/components/{component_id}/install", dependencies=secure)
+async def install_component(
+    component_id: str,
+    payload: ComponentInstallRequest,
+    background: BackgroundTasks,
+) -> dict[str, str]:
+    spec = COMPONENT_CATALOG.get(component_id)
+    if spec is None:
+        raise HTTPException(status_code=404, detail="Componente desconocido")
+    if payload.confirm != f"INSTALAR {component_id.upper()}":
+        raise HTTPException(status_code=400, detail="Confirmación incorrecta")
+    busy = db.rows(
+        """
+        SELECT id FROM jobs
+        WHERE kind IN ('component.install','system.update','system.repair') AND status IN ('queued','running')
+        LIMIT 1
+        """
+    )
+    if busy:
+        raise HTTPException(status_code=409, detail="Ya hay una instalación o un mantenimiento en curso")
+    report = await asyncio.to_thread(components_report)
+    unmet = next(item["unmet"] for item in report["components"] if item["id"] == component_id)
+    if unmet:
+        raise HTTPException(status_code=409, detail=f"Faltan requisitos: {', '.join(unmet)}")
+    job_id = db.create_job("component.install", component_id)
+    db.audit("component.install.requested", component_id, True)
+    background.add_task(run_component_install, job_id, component_id)
     return {"job_id": job_id}
 
 

@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/language.sh
 source "$ROOT/scripts/lib/language.sh"
+# shellcheck source=config/components.env
+source "$ROOT/config/components.env"
 ARTIFEX_ROOT="${ARTIFEX_ROOT:-$(dirname "$ROOT")/ARTIFEX}"
 CONNECTION_HELPER="$ARTIFEX_ROOT/gpu/scripts/gpu_connection.py"
 AXFORGE_ENV="${MYDGX_AXFORGE_ENV:-$ARTIFEX_ROOT/.env}"
@@ -14,19 +16,20 @@ INSTALL_OLLAMA="${MYDGX_INSTALL_OLLAMA:-1}"
 OLLAMA_VERSION="${MYDGX_OLLAMA_VERSION:-}"
 INSTALL_CONTAINERS="${MYDGX_INSTALL_CONTAINERS:-1}"
 INSTALL_OPENWEBUI="${MYDGX_INSTALL_OPENWEBUI:-1}"
-OPENWEBUI_VERSION="${MYDGX_OPENWEBUI_VERSION:-0.13.4}"
+OPENWEBUI_VERSION="${MYDGX_OPENWEBUI_VERSION:-$MYDGX_PIN_OPENWEBUI_VERSION}"
 INSTALL_SEARXNG="${MYDGX_INSTALL_SEARXNG:-1}"
-SEARXNG_IMAGE="${MYDGX_SEARXNG_IMAGE:-searxng/searxng@sha256:048e613ce4a7ddc35dfb05a0b8ede795a054187b3c3b89518adc37d5e03a8297}"
+SEARXNG_IMAGE="${MYDGX_SEARXNG_IMAGE:-$MYDGX_PIN_SEARXNG_IMAGE}"
 INSTALL_DOCLING="${MYDGX_INSTALL_DOCLING:-1}"
 DOCLING_AUTOSTART="${MYDGX_DOCLING_AUTOSTART:-}"
-DOCLING_IMAGE="${MYDGX_DOCLING_IMAGE:-quay.io/docling-project/docling-serve-cu130@sha256:7a1eeffd31244ddc86195fae01e7cfa17d34699b90a426413927d027b2c7f3f1}"
+DOCLING_IMAGE="${MYDGX_DOCLING_IMAGE:-$MYDGX_PIN_DOCLING_IMAGE}"
 INSTALL_COMFYUI="${MYDGX_INSTALL_COMFYUI:-1}"
-COMFYUI_REF="${MYDGX_COMFYUI_REF:-46659e65e95920e5d29cae011b43b02699c0bfd3}"
+COMFYUI_REF="${MYDGX_COMFYUI_REF:-$MYDGX_PIN_COMFYUI_REF}"
 INSTALL_COMFYUI_MODELS="${MYDGX_INSTALL_COMFYUI_MODELS:-1}"
 INSTALL_HASHCAT="${MYDGX_INSTALL_HASHCAT:-1}"
 INSTALL_WHISPER="${MYDGX_INSTALL_WHISPER:-1}"
-WHISPER_BASE_IMAGE="${MYDGX_WHISPER_BASE_IMAGE:-nvcr.io/nvidia/pytorch:25.09-py3}"
-WHISPER_MODEL="${MYDGX_WHISPER_MODEL:-turbo}"
+INSTALL_TTS="${MYDGX_INSTALL_TTS:-1}"
+WHISPER_BASE_IMAGE="${MYDGX_WHISPER_BASE_IMAGE:-$MYDGX_PIN_WHISPER_BASE_IMAGE}"
+WHISPER_MODEL="${MYDGX_WHISPER_MODEL:-$MYDGX_PIN_WHISPER_MODEL}"
 OPENWEBUI_PUBLIC_URL="${MYDGX_OPENWEBUI_PUBLIC_URL:-}"
 COMFYUI_PUBLIC_URL="${MYDGX_COMFYUI_PUBLIC_URL:-}"
 DEFAULT_PROFILE_ID=""
@@ -277,7 +280,8 @@ fi
    "$INSTALL_COMFYUI" =~ ^[01]$ &&
    "$INSTALL_COMFYUI_MODELS" =~ ^[01]$ &&
    "$INSTALL_HASHCAT" =~ ^[01]$ &&
-   "$INSTALL_WHISPER" =~ ^[01]$ ]] ||
+   "$INSTALL_WHISPER" =~ ^[01]$ &&
+   "$INSTALL_TTS" =~ ^[01]$ ]] ||
   die "Las opciones MYDGX_INSTALL_* y MYDGX_FORCE_LLAMA_CPP_BUILD deben valer 0 o 1." "MYDGX_INSTALL_* and MYDGX_FORCE_LLAMA_CPP_BUILD options must be 0 or 1."
 [[ -z "$OLLAMA_VERSION" || "$OLLAMA_VERSION" =~ ^[A-Za-z0-9._+-]+$ ]] ||
   die "MYDGX_OLLAMA_VERSION no es válida." "MYDGX_OLLAMA_VERSION is not valid."
@@ -787,6 +791,8 @@ install_docling="${27:-0}"
 docling_image="${28:-}"
 docling_autostart="${29:-__MYDGX_EMPTY__}"
 [[ "$docling_autostart" == "__MYDGX_EMPTY__" ]] && docling_autostart=""
+install_tts="${30:-1}"
+[[ "$install_tts" =~ ^[01]$ ]] || { say "Estado de TTS no válido." "TTS state is not valid." >&2; exit 1; }
 if [[ "$install_duckdns" == "0" &&
       -f /etc/systemd/system/mydgx-duckdns.timer ]]; then
   install_duckdns=1
@@ -1528,13 +1534,13 @@ PY
   chmod 0600 "$app_root/.env"
 fi
 
-if [[ "${docker_ready:-0}" == "1" && -d /run/systemd/system ]] &&
+if [[ "$install_tts" == "1" && "${docker_ready:-0}" == "1" && -d /run/systemd/system ]] &&
    sudo -n docker info >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
   hf_hub_dir="$(./.venv/bin/python -c 'from backend.main import huggingface_cache_dir; print(huggingface_cache_dir().resolve())' 2>/dev/null)"
   log "Comprobando el runtime TTS CUDA gestionado" "Checking managed CUDA TTS runtime"
   MYDGX_FORCE_INSTALL=0 ./scripts/install-tts.sh "$app_root" "$hf_hub_dir" ||
     say "AVISO: el runtime TTS CUDA no se pudo instalar; los modelos TTS quedarán bloqueados en el benchmark." "WARNING: CUDA TTS runtime could not be installed; TTS models will be blocked in the benchmark." >&2
-else
+elif [[ "$install_tts" == "1" ]]; then
   say "AVISO: sin Docker y sudo no interactivo no se instala el runtime TTS CUDA." "WARNING: without Docker and non-interactive sudo, CUDA TTS runtime is not installed." >&2
 fi
 
@@ -1775,7 +1781,11 @@ if [[ -d /run/systemd/system ]] &&
           "$app_root/scripts/nvme-smart-reader.sh" \
           "$app_root/scripts/duckdns-update.sh" \
           "$app_root/scripts/gb10-clock-cap.sh" \
-          "$app_root/scripts/socket-owners.sh"; do
+          "$app_root/scripts/socket-owners.sh" \
+          "$app_root/scripts/component-installer.sh" \
+          "$app_root/scripts/install-whisper.sh" \
+          "$app_root/scripts/install-tts.sh" \
+          "$app_root/scripts/lib/language.sh"; do
           sha256sum "$fingerprint_file" | awk '{print $1}'
         done
         printf 'root=%s\nuser=%s\nllama=%s\nsearxng=%s\ncomfyui=%s\nduckdns=%s\n' \
@@ -2118,6 +2128,7 @@ remote_args=(
   "$INSTALL_DOCLING"
   "$DOCLING_IMAGE"
   "${DOCLING_AUTOSTART:-__MYDGX_EMPTY__}"
+  "$INSTALL_TTS"
 )
 if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
   printf '%s\n' "$sudo_password" |

@@ -625,6 +625,29 @@ export class SetupWizard {
         this._summaryGroup.add(this._summaryRow);
         page.add(this._summaryGroup);
 
+        this._components = new Set(Setup.optionalComponents().map(item => item.id));
+        this._componentsGroup = new Adw.PreferencesGroup({
+            title: _('Herramientas que se instalan'),
+            description: _('SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes.'),
+            visible: false,
+        });
+        this._componentChecks = new Map();
+        for (const component of Setup.optionalComponents()) {
+            const check = new Gtk.CheckButton({active: true, valign: Gtk.Align.CENTER});
+            const row = new Adw.ActionRow({title: escape(component.title), subtitle: escape(component.detail),
+                activatable_widget: check});
+            row.add_prefix(check);
+            check.connect('toggled', () => {
+                if (this._syncingComponents)
+                    return;
+                this._components = Setup.toggleComponent(this._components, component.id, check.active);
+                this._syncComponentChecks();
+            });
+            this._componentChecks.set(component.id, check);
+            this._componentsGroup.add(row);
+        }
+        page.add(this._componentsGroup);
+
         this._actionGroup = new Adw.PreferencesGroup();
         this._sudo = new Adw.PasswordEntryRow({
             title: _('Contraseña de administrador (sudo)'),
@@ -685,9 +708,21 @@ export class SetupWizard {
             : _('Instala controladores, el motor de IA, Open WebUI, ComfyUI y los servicios. Tarda entre 20 y 45 minutos y sigue aunque cierres Preferencias.');
         this._installButton.label = ready ? _('Conectar este equipo') : _('Instalar MyDGX');
         this._reinstallButton.visible = ready;
+        // Only a first install picks components: on a reinstall deploy.sh removes the unchecked ones.
+        this._componentsGroup.visible = !facts.mydgxInstalled;
         this._sudo.visible = !facts.sudoWithoutPassword && !this._password.text;
         this._progressGroup.visible = false;
         this._actionGroup.visible = true;
+    }
+
+    _syncComponentChecks() {
+        this._syncingComponents = true;
+        for (const component of Setup.optionalComponents()) {
+            const check = this._componentChecks.get(component.id);
+            check.active = this._components.has(component.id);
+            check.sensitive = !component.needsOpenWebUI || this._components.has('openwebui');
+        }
+        this._syncingComponents = false;
     }
 
     _install(reinstall) {
@@ -702,7 +737,8 @@ export class SetupWizard {
         const profile = this._finalProfile();
         try {
             Config.validateConnection(profile);
-            Jobs.startJob(this._extensionDir, {kind: 'setup', profile, linkOnly, language: this._language()},
+            const components = facts.mydgxInstalled ? {} : {components: [...this._components]};
+            Jobs.startJob(this._extensionDir, {kind: 'setup', profile, linkOnly, language: this._language(), ...components},
                 needsSecret ? secret : '');
         } catch (error) {
             this._error(error.message);
@@ -716,6 +752,7 @@ export class SetupWizard {
     _monitorJob(initial) {
         this._job = initial;
         this._actionGroup.visible = false;
+        this._componentsGroup.visible = false;
         this._progressGroup.visible = true;
         this._renderJob(initial);
         this._stopJobWatch?.();
@@ -765,6 +802,7 @@ export class SetupWizard {
             this._error(job.error);
             if (this._facts) {
                 this._actionGroup.visible = true;
+                this._componentsGroup.visible = !this._facts.mydgxInstalled;
                 this._installButton.label = _('Reintentar');
             }
         }

@@ -531,6 +531,9 @@ private struct InstallStepView: View {
                 if let facts = wizard.facts {
                     FactsCard(facts: facts)
                 }
+                if wizard.offersComponentChoice {
+                    ComponentChoiceCard(wizard: wizard)
+                }
                 if wizard.needsSudoPassword {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Contraseña de administrador del Spark")
@@ -615,6 +618,40 @@ private struct InstallStepView: View {
     private var elapsed: String {
         let seconds = wizard.elapsedSeconds
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+private struct ComponentChoiceCard: View {
+    @ObservedObject var wizard: SparkSetupWizard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Herramientas que se instalan")
+                .font(.headline)
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 8) {
+                ForEach(SparkSetupWizard.OptionalComponent.allCases) { component in
+                    Toggle(isOn: Binding(
+                        get: { wizard.components.contains(component) },
+                        set: { wizard.setComponent(component, enabled: $0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(component.title)
+                            Text(component.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(component.requiresOpenWebUI && !wizard.components.contains(.openwebui))
+                }
+            }
+            Text("SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 

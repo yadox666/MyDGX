@@ -422,6 +422,16 @@ function testSetup() {
     check('facts device', device.brand === 'ASUS' && device.model === 'Ascent GX10', JSON.stringify(device));
     check('facts flags', !facts.sudoWithoutPassword && facts.mydgxInstalled && facts.mydgxRunning);
     check('system description', Setup.systemDescription(facts) === 'DGX OS 7.2 · Ubuntu 24.04');
+    const all = Setup.optionalComponents().map(item => item.id);
+    let chosen = Setup.toggleComponent(new Set(all), 'openwebui', false);
+    check('no open webui drops searxng and docling', !chosen.has('searxng') && !chosen.has('docling') && chosen.has('whisper'));
+    chosen = Setup.toggleComponent(chosen, 'docling', true);
+    check('docling brings open webui back', chosen.has('docling') && chosen.has('openwebui') && !chosen.has('searxng'));
+    const env = Setup.componentEnvironment(Setup.toggleComponent(chosen, 'comfyui', false));
+    check('component env', env.MYDGX_INSTALL_COMFYUI === '0' && env.MYDGX_INSTALL_COMFYUI_MODELS === '0' &&
+        env.MYDGX_INSTALL_SEARXNG === '0' && env.MYDGX_INSTALL_TTS === '1' && Object.keys(env).length === 8, JSON.stringify(env));
+    check('unknown component ignored', Setup.componentEnvironment(['openwebui', 'rm -rf']).MYDGX_INSTALL_OPENWEBUI === '1' &&
+        !Object.keys(Setup.componentEnvironment(['rm -rf'])).some(key => key.includes('RM')));
     check('banner hint', Setup.systemHint('SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13') === 'Ubuntu 24.04 · DGX OS 7');
     const parsed = Setup.parseAddress('spark.local:65022');
     check('address with port', parsed.host === 'spark.local' && parsed.ports[0] === 65022);

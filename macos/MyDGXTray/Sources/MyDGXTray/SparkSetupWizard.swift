@@ -46,6 +46,39 @@ final class SparkSetupWizard: ObservableObject {
         var state: TaskState = .pending
     }
 
+    /// Optional tools the first install can skip; each maps to a MYDGX_INSTALL_* switch of deploy.sh.
+    enum OptionalComponent: String, CaseIterable, Identifiable {
+        case openwebui, searxng, docling, comfyui, whisper, tts, hashcat
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .openwebui: return "Open WebUI"
+            case .searxng: return "SearXNG"
+            case .docling: return "Docling OCR"
+            case .comfyui: return "ComfyUI"
+            case .whisper: return "Whisper"
+            case .tts: return String(localized: "Voz (TTS)")
+            case .hashcat: return "Hashcat"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .openwebui: return String(localized: "Chat web para todo el equipo")
+            case .searxng: return String(localized: "Búsqueda web privada en el chat")
+            case .docling: return String(localized: "OCR de PDF escaneados e imágenes")
+            case .comfyui: return String(localized: "Imagen y vídeo con FLUX.1 y Wan 2.1")
+            case .whisper: return String(localized: "Transcripción de voz a texto")
+            case .tts: return String(localized: "Síntesis de voz en la GPU")
+            case .hashcat: return String(localized: "Auditoría de contraseñas en GPU")
+            }
+        }
+
+        var requiresOpenWebUI: Bool { self == .searxng || self == .docling }
+    }
+
     struct InstallPhase: Identifiable, Equatable {
         let id: String
         let title: String
@@ -119,6 +152,7 @@ final class SparkSetupWizard: ObservableObject {
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var logURL: URL?
     @Published var sudoPassword = ""
+    @Published private(set) var components = Set(OptionalComponent.allCases)
 
     let profileID = UUID().uuidString
     private static let primedKey = "SparkSetupLocalNetworkPrimed"
@@ -169,6 +203,21 @@ final class SparkSetupWizard: ObservableObject {
 
     var needsKeyPassphrase: Bool {
         useExistingKey && existingKeyInfo?.encrypted == true && !existingKeyUnlocked
+    }
+
+    /// Only a first install picks components: on a reinstall deploy.sh removes the unchecked ones.
+    var offersComponentChoice: Bool {
+        facts?.mydgxInstalled == false
+    }
+
+    func setComponent(_ component: OptionalComponent, enabled: Bool) {
+        if enabled {
+            components.insert(component)
+            if component.requiresOpenWebUI { components.insert(.openwebui) }
+        } else {
+            components.remove(component)
+            if component == .openwebui { components.subtract([.searxng, .docling]) }
+        }
     }
 
     var needsSudoPassword: Bool {
@@ -557,6 +606,12 @@ final class SparkSetupWizard: ObservableObject {
         environment["MYDGX_KNOWN_HOSTS"] = SupportLayout.knownHosts.path
         environment["MYDGX_LANGUAGE"] = AppLanguage.active.rawValue
         environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        if offersComponentChoice {
+            for component in OptionalComponent.allCases {
+                environment["MYDGX_INSTALL_\(component.rawValue.uppercased())"] = components.contains(component) ? "1" : "0"
+            }
+            if !components.contains(.comfyui) { environment["MYDGX_INSTALL_COMFYUI_MODELS"] = "0" }
+        }
         process.environment = environment
         let output = Pipe()
         process.standardOutput = output

@@ -7,6 +7,7 @@ import System from 'system';
 
 import * as Config from './lib/config.js';
 import * as Jobs from './lib/jobs.js';
+import * as Setup from './lib/setup.js';
 import * as Ssh from './lib/ssh.js';
 import {_, activeLanguage, fmt, setLanguage} from './lib/i18n.js';
 import {execute, findProgram, shellQuote, stream} from './lib/process.js';
@@ -428,7 +429,11 @@ async function setup(request) {
             code = await run(inhibited(argv, _('Instalando MyDGX en el Spark')), {
                 cwd: source,
                 input: secret ? `${secret}\n` : null,
-                env: {MYDGX_KNOWN_HOSTS: Config.knownHostsFor(profile), MYDGX_LANGUAGE: activeLanguage()},
+                env: {
+                    MYDGX_KNOWN_HOSTS: Config.knownHostsFor(profile),
+                    MYDGX_LANGUAGE: activeLanguage(),
+                    ...(Array.isArray(request.components) ? Setup.componentEnvironment(request.components) : {}),
+                },
                 logStream: log,
                 onLine: raw => {
                     const line = raw.trim();

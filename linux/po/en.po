@@ -882,6 +882,30 @@ msgstr "This profile's public key cannot be found."
 msgid "No se pudo crear la clave SSH."
 msgstr "The SSH key could not be created."
 
+msgid "Chat web para todo el equipo"
+msgstr "Web chat for the whole team"
+
+msgid "Búsqueda web privada en el chat"
+msgstr "Private web search in chat"
+
+msgid "OCR de PDF escaneados e imágenes"
+msgstr "OCR for scanned PDFs and images"
+
+msgid "Imagen y vídeo con FLUX.1 y Wan 2.1"
+msgstr "Image and video with FLUX.1 and Wan 2.1"
+
+msgid "Transcripción de voz a texto"
+msgstr "Speech-to-text transcription"
+
+msgid "Voz (TTS)"
+msgstr "Speech (TTS)"
+
+msgid "Síntesis de voz en la GPU"
+msgstr "Speech synthesis on the GPU"
+
+msgid "Auditoría de contraseñas en GPU"
+msgstr "GPU password auditing"
+
 msgid "Escribe una IP (192.168.1.50) o un nombre (spark-1a2b.local)."
 msgstr "Enter an IP (192.168.1.50) or a name (spark-1a2b.local)."
 
@@ -1436,6 +1460,12 @@ msgstr "This is expected on a new rental (AxForge) or a reinstalled machine. Oth
 
 msgid "Sustituir huella"
 msgstr "Replace fingerprint"
+
+msgid "Herramientas que se instalan"
+msgstr "Tools to install"
+
+msgid "SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes."
+msgstr "SearXNG and Docling need Open WebUI. Anything you leave unchecked can be installed later from MyDGX, under System → Components."
 
 msgid "Contraseña de administrador (sudo)"
 msgstr "Administrator password (sudo)"

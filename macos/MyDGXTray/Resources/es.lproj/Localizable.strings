@@ -83,6 +83,7 @@
 "Asistente de instalación Spark: añadir e instalar otro Spark" = "Asistente de instalación Spark: añadir e instalar otro Spark";
 "Asistente de instalación Spark…" = "Asistente de instalación Spark…";
 "Atrás" = "Atrás";
+"Auditoría de contraseñas en GPU" = "Auditoría de contraseñas en GPU";
 "Autenticación requerida" = "Autenticación requerida";
 "Autenticación y certificados" = "Autenticación y certificados";
 "auto" = "auto";
@@ -107,12 +108,14 @@
 "Buscar mi Spark" = "Buscar mi Spark";
 "Buscar otra vez" = "Buscar otra vez";
 "Búsqueda finalizada sin resultados." = "Búsqueda finalizada sin resultados.";
+"Búsqueda web privada en el chat" = "Búsqueda web privada en el chat";
 "Calculando los archivos que deben copiarse." = "Calculando los archivos que deben copiarse.";
 "Cambiar equipo" = "Cambiar equipo";
 "Cancelar" = "Cancelar";
 "Cargando modelo" = "Cargando modelo";
 "Cerrar" = "Cerrar";
 "Certificado CA del servidor HTTPS" = "Certificado CA del servidor HTTPS";
+"Chat web para todo el equipo" = "Chat web para todo el equipo";
 "Clave" = "Clave";
 "Clave API (vacío conserva la actual)" = "Clave API (vacío conserva la actual)";
 "Clave API importada · conectando…" = "Clave API importada · conectando…";
@@ -278,6 +281,7 @@
 "Hace falta para instalar paquetes del sistema. Solo se usa durante la instalación." = "Hace falta para instalar paquetes del sistema. Solo se usa durante la instalación.";
 "Has elegido la clave pública (.pub). Elige el archivo sin extensión, que es la clave privada." = "Has elegido la clave pública (.pub). Elige el archivo sin extensión, que es la clave privada.";
 "Hay una versión nueva: %@. Se cerrará y volverá a abrir MyDGXTray; la configuración no cambia." = "Hay una versión nueva: %@. Se cerrará y volverá a abrir MyDGXTray; la configuración no cambia.";
+"Herramientas que se instalan" = "Herramientas que se instalan";
 "Host" = "Host";
 "hp" = "hp";
 "HTTP" = "HTTP";
@@ -286,6 +290,7 @@
 "Identificador de credencial" = "Identificador de credencial";
 "Idioma" = "Idioma";
 "Idioma del sistema (%@)" = "Idioma del sistema (%@)";
+"Imagen y vídeo con FLUX.1 y Wan 2.1" = "Imagen y vídeo con FLUX.1 y Wan 2.1";
 "Indica en Proyecto local un clon git de MyDGX" = "Indica en Proyecto local un clon git de MyDGX";
 "Inicia sesión en el Spark" = "Inicia sesión en el Spark";
 "Iniciando la conexión y los túneles seguros." = "Iniciando la conexión y los túneles seguros.";
@@ -408,6 +413,7 @@
 "Novedades" = "Novedades";
 "Nuevo equipo %lld" = "Nuevo equipo %lld";
 "NVIDIA MyDGX, %@" = "NVIDIA MyDGX, %@";
+"OCR de PDF escaneados e imágenes" = "OCR de PDF escaneados e imágenes";
 "Offline" = "Offline";
 "Online" = "Online";
 "Open WebUI no disponible" = "Open WebUI no disponible";
@@ -501,6 +507,7 @@
 "Se quitará del perfil Quick y liberará su memoria." = "Se quitará del perfil Quick y liberará su memoria.";
 "Se sincronizará %@ con %@, excluyendo secretos, datos y dependencias locales. Después se preparará y reiniciará MyDGX." = "Se sincronizará %@ con %@, excluyendo secretos, datos y dependencias locales. Después se preparará y reiniciará MyDGX.";
 "Se sustituirán %@ en %@." = "Se sustituirán %@ en %@.";
+"SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes." = "SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes.";
 "Seguir instalando" = "Seguir instalando";
 "Selecciona el volumen OEMDATA" = "Selecciona el volumen OEMDATA";
 "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh." = "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh.";
@@ -521,10 +528,12 @@
 "SSH rechazó la autenticación. Comprueba el usuario, la clave privada y sus permisos." = "SSH rechazó la autenticación. Comprueba el usuario, la clave privada y sus permisos.";
 "Suite de benchmarks" = "Suite de benchmarks";
 "Sustituir huella" = "Sustituir huella";
+"Síntesis de voz en la GPU" = "Síntesis de voz en la GPU";
 "Terminar" = "Terminar";
 "Tipo" = "Tipo";
 "Todavía no existe un log de despliegue para este equipo." = "Todavía no existe un log de despliegue para este equipo.";
 "total %@ > %@" = "total %@ > %@";
+"Transcripción de voz a texto" = "Transcripción de voz a texto";
 "Transferencia: %lld%%" = "Transferencia: %lld%%";
 "Tu clave está protegida con una frase de paso. Escríbela para desbloquearla; se guardará en el Llavero de macOS." = "Tu clave está protegida con una frase de paso. Escríbela para desbloquearla; se guardará en el Llavero de macOS.";
 "Túnel activo · %@" = "Túnel activo · %@";
@@ -549,6 +558,7 @@
 "Verificando versiones" = "Verificando versiones";
 "Verificar" = "Verificar";
 "Versión %@" = "Versión %@";
+"Voz (TTS)" = "Voz (TTS)";
 "Ya configurado · SSH actualizado %@ → %@" = "Ya configurado · SSH actualizado %@ → %@";
 "Ya está configurado · puerto anunciado sin verificar" = "Ya está configurado · puerto anunciado sin verificar";
 "Ya está configurado · SSH %@" = "Ya está configurado · SSH %@";

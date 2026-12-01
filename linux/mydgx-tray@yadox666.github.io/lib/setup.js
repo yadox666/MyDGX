@@ -93,6 +93,46 @@ export function factsDevice(facts) {
     return {brand, model, variant: guess.variant};
 }
 
+// Optional tools a first install can skip; each maps to a MYDGX_INSTALL_* switch of deploy.sh.
+export function optionalComponents() {
+    return [
+        {id: 'openwebui', title: 'Open WebUI', detail: _('Chat web para todo el equipo')},
+        {id: 'searxng', title: 'SearXNG', detail: _('Búsqueda web privada en el chat'), needsOpenWebUI: true},
+        {id: 'docling', title: 'Docling OCR', detail: _('OCR de PDF escaneados e imágenes'), needsOpenWebUI: true},
+        {id: 'comfyui', title: 'ComfyUI', detail: _('Imagen y vídeo con FLUX.1 y Wan 2.1')},
+        {id: 'whisper', title: 'Whisper', detail: _('Transcripción de voz a texto')},
+        {id: 'tts', title: _('Voz (TTS)'), detail: _('Síntesis de voz en la GPU')},
+        {id: 'hashcat', title: 'Hashcat', detail: _('Auditoría de contraseñas en GPU')},
+    ];
+}
+
+export function toggleComponent(selected, id, enabled) {
+    const next = new Set(selected);
+    const component = optionalComponents().find(item => item.id === id);
+    if (!component)
+        return next;
+    if (enabled) {
+        next.add(id);
+        if (component.needsOpenWebUI)
+            next.add('openwebui');
+    } else {
+        next.delete(id);
+        if (id === 'openwebui')
+            optionalComponents().filter(item => item.needsOpenWebUI).forEach(item => next.delete(item.id));
+    }
+    return next;
+}
+
+export function componentEnvironment(selected) {
+    const chosen = new Set(selected);
+    const env = {};
+    for (const {id} of optionalComponents())
+        env[`MYDGX_INSTALL_${id.toUpperCase()}`] = chosen.has(id) ? '1' : '0';
+    if (!chosen.has('comfyui'))
+        env.MYDGX_INSTALL_COMFYUI_MODELS = '0';
+    return env;
+}
+
 export function systemDescription(facts) {
     if (facts.dgxRelease)
         return facts.operatingSystem ? `${facts.dgxRelease} · ${facts.operatingSystem}` : facts.dgxRelease;

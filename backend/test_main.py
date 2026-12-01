@@ -8024,6 +8024,146 @@ class ProfileApiTests(unittest.TestCase):
                 db.path = original_path
 
 
+class ComponentInstallerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.original_db = db.path
+        db.path = self.root / "components.db"
+        db.initialize()
+
+    def tearDown(self) -> None:
+        db.path = self.original_db
+        self.directory.cleanup()
+
+    def test_pins_match_the_defaults_each_installer_falls_back_to(self) -> None:
+        pins = main_module.component_pins()
+        scripts = main_module.ROOT / "scripts"
+        expected = {
+            "install-openwebui.sh": f'OPENWEBUI_VERSION="${{3:-{pins["openwebui_version"]}}}"',
+            "install-searxng.sh": f'IMAGE="${{2:-{pins["searxng_image"]}}}"',
+            "install-comfyui.sh": f'COMFYUI_REF="${{2:-{pins["comfyui_ref"]}}}"',
+            "install-whisper.sh": f'BASE_IMAGE="${{2:-{pins["whisper_base_image"]}}}"',
+            "install-tts.sh": f'BASE_IMAGE="${{3:-{pins["tts_base_image"]}}}"',
+            "install-hashcat.sh": f'VERSION="${{MYDGX_HASHCAT_VERSION:-{pins["hashcat_version"]}}}"',
+        }
+        for script, line in expected.items():
+            self.assertIn(line, (scripts / script).read_text(encoding="utf-8"), script)
+        self.assertIn(f'DEFAULT_MODEL="${{3:-{pins["whisper_model"]}}}"', (scripts / "install-whisper.sh").read_text())
+        self.assertTrue(pins["docling_image"].startswith("quay.io/docling-project/"))
+        self.assertEqual(set(main_module.COMPONENT_CATALOG), {
+            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat",
+        })
+
+    def test_build_fingerprint_matches_the_installer_shell_pipeline(self) -> None:
+        digest = shutil.which("sha256sum")
+        if not digest:
+            self.skipTest("sha256sum not available")
+        script = (main_module.ROOT / "scripts" / "install-tts.sh").read_text(encoding="utf-8")
+        self.assertIn("-not -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z", script)
+        folder = self.root / "app" / "services" / "tts"
+        (folder / "engines").mkdir(parents=True)
+        (folder / "__pycache__").mkdir()
+        for name, body in {
+            "Dockerfile": "FROM x\n", "constraints.txt": "a\n", "engines/f5.txt": "f5\n",
+            "__pycache__/server.pyc": "junk", "server.py": "print(1)\n",
+        }.items():
+            (folder / name).write_text(body)
+        shell = subprocess.run(
+            ["bash", "-c",
+             'ROOT="$1"; { printf "base=%s\\n" "ubuntu:24.04"; '
+             "find \"$ROOT/services/tts\" -type f -not -path '*/__pycache__/*' -print0 | "
+             'LC_ALL=C sort -z | xargs -0 sha256sum | sed "s#$ROOT/##"; } | sha256sum | cut -d" " -f1',
+             "_", str(self.root / "app")],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        with patch("backend.main.ROOT", self.root / "app"):
+            python = main_module.service_build_fingerprint("ubuntu:24.04", folder, True)
+        self.assertEqual(python, shell)
+
+    def test_report_marks_missing_outdated_and_installed_components(self) -> None:
+        data = self.root / "data"
+        (data / "hashcat").mkdir(parents=True)
+        (data / "hashcat" / "VERSION").write_text("7.0.0\n")
+        searxng = data / "searxng"
+        searxng.mkdir()
+        for name in ("enabled", "settings.yml"):
+            (searxng / name).write_text("x")
+        pins = main_module.component_pins()
+        (searxng / "image").write_text(pins["searxng_image"] + "\n")
+        requirements = {"docker": False, "systemd": True, "helper": False}
+        with (
+            patch("backend.main.COMPONENT_DATA_ROOT", data),
+            patch("backend.main.component_requirements", return_value=requirements),
+            patch("backend.main.docling_installed", return_value=False),
+            patch("backend.main.managed_comfyui_enabled", return_value=False),
+        ):
+            report = main_module.components_report()
+        by_id = {item["id"]: item for item in report["components"]}
+        self.assertEqual(by_id["hashcat"]["status"], "outdated")
+        self.assertEqual(by_id["hashcat"]["pinned_version"], pins["hashcat_version"])
+        self.assertEqual(by_id["searxng"]["status"], "installed")
+        self.assertEqual(by_id["openwebui"]["status"], "missing")
+        self.assertEqual(by_id["docling"]["unmet"], ["docker"])
+        self.assertEqual(by_id["whisper"]["unmet"], ["docker", "helper"])
+        self.assertEqual(by_id["comfyui"]["unmet"], ["helper"])
+        self.assertEqual(by_id["hashcat"]["unmet"], [])
+        self.assertIsNone(report["job"])
+
+    def test_install_requires_the_exact_confirmation_one_job_and_met_requirements(self) -> None:
+        report = {"components": [
+            {"id": "hashcat", "unmet": []},
+            {"id": "whisper", "unmet": ["helper"]},
+        ]}
+        with (
+            patch("backend.main.components_report", return_value=report),
+            patch("backend.main.run_component_install", new=AsyncMock()) as runner,
+            TestClient(app) as client,
+        ):
+            unknown = client.post("/api/components/ollama/install", json={"confirm": "INSTALAR OLLAMA"})
+            wrong = client.post("/api/components/hashcat/install", json={"confirm": "INSTALAR"})
+            blocked = client.post("/api/components/whisper/install", json={"confirm": "INSTALAR WHISPER"})
+            started = client.post("/api/components/hashcat/install", json={"confirm": "INSTALAR HASHCAT"})
+            db.execute("UPDATE jobs SET status='running' WHERE id=?", (started.json()["job_id"],))
+            busy = client.post("/api/components/hashcat/install", json={"confirm": "INSTALAR HASHCAT"})
+        self.assertEqual(
+            [unknown.status_code, wrong.status_code, blocked.status_code, started.status_code, busy.status_code],
+            [404, 400, 409, 200, 409],
+        )
+        runner.assert_awaited_once_with(started.json()["job_id"], "hashcat")
+
+    def test_install_job_reports_script_progress_and_redacted_failures(self) -> None:
+        script = self.root / "install-component.sh"
+        script.write_text(
+            "echo '::progress 40 Instalando Hashcat 7.1.2'\n"
+            'if [[ "$1" == "hashcat" ]]; then exit 0; fi\n'
+            "echo 'ERROR: token=abcdefghijklmnopqrstuvwxyz0123456789 rechazado'\n"
+            "exit 3\n"
+        )
+        progress: list[tuple[str, float, str]] = []
+        original_update = db.update_job
+
+        def record(job_id: str, status: str, value: float, message: str) -> None:
+            progress.append((status, value, message))
+            original_update(job_id, status, value, message)
+
+        with (
+            patch("backend.main.COMPONENT_INSTALL_SCRIPT", script),
+            patch("backend.main.ROOT", self.root),
+            patch.object(db, "update_job", side_effect=record),
+        ):
+            ok = db.create_job("component.install", "hashcat")
+            asyncio.run(main_module.run_component_install(ok, "hashcat"))
+            failed = db.create_job("component.install", "tts")
+            asyncio.run(main_module.run_component_install(failed, "tts"))
+        self.assertIn(("running", 40, "Instalando Hashcat 7.1.2"), progress)
+        jobs = {row["id"]: row for row in db.rows("SELECT id,status,message FROM jobs")}
+        self.assertEqual(jobs[ok]["status"], "completed")
+        self.assertEqual(jobs[failed]["status"], "failed")
+        self.assertIn("MyDGX TTS: ERROR:", jobs[failed]["message"])
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz0123456789", jobs[failed]["message"])
+
+
 class GgufTemplateSafetyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()

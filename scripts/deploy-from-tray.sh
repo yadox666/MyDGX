@@ -91,60 +91,21 @@ print(config["port"])
 PY
 )"
 searxng_enabled=0
-searxng_query_url=""
 if [[ -f "$HOME/.local/share/mydgx/searxng/enabled" &&
       -f "$HOME/.local/share/mydgx/searxng/settings.yml" &&
       -f "$HOME/.local/share/mydgx/searxng/image" ]]; then
   searxng_enabled=1
-  searxng_query_url="http://127.0.0.1:8888/search"
 fi
 comfyui_enabled=0
-comfyui_workflow=""
-comfyui_nodes=""
 if [[ -f "$HOME/.local/share/mydgx/comfyui/enabled" &&
       -f "$HOME/.local/share/mydgx/comfyui/comfyui.env" ]]; then
   comfyui_enabled=1
-  comfyui_workflow="$ROOT/config/comfyui/image-workflow-api.json"
-  comfyui_nodes="$ROOT/config/comfyui/image-workflow-nodes.json"
 fi
-tool_api_key="$(
-  ./.venv/bin/python - "$ROOT/.env" <<'PY'
-import pathlib
-import re
-import secrets
-import sys
-
-path = pathlib.Path(sys.argv[1])
-lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-key = ""
-for line in lines:
-    if line.startswith("OPENWEBUI_TOOL_API_KEY="):
-        key = line.split("=", 1)[1].strip().strip("'\"")
-        break
-if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", key):
-    key = secrets.token_urlsafe(48)
-output = [
-    line for line in lines
-    if not line.startswith("OPENWEBUI_TOOL_API_KEY=")
-]
-output.append(f"OPENWEBUI_TOOL_API_KEY={key}")
-temporary = path.with_suffix(".new")
-temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
-temporary.chmod(0o600)
-temporary.replace(path)
-print(key)
-PY
-)"
-mydgx_port="$(./.venv/bin/python -c 'from backend.main import settings; print(settings.port)')"
-./scripts/install-openwebui.sh \
-  "$ROOT" \
-  "$gateway_port" \
-  "${MYDGX_OPENWEBUI_VERSION:-0.13.4}" \
-  "$searxng_query_url" \
-  "$comfyui_workflow" \
-  "$comfyui_nodes" \
-  "$tool_api_key" \
-  "$mydgx_port"
+# shellcheck source=lib/openwebui-wiring.sh
+source "$ROOT/scripts/lib/openwebui-wiring.sh"
+# shellcheck source=../config/components.env
+source "$ROOT/config/components.env"
+configure_openwebui "$ROOT" "${MYDGX_OPENWEBUI_VERSION:-$MYDGX_PIN_OPENWEBUI_VERSION}"
 
 ./.venv/bin/python - "$ROOT/.env" "$OPENWEBUI_PUBLIC_URL" <<'PY'
 import pathlib

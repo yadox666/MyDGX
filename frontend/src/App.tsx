@@ -59,6 +59,7 @@ import {
   ChevronDown,
   ListPlus,
   Upload,
+  Volume2,
   X,
   Zap,
   ChefHat,
@@ -8949,6 +8950,149 @@ type SystemBackup = { name: string; size: number; created_at: string; secrets?: 
 
 const BACKUP_MIN_PASSPHRASE = 12;
 
+type ComponentRequirement = "docker" | "systemd" | "helper";
+type InstallableComponent = {
+  id: string;
+  name: string;
+  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security";
+  status: "missing" | "outdated" | "installed";
+  installed_version: string;
+  pinned_version: string;
+  version_checked: boolean;
+  unmet: ComponentRequirement[];
+};
+type ComponentsReport = {
+  components: InstallableComponent[];
+  requirements: Record<ComponentRequirement, boolean>;
+  job: { id: string; target: string; status: string; progress: number; message: string } | null;
+};
+
+const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> = {
+  chat: MessageSquare,
+  search: Search,
+  ocr: ScanText,
+  image: ImageIcon,
+  transcription: Mic,
+  voice: Volume2,
+  security: KeyRound,
+};
+
+function shortComponentVersion(value: string): string {
+  const digest = value.match(/@sha256:([0-9a-f]{12})/);
+  if (digest) return `${value.split("@")[0].split("/").pop()} @${digest[1]}`;
+  return /^[0-9a-f]{40}$/.test(value) ? value.slice(0, 12) : value;
+}
+
+function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: string, error?: boolean) => void }) {
+  const [report, setReport] = useState<ComponentsReport | null>(null);
+  const load = useCallback(() => {
+    api<ComponentsReport>("/api/components")
+      .then(setReport)
+      .catch((error: Error) => notify(error.message, true));
+  }, [notify]);
+  useEffect(load, [load]);
+  const jobState = jobs
+    .filter((job) => job.kind === "component.install")
+    .map((job) => `${job.id}:${job.status}`)
+    .join("|");
+  useEffect(() => { if (jobState) load(); }, [jobState, load]);
+
+  const activeJob = jobs.find((job) => job.kind === "component.install" && ["queued", "running"].includes(job.status)) ?? report?.job ?? null;
+  const maintenanceActive = jobs.some((job) => ["system.update", "system.repair", "system.firmware"].includes(job.kind) && ["queued", "running"].includes(job.status));
+  const descriptions: Record<string, string> = {
+    openwebui: t("Chat web multiusuario conectado al gateway de MyDGX; usa la búsqueda, el OCR y la generación de imágenes que estén instalados."),
+    searxng: t("Búsqueda web privada y local para Open WebUI y el asistente de MyDGX."),
+    docling: t("OCR de PDF escaneados, imágenes y documentos de Office para Open WebUI, con EasyOCR (es, en) en CUDA. Arranca bajo demanda."),
+    comfyui: t("Generación de imagen y vídeo con FLUX.1 Schnell y Wan 2.1 para Open WebUI y el Laboratorio IA."),
+    whisper: t("Transcripción de voz a texto en la GPU para Open WebUI, el chat y el Laboratorio IA."),
+    tts: t("Runtime CUDA de síntesis de voz; los motores (F5, Chatterbox, OmniVoice, Qwen3) se añaden desde Modelos."),
+    hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
+  };
+  const requirementLabels: Record<ComponentRequirement, string> = {
+    docker: t("Docker con acceso para el usuario de MyDGX"),
+    systemd: "systemd",
+    helper: t("instalador con permisos (un deploy con --repair --interactive)"),
+  };
+  const counts = (report?.components ?? []).reduce((total, item) => ({ ...total, [item.status]: (total[item.status] ?? 0) + 1 }), {} as Record<string, number>);
+
+  async function install(component: InstallableComponent) {
+    const action = component.status === "missing" ? t("Instalar") : t("Actualizar");
+    const message = [
+      t("{action} {name} con la versión fijada en esta versión de MyDGX ({version}).", { action, name: component.name, version: shortComponentVersion(component.pinned_version) }),
+      ["comfyui", "docling", "whisper", "tts"].includes(component.id) ? t("La descarga ocupa varios GB y puede tardar bastante.") : "",
+      ["searxng", "docling", "comfyui"].includes(component.id) ? t("Open WebUI se reiniciará para conectarlo.") : "",
+    ].filter(Boolean).join("\n\n");
+    if (!await confirmDialog(message, { confirmLabel: action })) return;
+    try {
+      await api(`/api/components/${component.id}/install`, { method: "POST", body: JSON.stringify({ confirm: `INSTALAR ${component.id.toUpperCase()}` }) });
+      notify(t("Instalación de {name} iniciada", { name: component.name }));
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
+
+  return <div className="components-panel">
+    <Card className="components-hero">
+      <div className="backup-hero-icon"><PackageCheck size={26} /></div>
+      <div className="backup-hero-copy">
+        <span className="backup-eyebrow">{t("COMPONENTES")}</span>
+        <h3>{t("Herramientas de esta versión de MyDGX")}</h3>
+        <p>{t("Instala lo que falte o actualiza lo que haya quedado atrás, con las versiones y modelos fijados en esta versión.")}</p>
+      </div>
+      <div className="components-summary">
+        <span className="ok">{t("{count} al día", { count: counts.installed ?? 0 })}</span>
+        {(counts.outdated ?? 0) > 0 && <span className="warn">{t("{count} por actualizar", { count: counts.outdated })}</span>}
+        {(counts.missing ?? 0) > 0 && <span>{t("{count} sin instalar", { count: counts.missing })}</span>}
+      </div>
+      {report && !report.requirements.helper && report.requirements.systemd && <div className="components-helper-note">
+        <ShieldAlert size={15} />
+        <span>{t("Whisper, la voz y los servicios nuevos necesitan el instalador con permisos. Despliega una vez desde el Mac con --repair --interactive; después todo se instala desde aquí sin contraseña.")}</span>
+      </div>}
+    </Card>
+    {activeJob && <Card className="components-job">
+      <RefreshCw className="spin" size={16} />
+      <div>
+        <strong>{t("Instalando {name}", { name: report?.components.find((item) => item.id === activeJob.target)?.name ?? activeJob.target })}</strong>
+        <small>{activeJob.message}</small>
+      </div>
+      <div className="components-job-bar"><span style={{ width: `${Math.max(2, activeJob.progress)}%` }} /></div>
+    </Card>}
+    <div className="components-grid">
+      {(report?.components ?? []).map((component) => {
+        const Icon = COMPONENT_ICONS[component.category] ?? Boxes;
+        const blocked = component.unmet.length > 0;
+        const busy = activeJob?.target === component.id;
+        return <Card className={`component-card status-${component.status}`} key={component.id}>
+          <div className="component-card-head">
+            <span className="component-icon"><Icon size={18} /></span>
+            <div>
+              <strong>{component.name}</strong>
+              <b className={`component-status ${component.status}`}>
+                {component.status === "installed" ? (component.version_checked ? t("Al día") : t("Instalado")) : component.status === "outdated" ? t("Por actualizar") : t("Sin instalar")}
+              </b>
+            </div>
+          </div>
+          <p>{descriptions[component.id]}</p>
+          <dl>
+            <dt>{t("Fijado")}</dt><dd title={component.pinned_version}>{shortComponentVersion(component.pinned_version) || "—"}</dd>
+            {component.installed_version && component.status !== "missing" && <><dt>{t("Instalado")}</dt><dd title={component.installed_version}>{shortComponentVersion(component.installed_version)}</dd></>}
+          </dl>
+          {blocked && <small className="component-blocked"><TriangleAlert size={13} /> {t("Requiere {items}", { items: component.unmet.map((item) => requirementLabels[item]).join(", ") })}</small>}
+          {component.status !== "installed" || !component.version_checked ? null : <small className="component-current"><CheckCircle2 size={13} /> {t("Coincide con la versión fijada")}</small>}
+          {component.status !== "installed" && <button
+            className={`button ${component.status === "missing" ? "primary" : "secondary"}`}
+            disabled={blocked || Boolean(activeJob) || maintenanceActive}
+            onClick={() => void install(component)}
+          >
+            {busy ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}{component.status === "missing" ? t("Instalar") : t("Actualizar")}
+          </button>}
+        </Card>;
+      })}
+    </div>
+  </div>;
+}
+
 function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [backups, setBackups] = useState<SystemBackup[] | null>(null);
   const [creating, setCreating] = useState(false);
@@ -9362,7 +9506,7 @@ function OpenPortsCard() {
 }
 
 function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "overview" }: { config: Config | null; jobs: Job[]; overview: Overview | null; notify: (message: string, error?: boolean) => void; onOpenLab: () => void; initialTab?: "overview" | "health" }) {
-  const [systemTab, setSystemTab] = useState<"overview" | "health" | "backups">(initialTab);
+  const [systemTab, setSystemTab] = useState<"overview" | "health" | "components" | "backups">(initialTab);
   const [healthCenter, setHealthCenter] = useState<HealthCenter | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [services, setServices] = useState<Array<Record<string, unknown>>>([]);
@@ -9504,10 +9648,13 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
           <Activity size={14} />{" "}{t("Health Center")}
           {healthCenter && (healthCenter.summary.critical + healthCenter.summary.warning) > 0 && <b className={`tab-count ${healthCenter.summary.critical ? "critical" : "warning"}`}>{healthCenter.summary.critical + healthCenter.summary.warning}</b>}
         </button>
+        <button className={systemTab === "components" ? "active" : ""} onClick={() => setSystemTab("components")}><PackageCheck size={14} />{" "}{t("Componentes")}</button>
         <button className={systemTab === "backups" ? "active" : ""} onClick={() => setSystemTab("backups")}><DatabaseBackup size={14} />{" "}{t("Copia de seguridad")}</button>
       </div>
       {systemTab === "backups"
         ? <BackupsPanel notify={notify} />
+        : systemTab === "components"
+        ? <ComponentsPanel jobs={jobs} notify={notify} />
         : systemTab === "health"
         ? <HealthCenterPanel health={healthCenter} loading={healthLoading} onRefresh={loadHealth} notify={notify} />
         : <>

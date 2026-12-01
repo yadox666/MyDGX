@@ -83,6 +83,7 @@
 "Asistente de instalación Spark: añadir e instalar otro Spark" = "Spark Setup Assistant: add and install another Spark";
 "Asistente de instalación Spark…" = "Spark Setup Assistant…";
 "Atrás" = "Back";
+"Auditoría de contraseñas en GPU" = "GPU password auditing";
 "Autenticación requerida" = "Authentication required";
 "Autenticación y certificados" = "Authentication and certificates";
 "auto" = "auto";
@@ -107,12 +108,14 @@
 "Buscar mi Spark" = "Find my Spark";
 "Buscar otra vez" = "Search again";
 "Búsqueda finalizada sin resultados." = "Search finished with no results.";
+"Búsqueda web privada en el chat" = "Private web search in chat";
 "Calculando los archivos que deben copiarse." = "Calculating which files need to be copied.";
 "Cambiar equipo" = "Switch device";
 "Cancelar" = "Cancel";
 "Cargando modelo" = "Loading model";
 "Cerrar" = "Close";
 "Certificado CA del servidor HTTPS" = "HTTPS server CA certificate";
+"Chat web para todo el equipo" = "Web chat for the whole team";
 "Clave" = "Key";
 "Clave API (vacío conserva la actual)" = "API key (leave empty to keep current)";
 "Clave API importada · conectando…" = "API key imported · connecting…";
@@ -278,6 +281,7 @@
 "Hace falta para instalar paquetes del sistema. Solo se usa durante la instalación." = "Needed to install system packages. Only used during installation.";
 "Has elegido la clave pública (.pub). Elige el archivo sin extensión, que es la clave privada." = "You chose the public key (.pub). Choose the file without an extension, which is the private key.";
 "Hay una versión nueva: %@. Se cerrará y volverá a abrir MyDGXTray; la configuración no cambia." = "A new version is available: %@. MyDGXTray will quit and reopen; your settings won’t change.";
+"Herramientas que se instalan" = "Tools to install";
 "Host" = "Host";
 "hp" = "hp";
 "HTTP" = "HTTP";
@@ -286,6 +290,7 @@
 "Identificador de credencial" = "Credential identifier";
 "Idioma" = "Language";
 "Idioma del sistema (%@)" = "System language (%@)";
+"Imagen y vídeo con FLUX.1 y Wan 2.1" = "Image and video with FLUX.1 and Wan 2.1";
 "Indica en Proyecto local un clon git de MyDGX" = "Set Local project to a git clone of MyDGX";
 "Inicia sesión en el Spark" = "Sign in to the Spark";
 "Iniciando la conexión y los túneles seguros." = "Starting the connection and secure tunnels.";
@@ -408,6 +413,7 @@
 "Novedades" = "What’s new";
 "Nuevo equipo %lld" = "New device %lld";
 "NVIDIA MyDGX, %@" = "NVIDIA MyDGX, %@";
+"OCR de PDF escaneados e imágenes" = "OCR for scanned PDFs and images";
 "Offline" = "Offline";
 "Online" = "Online";
 "Open WebUI no disponible" = "Open WebUI unavailable";
@@ -501,6 +507,7 @@
 "Se quitará del perfil Quick y liberará su memoria." = "It will be removed from the Quick profile and its memory freed.";
 "Se sincronizará %@ con %@, excluyendo secretos, datos y dependencias locales. Después se preparará y reiniciará MyDGX." = "%@ will be synced to %@, excluding secrets, data, and local dependencies. MyDGX will then be set up and restarted.";
 "Se sustituirán %@ en %@." = "%@ in %@ will be replaced.";
+"SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes." = "SearXNG and Docling need Open WebUI. Anything you leave unchecked can be installed later from MyDGX, under System → Components.";
 "Seguir instalando" = "Keep installing";
 "Selecciona el volumen OEMDATA" = "Select the OEMDATA volume";
 "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh." = "In Local project, select a MyDGX folder that contains start.sh.";
@@ -521,10 +528,12 @@
 "SSH rechazó la autenticación. Comprueba el usuario, la clave privada y sus permisos." = "SSH rejected authentication. Check the user, the private key, and its permissions.";
 "Suite de benchmarks" = "Benchmark suite";
 "Sustituir huella" = "Replace fingerprint";
+"Síntesis de voz en la GPU" = "Speech synthesis on the GPU";
 "Terminar" = "Finish";
 "Tipo" = "Type";
 "Todavía no existe un log de despliegue para este equipo." = "There’s no deployment log for this device yet.";
 "total %@ > %@" = "total %@ > %@";
+"Transcripción de voz a texto" = "Speech-to-text transcription";
 "Transferencia: %lld%%" = "Transfer: %lld%%";
 "Tu clave está protegida con una frase de paso. Escríbela para desbloquearla; se guardará en el Llavero de macOS." = "Your key is protected with a passphrase. Enter it to unlock the key; it will be saved in the macOS Keychain.";
 "Túnel activo · %@" = "Tunnel active · %@";
@@ -549,6 +558,7 @@
 "Verificando versiones" = "Verifying versions";
 "Verificar" = "Verify";
 "Versión %@" = "Version %@";
+"Voz (TTS)" = "Speech (TTS)";
 "Ya configurado · SSH actualizado %@ → %@" = "Already configured · SSH updated %@ → %@";
 "Ya está configurado · puerto anunciado sin verificar" = "Already set up · advertised port not verified";
 "Ya está configurado · SSH %@" = "Already configured · SSH %@";

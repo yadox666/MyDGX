@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Installs or updates one optional component on the DGX, as the service user, with the versions
+# pinned in config/components.env. The dashboard runs it as a job; "::progress N text" lines
+# report progress. Steps that need root go through the mydgx-components helper.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+# shellcheck source=lib/language.sh
+source "$ROOT/scripts/lib/language.sh"
+# shellcheck source=lib/openwebui-wiring.sh
+source "$ROOT/scripts/lib/openwebui-wiring.sh"
+# shellcheck source=../config/components.env
+source "$ROOT/config/components.env"
+
+COMPONENT="${1:-}"
+DATA="$HOME/.local/share/mydgx"
+HELPER=/usr/local/libexec/mydgx-components
+
+fail() {
+  printf 'ERROR: %s\n' "$(pick "$@")" >&2
+  exit 1
+}
+progress() {
+  printf '::progress %s %s\n' "$1" "$(pick "$2" "$3")"
+}
+
+case "$COMPONENT" in
+  openwebui|searxng|docling|comfyui|whisper|tts|hashcat) ;;
+  *) fail "Componente desconocido: ${COMPONENT:-vacío}" "Unknown component: ${COMPONENT:-empty}" ;;
+esac
+[[ -x "$ROOT/.venv/bin/python" ]] || fail "MyDGX no está instalado en $ROOT." "MyDGX is not installed at $ROOT."
+
+systemd_active() {
+  [[ -d /run/systemd/system ]] && systemctl show-environment >/dev/null 2>&1
+}
+docker_usable() {
+  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
+}
+root_helper() {
+  [[ -x "$HELPER" ]] ||
+    fail "Falta el instalador con permisos de MyDGX; ejecuta una vez un deploy con --repair --interactive." \
+      "MyDGX's privileged installer is missing; run a deploy with --repair --interactive once."
+  sudo -n "$HELPER" "$1"
+}
+openwebui_installed() {
+  [[ -x "$DATA/open-webui/venv/bin/open-webui" ]]
+}
+rewire_openwebui() {
+  openwebui_installed || return 0
+  progress 85 "Conectando Open WebUI con los componentes instalados" "Connecting Open WebUI to the installed components"
+  configure_openwebui "$ROOT" "$MYDGX_PIN_OPENWEBUI_VERSION"
+  if systemd_active && [[ -f /etc/systemd/system/open-webui.service ]]; then
+    sudo -n systemctl restart open-webui
+  fi
+}
+# A new unit is enabled and started; an existing one keeps its state and is only restarted if it was
+# running, so an update doesn't bring back a service stopped to free memory.
+enable_unit() {
+  local existed=0 active=0
+  systemd_active || return 0
+  [[ ! -f "/etc/systemd/system/$1.service" ]] || existed=1
+  systemctl is-active --quiet "$1" && active=1
+  root_helper units
+  [[ -f "/etc/systemd/system/$1.service" ]] || return 0
+  if [[ "$existed" == "0" ]]; then
+    sudo -n systemctl enable --now "$1"
+  elif [[ "$active" == "1" ]]; then
+    sudo -n systemctl restart "$1"
+  fi
+}
+
+progress 5 "Preparando $COMPONENT" "Preparing $COMPONENT"
+case "$COMPONENT" in
+  openwebui)
+    progress 15 "Instalando Open WebUI $MYDGX_PIN_OPENWEBUI_VERSION" "Installing Open WebUI $MYDGX_PIN_OPENWEBUI_VERSION"
+    configure_openwebui "$ROOT" "$MYDGX_PIN_OPENWEBUI_VERSION"
+    if systemd_active; then
+      progress 80 "Creando el servicio de Open WebUI" "Creating the Open WebUI service"
+      root_helper units
+      sudo -n systemctl restart open-webui
+    fi
+    ;;
+  searxng)
+    mode=native
+    docker_usable && mode=container
+    progress 15 "Instalando SearXNG ($mode)" "Installing SearXNG ($mode)"
+    ./scripts/install-searxng.sh "$DATA/searxng" "$MYDGX_PIN_SEARXNG_IMAGE" "$mode"
+    progress 70 "Creando el servicio de SearXNG" "Creating the SearXNG service"
+    enable_unit mydgx-searxng
+    rewire_openwebui
+    ;;
+  docling)
+    docker_usable || fail "Docling necesita Docker con acceso para este usuario." "Docling requires Docker access for this user."
+    progress 15 "Descargando la imagen de Docling (varios GB)" "Downloading the Docling image (several GB)"
+    ./scripts/install-docling.sh install "$DATA/docling" "$MYDGX_PIN_DOCLING_IMAGE"
+    progress 70 "Arrancando Docling" "Starting Docling"
+    ./scripts/install-docling.sh start "$DATA/docling"
+    rewire_openwebui
+    ;;
+  comfyui)
+    progress 15 "Instalando ComfyUI con FLUX.1 Schnell y Wan 2.1 (descarga grande)" "Installing ComfyUI with FLUX.1 Schnell and Wan 2.1 (large download)"
+    ./scripts/install-comfyui.sh "$ROOT" "$MYDGX_PIN_COMFYUI_REF" 1
+    progress 75 "Creando el servicio de ComfyUI" "Creating the ComfyUI service"
+    enable_unit mydgx-comfyui
+    rewire_openwebui
+    ;;
+  whisper)
+    systemd_active && docker_usable ||
+      fail "Whisper necesita Docker y systemd." "Whisper requires Docker and systemd."
+    progress 15 "Construyendo Whisper ($MYDGX_PIN_WHISPER_MODEL) sobre NVIDIA PyTorch" "Building Whisper ($MYDGX_PIN_WHISPER_MODEL) on NVIDIA PyTorch"
+    root_helper whisper
+    ;;
+  tts)
+    systemd_active && docker_usable ||
+      fail "La síntesis de voz necesita Docker y systemd." "Speech synthesis requires Docker and systemd."
+    progress 15 "Construyendo el runtime de voz CUDA" "Building the CUDA speech runtime"
+    root_helper tts
+    ;;
+  hashcat)
+    progress 15 "Instalando Hashcat $MYDGX_PIN_HASHCAT_VERSION" "Installing Hashcat $MYDGX_PIN_HASHCAT_VERSION"
+    MYDGX_HASHCAT_VERSION="$MYDGX_PIN_HASHCAT_VERSION" ./scripts/install-hashcat.sh
+    ;;
+esac
+progress 100 "$COMPONENT instalado" "$COMPONENT installed"

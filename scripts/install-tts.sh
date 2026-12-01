@@ -30,7 +30,7 @@ force_install="${MYDGX_FORCE_INSTALL:-0}"
 fingerprint="$(
   {
     printf 'base=%s\n' "$BASE_IMAGE"
-    find "$ROOT/services/tts" -type f -print0 | sort -z | xargs -0 sha256sum |
+    find "$ROOT/services/tts" -type f -not -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum |
       sed "s#$ROOT/##"
   } | sha256sum | cut -d' ' -f1
 )"

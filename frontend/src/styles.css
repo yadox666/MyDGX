@@ -2196,6 +2196,40 @@ select { height: 34px; min-width: 170px; padding: 0 30px 0 10px; }
 .add-to-profile-context > span { font-weight: 600; }
 .add-to-profile-context .quick-context-slider { flex: 1; }
 .add-to-profile-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.components-panel { display: grid; gap: 16px; }
+.components-hero { padding: 22px; display: grid; grid-template-columns: 54px minmax(0, 1fr) auto; align-items: center; gap: 16px 18px; box-shadow: none; background: radial-gradient(circle at 0 0, color-mix(in srgb, var(--accent) 16%, transparent), transparent 55%), var(--surface); }
+.components-summary { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.components-summary span { padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); font-size: calc(12px * var(--font-scale)); font-weight: 700; }
+.components-summary .ok { color: var(--accent-strong); border-color: color-mix(in srgb, var(--accent-strong) 40%, transparent); }
+.components-summary .warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+.components-helper-note { grid-column: 1 / -1; display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 12px; background: color-mix(in srgb, var(--amber) 10%, transparent); color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); line-height: 1.45; }
+.components-helper-note svg { flex: none; margin-top: 2px; color: var(--amber); }
+.components-job { padding: 14px 18px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 12px; box-shadow: none; }
+.components-job > div:not(.components-job-bar) { display: grid; gap: 2px; min-width: 0; }
+.components-job small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.components-job-bar { grid-column: 1 / -1; height: 6px; border-radius: 999px; background: var(--surface-raised); overflow: hidden; }
+.components-job-bar span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s ease; }
+.components-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.component-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; box-shadow: none; }
+.component-card.status-outdated { border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); }
+.component-card-head { display: flex; align-items: center; gap: 10px; }
+.component-card-head > div { display: grid; gap: 2px; }
+.component-icon { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 10px; background: var(--accent-soft); color: var(--accent-strong); }
+.component-status { font-size: calc(11px * var(--font-scale)); font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--text-muted); }
+.component-status.installed { color: var(--accent-strong); }
+.component-status.outdated { color: var(--amber); }
+.component-card p { margin: 0; color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); line-height: 1.45; flex: 1; }
+.component-card dl { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; font-size: calc(12px * var(--font-scale)); }
+.component-card dt { color: var(--text-muted); }
+.component-card dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.component-blocked, .component-current { display: flex; align-items: center; gap: 5px; font-size: calc(12px * var(--font-scale)); }
+.component-blocked { color: var(--amber); }
+.component-current { color: var(--text-muted); }
+.component-card .button { align-self: flex-start; }
+@media (max-width: 720px) {
+  .components-hero { grid-template-columns: 54px minmax(0, 1fr); }
+  .components-summary { grid-column: 1 / -1; justify-content: flex-start; }
+}
 .backup-panel { display: grid; gap: 16px; }
 .backup-hero { padding: 22px; display: grid; grid-template-columns: 54px minmax(0, 1fr) auto; align-items: center; gap: 16px 18px; box-shadow: none; background: radial-gradient(circle at 0 0, color-mix(in srgb, var(--accent) 16%, transparent), transparent 55%), var(--surface); }
 .backup-hero-icon { width: 54px; height: 54px; display: grid; place-items: center; border-radius: 15px; background: var(--text); color: var(--surface); }

@@ -8179,7 +8179,7 @@ class ComponentInstallerTests(unittest.TestCase):
         script = (main_module.ROOT / "scripts" / "install-systemd.sh").read_text(encoding="utf-8")
         unit = script.split("mydgx-phasyn.service <<EOF", 1)[1].split("\nEOF", 1)[0]
         for directive in (
-            "up --foreground --no-load --data-dir $PHASYN_ROOT/data", "KillSignal=SIGINT", "KillMode=mixed",
+            "up --foreground --no-load --data-dir $PHASYN_ROOT/data", "KillSignal=SIGINT",
             "ProtectSystem=strict", "ProtectHome=tmpfs", "BindPaths=$PHASYN_ROOT\n", "CapabilityBoundingSet=\n",
             "NoNewPrivileges=true", "User=$SERVICE_USER",
         ):

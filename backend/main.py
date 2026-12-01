@@ -25646,6 +25646,40 @@ SCRIPT_INTERPRETERS = re.compile(r"(python[0-9.]*|node|bun|deno|java|ruby|perl)"
 EPHEMERAL_UDP_PORTS = range(32768, 61000)
 DOCKER_PORT_MAPPING = re.compile(r"(?:(\[[0-9a-f:]*\]|[0-9.]+):)?(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(tcp|udp)")
 _docker_port_cache: tuple[float | None, dict[tuple[str, int], str]] = (None, {})
+SOCKET_OWNERS_SCRIPT = Path("/usr/local/libexec/mydgx-socket-owners")
+SS_SOCKET_OWNER = re.compile(r'\("([^"]+)",pid=(\d+)')
+SOCKET_OWNERS_RETRY_SECONDS = 600
+_socket_owners_failed_at: float | None = None
+
+
+def parse_socket_owners(output: str) -> dict[tuple[str, int], list[tuple[int, str]]]:
+    owners: dict[tuple[str, int], list[tuple[int, str]]] = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] not in {"tcp", "udp"}:
+            continue
+        port = fields[4].rpartition(":")[2]
+        if not port.isdigit():
+            continue
+        found = owners.setdefault((fields[0], int(port)), [])
+        for name, pid in SS_SOCKET_OWNER.findall(line):
+            if (int(pid), name) not in found:
+                found.append((int(pid), name))
+    return owners
+
+
+def privileged_socket_owners() -> dict[tuple[str, int], list[tuple[int, str]]] | None:
+    global _socket_owners_failed_at
+    if not SOCKET_OWNERS_SCRIPT.is_file() or not shutil.which("sudo"):
+        return None
+    if _socket_owners_failed_at is not None and time.monotonic() - _socket_owners_failed_at < SOCKET_OWNERS_RETRY_SECONDS:
+        return None
+    result = run_command(["sudo", "-n", str(SOCKET_OWNERS_SCRIPT)], 5)
+    if result.returncode != 0:
+        _socket_owners_failed_at = time.monotonic()
+        return None
+    _socket_owners_failed_at = None
+    return parse_socket_owners(result.stdout)
 
 
 def docker_published_ports() -> dict[tuple[str, int], str]:
@@ -25713,11 +25747,18 @@ def listening_ports() -> dict[str, Any]:
             entry["addresses"].append(address)
         if connection.pid:
             entry["pids"].add(connection.pid)
+    owners = privileged_socket_owners() if any(not entry["pids"] for entry in grouped.values()) else {}
     ports: list[dict[str, Any]] = []
     for (protocol, port), entry in grouped.items():
+        pids = sorted(entry.pop("pids"))
+        fallback_name = None
+        if not pids and owners:
+            found = owners.get((protocol, port), [])
+            pids = sorted(pid for pid, _ in found)
+            fallback_name = found[0][1] if found else None
         process, user = next(
-            (label for label in (process_label(pid) for pid in sorted(entry.pop("pids"))) if label[0]),
-            (None, None),
+            (label for label in (process_label(pid) for pid in pids) if label[0]),
+            (fallback_name, None),
         )
         container = docker.get((protocol, port))
         service = mydgx.get(port) if protocol == "tcp" else None
@@ -25735,7 +25776,10 @@ def listening_ports() -> dict[str, Any]:
             "known": known,
         })
     ports.sort(key=lambda item: (item["port"], item["protocol"]))
-    return {"ports": ports, "complete": True, "error": None, "checked_at": utc_now()}
+    return {
+        "ports": ports, "complete": True, "error": None, "checked_at": utc_now(),
+        "owners_visible": owners is not None,
+    }
 
 
 @app.get("/api/system/ports", dependencies=secure)

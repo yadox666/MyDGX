@@ -950,6 +950,7 @@ class CollectorTests(unittest.TestCase):
             patch("backend.main.reserved_app_ports", return_value={}),
             patch("backend.main.shutil.which", return_value="/usr/bin/docker"),
             patch("backend.main.run_command", return_value=docker),
+            patch("backend.main.privileged_socket_owners", return_value=None),
         ):
             result = main_module.listening_ports()
         main_module._docker_port_cache = (None, {})
@@ -964,6 +965,56 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(ports[("tcp", 9100)]["process"], "python3 server.py")
         self.assertEqual(ports[("tcp", 9100)]["user"], "nvidia")
         self.assertNotIn("SECRET_VALUE", json.dumps(result))
+
+    def test_socket_owner_parser_reads_ss_listeners(self) -> None:
+        output = (
+            'tcp   LISTEN 0 128 0.0.0.0:65022 0.0.0.0:* users:(("sshd",pid=1201,fd=3))\n'
+            'tcp   LISTEN 0 128 [::]:65022 [::]:* users:(("sshd",pid=1201,fd=4))\n'
+            'udp   UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=640,fd=13))\n'
+            'tcp   LISTEN 0 4096 127.0.0.1:5001 0.0.0.0:* users:(("docker-proxy",pid=9001,fd=7),("docker-proxy",pid=9002,fd=7))\n'
+            "garbage line\n"
+        )
+        owners = main_module.parse_socket_owners(output)
+        self.assertEqual(owners[("tcp", 65022)], [(1201, "sshd")])
+        self.assertEqual(owners[("udp", 53)], [(640, "systemd-resolve")])
+        self.assertEqual(owners[("tcp", 5001)], [(9001, "docker-proxy"), (9002, "docker-proxy")])
+        self.assertEqual(len(owners), 3)
+
+    def test_open_ports_use_the_privileged_reader_for_root_sockets(self) -> None:
+        connections = [SimpleNamespace(
+            type=main_module.socket.SOCK_STREAM, laddr=SimpleNamespace(ip="0.0.0.0", port=65022),
+            raddr=(), status="LISTEN", pid=None,
+        )]
+        process = MagicMock()
+        process.name.return_value = "sshd"
+        process.username.return_value = "root"
+        with (
+            patch("backend.main.psutil.net_connections", return_value=connections),
+            patch("backend.main.psutil.Process", return_value=process),
+            patch("backend.main.reserved_app_ports", return_value={}),
+            patch("backend.main.docker_published_ports", return_value={}),
+            patch("backend.main.privileged_socket_owners", return_value={("tcp", 65022): [(1201, "sshd")]}),
+        ):
+            result = main_module.listening_ports()
+        [entry] = result["ports"]
+        self.assertEqual((entry["application"], entry["process"], entry["user"]), ("sshd", "sshd", "root"))
+        self.assertTrue(result["owners_visible"])
+
+    def test_privileged_socket_reader_backs_off_after_sudo_refuses(self) -> None:
+        refused = SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required")
+        main_module._socket_owners_failed_at = None
+        try:
+            with (
+                patch.object(main_module.Path, "is_file", return_value=True),
+                patch("backend.main.shutil.which", return_value="/usr/bin/sudo"),
+                patch("backend.main.run_command", return_value=refused) as command,
+            ):
+                self.assertIsNone(main_module.privileged_socket_owners())
+                self.assertIsNone(main_module.privileged_socket_owners())
+            self.assertEqual(command.call_count, 1)
+            self.assertEqual(command.call_args.args[0], ["sudo", "-n", "/usr/local/libexec/mydgx-socket-owners"])
+        finally:
+            main_module._socket_owners_failed_at = None
 
     def test_open_ports_report_when_sockets_cannot_be_read(self) -> None:
         with patch("backend.main.psutil.net_connections", side_effect=main_module.psutil.AccessDenied()):

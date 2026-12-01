@@ -2063,5 +2063,6 @@
   "Proceso de otro usuario",
   "Local",
   "Ningún puerto coincide con el filtro.",
-  "No hay puertos a la escucha."
+  "No hay puertos a la escucha.",
+  "Los procesos de root y de otros usuarios aparecerán tras desplegar una vez con sudo (--repair --interactive), que instala el lector de puertos."
 ]

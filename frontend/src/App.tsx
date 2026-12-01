@@ -9284,7 +9284,7 @@ type OpenPort = {
   known: string | null;
 };
 
-type OpenPortsSnapshot = { ports: OpenPort[]; complete: boolean; error: string | null; checked_at: string };
+type OpenPortsSnapshot = { ports: OpenPort[]; complete: boolean; error: string | null; checked_at: string; owners_visible?: boolean };
 
 const OPEN_PORTS_REFRESH_MS = 3_000;
 
@@ -9330,6 +9330,7 @@ function OpenPortsCard() {
         <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Filtrar por puerto o aplicación")} aria-label={t("Filtrar por puerto o aplicación")} />
       </div>
       {snapshot && !snapshot.complete && <p className="muted">{t("El sistema no permite leer los sockets: {error}", { error: snapshot.error ?? "" })}</p>}
+      {snapshot?.complete && snapshot.owners_visible === false && ports.some((item) => !item.process) && <p className="muted">{t("Los procesos de root y de otros usuarios aparecerán tras desplegar una vez con sudo (--repair --interactive), que instala el lector de puertos.")}</p>}
       <div className="open-ports-table">
         <table>
           <thead>

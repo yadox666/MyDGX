@@ -8,7 +8,7 @@ The full endpoint reference is in [API](api.md).
 | Concept | What it is |
 |---|---|
 | **Model** | Weights downloaded to the Hugging Face cache (`HF_HOME`) or to Ollama. Downloading does not mean loading into memory. |
-| **Profile** | Inference recipe: one or more models with their engine (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper...), port, context, and parameters. **Up to two profiles or Quick models** can be loaded at the same time if they fit in memory. |
+| **Profile** | Inference recipe: one or more models with their engine (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper...), port, context, and parameters. **Up to four profiles or Quick models** can be loaded at the same time if they fit in memory. |
 | **Default profile** | Profile that MyDGX loads again on startup (`ENABLE_PROFILE_AUTOSTART`). It is set with *Default only*. |
 | **Profile app** | Your own application (for example `~/rag-ai`) that starts and stops with the profile through its `start.sh`. |
 | **Default profile (read-only)** | Read-only profile with the models marked as *Default* in *Models* (for example an embeddings model that must always be available). It always starts when MyDGX starts and does not count toward the two-profile limit. |
@@ -230,14 +230,15 @@ status, memory plan and, if it has one, the associated app.
     audio, image...
   - *Automatically reduce context after OOM* reduces the context if it does not fit in memory,
     without going below the given minimum.
-- **Start**: downloads whatever is missing and loads all the profile's models. If
-  another profile is already loaded, the joint plan checks memory, ports, and aliases.
+- **Start**: downloads whatever is missing and loads all the profile's models. The
+  plan checks ports, aliases and the memory that is free right now. If other engines
+  hold it, the message names them; free it in *Engines* or stop another profile.
 - **Stop**: stops the profile or all of them, and their apps.
 - **Default only**: marks it as the default for the next MyDGX startup, without starting it.
 - **Default and Quick** carry the *Read only* tag: they can be started or
   stopped, but not edited, activated, or deleted; they are managed from
-  *Models*. Default does not count toward the limit of two loaded; each chat
-  or vision model started in Quick takes one of those two slots.
+  *Models*. Default does not count toward the limit of four loaded; each chat
+  or vision model started in Quick takes one of those four slots.
 
 ### Recipes
 
@@ -332,7 +333,7 @@ That step takes a few minutes and logs to `logs/privacy-filter-install.log`.
 When the profile starts, MyDGX runs the service itself on
 `http://127.0.0.1:8190`. It works offline, with the weights and tokenizer
 already on disk, and without MyDGX secrets in its environment. The watchdog restarts it like a llama.cpp model. It does not take
-one of the two model slots, so it runs next to two profiles. In *Models*, the
+one of the four model slots, so it runs next to four profiles. In *Models*, the
 `openai/privacy-filter` card does not use *Start* (which is only for
 llama.cpp): it shows *Start profile* and starts the recipe.
 

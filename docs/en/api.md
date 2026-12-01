@@ -75,6 +75,12 @@ curl -s -H "X-MyDGX-Key: $MYDGX_API_KEY" http://127.0.0.1:8088/api/overview
 | PUT | `/api/gateway/config` | Changes `enabled`, `host`, `port`, `request_timeout_seconds`, `max_request_mb` and `web_search` (default `true`). Host, port and enablement require restarting the gateway. Web search applies on save. |
 | GET | `/api/gateway/grounding` | Anti-hallucination system prompt: `enabled` (default for every chat model), `text`, `custom` and `default_text`. |
 | PUT | `/api/gateway/grounding` | Saves `enabled` and `text` (empty restores the default text; `{date}` becomes the UTC date). The gateway adds it only to chat or vision requests without their own `system` or `developer` message. Each profile and model can override it with `grounding_prompt` / `model_grounding_prompt` = `inherit`, `on` or `off`. Applies without a restart. |
+| GET | `/api/gateway/pause` | Whether the gateway is paused (`paused`, `since`). |
+| PUT | `/api/gateway/pause` | Body: `paused`. While paused, inference requests get `503 gateway_paused` with `Retry-After: 60`; loaded models stay loaded. Applies without a restart. |
+| GET | `/api/gateway/filters` | Per-alias request filters (`filters`) and the parameters that can never be filtered (`protected`). |
+| PUT | `/api/gateway/filters` | Body: `{"filters": {"ALIAS": {"strip": ["param"], "defaults": {"temperature": 0.6}, "set": {"top_k": 20}}}}`. Order: `strip`, then `defaults` (only when the client did not send the parameter), then `set` (always wins). At most 64 aliases, 4 KB per alias; `model`, `messages`, `input`, `prompt`, `stream`, `tools` and similar fields are refused. Applies without a restart. |
+| GET | `/api/gateway/idle-unload` | Idle unload minutes per profile (`minutes`), the maximum and the last gateway request seen for each profile. |
+| PUT | `/api/gateway/idle-unload` | Body: `{"minutes": {"PROFILE_ID": 30}}`; `0` or missing turns it off (the default). The watchdog stops a loaded profile after that many minutes without gateway requests. Only gateway traffic counts: an app that calls a model's own port does not keep it loaded. |
 
 ## Models
 
@@ -115,7 +121,7 @@ All downloads are limited to the size of the machine's physical memory.
 ## Profiles
 
 A profile groups one or more models (main plus additional) with their engine,
-port, context and parameters. Up to two chat or vision profiles or Quick models
+port, context and parameters. Up to four chat or vision profiles or Quick models
 can be loaded at the same time; `GET /api/profiles` (`runtime`) and the startup
 plan report the occupied slots in `llm_slots` and `max_llm_slots`.
 
@@ -256,7 +262,15 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/health` | Gateway health. Includes `web_search`. |
+| GET | `/health` | Gateway health. Includes `web_search` and `paused`. |
+| GET | `/metrics` | Prometheus metrics: requests, latency and time to first byte per endpoint and alias, tokens from usage blocks, in-flight requests, `mydgx_gateway_paused` and `mydgx_gateway_model_up`. Same authentication as the rest of the gateway. |
+| GET | `/running` | Published models with health, profile and last gateway use, plus `paused`. Loading and unloading stay in MyDGX. |
+| POST | `/admin/pause` | Pauses the gateway (see `PUT /api/gateway/pause`). Admin: once `GATEWAY_API_KEY` is set it is required even from loopback; without it, only loopback callers. |
+| POST | `/admin/resume` | Accepts inference requests again. Admin. |
+| GET | `/logs/stream/access` | Live access log, one JSON line per request (endpoint, alias, status, durations, token counts, `local` or `remote`). Never prompts, answers, headers or IPs. `?no-history` skips the buffered lines. Also written to `logs/gateway-access.log` (rotated at 5 MB, 3 copies). Admin. |
+| GET | `/logs/stream/models/{alias}` | Live log of a published model that MyDGX launched (llama.cpp, Privacy Filter), with secrets redacted. `404` for external engines. `?no-history` skips the last 16 KB. Admin. |
+| GET | `/upstream/{alias}/{path}` | Raw passthrough to the model's own server (for example `/upstream/chat/slots` or `/upstream/chat/props`), for debugging. Query string, `content-type` and `accept` are forwarded; no other headers. Admin. |
+| POST | `/upstream/{alias}/{path}` | Same passthrough with a body (up to `max_request_mb`). Admin. |
 | POST | `/v1/search` | Web search via local SearXNG. Body: `{"query":"terms","limit":5}`. Same authentication as the rest of the gateway. `403` if disabled, `503` if SearXNG does not respond. The query is not logged. |
 | GET | `/v1/models` | Models published by the loaded profiles (alias and full name). |
 | GET | `/v1/models/{model_id}` | Details of a published model. |
@@ -275,6 +289,8 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | POST | `/v1/audio/transcriptions` | Transcription (Whisper). |
 | POST | `/v1/audio/translations` | Audio translation into English (Whisper). |
 | POST | `/v1/audio/speech` | Speech synthesis (TTS). |
+| GET | `/v1/audio/voices` | Voices of a TTS model: `?model=ALIAS`. Forwarded to the engine's own `/v1/audio/voices`; its status code comes back unchanged. |
+| POST | `/infill` | llama.cpp fill-in-the-middle for editor plugins (llama.vim, Continue). Same body as llama-server's `/infill` plus `model`. `400` for other engines. |
 | POST | `/v1/videos/generations` | Synchronous video generation. |
 | POST | `/v1/videos` | Creates an asynchronous video job. |
 | GET | `/v1/videos/{video_id}` | Status of a video. |
@@ -289,6 +305,19 @@ curl -s http://127.0.0.1:4000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"ALIAS_DEL_PERFIL","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+### Operations
+
+The gateway checks a model's health at most every 5 seconds (2 seconds after a failure) instead of on every request, and a refused connection hides the alias until the next check. Upstream connections are kept alive and reused. Streaming responses carry `X-Accel-Buffering: no` so nginx and Caddy do not buffer them.
+
+```bash
+# Prometheus metrics and live logs (admin endpoints need the key even from loopback once it is set)
+curl -s http://127.0.0.1:4000/metrics -H "Authorization: Bearer $GATEWAY_API_KEY"
+curl -Ns http://127.0.0.1:4000/logs/stream/access -H "Authorization: Bearer $GATEWAY_API_KEY"
+curl -Ns 'http://127.0.0.1:4000/logs/stream/models/ALIAS?no-history' -H "Authorization: Bearer $GATEWAY_API_KEY"
+```
+
+The gateway never loads a model on demand: models come only from the profiles loaded in MyDGX, because other applications on the Spark may be using that memory.
 
 ### Reasoning
 

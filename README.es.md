@@ -32,7 +32,7 @@ MyDGX reúne en una sola interfaz las tareas habituales de un equipo de IA local
   de las cabeceras GGUF antes de descargar;
 - descarga por nombre con Ollama e importación de GGUF propios desde un ZIP, con
   prueba automática al terminar;
-- hasta dos perfiles simultáneos, cada uno con varios modelos, motores y puertos;
+- hasta cuatro perfiles simultáneos, cada uno con varios modelos, motores y puertos;
 - deduplicación de modelos compartidos y preflight conjunto de memoria, alias y puertos;
 - cálculo preventivo de memoria para pesos, contexto, caché KV y reserva del sistema;
 - perfiles predeterminados con arranque automático y recuperación ante errores de memoria;
@@ -391,7 +391,9 @@ Un perfil describe un grupo operativo completo: modelos, alias, motores, puertos
 contextos, slots, cuantización, parámetros de sampling, caché KV, modalidades y
 límites de memoria.
 
-- hasta dos perfiles de usuario cargados a la vez, más **Default** y **Quick**;
+- hasta cuatro perfiles de usuario o modelos Quick cargados a la vez, más **Default**;
+- antes de cargar, comprueba la memoria libre en ese momento y, si un perfil no
+  cabe, nombra lo que la ocupa;
 - cada tarjeta muestra modelos, puertos, memoria estimada y capacidad segura, con
   una barra que indica si el conjunto cabe en memoria;
 - lista de modelos con motor, tarea, puerto y contexto;

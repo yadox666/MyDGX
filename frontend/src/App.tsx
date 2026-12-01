@@ -6033,16 +6033,18 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
         profile_ids: string[];
         llm_slots: number;
         max_llm_slots: number;
+        reserve_mb: number;
+        reason?: string;
         port_assignments: Array<{ model: string; from: number; to: number }>;
       }>(`/api/profiles/${profile.id}/runtime-plan`);
       if (!plan.fits) {
-        const conflict = plan.alias_conflicts.length
+        const conflict = plan.reason || (plan.alias_conflicts.length
           ? t("Alias incompatibles: {join}", { join: plan.alias_conflicts.join(", ") })
           : plan.port_conflicts.length
             ? t("Puertos incompatibles: {join}", { join: plan.port_conflicts.join(", ") })
             : plan.llm_slots > plan.max_llm_slots
-              ? t("Ya hay dos perfiles o modelos Quick cargados")
-              : t("Se necesitan {toFixed} GB adicionales y hay {toFixed2} GB libres", { toFixed: (plan.incremental_mb / 1024).toFixed(1), toFixed2: (plan.available_mb / 1024).toFixed(1) });
+              ? t("Ya hay {count} perfiles o modelos Quick cargados", { count: plan.max_llm_slots })
+              : t("Se necesitan {toFixed} GB adicionales y hay {toFixed2} GB libres", { toFixed: (plan.incremental_mb / 1024).toFixed(1), toFixed2: (Math.max(0, plan.available_mb - plan.reserve_mb) / 1024).toFixed(1) }));
         notify(t("No se puede arrancar: {conflict}", { conflict: conflict }), true);
         return;
       }
@@ -6152,7 +6154,7 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
     const noFitReason = running
       ? ""
       : limitReached
-        ? t("Ya hay dos perfiles o modelos Quick encendidos; detén uno para arrancar este")
+        ? t("Ya hay {count} perfiles o modelos Quick encendidos; detén uno para arrancar este", { count: data.runtime.max_llm_slots })
         : !profile.memory_plan.fits
           ? t("El conjunto supera la memoria segura del equipo o repite puertos")
           : runtimePlan && !runtimePlan.fits
@@ -8978,8 +8980,8 @@ const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> =
 };
 
 function shortComponentVersion(value: string): string {
-  const digest = value.match(/@sha256:([0-9a-f]{12})/);
-  if (digest) return `${value.split("@")[0].split("/").pop()} @${digest[1]}`;
+  const pinned = value.replace(/(\S+)@sha256:([0-9a-f]{12})[0-9a-f]*/, (_, image: string, digest: string) => `${image.split("/").pop()} @${digest}`);
+  if (pinned !== value) return pinned;
   return /^[0-9a-f]{40}$/.test(value) ? value.slice(0, 12) : value;
 }
 
@@ -10392,6 +10394,101 @@ function GroundingSettingsCard({ notify }: { notify: (message: string, error?: b
   </Card>;
 }
 
+type GatewayPauseState = { paused: boolean; since: string | null };
+type GatewayFilterRules = Record<string, { defaults: Record<string, unknown>; set: Record<string, unknown>; strip: string[] }>;
+type GatewayFiltersResponse = { filters: GatewayFilterRules; protected: string[] };
+type IdleUnloadResponse = { minutes: Record<string, number>; max_minutes: number; last_gateway_use: Record<string, string> };
+
+function GatewayOperationsCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [pause, setPause] = useState<GatewayPauseState | null>(null);
+  const [filters, setFilters] = useState<GatewayFiltersResponse | null>(null);
+  const [filtersText, setFiltersText] = useState("");
+  const [idle, setIdle] = useState<IdleUnloadResponse | null>(null);
+  const [minutes, setMinutes] = useState<Record<string, number>>({});
+  const [profiles, setProfiles] = useState<ProfilesResponse | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api<GatewayPauseState>("/api/gateway/pause").then(setPause).catch((error) => notify(error.message, true));
+    api<GatewayFiltersResponse>("/api/gateway/filters").then((value) => {
+      setFilters(value);
+      setFiltersText(JSON.stringify(value.filters, null, 2));
+    }).catch((error) => notify(error.message, true));
+    api<IdleUnloadResponse>("/api/gateway/idle-unload").then((value) => {
+      setIdle(value);
+      setMinutes(value.minutes);
+    }).catch((error) => notify(error.message, true));
+    api<ProfilesResponse>("/api/profiles").then(setProfiles).catch(() => undefined);
+  }, [notify]);
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const togglePause = () => run(async () => {
+    const next = await api<GatewayPauseState>("/api/gateway/pause", { method: "PUT", body: JSON.stringify({ paused: !pause?.paused }) });
+    setPause(next);
+    notify(next.paused ? t("Gateway en pausa: rechaza la inferencia con 503 y los modelos siguen cargados.") : t("El gateway vuelve a aceptar peticiones."));
+  });
+
+  const saveFilters = (event: FormEvent) => {
+    event.preventDefault();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(filtersText.trim() || "{}");
+    } catch {
+      notify(t("Los filtros deben ser JSON válido"), true);
+      return;
+    }
+    void run(async () => {
+      const saved = await api<GatewayFiltersResponse>("/api/gateway/filters", { method: "PUT", body: JSON.stringify({ filters: parsed }) });
+      setFilters(saved);
+      setFiltersText(JSON.stringify(saved.filters, null, 2));
+      notify(t("Filtros guardados; el gateway los aplica desde la próxima petición."));
+    });
+  };
+
+  const saveIdle = (event: FormEvent) => {
+    event.preventDefault();
+    void run(async () => {
+      const saved = await api<IdleUnloadResponse>("/api/gateway/idle-unload", { method: "PUT", body: JSON.stringify({ minutes }) });
+      setIdle(saved);
+      setMinutes(saved.minutes);
+      notify(t("Descarga por inactividad guardada."));
+    });
+  };
+
+  const loaded = new Set(profiles?.runtime.profile_ids ?? []);
+  return <Card className="gateway-settings">
+    <div className="gateway-settings-head">
+      <div><Activity size={17} /><span><strong>{t("Operación del gateway")}</strong><small>{t("Pausa, filtros de petición y descarga por inactividad. El gateway nunca carga modelos por su cuenta.")}</small></span></div>
+      <span className={`badge ${pause?.paused ? "" : "live"}`}>{pause?.paused ? t("En pausa") : t("Aceptando peticiones")}</span>
+    </div>
+    <div className="gateway-actions">
+      <small>{pause?.paused && pause.since ? t("En pausa desde {time}", { time: new Date(pause.since).toLocaleString(locale) }) : t("En pausa, la inferencia recibe 503 con Retry-After; los modelos no se descargan.")}</small>
+      <button className="button secondary" type="button" disabled={busy || !pause} onClick={togglePause}>{pause?.paused ? t("Reanudar gateway") : t("Pausar gateway")}</button>
+    </div>
+    {idle && profiles && <form onSubmit={saveIdle}>
+      <span className="gateway-aliases"><small>{t("Descarga por inactividad · minutos sin peticiones en el gateway (0 = nunca). Solo cuenta el tráfico del gateway: si otra app usa el puerto propio del modelo, déjalo en 0.")}</small></span>
+      {profiles.profiles.map((profile) => <label key={profile.id}>
+        <span>{profile.name}{loaded.has(profile.id) ? ` · ${t("cargado")}` : ""}{idle.last_gateway_use[profile.id] ? ` · ${t("último uso {time}", { time: new Date(idle.last_gateway_use[profile.id]).toLocaleString(locale) })}` : ""}</span>
+        <input type="number" min={0} max={idle.max_minutes} value={minutes[profile.id] ?? 0} onChange={(event) => setMinutes({ ...minutes, [profile.id]: Math.max(0, Math.floor(Number(event.target.value) || 0)) })} />
+      </label>)}
+      <div className="gateway-actions"><small>{t("El watchdog detiene el perfil completo y lo apunta en la auditoría.")}</small><button className="button primary" type="submit" disabled={busy}>{t("Guardar descarga")}</button></div>
+    </form>}
+    {filters && <form onSubmit={saveFilters}>
+      <label className="grounding-text"><span>{t("Filtros por alias · strip quita parámetros, defaults rellena los que falten y set fuerza el valor. No se pueden filtrar:")}{" "}<code>{filters.protected.join(", ")}</code></span><textarea rows={6} spellCheck={false} value={filtersText} placeholder={'{"chat": {"strip": ["logit_bias"], "defaults": {"temperature": 0.6}, "set": {"top_k": 20}}}'} onChange={(event) => setFiltersText(event.target.value)} /></label>
+      <div className="gateway-actions"><small>{t("Métricas en /metrics y logs en directo en /logs/stream/access del gateway.")}</small><button className="button primary" type="submit" disabled={busy}>{t("Guardar filtros")}</button></div>
+    </form>}
+  </Card>;
+}
+
 function SettingsView({ config, themePreference, setThemePreference, notify }: { config: Config | null; themePreference: ThemePreference; setThemePreference: (preference: ThemePreference) => void; notify: (message: string, error?: boolean) => void }) {
   const [languagePreference, setLanguageChoice] = useState<LanguagePreference>(storedLanguagePreference);
   const chooseLanguage = (preference: LanguagePreference) => {
@@ -10475,6 +10572,7 @@ function SettingsView({ config, themePreference, setThemePreference, notify }: {
         </form>}
       </Card>
       <GroundingSettingsCard notify={notify} />
+      <GatewayOperationsCard notify={notify} />
       <div className="security-note"><ShieldCheck /><div><strong>{t("Diseñado para mantener los secretos en el servidor")}</strong><p>{t("Las claves de Hugging Face y servicios nunca se devuelven al navegador, a los logs ni a SQLite.")}</p></div></div>
     </div>
   );

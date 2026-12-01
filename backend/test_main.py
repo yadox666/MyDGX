@@ -7367,8 +7367,11 @@ class ProfileApiTests(unittest.TestCase):
                     patch("backend.main.whisper_loaded_runtime_models", new=AsyncMock(return_value=[])),
                     patch("backend.main.resolved_assistant_reference", new=AsyncMock(return_value=None)),
                     patch("backend.main.boot_restore_runtime", new=AsyncMock()),
-                    patch("backend.main.psutil.virtual_memory", return_value=SimpleNamespace(
-                        total=128 * gb, available=20 * gb, used=108 * gb, percent=84.0,
+                    patch("backend.main.psutil.virtual_memory", side_effect=lambda: SimpleNamespace(
+                        total=128 * gb,
+                        available=(20 if main_module._runtime_model_signatures else 60) * gb,
+                        used=108 * gb,
+                        percent=84.0,
                     )),
                     TestClient(app) as client,
                 ):
@@ -7751,6 +7754,9 @@ class ProfileApiTests(unittest.TestCase):
                     "backend.main.start_profile_process",
                     new=AsyncMock(return_value={"running": True, "running_models": 1}),
                 ) as launch,
+                patch("backend.main.psutil.virtual_memory", return_value=SimpleNamespace(
+                    total=128 * 1024**3, available=100 * 1024**3, used=28 * 1024**3, percent=22.0,
+                )),
                 TestClient(app) as client,
             ):
                 created = client.post("/api/profiles", json={
@@ -7935,7 +7941,10 @@ class ProfileApiTests(unittest.TestCase):
                     "SELECT * FROM profiles WHERE id=?",
                     (third_response.json()["id"],),
                 )[0]
-                with self.assertRaisesRegex(RuntimeError, "dos perfiles"):
+                with (
+                    patch("backend.main.MAX_LOADED_LLM_SLOTS", 2),
+                    self.assertRaisesRegex(RuntimeError, "ya hay 2 perfiles o modelos Quick cargados"),
+                ):
                     asyncio.run(main_module.start_profile_process(third))
                 asyncio.run(main_module.stop_runtime_profile(profile_ids[0]))
                 after_first_stop = main_module.profile_runtime_status()
@@ -7978,6 +7987,90 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertFalse(plan["fits"])
                 self.assertEqual(plan["alias_conflicts"], ["transcribe"])
         db.path = original_path
+
+    def test_first_profile_is_admitted_against_free_memory_and_names_holders(self) -> None:
+        original_path = db.path
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "profile-admission.db"
+            with TestClient(app) as client:
+                response = client.post("/api/profiles", json={
+                    "name": "Whisper grande",
+                    "engine": "whisper",
+                    "model_ref": "whisper-large-v3",
+                    "runtime_backend": "external",
+                    "endpoint_url": "http://127.0.0.1:19000",
+                    "task": "asr",
+                    "input_modalities": ["audio"],
+                    "output_modalities": ["text"],
+                    "port": 19000,
+                    "estimated_memory_mb": 30 * 1024,
+                    "memory_reserve_mb": 4096,
+                })
+                self.assertEqual(response.status_code, 200)
+                profile = db.rows("SELECT * FROM profiles WHERE id=?", (response.json()["id"],))[0]
+            memory = SimpleNamespace(total=128 * gib, available=20 * gib)
+            breakdown = {"runtimes": [
+                {"name": "ComfyUI", "bytes": 40 * gib},
+                {"name": "Docling OCR", "bytes": 7 * gib},
+                {"name": "Gateway API", "bytes": 100 * 1024**2},
+            ]}
+            original_signatures = dict(main_module._runtime_model_signatures)
+            main_module._runtime_model_signatures.clear()
+            try:
+                with patch("backend.main.psutil.virtual_memory", return_value=memory):
+                    plan = main_module.profiles_runtime_plan([profile], {})
+                    self.assertFalse(plan["fits"])
+                    self.assertTrue(main_module.runtime_plan_short_of_memory(plan))
+
+                    credited = main_module.profiles_runtime_plan([profile], {"port:19000": 30 * 1024})
+                    self.assertTrue(credited["fits"])
+                    self.assertEqual(credited["incremental_mb"], 0)
+
+                    with (
+                        patch("backend.main.resident_service_memory", new=AsyncMock(return_value={})),
+                        patch("backend.main.wait_for_memory_recovery", new=AsyncMock()) as waited,
+                        patch("backend.main.safe_memory_breakdown", new=AsyncMock(return_value=breakdown)),
+                    ):
+                        with self.assertRaises(main_module.InsufficientMemory) as refused:
+                            asyncio.run(main_module.admitted_runtime_plan([profile]))
+                    waited.assert_awaited_once()
+                    message = str(refused.exception)
+                    self.assertIn("ComfyUI 40.0 GB", message)
+                    self.assertIn("Docling OCR 7.0 GB", message)
+                    self.assertNotIn("Gateway API", message)
+                    self.assertIn("libera memoria en Motores", message)
+            finally:
+                main_module._runtime_model_signatures.clear()
+                main_module._runtime_model_signatures.update(original_signatures)
+        db.path = original_path
+
+    def test_boot_restore_retries_a_profile_that_is_short_of_memory(self) -> None:
+        profile = {"id": "custom-profile", "name": "Perfil de arranque"}
+        attempts: list[str] = []
+
+        async def start(target: dict[str, object], **_: object) -> dict[str, object]:
+            attempts.append(str(target["id"]))
+            if len(attempts) == 1:
+                raise main_module.InsufficientMemory("No se puede cargar la combinación: falta memoria")
+            return {}
+
+        def rows(query: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
+            return [profile] if params == ("custom-profile",) else []
+
+        with (
+            patch("backend.main.desired_profile_ids", return_value=["custom-profile"]),
+            patch("backend.main.db.rows", side_effect=rows),
+            patch("backend.main.db.audit"),
+            patch("backend.main.db.log"),
+            patch("backend.main.start_profile_process", new=start),
+            patch("backend.main.queue_profile_benchmarks"),
+            patch("backend.main.PROFILE_RESTORE_RETRY_INTERVAL_SECONDS", 0),
+            patch.object(main_module.settings, "profile_restore_retry_seconds", 60),
+        ):
+            asyncio.run(main_module.restore_desired_profiles(None))
+        self.assertEqual(attempts, ["custom-profile", "custom-profile"])
+        self.assertEqual(main_module._boot_restore["errors"], [])
 
     def test_external_audio_profile_exposes_multimodal_capabilities(self) -> None:
         original_path = db.path
@@ -9768,7 +9861,7 @@ class GatewayTests(unittest.TestCase):
         }
         calls: list[tuple[str, dict[str, Any]]] = []
 
-        async def fake_post(_client: Any, url: str, json: dict[str, Any]) -> httpx.Response:
+        async def fake_post(_client: Any, url: str, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
             calls.append((url, json))
             request = httpx.Request("POST", url)
             if url.endswith("/apply-template"):

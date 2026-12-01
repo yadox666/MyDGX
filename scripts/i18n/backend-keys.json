@@ -1318,5 +1318,19 @@
   "Construyendo Whisper ({0}) sobre NVIDIA PyTorch",
   "Construyendo el runtime de voz CUDA",
   "Instalando Hashcat {0}",
-  "{0} instalado"
+  "{0} instalado",
+  "El gateway está en pausa; los modelos siguen cargados, reintenta más tarde",
+  "Las operaciones del gateway solo se permiten en local",
+  "Este modelo no tiene un log local que seguir",
+  "Ruta inválida",
+  "El modelo '{0}' no está cargado",
+  "El parámetro model es obligatorio",
+  "Como máximo 64 modelos con filtros",
+  "Alias de modelo inválido en los filtros",
+  "Parámetro inválido en los filtros de {0}",
+  "El parámetro {0} no se puede filtrar",
+  "Los filtros de {0} son demasiado grandes",
+  "Minutos fuera de rango",
+  "Descargado tras {0} min sin peticiones en el gateway",
+  "API del gateway"
 ]

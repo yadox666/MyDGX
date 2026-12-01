@@ -11,7 +11,7 @@ fi
 
 ROOT="${1:?$(pick "Uso: install-tts.sh APP_ROOT HF_HUB_DIR [BASE_IMAGE]" "Usage: install-tts.sh APP_ROOT HF_HUB_DIR [BASE_IMAGE]")}"
 HF_HUB_DIR="${2:?$(pick "Uso: install-tts.sh APP_ROOT HF_HUB_DIR [BASE_IMAGE]" "Usage: install-tts.sh APP_ROOT HF_HUB_DIR [BASE_IMAGE]")}"
-BASE_IMAGE="${3:-ubuntu:24.04}"
+BASE_IMAGE="${3:-ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b}"
 IMAGE="mydgx-tts:1"
 UNIT="/etc/systemd/system/mydgx-tts.service"
 REFERENCE_DIR="$ROOT/backend/fixtures/tts"

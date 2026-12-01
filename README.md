@@ -32,7 +32,7 @@ MyDGX brings the everyday tasks of a local AI machine together in a single inter
   GGUF headers before downloading;
 - download by name with Ollama and import of your own GGUF files from a ZIP, with
   an automatic test when finished;
-- up to two simultaneous profiles, each with several models, engines and ports;
+- up to four simultaneous profiles, each with several models, engines and ports;
 - deduplication of shared models and a joint preflight of memory, aliases and ports;
 - preventive memory calculation for weights, context, KV cache and system reserve;
 - default profiles with autostart and recovery from out-of-memory errors;
@@ -391,7 +391,9 @@ A profile describes a complete operational group: models, aliases, engines, port
 contexts, slots, quantization, sampling parameters, KV cache, modalities and
 memory limits.
 
-- up to two user profiles loaded at once, plus **Default** and **Quick**;
+- up to four user profiles or Quick models loaded at once, plus **Default**;
+- before loading, checks the memory that is free right now and names whatever
+  holds it if a profile does not fit;
 - each card shows models, ports, estimated memory and safe capacity, with
   a bar that indicates whether the set fits in memory;
 - list of models with engine, task, port and context;

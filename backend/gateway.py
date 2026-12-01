@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
+import weakref
 from urllib.parse import quote, urlparse
 from contextlib import asynccontextmanager
 from collections import OrderedDict
@@ -26,9 +27,20 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 
+from backend.gateway_observability import (
+    NO_TOKEN_ACCOUNTING,
+    UsageSniffer,
+    access_log,
+    labels,
+    metrics,
+    tail_file,
+)
 from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_text
 from backend.main import (
+    GATEWAY_FILTER_PROTECTED,
+    GATEWAY_PROFILE_ACTIVITY_KEY,
     MultimodalRunRequest,
+    ROOT,
     active_profile,
     benchmark_gate_active,
     browser_request_rejection,
@@ -36,7 +48,9 @@ from backend.main import (
     decode_media_data_url,
     execute_managed_comfyui_edit,
     execute_multimodal_request,
+    gateway_filters,
     gateway_model_full_name,
+    gateway_pause_state,
     execute_video_job,
     gateway_runtime_config,
     grounding_config,
@@ -48,8 +62,12 @@ from backend.main import (
     mark_gateway_inference,
     model_reasoning_capability,
     profile_models,
+    redact_log_text,
     running_profile_models,
     running_profiles,
+    runtime_state,
+    save_preference,
+    set_gateway_pause,
     settings,
     use_published_runtime,
 )
@@ -101,6 +119,15 @@ def compatible_error(
 
 
 def benchmark_pause_response(anthropic: bool = False) -> JSONResponse | None:
+    if gateway_pause_state()["paused"]:
+        response = compatible_error(
+            anthropic,
+            "El gateway está en pausa; los modelos siguen cargados, reintenta más tarde",
+            503,
+            "gateway_paused",
+        )
+        response.headers["Retry-After"] = "60"
+        return response
     if not benchmark_gate_active():
         mark_gateway_inference()
         return None
@@ -135,6 +162,69 @@ def require_gateway_key(
     api_key_ok = bool(x_api_key) and hmac.compare_digest(x_api_key or "", key)
     if not bearer_ok and not api_key_ok:
         raise HTTPException(status_code=401, detail="Gateway API key inválida")
+
+
+def require_gateway_admin(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> None:
+    """Operational endpoints: the key is required even from loopback once one is configured.
+
+    Without GATEWAY_API_KEY the gateway can only listen on loopback, so local callers are
+    the only ones allowed.
+    """
+    require_gateway_key(request, authorization, x_api_key)
+    key = settings.gateway_api_key
+    if not key:
+        client_host = request.client.host if request.client else ""
+        if client_host not in {"127.0.0.1", "::1", "localhost"}:
+            raise HTTPException(status_code=403, detail="Las operaciones del gateway solo se permiten en local")
+        return
+    scheme, _, supplied = (authorization or "").partition(" ")
+    bearer_ok = scheme.lower() == "bearer" and hmac.compare_digest(supplied, key)
+    api_key_ok = bool(x_api_key) and hmac.compare_digest(x_api_key or "", key)
+    if not bearer_ok and not api_key_ok:
+        raise HTTPException(status_code=401, detail="Gateway API key inválida")
+
+
+PROFILE_ACTIVITY_WRITE_INTERVAL = 5.0
+_profile_activity: dict[str, float] = {}
+_profile_activity_written = float("-inf")
+
+
+def note_model(request: Request, alias: str, model: dict[str, Any]) -> None:
+    """Label metrics with the resolved alias and record per-profile use for idle unload."""
+    global _profile_activity_written
+    request.state.model_alias = alias
+    profile_id = model.get("_profile_id")
+    if not isinstance(profile_id, str) or profile_id.startswith("managed-"):
+        return
+    _profile_activity[profile_id] = time.time()
+    now = time.monotonic()
+    if now - _profile_activity_written < PROFILE_ACTIVITY_WRITE_INTERVAL:
+        return
+    _profile_activity_written = now
+    try:
+        save_preference(GATEWAY_PROFILE_ACTIVITY_KEY, json.dumps(_profile_activity))
+    except Exception:
+        pass
+
+
+def apply_request_filters(alias: str, payload: dict[str, Any]) -> None:
+    """Per-alias strip, defaults and set rules from Settings, applied in that order."""
+    rule = gateway_filters().get(alias)
+    if not rule:
+        return
+    for key in rule["strip"]:
+        if key not in GATEWAY_FILTER_PROTECTED:
+            payload.pop(key, None)
+    for key, value in rule["defaults"].items():
+        if key not in GATEWAY_FILTER_PROTECTED:
+            payload.setdefault(key, value)
+    for key, value in rule["set"].items():
+        if key not in GATEWAY_FILTER_PROTECTED:
+            payload[key] = value
 
 
 def active_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -220,39 +310,99 @@ def upstream_model_id(model: dict[str, Any]) -> str:
     return model.get("_runtime_model_alias") or model.get("model_alias") or model["model_ref"]
 
 
+UPSTREAM_LIMITS = httpx.Limits(max_connections=256, max_keepalive_connections=64, keepalive_expiry=30)
+# One pooled client per event loop: connections cannot cross loops.
+_upstream_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def upstream_client() -> httpx.AsyncClient:
+    """Shared keep-alive client for local backends; pass the timeout on each request."""
+    loop = asyncio.get_running_loop()
+    client = _upstream_clients.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(limits=UPSTREAM_LIMITS, follow_redirects=False)
+        _upstream_clients[loop] = client
+    return client
+
+
+async def close_upstream_client() -> None:
+    client = _upstream_clients.pop(asyncio.get_running_loop(), None)
+    if client is not None:
+        await client.aclose()
+
+
+def request_timeout(seconds: float | None = None) -> httpx.Timeout:
+    return httpx.Timeout(float(seconds or gateway_runtime_config()["request_timeout_seconds"]))
+
+
 async def model_is_healthy(model: dict[str, Any]) -> bool:
+    client = upstream_client()
+    timeout = httpx.Timeout(2.0)
     try:
-        async with httpx.AsyncClient(timeout=2) as client:
-            if model["engine"] == "ollama":
-                response = await client.get(f"{settings.ollama_url.rstrip('/')}/api/tags")
-                if response.status_code >= 400:
-                    return False
-                installed = {item.get("name") for item in response.json().get("models", [])}
-                return model["model_ref"] in installed
-            if model["engine"] == "llama.cpp":
-                port = int(model.get("_runtime_port") or model["port"])
-                response = await client.get(f"http://127.0.0.1:{port}/health")
-                return 200 <= response.status_code < 300
-            endpoint = str(model.get("endpoint_url") or "").rstrip("/")
-            if model.get("api_protocol") == "tts-lab":
-                probes = [endpoint]
-            else:
-                probes = [f"{endpoint}/health", f"{endpoint}/v1/models", f"{endpoint}/system_stats"]
-            for probe in probes:
-                try:
-                    response = await client.get(probe)
-                    if 200 <= response.status_code < 300:
-                        return True
-                except httpx.HTTPError:
-                    continue
-            return False
+        if model["engine"] == "ollama":
+            response = await client.get(f"{settings.ollama_url.rstrip('/')}/api/tags", timeout=timeout)
+            if response.status_code >= 400:
+                return False
+            installed = {item.get("name") for item in response.json().get("models", [])}
+            return model["model_ref"] in installed
+        if model["engine"] == "llama.cpp":
+            port = int(model.get("_runtime_port") or model["port"])
+            response = await client.get(f"http://127.0.0.1:{port}/health", timeout=timeout)
+            return 200 <= response.status_code < 300
+        endpoint = str(model.get("endpoint_url") or "").rstrip("/")
+        if model.get("api_protocol") == "tts-lab":
+            probes = [endpoint]
+        else:
+            probes = [f"{endpoint}/health", f"{endpoint}/v1/models", f"{endpoint}/system_stats"]
+        for probe in probes:
+            try:
+                response = await client.get(probe, timeout=timeout)
+                if 200 <= response.status_code < 300:
+                    return True
+            except httpx.HTTPError:
+                continue
+        return False
     except (httpx.HTTPError, ValueError):
         return False
 
 
+HEALTHY_CACHE_SECONDS = 5.0
+UNHEALTHY_CACHE_SECONDS = 2.0
+# health key -> (monotonic time of the probe, healthy)
+_health_cache: dict[str, tuple[float, bool]] = {}
+
+
+def health_key(model: dict[str, Any]) -> str:
+    if model.get("engine") == "ollama":
+        return f"ollama:{model.get('model_ref')}"
+    if model.get("engine") == "llama.cpp":
+        return f"llama.cpp:{int(model.get('_runtime_port') or model.get('port') or 0)}"
+    return f"{model.get('api_protocol') or 'openai'}:{str(model.get('endpoint_url') or '').rstrip('/')}"
+
+
+async def cached_model_health(model: dict[str, Any]) -> bool:
+    key = health_key(model)
+    cached = _health_cache.get(key)
+    if cached:
+        probed_at, healthy = cached
+        ttl = HEALTHY_CACHE_SECONDS if healthy else UNHEALTHY_CACHE_SECONDS
+        if time.monotonic() - probed_at < ttl:
+            return healthy
+    healthy = await model_is_healthy(model)
+    _health_cache[key] = (time.monotonic(), healthy)
+    return healthy
+
+
+def mark_unreachable(model: dict[str, Any]) -> None:
+    """A refused connection hides the route until the next probe instead of waiting out the cache."""
+    _health_cache[health_key(model)] = (time.monotonic(), False)
+
+
 async def loaded_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     profile, routes = active_routes()
-    health = await asyncio.gather(*(model_is_healthy(model) for model in routes.values()))
+    health = await asyncio.gather(*(cached_model_health(model) for model in routes.values()))
     return profile, {
         alias: model
         for (alias, model), healthy in zip(routes.items(), health)
@@ -260,9 +410,8 @@ async def loaded_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     }
 
 
-async def close_stream(response: httpx.Response, client: httpx.AsyncClient) -> None:
+async def close_stream(response: httpx.Response) -> None:
     await response.aclose()
-    await client.aclose()
     # El periodo de calma de los benchmarks cuenta desde el final de la respuesta.
     mark_gateway_inference()
 
@@ -279,15 +428,20 @@ def response_headers(response: httpx.Response) -> dict[str, str]:
     }
 
 
-async def stream_response(
-    response: httpx.Response,
-    client: httpx.AsyncClient,
-) -> AsyncIterator[bytes]:
+# nginx and Caddy buffer responses unless told otherwise, which stalls SSE.
+NO_BUFFERING = {"X-Accel-Buffering": "no"}
+
+
+def stream_headers(response: httpx.Response) -> dict[str, str]:
+    return {**response_headers(response), **NO_BUFFERING}
+
+
+async def stream_response(response: httpx.Response) -> AsyncIterator[bytes]:
     try:
         async for chunk in response.aiter_raw():
             yield chunk
     finally:
-        await close_stream(response, client)
+        await close_stream(response)
 
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -829,7 +983,6 @@ class ReasoningStream:
 
 async def normalized_chat_stream(
     response: httpx.Response,
-    client: httpx.AsyncClient,
     exclude: bool,
     tool_names: frozenset[str] | None = None,
 ) -> AsyncIterator[bytes]:
@@ -848,7 +1001,7 @@ async def normalized_chat_stream(
         if buffer.strip() and (rewritten := rewrite_chat_frame(buffer, normalizer)):
             yield rewritten
     finally:
-        await close_stream(response, client)
+        await close_stream(response)
 
 
 def rewrite_chat_frame(frame: bytes, normalizer: ReasoningStream) -> bytes:
@@ -1020,6 +1173,8 @@ ENDPOINT_TASKS: dict[str, set[str]] = {
     "/v1/audio/transcriptions": {"asr"},
     "/v1/audio/translations": {"asr"},
     "/v1/audio/speech": {"tts"},
+    "/v1/audio/voices": {"tts"},
+    "/infill": {"chat"},
     "/v1/videos/generations": {"video-generation"},
     "/v1/videos": {"video-generation"},
     "/v1/rerank": {"reranking"},
@@ -1071,7 +1226,12 @@ async def resolve_route(model_alias: str, endpoint: str) -> dict[str, Any] | JSO
             404,
             "model_not_found",
         )
-    if not supports_endpoint(model, endpoint) and not chat_draws_image(model, endpoint) and not chat_redacts_text(model, endpoint):
+    unsupported = endpoint == "/infill" and model.get("engine") != "llama.cpp"
+    if unsupported or (
+        not supports_endpoint(model, endpoint)
+        and not chat_draws_image(model, endpoint)
+        and not chat_redacts_text(model, endpoint)
+    ):
         return openai_error(
             f"El modelo '{model_alias}' no admite este endpoint",
             400,
@@ -1168,7 +1328,7 @@ def chat_completion_response(payload: dict[str, Any], model_alias: str, content:
             }) + "\n\n"
             for choice in chunks
         )
-        return Response(body + "data: [DONE]\n\n", media_type="text/event-stream")
+        return Response(body + "data: [DONE]\n\n", media_type="text/event-stream", headers=NO_BUFFERING)
     return JSONResponse({
         "id": completion_id,
         "object": "chat.completion",
@@ -1245,13 +1405,12 @@ async def redaction_chat_response(model: dict[str, Any], payload: dict[str, Any]
         return chat_completion_response(payload, alias, "{}")
     if not text:
         return openai_error("Pega en el mensaje el texto que quieres anonimizar", 400, "input_required")
-    config = gateway_runtime_config()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(float(config["request_timeout_seconds"]))) as client:
-            upstream = await client.post(
-                upstream_url(model, "/v1/redact"),
-                json={"model": upstream_model_id(model), "input": text},
-            )
+        upstream = await upstream_client().post(
+            upstream_url(model, "/v1/redact"),
+            json={"model": upstream_model_id(model), "input": text},
+            timeout=request_timeout(),
+        )
     except (httpx.HTTPError, ValueError):
         return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
     if upstream.status_code == 413:
@@ -1438,6 +1597,7 @@ async def managed_comfyui_edit_response(request: Request) -> Response:
     model = await resolve_route(model_alias, "/v1/images/edits")
     if isinstance(model, JSONResponse):
         return model
+    note_model(request, model_alias, model)
     if str(model.get("api_protocol") or "") != "comfyui":
         return openai_error(
             "Image Edits requiere un modelo ComfyUI administrado",
@@ -1530,6 +1690,7 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
     model = await resolve_route(requested, endpoint)
     if isinstance(model, JSONResponse):
         return model
+    note_model(request, requested, model)
     if chat_redacts_text(model, endpoint):
         return await redaction_chat_response(model, payload)
     protocol = str(model.get("api_protocol") or "openai")
@@ -1553,6 +1714,7 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
             "source": "export",
         }
     else:
+        apply_request_filters(requested, payload)
         payload["model"] = upstream_model_id(model)
     if endpoint != "/v1/chat/completions":
         return await relay_upstream(model, endpoint, payload, is_tts_lab)
@@ -1602,28 +1764,29 @@ async def relay_upstream_response(
     reasoning_exclude: bool | None,
     tool_names: frozenset[str] | None,
 ) -> Response:
-    config = gateway_runtime_config()
-    timeout = httpx.Timeout(float(config["request_timeout_seconds"]))
-    client = httpx.AsyncClient(timeout=timeout)
+    client = upstream_client()
+    timeout = request_timeout()
     try:
         destination = upstream_url(model, endpoint)
         if is_tts_lab:
-            project = await client.get(str(model.get("endpoint_url") or "").rstrip("/"))
+            project = await client.get(str(model.get("endpoint_url") or "").rstrip("/"), timeout=timeout)
             project.raise_for_status()
             payload["clone"] = str(project.json().get("project_type") or "clone") != "design"
             destination = f"{str(model.get('endpoint_url') or '').rstrip('/')}/tts"
         upstream = await client.send(
-            client.build_request("POST", destination, json=payload),
+            client.build_request("POST", destination, json=payload, timeout=timeout),
             stream=True,
         )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        mark_unreachable(model)
+        return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
     except (httpx.HTTPError, ValueError):
-        await client.aclose()
         return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
     if upstream.status_code >= 400:
         response_body = (await upstream.aread())[:1_048_576]
         content_type = upstream.headers.get("content-type", "application/json")
         headers = response_headers(upstream)
-        await close_stream(upstream, client)
+        await close_stream(upstream)
         return Response(
             content=response_body,
             status_code=upstream.status_code,
@@ -1633,16 +1796,16 @@ async def relay_upstream_response(
     content_type = upstream.headers.get("content-type", "")
     if payload.get("stream") or "text/event-stream" in content_type:
         return StreamingResponse(
-            stream_response(upstream, client)
+            stream_response(upstream)
             if reasoning_exclude is None
-            else normalized_chat_stream(upstream, client, reasoning_exclude, tool_names),
+            else normalized_chat_stream(upstream, reasoning_exclude, tool_names),
             status_code=upstream.status_code,
             media_type=content_type or "text/event-stream",
-            headers=response_headers(upstream),
+            headers=stream_headers(upstream),
         )
     response_body = await upstream.aread()
     headers = response_headers(upstream)
-    await close_stream(upstream, client)
+    await close_stream(upstream)
     if reasoning_exclude is not None:
         response_body = normalize_chat_body(response_body, reasoning_exclude, tool_names)
     return Response(
@@ -1671,6 +1834,7 @@ async def proxy_multipart_request(request: Request, endpoint: str) -> Response:
     model = await resolve_route(requested, endpoint)
     if isinstance(model, JSONResponse):
         return model
+    note_model(request, requested, model)
     fields: dict[str, str] = {}
     files: list[tuple[str, tuple[str, bytes, str]]] = []
     allowed_audio = {
@@ -1690,22 +1854,25 @@ async def proxy_multipart_request(request: Request, endpoint: str) -> Response:
             fields[key] = upstream_model_id(model)
         else:
             fields[key] = str(value)
-    client = httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or config["request_timeout_seconds"]))
+    client = upstream_client()
     try:
         upstream = await client.send(
             client.build_request(
-                "POST", upstream_url(model, endpoint), data=fields, files=files
+                "POST", upstream_url(model, endpoint), data=fields, files=files,
+                timeout=request_timeout(model.get("timeout_seconds")),
             ),
             stream=True,
         )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        mark_unreachable(model)
+        return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
     except httpx.HTTPError:
-        await client.aclose()
         return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
     content_type = upstream.headers.get("content-type", "application/json")
     response_body = await upstream.aread()
     status_code = upstream.status_code
     headers = response_headers(upstream)
-    await close_stream(upstream, client)
+    await close_stream(upstream)
     return Response(
         content=response_body,
         status_code=status_code,
@@ -1738,6 +1905,7 @@ async def proxy_litellm_request(request: Request, endpoint: str) -> Response:
         return compatible_error(
             is_anthropic, "El modelo no está cargado en el perfil activo", 404, "model_not_found"
         )
+    note_model(request, payload["model"], model)
     if str(model.get("task") or "chat") not in {"chat", "vision"}:
         return compatible_error(
             is_anthropic, "El modelo no admite conversación", 400, "capability_not_supported"
@@ -1757,8 +1925,7 @@ async def proxy_litellm_request(request: Request, endpoint: str) -> Response:
     for header in ("anthropic-version", "anthropic-beta", "user-agent", "x-request-id"):
         if value := request.headers.get(header):
             forwarded_headers[header] = value
-    timeout = httpx.Timeout(float(config["request_timeout_seconds"]))
-    client = httpx.AsyncClient(timeout=timeout)
+    client = upstream_client()
     try:
         upstream = await client.send(
             client.build_request(
@@ -1766,25 +1933,25 @@ async def proxy_litellm_request(request: Request, endpoint: str) -> Response:
                 f"http://127.0.0.1:{settings.gateway_litellm_port}{endpoint}",
                 content=body,
                 headers=forwarded_headers,
+                timeout=request_timeout(),
             ),
             stream=True,
         )
     except httpx.HTTPError:
-        await client.aclose()
         return compatible_error(
             is_anthropic, "El adaptador dejó de estar disponible", 503, "adapter_unavailable"
         )
     content_type = upstream.headers.get("content-type", "")
     if payload.get("stream") or "text/event-stream" in content_type:
         return StreamingResponse(
-            stream_response(upstream, client),
+            stream_response(upstream),
             status_code=upstream.status_code,
             media_type=content_type or "text/event-stream",
-            headers=response_headers(upstream),
+            headers=stream_headers(upstream),
         )
     response_body = await upstream.aread()
     headers = response_headers(upstream)
-    await close_stream(upstream, client)
+    await close_stream(upstream)
     return Response(
         content=response_body,
         status_code=upstream.status_code,
@@ -1851,6 +2018,7 @@ async def local_compact_response(request: Request) -> Response:
         return openai_error(
             "El modelo no está cargado en el perfil activo", 404, "model_not_found"
         )
+    note_model(request, payload["model"], model)
     if str(model.get("task") or "chat") not in {"chat", "vision"}:
         return openai_error(
             "El modelo no admite conversación", 400, "capability_not_supported"
@@ -1883,13 +2051,12 @@ async def local_compact_response(request: Request) -> Response:
         ],
         "temperature": 0,
     }
-    timeout = httpx.Timeout(float(config["request_timeout_seconds"]))
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            upstream = await client.post(
-                f"http://127.0.0.1:{settings.gateway_litellm_port}/v1/chat/completions",
-                json=chat_payload,
-            )
+        upstream = await upstream_client().post(
+            f"http://127.0.0.1:{settings.gateway_litellm_port}/v1/chat/completions",
+            json=chat_payload,
+            timeout=request_timeout(),
+        )
     except httpx.HTTPError:
         return openai_error(
             "El adaptador dejó de estar disponible", 503, "adapter_unavailable"
@@ -2018,14 +2185,17 @@ async def llama_input_tokens(model: dict[str, Any], messages: list[dict[str, Any
     body: dict[str, Any] = {"messages": messages}
     if tools:
         body["tools"] = tools
+    client = upstream_client()
+    timeout = httpx.Timeout(30.0)
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            rendered = await client.post(f"{base}/apply-template", json=body)
-            prompt = rendered.json().get("prompt") if rendered.status_code == 200 else None
-            if not isinstance(prompt, str):
-                return None
-            tokenized = await client.post(f"{base}/tokenize", json={"content": prompt, "parse_special": True})
-            tokens = tokenized.json().get("tokens") if tokenized.status_code == 200 else None
+        rendered = await client.post(f"{base}/apply-template", json=body, timeout=timeout)
+        prompt = rendered.json().get("prompt") if rendered.status_code == 200 else None
+        if not isinstance(prompt, str):
+            return None
+        tokenized = await client.post(
+            f"{base}/tokenize", json={"content": prompt, "parse_special": True}, timeout=timeout
+        )
+        tokens = tokenized.json().get("tokens") if tokenized.status_code == 200 else None
     except (httpx.HTTPError, ValueError, AttributeError):
         return None
     return len(tokens) if isinstance(tokens, list) else None
@@ -2062,6 +2232,7 @@ async def response_input_tokens(request: Request) -> Response:
         return openai_error(
             "El modelo no está cargado en el perfil activo", 404, "model_not_found"
         )
+    request.state.model_alias = payload["model"]
     if str(model.get("task") or "chat") not in {"chat", "vision"}:
         return openai_error(
             "El modelo no admite conversación", 400, "capability_not_supported"
@@ -2103,8 +2274,7 @@ async def response_input_tokens(request: Request) -> Response:
     for header in ("user-agent", "x-request-id"):
         if value := request.headers.get(header):
             forwarded_headers[header] = value
-    timeout = httpx.Timeout(float(config["request_timeout_seconds"]))
-    client = httpx.AsyncClient(timeout=timeout)
+    client = upstream_client()
     try:
         upstream = await client.send(
             client.build_request(
@@ -2112,16 +2282,15 @@ async def response_input_tokens(request: Request) -> Response:
                 f"http://127.0.0.1:{settings.gateway_litellm_port}/utils/token_counter",
                 content=json.dumps(count_payload, separators=(",", ":")).encode(),
                 headers=forwarded_headers,
+                timeout=request_timeout(),
             )
         )
     except httpx.HTTPError:
-        await client.aclose()
         return openai_error(
             "El adaptador dejó de estar disponible", 503, "adapter_unavailable"
         )
     response_body = await upstream.aread()
     headers = response_headers(upstream)
-    await client.aclose()
     if upstream.status_code >= 400:
         return Response(
             content=response_body,
@@ -2170,6 +2339,7 @@ async def proxy_video_job_request(
             "video_route_ambiguous",
         )
     model = candidates[0]
+    note_model(request, str(model.get("model_alias") or model["model_ref"]), model)
     if str(model.get("api_protocol")) == "comfyui":
         if method == "POST":
             try:
@@ -2221,7 +2391,7 @@ async def proxy_video_job_request(
             return openai_error("El cuerpo debe ser un objeto JSON", 400, "invalid_json")
         payload["model"] = upstream_model_id(model)
         body = json.dumps(payload).encode()
-    client = httpx.AsyncClient(timeout=float(gateway_runtime_config()["request_timeout_seconds"]))
+    client = upstream_client()
     try:
         upstream = await client.send(
             client.build_request(
@@ -2229,23 +2399,23 @@ async def proxy_video_job_request(
                 upstream_url(model, f"/v1/videos{suffix}"),
                 content=body if method == "POST" else None,
                 headers={"content-type": request.headers.get("content-type", "application/json")},
+                timeout=request_timeout(),
             ),
             stream=True,
         )
     except httpx.HTTPError:
-        await client.aclose()
         return openai_error("El motor de vídeo no está disponible", 503, "upstream_unavailable")
     content_type = upstream.headers.get("content-type", "")
     if "text/event-stream" in content_type or "application/octet-stream" in content_type:
         return StreamingResponse(
-            stream_response(upstream, client),
+            stream_response(upstream),
             status_code=upstream.status_code,
             media_type=content_type,
-            headers=response_headers(upstream),
+            headers=stream_headers(upstream),
         )
     response_body = await upstream.aread()
     headers = response_headers(upstream)
-    await close_stream(upstream, client)
+    await close_stream(upstream)
     return Response(
         content=response_body,
         status_code=upstream.status_code,
@@ -2263,10 +2433,15 @@ async def lifespan(_: FastAPI):
     if config["host"] not in {"127.0.0.1", "localhost", "::1"} and not settings.gateway_api_key:
         raise RuntimeError("GATEWAY_API_KEY es obligatoria cuando el gateway escucha en la red")
     use_published_runtime()
+    _health_cache.clear()
+    access_log.open(Path(settings.database_path).resolve().parent.parent / "logs" / "gateway-access.log")
     try:
         yield
     finally:
         use_published_runtime(False)
+        _health_cache.clear()
+        access_log.close()
+        await close_upstream_client()
         await litellm_adapter.stop()
 
 
@@ -2296,6 +2471,7 @@ if cors_origins:
         ],
     )
 gateway_auth = [Depends(require_gateway_key)]
+admin_auth = [Depends(require_gateway_admin)]
 
 
 @app.middleware("http")
@@ -2335,6 +2511,81 @@ async def translate_error_messages(request: Request, call_next: Any) -> Any:
         (name, value) for name, value in response.raw_headers if name.lower() != b"content-length"
     ] + [(b"content-length", str(len(body)).encode())]
     return result
+
+
+METRIC_ENDPOINTS = frozenset({
+    *ENDPOINT_TASKS, "/v1/messages", "/v1/messages/count_tokens", "/v1/search",
+})
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def metric_endpoint(path: str) -> str | None:
+    """Fixed templates only, so made-up paths cannot grow the metric label set."""
+    if path in METRIC_ENDPOINTS:
+        return path
+    if path.startswith("/v1/videos/"):
+        return "/v1/videos/{id}"
+    if path.startswith("/upstream/"):
+        return "/upstream"
+    return None
+
+
+def record_request(
+    request: Request,
+    endpoint: str,
+    status: int,
+    started: float,
+    first_byte: float | None,
+    usage: dict[str, int],
+) -> None:
+    duration = time.monotonic() - started
+    model_alias = getattr(request.state, "model_alias", None) or "-"
+    metrics.finished(endpoint, model_alias, status, duration, first_byte, usage)
+    client_host = request.client.host if request.client else ""
+    access_log.write({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "method": request.method,
+        "endpoint": endpoint,
+        "model": model_alias,
+        "status": status,
+        "ms": round(duration * 1000),
+        "first_byte_ms": None if first_byte is None else round(first_byte * 1000),
+        "prompt_tokens": usage.get("prompt"),
+        "completion_tokens": usage.get("completion"),
+        "client": "local" if client_host in LOOPBACK_HOSTS else "remote",
+    })
+
+
+@app.middleware("http")
+async def observe_requests(request: Request, call_next: Any) -> Any:
+    endpoint = metric_endpoint(request.url.path)
+    if endpoint is None:
+        return await call_next(request)
+    started = time.monotonic()
+    metrics.started(endpoint)
+    try:
+        response = await call_next(request)
+    except BaseException:
+        record_request(request, endpoint, 500, started, None, {})
+        raise
+    sniffer = None if endpoint in NO_TOKEN_ACCOUNTING else UsageSniffer()
+    body = response.body_iterator
+
+    async def observed() -> AsyncIterator[bytes]:
+        first_byte: float | None = None
+        try:
+            async for chunk in body:
+                if first_byte is None:
+                    first_byte = time.monotonic() - started
+                if sniffer is not None and isinstance(chunk, bytes):
+                    sniffer.feed(chunk)
+                yield chunk
+        finally:
+            usage = sniffer.values if sniffer is not None else {}
+            record_request(request, endpoint, response.status_code, started, first_byte, usage)
+
+    response.body_iterator = observed()
+    return response
 
 
 @app.exception_handler(HTTPException)
@@ -2423,7 +2674,145 @@ async def health() -> dict[str, Any]:
         "gateway": "MyDGX",
         "protocol_adapter": "ready" if adapter_binary.is_file() else "unavailable",
         "web_search": bool(config.get("web_search", True)),
+        "paused": gateway_pause_state()["paused"],
     }
+
+
+async def route_health() -> list[tuple[str, dict[str, Any], bool]]:
+    try:
+        _, routes = active_routes()
+    except HTTPException:
+        return []
+    items = sorted(routes.items())
+    health = await asyncio.gather(*(cached_model_health(model) for _, model in items))
+    return [(alias, model, healthy) for (alias, model), healthy in zip(items, health)]
+
+
+@app.get("/metrics", dependencies=gateway_auth, include_in_schema=False)
+async def prometheus_metrics() -> Response:
+    extra = [
+        "# HELP mydgx_gateway_paused 1 while the gateway rejects inference requests.",
+        "# TYPE mydgx_gateway_paused gauge",
+        f"mydgx_gateway_paused {int(gateway_pause_state()['paused'])}",
+        "# HELP mydgx_gateway_model_up 1 when the published model answers its health probe.",
+        "# TYPE mydgx_gateway_model_up gauge",
+    ]
+    for alias, _, healthy in await route_health():
+        extra.append(f"mydgx_gateway_model_up{labels(model=alias)} {int(healthy)}")
+    return Response(metrics.render(extra), media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/running", dependencies=gateway_auth)
+async def running_models() -> dict[str, Any]:
+    """Published models with health and last gateway use; loading and unloading stay in MyDGX."""
+    models_state = []
+    for alias, model, healthy in await route_health():
+        last_used = metrics.last_used.get(alias)
+        models_state.append({
+            "id": alias,
+            "profile_id": model.get("_profile_id"),
+            "engine": model.get("engine"),
+            "task": model.get("task", "chat"),
+            "healthy": healthy,
+            "last_used": None if last_used is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_used)),
+        })
+    return {"paused": gateway_pause_state()["paused"], "models": models_state}
+
+
+@app.post("/admin/pause", dependencies=admin_auth)
+async def pause_gateway() -> dict[str, Any]:
+    state = set_gateway_pause(True)
+    db.audit("gateway.pause", "gateway", True, "API del gateway")
+    return state
+
+
+@app.post("/admin/resume", dependencies=admin_auth)
+async def resume_gateway() -> dict[str, Any]:
+    state = set_gateway_pause(False)
+    db.audit("gateway.resume", "gateway", True, "API del gateway")
+    return state
+
+
+def model_log_path(alias: str) -> Path | None:
+    try:
+        _, routes = active_routes()
+    except HTTPException:
+        return None
+    model = routes.get(alias)
+    if not model:
+        return None
+    profile_id = str(model.get("_profile_id") or "")
+    runtime_key = str(runtime_state()[1].get(profile_id, {}).get(str(model.get("id")), ""))
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", profile_id) or not re.fullmatch(r"[A-Za-z0-9._-]+", runtime_key):
+        return None
+    path = ROOT / "logs" / f"profile-{profile_id}-{runtime_key}.log"
+    return path if path.is_file() else None
+
+
+def log_stream_response(stream: AsyncIterator[bytes]) -> StreamingResponse:
+    return StreamingResponse(stream, media_type="text/plain; charset=utf-8", headers=NO_BUFFERING)
+
+
+@app.get("/logs/stream/access", dependencies=admin_auth)
+async def stream_access_log(request: Request) -> StreamingResponse:
+    history = "no-history" not in request.query_params
+    return log_stream_response(access_log.stream(history, request.is_disconnected))
+
+
+@app.get("/logs/stream/models/{alias:path}", dependencies=admin_auth)
+async def stream_model_log(alias: str, request: Request) -> Response:
+    path = model_log_path(alias)
+    if path is None:
+        return openai_error("Este modelo no tiene un log local que seguir", 404, "log_not_found")
+    history = "no-history" not in request.query_params
+    return log_stream_response(
+        tail_file(path, history, request.is_disconnected, lambda line: redact_log_text(line, 4000))
+    )
+
+
+PASSTHROUGH_HEADERS = ("content-type", "accept")
+
+
+@app.api_route("/upstream/{alias}/{path:path}", methods=["GET", "POST"], dependencies=admin_auth)
+async def upstream_passthrough(alias: str, path: str, request: Request) -> Response:
+    """Raw access to a published model's own server, for debugging; admin only."""
+    if ".." in path.split("/"):
+        return openai_error("Ruta inválida", 400, "invalid_path")
+    try:
+        _, routes = await loaded_routes()
+    except HTTPException as exc:
+        return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
+    model = routes.get(alias)
+    if not model:
+        return openai_error(f"El modelo '{alias}' no está cargado", 404, "model_not_found")
+    request.state.model_alias = alias
+    maximum = int(gateway_runtime_config()["max_request_mb"]) * 1024 * 1024
+    body = await request.body()
+    if len(body) > maximum:
+        return openai_error("Solicitud demasiado grande", 413, "request_too_large")
+    destination = upstream_url(model, f"/{path}")
+    if request.url.query:
+        destination = f"{destination}?{request.url.query}"
+    client = upstream_client()
+    try:
+        upstream = await client.send(
+            client.build_request(
+                request.method,
+                destination,
+                content=body if request.method == "POST" else None,
+                headers={name: value for name in PASSTHROUGH_HEADERS if (value := request.headers.get(name))},
+                timeout=request_timeout(model.get("timeout_seconds")),
+            ),
+            stream=True,
+        )
+    except (httpx.HTTPError, ValueError):
+        return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
+    return StreamingResponse(
+        stream_response(upstream),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type"),
+        headers=stream_headers(upstream),
+    )
 
 
 @app.post("/v1/search", dependencies=gateway_auth)
@@ -2597,6 +2986,7 @@ async def internal_litellm_upstream(
         or str(model.get("task") or "chat") not in {"chat", "vision"}
     ):
         return openai_error("Modelo no disponible", 404, "model_not_found")
+    apply_request_filters(alias, payload)
     payload["model"] = upstream_model_id(model)
     apply_grounding_prompt(model, endpoint, payload)
     exclude = apply_reasoning_controls(model, payload)
@@ -2717,3 +3107,33 @@ async def rerank(request: Request) -> Response:
 @app.post("/v1/redact", dependencies=gateway_auth)
 async def redact(request: Request) -> Response:
     return await proxy_openai_request(request, "/v1/redact")
+
+
+@app.post("/infill", dependencies=gateway_auth)
+async def infill(request: Request) -> Response:
+    """llama.cpp fill-in-the-middle for editor plugins such as llama.vim and Continue."""
+    return await proxy_openai_request(request, "/infill")
+
+
+@app.get("/v1/audio/voices", dependencies=gateway_auth)
+async def audio_voices(request: Request) -> Response:
+    requested = request.query_params.get("model", "")
+    if not requested:
+        return openai_error("El parámetro model es obligatorio", 400, "model_required")
+    route = await resolve_route(requested, "/v1/audio/voices")
+    if isinstance(route, JSONResponse):
+        return route
+    request.state.model_alias = requested
+    try:
+        upstream = await upstream_client().get(
+            upstream_url(route, "/v1/audio/voices"),
+            params={"model": upstream_model_id(route)},
+            timeout=httpx.Timeout(30.0),
+        )
+    except httpx.HTTPError:
+        return openai_error("El modelo dejó de estar disponible", 503, "upstream_unavailable")
+    return Response(
+        content=upstream.content[:1_048_576],
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "application/json"),
+    )

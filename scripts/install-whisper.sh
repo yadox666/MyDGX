@@ -10,7 +10,7 @@ else
 fi
 
 ROOT="${1:?$(pick "Uso: install-whisper.sh APP_ROOT [BASE_IMAGE] [MODELO] [HF_HUB_DIR]" "Usage: install-whisper.sh APP_ROOT [BASE_IMAGE] [MODEL] [HF_HUB_DIR]")}"
-BASE_IMAGE="${2:-nvcr.io/nvidia/pytorch:25.09-py3}"
+BASE_IMAGE="${2:-nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33fd60d5e0358287bb44d57e91eda45e8f1681fef1bfd6c969371417130}"
 DEFAULT_MODEL="${3:-turbo}"
 HF_HUB_DIR="${4:-$(cd "$ROOT" && ./.venv/bin/python -c 'from backend.main import huggingface_cache_dir; print(huggingface_cache_dir().resolve())' 2>/dev/null || true)}"
 [[ "$HF_HUB_DIR" != "-" ]] || HF_HUB_DIR=""

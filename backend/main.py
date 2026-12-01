@@ -4631,7 +4631,56 @@ def loaded_llm_slots(profiles: list[dict[str, Any]]) -> int:
     return slots
 
 
-def profiles_runtime_plan(profiles: list[dict[str, Any]]) -> dict[str, Any]:
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+RESIDENT_SERVICE_URLS = {"comfyui": "comfyui_url", "whisper": "whisper_url", "tts": "tts_url"}
+
+
+def resident_service_memory_mb(ollama_running: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    """MiB that engines outside MyDGX's own processes already hold, keyed like resident_credit_key.
+
+    That memory is already missing from MemAvailable, so a profile whose engine has its model
+    loaded must not be charged for it a second time.
+    """
+    resident: dict[str, int] = {}
+    for process in memory_runtime_processes():
+        setting = RESIDENT_SERVICE_URLS.get(process["kind"])
+        port = urlparse(str(getattr(settings, setting))).port if setting else None
+        if port:
+            held = process["anon_bytes"] + process["shared_bytes"] + process["device_bytes"]
+            resident[f"port:{port}"] = held // (1024 * 1024)
+    for item in ollama_running or []:
+        name = str(item.get("name") or item.get("model") or "")
+        if name:
+            resident[f"ollama:{normalized_ollama_name(name)}"] = int(item.get("size") or 0) // (1024 * 1024)
+    return resident
+
+
+async def resident_service_memory() -> dict[str, int]:
+    try:
+        running = (await ollama_payload("/api/ps", timeout=5)).get("models", [])
+    except HTTPException:
+        running = []
+    return await asyncio.to_thread(resident_service_memory_mb, running)
+
+
+def resident_credit_key(signature: str) -> str:
+    with suppress(ValueError, TypeError):
+        data = json.loads(signature)
+        if isinstance(data, dict) and "args" not in data:
+            if data.get("engine") == "ollama":
+                return f"ollama:{normalized_ollama_name(str(data.get('model_ref') or ''))}"
+            endpoint = urlparse(str(data.get("endpoint_url") or ""))
+            if endpoint.hostname in LOOPBACK_HOSTS and endpoint.port:
+                return f"port:{endpoint.port}"
+    return ""
+
+
+def profiles_runtime_plan(
+    profiles: list[dict[str, Any]],
+    resident: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    if resident is None:
+        resident = resident_service_memory_mb()
     memory = psutil.virtual_memory()
     reserve_mb = max(
         (int(profile.get("memory_reserve_mb") or 4096) for profile in profiles),
@@ -4671,16 +4720,18 @@ def profiles_runtime_plan(profiles: list[dict[str, Any]]) -> dict[str, Any]:
             })
     groups = grouped_memory_mb([(signature, item["estimated_memory_mb"]) for signature, item in unique.items()])
     required_mb = sum(groups.values())
-    current_signatures = set(_runtime_model_signatures.values())
-    current_groups = {signature_memory_group(signature) for signature in current_signatures}
-    incremental_mb = sum(mb for group, mb in groups.items() if group not in current_groups)
+    current_groups = {signature_memory_group(signature) for signature in _runtime_model_signatures.values()}
+    credit: dict[str, int] = {}
+    for signature in unique:
+        group = signature_memory_group(signature)
+        held = resident.get(resident_credit_key(signature), 0)
+        credit[group] = max(credit.get(group, 0), min(held, groups[group]))
+    incremental_mb = sum(
+        mb - credit.get(group, 0) for group, mb in groups.items() if group not in current_groups
+    )
     available_mb = memory.available // (1024 * 1024)
     fits_total = required_mb <= capacity_mb
-    fits_available = (
-        not current_signatures
-        or incremental_mb == 0
-        or incremental_mb + reserve_mb <= available_mb
-    )
+    fits_available = incremental_mb == 0 or incremental_mb + reserve_mb <= available_mb
     return {
         "profile_ids": [profile["id"] for profile in profiles],
         "models": entries,
@@ -4702,7 +4753,63 @@ def profiles_runtime_plan(profiles: list[dict[str, Any]]) -> dict[str, Any]:
             and not alias_conflicts
             and not port_conflicts
         ),
+        "fits_now": fits_available,
     }
+
+
+def runtime_plan_short_of_memory(plan: dict[str, Any]) -> bool:
+    """Only free memory is missing: waiting or releasing memory could make the start possible."""
+    return (
+        not plan["fits"]
+        and not plan["fits_now"]
+        and plan["llm_slots"] <= plan["max_llm_slots"]
+        and plan["required_mb"] <= plan["capacity_mb"]
+        and not plan["alias_conflicts"]
+        and not plan["port_conflicts"]
+    )
+
+
+async def memory_holders(limit: int = 4) -> str:
+    memory = await safe_memory_breakdown()
+    return ", ".join(
+        f"{item['name']} {item['bytes'] / 1024**3:.1f} GB"
+        for item in memory.get("runtimes", [])[:limit]
+        if item["bytes"] >= 512 * 1024**2
+    )
+
+
+async def runtime_plan_refusal(plan: dict[str, Any]) -> str:
+    if plan["llm_slots"] > plan["max_llm_slots"]:
+        return f"ya hay {plan['max_llm_slots']} perfiles o modelos Quick cargados; para uno antes"
+    if plan["alias_conflicts"]:
+        return f"alias incompatibles: {', '.join(plan['alias_conflicts'])}"
+    if plan["port_conflicts"]:
+        return f"puertos incompatibles: {plan['port_conflicts']}"
+    if plan["required_mb"] > plan["capacity_mb"]:
+        return f"requiere {plan['required_mb']} MiB y la capacidad segura es {plan['capacity_mb']} MiB"
+    reason = (
+        f"necesita {plan['incremental_mb']} MiB adicionales más "
+        f"{plan['reserve_mb']} MiB de reserva; hay {plan['available_mb']} MiB"
+    )
+    if holders := await memory_holders():
+        reason += f" · ocupan memoria: {holders}"
+    return reason + " · libera memoria en Motores o detén otro perfil"
+
+
+class InsufficientMemory(RuntimeError):
+    pass
+
+
+async def admitted_runtime_plan(profiles: list[dict[str, Any]]) -> dict[str, Any]:
+    """Memory of a runtime that just stopped takes a few seconds to come back, so wait once before refusing."""
+    plan = profiles_runtime_plan(profiles, await resident_service_memory())
+    if runtime_plan_short_of_memory(plan):
+        await wait_for_memory_recovery()
+        plan = profiles_runtime_plan(profiles, await resident_service_memory())
+    if not plan["fits"]:
+        error = InsufficientMemory if runtime_plan_short_of_memory(plan) else RuntimeError
+        raise error(f"No se puede cargar la combinación: {await runtime_plan_refusal(plan)}")
+    return plan
 
 
 def record_model_run(
@@ -5235,11 +5342,51 @@ async def watchdog_tick(now: float | None = None) -> None:
         record_model_run(profile["id"], model, "running", state["context"], 0, state["failures"])
 
 
+# profile id -> wall time the idle countdown started (first tick that saw it loaded)
+_idle_unload_since: dict[str, float] = {}
+
+
+async def idle_unload_tick(now: float | None = None) -> list[str]:
+    """Stop loaded profiles that opted into idle unload and saw no gateway traffic in time.
+
+    Only gateway requests count as use: a client that talks to a model's own port keeps
+    no profile alive, which is why this is off unless set per profile.
+    """
+    now = time.time() if now is None else now
+    loaded = set(_runtime_profile_ids)
+    for profile_id in set(_idle_unload_since) - loaded:
+        _idle_unload_since.pop(profile_id, None)
+    config = idle_unload_minutes()
+    if not config or _profile_start_lock.locked() or benchmark_is_active():
+        return []
+    activity = gateway_profile_activity()
+    stopped: list[str] = []
+    for profile_id in sorted(loaded):
+        minutes = config.get(profile_id)
+        if not minutes:
+            _idle_unload_since.pop(profile_id, None)
+            continue
+        since = _idle_unload_since.setdefault(profile_id, now)
+        if now - max(since, activity.get(profile_id, 0.0)) < minutes * 60:
+            continue
+        async with _profile_start_lock:
+            if profile_id not in _runtime_profile_ids:
+                continue
+            await stop_runtime_profile(profile_id)
+        _idle_unload_since.pop(profile_id, None)
+        rows = db.rows("SELECT name FROM profiles WHERE id=?", (profile_id,))
+        name = rows[0]["name"] if rows else profile_id
+        db.audit("profile.idle_unload", name, True, f"Descargado tras {minutes} min sin peticiones en el gateway")
+        stopped.append(profile_id)
+    return stopped
+
+
 async def profile_watchdog() -> None:
     while True:
         await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
         try:
             await watchdog_tick()
+            await idle_unload_tick()
         except Exception as exc:
             with suppress(Exception):
                 db.log("error", "profile", "profile.watchdog.error", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
@@ -5706,25 +5853,7 @@ async def start_profile_process(
             detail={"assignments": port_assignments},
         )
     profiles = [*current_profiles, profile]
-    plan = profiles_runtime_plan(profiles)
-    if not plan["fits"]:
-        if plan["llm_slots"] > plan["max_llm_slots"]:
-            reason = "ya hay dos perfiles o modelos Quick cargados; para uno antes"
-        elif plan["alias_conflicts"]:
-            reason = f"alias incompatibles: {', '.join(plan['alias_conflicts'])}"
-        elif plan["port_conflicts"]:
-            reason = f"puertos incompatibles: {plan['port_conflicts']}"
-        elif plan["required_mb"] > plan["capacity_mb"]:
-            reason = (
-                f"requiere {plan['required_mb']} MiB y la capacidad segura "
-                f"es {plan['capacity_mb']} MiB"
-            )
-        else:
-            reason = (
-                f"necesita {plan['incremental_mb']} MiB adicionales más "
-                f"{plan['reserve_mb']} MiB de reserva; hay {plan['available_mb']} MiB"
-            )
-        raise RuntimeError(f"No se puede cargar la combinación: {reason}")
+    plan = await admitted_runtime_plan(profiles)
     models = [model for model in profile_models(profile) if model.get("enabled", True)]
     previous_mapping: dict[str, str] | None = None
     if profile["id"] in _runtime_profile_models:
@@ -5950,7 +6079,7 @@ async def restore_desired_profiles(
                     True,
                     "Estado de ejecución restaurado",
                 )
-            except (ExternalRuntimeUnavailable, httpx.HTTPError) as exc:
+            except (ExternalRuntimeUnavailable, InsufficientMemory, httpx.HTTPError) as exc:
                 if time.monotonic() >= deadline:
                     db.audit("profile.autostart", profile["name"], False, redact_log_text(str(exc), 500))
                     _boot_restore["errors"].append(f"{profile['name']}: {type(exc).__name__}")
@@ -6746,6 +6875,100 @@ async def update_gateway_grounding(payload: GroundingConfigPayload) -> dict[str,
         True,
     )
     return {**grounding_config(), "default_text": GROUNDING_PROMPT_DEFAULT}
+
+
+class GatewayPausePayload(BaseModel):
+    paused: bool
+
+
+@app.get("/api/gateway/pause", dependencies=secure)
+async def gateway_pause() -> dict[str, Any]:
+    return gateway_pause_state()
+
+
+@app.put("/api/gateway/pause", dependencies=secure)
+async def update_gateway_pause(payload: GatewayPausePayload, request: Request) -> dict[str, Any]:
+    state = set_gateway_pause(payload.paused)
+    db.audit("gateway.pause" if payload.paused else "gateway.resume", "gateway", True, request_origin(request))
+    return state
+
+
+class GatewayFilterRule(BaseModel):
+    defaults: dict[str, Any] = Field(default_factory=dict)
+    set: dict[str, Any] = Field(default_factory=dict)
+    strip: list[str] = Field(default_factory=list, max_length=32)
+
+
+class GatewayFiltersPayload(BaseModel):
+    filters: dict[str, GatewayFilterRule] = Field(default_factory=dict)
+
+
+def validate_gateway_filters(filters: dict[str, GatewayFilterRule]) -> dict[str, dict[str, Any]]:
+    if len(filters) > 64:
+        raise HTTPException(status_code=400, detail="Como máximo 64 modelos con filtros")
+    cleaned: dict[str, dict[str, Any]] = {}
+    for alias, rule in filters.items():
+        alias = alias.strip()
+        if not alias or len(alias) > 200:
+            raise HTTPException(status_code=400, detail="Alias de modelo inválido en los filtros")
+        params = [*rule.defaults, *rule.set, *rule.strip]
+        for param in params:
+            if not GATEWAY_FILTER_PARAM.fullmatch(param):
+                raise HTTPException(status_code=400, detail=f"Parámetro inválido en los filtros de {alias}")
+            if param in GATEWAY_FILTER_PROTECTED:
+                raise HTTPException(status_code=400, detail=f"El parámetro {param} no se puede filtrar")
+        value = {"defaults": rule.defaults, "set": rule.set, "strip": list(dict.fromkeys(rule.strip))}
+        if len(json.dumps(value)) > GATEWAY_FILTER_MAX_BYTES:
+            raise HTTPException(status_code=400, detail=f"Los filtros de {alias} son demasiado grandes")
+        if rule.defaults or rule.set or rule.strip:
+            cleaned[alias] = value
+    return cleaned
+
+
+@app.get("/api/gateway/filters", dependencies=secure)
+async def gateway_filter_rules() -> dict[str, Any]:
+    return {"filters": gateway_filters(), "protected": sorted(GATEWAY_FILTER_PROTECTED)}
+
+
+@app.put("/api/gateway/filters", dependencies=secure)
+async def update_gateway_filter_rules(payload: GatewayFiltersPayload) -> dict[str, Any]:
+    cleaned = validate_gateway_filters(payload.filters)
+    save_preference(GATEWAY_FILTERS_KEY, json.dumps(cleaned))
+    db.audit("gateway.filters", ", ".join(sorted(cleaned)) or "—", True)
+    return {"filters": gateway_filters(), "protected": sorted(GATEWAY_FILTER_PROTECTED)}
+
+
+class IdleUnloadPayload(BaseModel):
+    minutes: dict[str, int] = Field(default_factory=dict)
+
+
+@app.get("/api/gateway/idle-unload", dependencies=secure)
+async def gateway_idle_unload() -> dict[str, Any]:
+    activity = gateway_profile_activity()
+    return {
+        "minutes": idle_unload_minutes(),
+        "max_minutes": IDLE_UNLOAD_MAX_MINUTES,
+        "last_gateway_use": {
+            profile_id: datetime.fromtimestamp(value, timezone.utc).isoformat()
+            for profile_id, value in activity.items()
+        },
+    }
+
+
+@app.put("/api/gateway/idle-unload", dependencies=secure)
+async def update_gateway_idle_unload(payload: IdleUnloadPayload) -> dict[str, Any]:
+    known = {row["id"] for row in db.rows("SELECT id FROM profiles")}
+    cleaned: dict[str, int] = {}
+    for profile_id, minutes in payload.minutes.items():
+        if profile_id not in known:
+            raise HTTPException(status_code=404, detail="Perfil no encontrado")
+        if minutes < 0 or minutes > IDLE_UNLOAD_MAX_MINUTES:
+            raise HTTPException(status_code=400, detail="Minutos fuera de rango")
+        if minutes:
+            cleaned[profile_id] = minutes
+    save_preference(IDLE_UNLOAD_KEY, json.dumps(cleaned))
+    db.audit("gateway.idle_unload", ", ".join(f"{key}={value}" for key, value in sorted(cleaned.items())) or "—", True)
+    return await gateway_idle_unload()
 
 
 @app.get("/api/overview", dependencies=secure)
@@ -8393,12 +8616,13 @@ async def models() -> dict[str, Any]:
         }
 
     def availability() -> None:
+        resident = resident_service_memory_mb(running)
         for model in installed:
             name = str(model.get("name") or model.get("model") or "")
             config, reason, _ = cached_quick_config("ollama", name, f"{model.get('digest')}:{model.get('size')}", int(model.get("size") or 0))
             model["memory_estimate"] = memory_summary(quick_by_identity.get(f"ollama:{name.casefold()}") or config)
             if not (model["loaded"] or model["quick"]):
-                model["quick_start"] = quick_start_availability(config, reason, loaded_rows, current_quick)
+                model["quick_start"] = quick_start_availability(config, reason, loaded_rows, current_quick, resident)
         for model in huggingface:
             if not model.get("quantizations"):
                 continue
@@ -8415,7 +8639,7 @@ async def models() -> dict[str, Any]:
                     "draft_filename": effective.get("draft_filename") or "",
                 }
             if not (model["loaded"] or model["quick"]):
-                model["quick_start"] = quick_start_availability(config, reason, loaded_rows, current_quick)
+                model["quick_start"] = quick_start_availability(config, reason, loaded_rows, current_quick, resident)
                 if context_range and model["quick_start"].get("supported"):
                     model["quick_start"]["context"] = context_range
 
@@ -10023,6 +10247,7 @@ def quick_start_availability(
     reason: str,
     loaded: list[dict[str, Any]],
     current_quick: list[dict[str, Any]],
+    resident: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Same joint plan the real start uses: current loaded profiles plus Quick with this model added."""
     if config is None:
@@ -10031,11 +10256,11 @@ def quick_start_availability(
         models = assign_managed_ports(QUICK_PROFILE_ID, [*(dict(item) for item in current_quick), dict(config)])
         payload = managed_profile_payload(QUICK_PROFILE_ID, models)
         row = dict(zip(PROFILE_INSERT_COLUMNS, profile_values(QUICK_PROFILE_ID, payload, utc_now())))
-        plan = profiles_runtime_plan([*(item for item in loaded if item["id"] != QUICK_PROFILE_ID), row])
+        plan = profiles_runtime_plan([*(item for item in loaded if item["id"] != QUICK_PROFILE_ID), row], resident)
     except Exception as exc:
         return {"supported": True, "fits": False, "reason": redact_log_text(str(getattr(exc, "detail", exc)), 200)}
     spare_mb = plan["capacity_mb"] - plan["required_mb"]
-    if _runtime_model_signatures and plan["incremental_mb"]:
+    if plan["incremental_mb"]:
         spare_mb = min(spare_mb, plan["available_mb"] - plan["reserve_mb"] - plan["incremental_mb"])
     if plan["fits"]:
         return {"supported": True, "fits": True, "reason": "", "incremental_mb": plan["incremental_mb"], "spare_mb": spare_mb}
@@ -14176,6 +14401,7 @@ async def profiles() -> dict[str, Any]:
     except HTTPException:
         ollama_installed = set()
     loaded_profiles = running_profiles()
+    resident = await resident_service_memory()
     published = _recipes_cache["value"]["recipes"] if _recipes_cache else local_recipes()
     latest_recipe_versions = {str(recipe["id"]): recipe_version(recipe) for recipe in published}
     grounding_enabled = grounding_config()["enabled"]
@@ -14235,7 +14461,7 @@ async def profiles() -> dict[str, Any]:
                 if running["id"] != profile["id"]
             ],
             profile,
-        ])
+        ], resident)
         profile["runs"] = db.rows(
             "SELECT * FROM profile_model_runs WHERE profile_id=? ORDER BY model_name",
             (profile["id"],),
@@ -14875,11 +15101,7 @@ async def prepare_activate_and_start_profile(job_id: str, profile_id: str) -> No
             profile, initial_port_assignments = managed_profile_ports(
                 profile, current_profiles
             )
-            plan = profiles_runtime_plan([*current_profiles, profile])
-            if not plan["fits"]:
-                raise RuntimeError(
-                    "La combinación de perfiles no cabe o contiene conflictos de alias o puertos"
-                )
+            await admitted_runtime_plan([*current_profiles, profile])
             db.update_job(job_id, "running", 5, "Comprobando modelos del perfil")
             downloaded = await prepare_profile_models(job_id, profile)
             ensure_profile_start_not_cancelled(job_id)
@@ -14922,11 +15144,7 @@ async def prepare_activate_and_start_profile(job_id: str, profile_id: str) -> No
             elif initial_port_assignments:
                 persist_managed_profile_ports(profile)
                 refreshed = profile
-            plan = profiles_runtime_plan([*current_profiles, refreshed])
-            if not plan["fits"]:
-                raise RuntimeError(
-                    "Tras descargar, la combinación supera la memoria segura o tiene conflictos"
-                )
+            await admitted_runtime_plan([*current_profiles, refreshed])
             enabled_count = sum(
                 1 for model in profile_models(refreshed) if model.get("enabled", True)
             )
@@ -15372,8 +15590,9 @@ async def runtime_plan(profile_id: str) -> dict[str, Any]:
     ]
     managed, assignments = managed_profile_ports(rows[0], profiles)
     profiles.append(managed)
-    plan = profiles_runtime_plan(profiles)
+    plan = profiles_runtime_plan(profiles, await resident_service_memory())
     plan["port_assignments"] = assignments
+    plan["reason"] = "" if plan["fits"] else await runtime_plan_refusal(plan)
     return plan
 
 
@@ -17089,6 +17308,82 @@ def mark_gateway_inference() -> None:
         )
     except sqlite3.Error:
         pass
+
+
+GATEWAY_PAUSE_KEY = "gateway.pause"
+GATEWAY_FILTERS_KEY = "gateway.filters"
+GATEWAY_PROFILE_ACTIVITY_KEY = "gateway.profile_activity"
+IDLE_UNLOAD_KEY = "runtime.idle_unload"
+IDLE_UNLOAD_MAX_MINUTES = 7 * 24 * 60
+GATEWAY_FILTER_PARAM = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+# Filters tune sampling and similar knobs; they never rewrite what the request is about.
+GATEWAY_FILTER_PROTECTED = frozenset({
+    "model", "messages", "input", "prompt", "instructions", "stream", "tools", "tool_choice",
+    "documents", "query", "image", "mask", "file", "id_slot",
+})
+GATEWAY_FILTER_MAX_BYTES = 4096
+
+
+def stored_json(key: str) -> Any:
+    try:
+        return json.loads(preference_value(key) or "null")
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def gateway_pause_state() -> dict[str, Any]:
+    stored = stored_json(GATEWAY_PAUSE_KEY)
+    if not isinstance(stored, dict) or stored.get("paused") is not True:
+        return {"paused": False, "since": None}
+    return {"paused": True, "since": stored.get("since")}
+
+
+def set_gateway_pause(paused: bool) -> dict[str, Any]:
+    """Shared with the gateway process through SQLite; loaded models stay loaded."""
+    if not paused:
+        db.execute("DELETE FROM preferences WHERE key=?", (GATEWAY_PAUSE_KEY,))
+    else:
+        save_preference(GATEWAY_PAUSE_KEY, json.dumps({"paused": True, "since": utc_now()}))
+    return gateway_pause_state()
+
+
+def gateway_filters() -> dict[str, dict[str, Any]]:
+    stored = stored_json(GATEWAY_FILTERS_KEY)
+    if not isinstance(stored, dict):
+        return {}
+    filters: dict[str, dict[str, Any]] = {}
+    for alias, rule in stored.items():
+        if not isinstance(alias, str) or not isinstance(rule, dict):
+            continue
+        filters[alias] = {
+            "defaults": rule.get("defaults") if isinstance(rule.get("defaults"), dict) else {},
+            "set": rule.get("set") if isinstance(rule.get("set"), dict) else {},
+            "strip": [item for item in rule.get("strip") or [] if isinstance(item, str)],
+        }
+    return filters
+
+
+def idle_unload_minutes() -> dict[str, int]:
+    stored = stored_json(IDLE_UNLOAD_KEY)
+    if not isinstance(stored, dict):
+        return {}
+    minutes: dict[str, int] = {}
+    for profile_id, value in stored.items():
+        if isinstance(profile_id, str) and isinstance(value, int) and not isinstance(value, bool):
+            if 0 < value <= IDLE_UNLOAD_MAX_MINUTES:
+                minutes[profile_id] = value
+    return minutes
+
+
+def gateway_profile_activity() -> dict[str, float]:
+    stored = stored_json(GATEWAY_PROFILE_ACTIVITY_KEY)
+    if not isinstance(stored, dict):
+        return {}
+    return {
+        str(profile_id): float(value)
+        for profile_id, value in stored.items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
 
 
 def benchmark_quiet_remaining() -> float:
@@ -23120,7 +23415,7 @@ Secciones de la interfaz:
 - Chat: chat con modelos locales y este asistente.
 - Modelos: recomendaciones para el equipo, instalados (Ollama y Hugging Face), descarga, verificación de integridad, favoritos, carga y descarga de Ollama en memoria, botones Encender/Apagar (perfil Quick) y casilla Default.
 - Benchmarks: mediciones reproducibles, suites, cola automática de modelos nuevos, exportación e importación.
-- Perfiles: recetas de inferencia con uno o varios modelos, motor, puerto, contexto y app opcional; hasta dos perfiles de usuario cargados a la vez, más Default y Quick.
+- Perfiles: recetas de inferencia con uno o varios modelos, motor, puerto, contexto y app opcional; hasta cuatro perfiles de usuario o modelos Quick cargados a la vez, más Default.
 - Almacenamiento: particiones, uso por tipo de dato, NVMe y SMART.
 - Motores: estado de runtimes, activar o desactivar ComfyUI, Whisper y SearXNG, y modo memoria.
 - Laboratorio IA: imagen, audio, vídeo, visión, embeddings y reranking.
@@ -23132,8 +23427,8 @@ Conceptos:
 - La memoria del GB10 es unificada (CPU y GPU comparten 128 GB); un modelo que no cabe no se carga.
 - Descargar un modelo no lo carga en memoria; arrancar un perfil sí.
 - Perfil predeterminado: se recarga al iniciar MyDGX; se fija con activate_profile.
-- Perfil Default (mydgx-default): de solo lectura; reúne los modelos marcados como Default en Modelos y arranca siempre al iniciar MyDGX. No cuenta para el límite de dos perfiles.
-- Perfil Quick (mydgx-quick): de solo lectura; se crea al pulsar Encender en un modelo de Modelos (si cabe en memoria), se vacía con Apagar; se conserva si solo se reinicia el servicio MyDGX (deploy sin --repair) y se vacía al reiniciar el equipo o con deploy --repair. No cuenta para el límite de dos perfiles.
+- Perfil Default (mydgx-default): de solo lectura; reúne los modelos marcados como Default en Modelos y arranca siempre al iniciar MyDGX. No cuenta para el límite de cuatro perfiles.
+- Perfil Quick (mydgx-quick): de solo lectura; se crea al pulsar Encender en un modelo de Modelos (si cabe en memoria), se vacía con Apagar; se conserva si solo se reinicia el servicio MyDGX (deploy sin --repair) y se vacía al reiniciar el equipo o con deploy --repair. Cada modelo de chat o visión que carga cuenta para el límite de cuatro perfiles.
 - Default y Quick no se editan, activan ni borran desde Perfiles; se gestionan desde Modelos. Un modelo cargado por un perfil no se puede borrar hasta detenerlo.
 - App del perfil: directorio con start.sh (start/stop/restart/status) que arranca y para con el perfil; recibe MYDGX_GATEWAY_URL y no recibe secretos.
 - App web: una app de perfil puede tener alias y puerto (se configuran en el editor del perfil). start.sh recibe MYDGX_APP_HOST=127.0.0.1, MYDGX_APP_PORT, MYDGX_APP_ALIAS y MYDGX_APP_URL y debe escuchar en ese puerto. Con la app en marcha aparece un acceso directo en Resumen (junto a DGX Dashboard) y en la app de la barra de menús, que abre el túnel SSH para ese puerto. get_profile_apps devuelve la configuración en "web".

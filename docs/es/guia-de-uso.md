@@ -8,7 +8,7 @@ hay detrás. La referencia completa de endpoints está en [API](api.md).
 | Concepto | Qué es |
 |---|---|
 | **Modelo** | Pesos descargados en la caché de Hugging Face (`HF_HOME`) o en Ollama. Descargar no implica cargar en memoria. |
-| **Perfil** | Receta de inferencia: uno o varios modelos con su motor (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper...), puerto, contexto y parámetros. Puede haber **hasta dos perfiles o modelos Quick cargados** a la vez si caben en memoria. |
+| **Perfil** | Receta de inferencia: uno o varios modelos con su motor (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper...), puerto, contexto y parámetros. Puede haber **hasta cuatro perfiles o modelos Quick cargados** a la vez si caben en memoria. |
 | **Perfil predeterminado** | Perfil que MyDGX vuelve a cargar al arrancar (`ENABLE_PROFILE_AUTOSTART`). Se fija con *Solo predeterminado*. |
 | **App del perfil** | Aplicación propia (por ejemplo `~/rag-ai`) que arranca y se para con el perfil mediante su `start.sh`. |
 | **Perfil Default** | Perfil de solo lectura con los modelos marcados como *Default* en *Modelos* (por ejemplo un modelo de embeddings que siempre debe estar disponible). Arranca siempre al iniciar MyDGX y no cuenta para el límite de dos perfiles. |
@@ -230,14 +230,15 @@ de descarga, plan de memoria y, si tiene, la app asociada.
     audio, imagen...
   - *Reducir contexto automáticamente tras OOM* reduce el contexto si no cabe en memoria,
     sin bajar del mínimo indicado.
-- **Arrancar**: descarga lo que falte y carga todos los modelos del perfil. Si ya
-  hay otro perfil cargado, el plan conjunto comprueba memoria, puertos y alias.
+- **Arrancar**: descarga lo que falte y carga todos los modelos del perfil. El
+  plan comprueba puertos, alias y la memoria libre en ese momento. Si otros motores
+  la ocupan, el mensaje los nombra; libérala en *Motores* o detén otro perfil.
 - **Detener**: para el perfil o todos, y sus apps.
 - **Solo predeterminado**: lo marca como predeterminado para el próximo arranque de MyDGX, sin arrancarlo.
 - **Default y Quick** llevan la etiqueta *Solo lectura*: se pueden arrancar o
   detener, pero no editar, activar ni borrar; se gestionan desde
-  *Modelos*. Default no cuenta para el límite de dos cargados; cada modelo de
-  chat o visión encendido en Quick ocupa una de esas dos plazas.
+  *Modelos*. Default no cuenta para el límite de cuatro cargados; cada modelo de
+  chat o visión encendido en Quick ocupa una de esas cuatro plazas.
 
 ### Recetas
 
@@ -335,8 +336,8 @@ archivo y prepara un entorno Python con PyTorch CUDA en
 registro en `logs/privacy-filter-install.log`. Al encender el perfil, MyDGX
 ejecuta el servicio en `http://127.0.0.1:8190`. Funciona sin conexión, con los
 pesos y el tokenizador ya en disco, y sin secretos de MyDGX en su entorno. El watchdog lo relanza igual que a un modelo
-llama.cpp. No ocupa ninguno de los dos huecos de modelo, así que funciona junto
-a dos perfiles. En *Modelos*, la tarjeta de `openai/privacy-filter` no usa
+llama.cpp. No ocupa ninguno de los cuatro huecos de modelo, así que funciona junto
+a cuatro perfiles. En *Modelos*, la tarjeta de `openai/privacy-filter` no usa
 *Encender* (que es solo para llama.cpp): muestra *Encender perfil* y arranca la
 receta.
 

@@ -117,6 +117,42 @@ if [[ ! -x "$VENV/bin/python" ||
   "$VENV.new/bin/python" -m pip install -r "$VENV.new/torch-pins.txt" --index-url "$TORCH_INDEX"
   # The pins as constraints, so no requirement can replace the CUDA build.
   "$VENV.new/bin/python" -m pip install -r "$SOURCE/requirements.txt" -c "$VENV.new/torch-pins.txt"
+  # Custom node packs install their dependencies into this venv; a rebuild must keep them.
+  if [[ -x "$VENV/bin/python" ]]; then
+    carried="$(
+      "$VENV/bin/python" -m pip freeze --exclude-editable 2>/dev/null |
+        "$VENV.new/bin/python" -c '
+import re
+import subprocess
+import sys
+
+def name(line):
+    match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(==|@)", line.strip())
+    return re.sub(r"[-_.]+", "-", match.group(1)).lower() if match else ""
+
+fresh = subprocess.run(
+    [sys.executable, "-m", "pip", "freeze", "--exclude-editable"],
+    capture_output=True, text=True, check=True,
+).stdout.splitlines()
+present = {name(line) for line in fresh}
+skip = re.compile(r"^(torch|torchvision|torchaudio|triton|pip|setuptools|wheel|nvidia-.*|cuda-.*)$")
+for package in sorted({name(line) for line in sys.stdin if " @ " not in line} - present - {""}):
+    if not skip.match(package):
+        print(package)
+'
+    )"
+    if [[ -n "$carried" ]]; then
+      say "Conservando paquetes de los nodos personalizados: $(tr '\n' ' ' <<<"$carried")" \
+        "Keeping custom node packages: $(tr '\n' ' ' <<<"$carried")"
+      # shellcheck disable=SC2086
+      "$VENV.new/bin/python" -m pip install $carried -c "$VENV.new/torch-pins.txt" || {
+        while read -r package; do
+          "$VENV.new/bin/python" -m pip install "$package" -c "$VENV.new/torch-pins.txt" ||
+            say "AVISO: no se pudo conservar $package." "WARNING: could not keep $package." >&2
+        done <<<"$carried"
+      }
+    fi
+  fi
   # PyTorch CUDA 13 publishes nvidia-cusparselt-cu13 as a dependency even
   # though that auxiliary wheel is marked unsupported on Linux ARM64. The
   # actual GB10 build and CUDA runtime work, so validate the imports/device

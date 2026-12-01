@@ -420,8 +420,11 @@ Environment=XDG_CACHE_HOME=$PHASYN_ROOT/cache HF_HOME=$PHASYN_ROOT/cache/hugging
 Environment=UV_CACHE_DIR=$PHASYN_ROOT/cache/uv UV_PYTHON_INSTALL_DIR=$PHASYN_ROOT/tools/python
 # --no-load: the controller and the Node start without models; they load from Phasyn's web UI.
 ExecStart=$PHASYN_ROOT/src/.venv/bin/phasyn-studio up --foreground --no-load --data-dir $PHASYN_ROOT/data
-# SIGINT lets "up --foreground" stop its controller and Node children before it exits.
+# SIGINT goes to "up --foreground" only, which stops its controller and Node children and
+# exits 130 (or 5 if they were not ready yet); a child that dies on its own exits 4 and restarts.
 KillSignal=SIGINT
+KillMode=mixed
+SuccessExitStatus=5 130
 Restart=on-failure
 RestartSec=10
 TimeoutStartSec=300

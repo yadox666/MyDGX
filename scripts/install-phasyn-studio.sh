@@ -51,7 +51,8 @@ TOOLS="$ROOT/tools"
 CACHE="$ROOT/cache"
 export UV_CACHE_DIR="$CACHE/uv" UV_PYTHON_INSTALL_DIR="$TOOLS/python" UV_NO_PROGRESS=1 \
   COREPACK_HOME="$TOOLS/corepack" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
-  npm_config_store_dir="$CACHE/pnpm-store" XDG_CACHE_HOME="$CACHE" HF_HOME="$CACHE/huggingface" \
+  npm_config_store_dir="$CACHE/pnpm-store" pnpm_config_store_dir="$CACHE/pnpm-store" \
+  XDG_CACHE_HOME="$CACHE" XDG_DATA_HOME="$CACHE/data" HF_HOME="$CACHE/huggingface" \
   PATH="$TOOLS/bin:$PATH"
 mkdir -p "$ROOT" "$DATA" "$TOOLS/bin" "$CACHE"
 chmod 0700 "$ROOT"

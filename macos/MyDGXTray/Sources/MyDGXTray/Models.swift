@@ -7,13 +7,11 @@ struct OverviewResponse: Decodable {
     let benchmarkSuite: BenchmarkSuiteStatus?
     let webApps: [WebApp]?
     let dashboardPasswordClaimed: Bool?
-    let phasynInstalled: Bool?
 
     enum CodingKeys: String, CodingKey {
         case metrics, host, services
         case benchmarkSuite = "benchmark_suite"
         case webApps = "web_apps"
-        case phasynInstalled = "phasyn_installed"
         case dashboardPasswordClaimed = "dashboard_password_claimed"
     }
 }

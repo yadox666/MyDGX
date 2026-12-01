@@ -1546,12 +1546,8 @@ export class TrayModel {
         return this._openThroughTunnel(url, `${url}system_stats`, _('ComfyUI no disponible'));
     }
 
-    get phasynRunning() {
+    get phasynAvailable() {
         return this.overview?.services?.phasyn === true;
-    }
-
-    get phasynInstalled() {
-        return this.overview?.phasyn_installed === true || this.phasynRunning;
     }
 
     openPhasyn() {

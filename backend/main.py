@@ -7041,7 +7041,6 @@ async def overview() -> dict[str, Any]:
             for profile in running_profiles()
         ],
         "web_apps": await profile_web_apps(),
-        "phasyn_installed": await asyncio.to_thread(phasyn_installed),
         "dashboard_password_claimed": DASHBOARD_PASSWORD_CLAIMED.exists(),
     }
 

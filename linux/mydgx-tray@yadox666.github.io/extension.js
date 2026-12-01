@@ -353,9 +353,10 @@ class MyDGXIndicator extends PanelMenu.Button {
             () => model.openOpenWebUI(), model.canUseAPI);
         this._action(this.menu, _('Abrir ComfyUI'), 'applications-graphics-symbolic',
             () => model.openComfyUI(), model.canUseAPI);
-        if (model.phasynAvailable) {
-            this._action(this.menu, _('Abrir Phasyn Studio'), 'camera-video-symbolic',
-                () => model.openPhasyn(), model.canUseAPI);
+        if (model.phasynInstalled) {
+            this._action(this.menu,
+                model.phasynRunning ? _('Abrir Phasyn Studio') : _('Phasyn Studio · detenido'),
+                'camera-video-symbolic', () => model.openPhasyn(), model.canUseAPI && model.phasynRunning);
         }
         for (const app of model.webApps) {
             const validPort = app.port >= 1024 && app.port <= 65535;

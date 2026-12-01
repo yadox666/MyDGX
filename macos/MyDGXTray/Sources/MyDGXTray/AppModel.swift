@@ -1253,7 +1253,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var phasynAvailable: Bool {
+    var phasynInstalled: Bool {
+        overview?.phasynInstalled == true || phasynRunning
+    }
+
+    var phasynRunning: Bool {
         overview?.services["phasyn"] == true
     }
 

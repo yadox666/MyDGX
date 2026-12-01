@@ -460,6 +460,7 @@
 "Perfiles cargados: %lld/2" = "Perfiles cargados: %lld/2";
 "Phasyn Studio no disponible" = "Phasyn Studio no disponible";
 "Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias." = "Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias.";
+"Phasyn Studio · detenido" = "Phasyn Studio · detenido";
 "por internet" = "por internet";
 "predeterminado" = "predeterminado";
 "Preferencias de MyDGX" = "Preferencias de MyDGX";

@@ -396,6 +396,7 @@
 "Perfiles cargados: %d/2": "Loaded profiles: %d/2",
 "Phasyn Studio no disponible": "Phasyn Studio unavailable",
 "Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias.": "Phasyn Studio only listens on the DGX; turn on the SSH tunnel in Preferences.",
+"Phasyn Studio · detenido": "Phasyn Studio · stopped",
 "Preferencias…": "Settings…",
 "Prepara un Spark nuevo en Terminal; sudo solicitará la contraseña directamente": "Sets up a new Spark in Terminal; sudo will ask for the password directly",
 "Preparando MyDGX": "Preparing MyDGX",

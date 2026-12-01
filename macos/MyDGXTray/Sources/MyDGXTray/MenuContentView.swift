@@ -280,13 +280,17 @@ struct MenuContentView: View {
         }
         .disabled(!model.canUseAPI)
 
-        if model.phasynAvailable {
+        if model.phasynInstalled {
             Button {
                 model.openPhasyn()
             } label: {
-                Label("Abrir Phasyn Studio", systemImage: "film")
+                if model.phasynRunning {
+                    Label("Abrir Phasyn Studio", systemImage: "film")
+                } else {
+                    Label("Phasyn Studio · detenido", systemImage: "film")
+                }
             }
-            .disabled(!model.canUseAPI)
+            .disabled(!model.canUseAPI || !model.phasynRunning)
         }
 
         ForEach(model.webApps) { app in

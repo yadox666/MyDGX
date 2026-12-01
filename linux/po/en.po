@@ -114,6 +114,9 @@ msgstr "Open ComfyUI"
 msgid "Abrir Phasyn Studio"
 msgstr "Open Phasyn Studio"
 
+msgid "Phasyn Studio · detenido"
+msgstr "Phasyn Studio · stopped"
+
 msgid "Abrir %s"
 msgstr "Open %s"
 

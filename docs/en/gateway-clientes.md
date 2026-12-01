@@ -96,6 +96,21 @@ Wan 2.1 job, check its progress and retrieve its result. The connection uses an
 independent credential generated during deployment; it neither reuses nor exposes
 the general MyDGX key.
 
+With Whisper installed, chat dictation goes through the gateway as `mydgx-stt`;
+with the TTS component installed, read-aloud uses `mydgx-tts`. Open WebUI's call
+mode combines both. The gateway publishes these fixed aliases for the resident
+Whisper (`:9000`) and TTS (`:9010`) services and only uses what the service
+already holds in memory: `mydgx-tts` appears while a TTS model is loaded, and
+`mydgx-stt` uses the loaded Whisper model or, when none is loaded, the service's
+default model. No request evicts a model from memory. Because it goes through the
+gateway, audio also follows the pause, the per-alias filters, the metrics and the
+access log. The speech language comes from `AUDIO_TTS_OPENAI_PARAMS`
+(`{"language":"en"}` or `"es"` following MyDGX's language) and can be changed in
+**Admin → Audio**. On an existing installation, the deployment turns each engine
+on once, only if it was still on Open WebUI's default, and marks
+`MYDGX_STT_DEFAULTS` and `MYDGX_TTS_DEFAULTS`. If you uninstall the component,
+Open WebUI goes back to its default engine.
+
 If you change the port from Settings, MyDGX updates `open-webui.env`; restart
 MyDGX and Open WebUI to apply the change.
 

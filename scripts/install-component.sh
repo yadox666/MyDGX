@@ -110,12 +110,14 @@ case "$COMPONENT" in
       fail "Whisper necesita Docker y systemd." "Whisper requires Docker and systemd."
     progress 15 "Construyendo Whisper ($MYDGX_PIN_WHISPER_MODEL) sobre NVIDIA PyTorch" "Building Whisper ($MYDGX_PIN_WHISPER_MODEL) on NVIDIA PyTorch"
     root_helper whisper
+    rewire_openwebui
     ;;
   tts)
     systemd_active && docker_usable ||
       fail "La síntesis de voz necesita Docker y systemd." "Speech synthesis requires Docker and systemd."
     progress 15 "Construyendo el runtime de voz CUDA" "Building the CUDA speech runtime"
     root_helper tts
+    rewire_openwebui
     ;;
   hashcat)
     progress 15 "Instalando Hashcat $MYDGX_PIN_HASHCAT_VERSION" "Installing Hashcat $MYDGX_PIN_HASHCAT_VERSION"

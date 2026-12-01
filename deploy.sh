@@ -1808,7 +1808,9 @@ PY
     "$tool_api_key" \
     "$mydgx_port" \
     "$docling_url" \
-    "$([[ -n "$docling_url" ]] && printf '%s' "$docling_root/.api-key")" ||
+    "$([[ -n "$docling_url" ]] && printf '%s' "$docling_root/.api-key")" \
+    "$([[ -f /etc/systemd/system/mydgx-whisper.service ]] && printf 1 || printf 0)" \
+    "$([[ -f /etc/systemd/system/mydgx-tts.service ]] && printf 1 || printf 0)" ||
     optional_failed "Open WebUI"
 fi
 

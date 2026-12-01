@@ -71,7 +71,7 @@ curl -s -H "X-MyDGX-Key: $MYDGX_API_KEY" http://127.0.0.1:8088/api/overview
 | POST | `/api/settings/hf-token/verify` | Checks the configured `HF_TOKEN` with Hugging Face. Returns `configured`, `valid` and the account name. |
 | GET | `/api/notifications` | Error notices (failed download, error loading a model or starting a profile, failed benchmark, broken or incomplete model): date, title, text, sanitized log and whether they have been read. Also returns `unread`. Parameter: `limit`. |
 | POST | `/api/notifications/read` | Marks notices as read. Body: `ids` or `all: true`. |
-| GET | `/api/gateway/config` | Gateway configuration and status: host, port, published aliases, active profile and `web_search`. |
+| GET | `/api/gateway/config` | Gateway configuration and status: host, port, published aliases, active profile and `web_search`. `models` lists the profile models plus the routes MyDGX publishes on its own while their service answers: `comfyui-image` and `comfyui-video` with the chosen model, `mydgx-stt` and `mydgx-tts`. |
 | PUT | `/api/gateway/config` | Changes `enabled`, `host`, `port`, `request_timeout_seconds`, `max_request_mb` and `web_search` (default `true`). Host, port and enablement require restarting the gateway. Web search applies on save. |
 | GET | `/api/gateway/grounding` | Anti-hallucination system prompt: `enabled` (default for every chat model), `text`, `custom` and `default_text`. |
 | PUT | `/api/gateway/grounding` | Saves `enabled` and `text` (empty restores the default text; `{date}` becomes the UTC date). The gateway adds it only to chat or vision requests without their own `system` or `developer` message. Each profile and model can override it with `grounding_prompt` / `model_grounding_prompt` = `inherit`, `on` or `off`. Applies without a restart. |
@@ -97,6 +97,9 @@ curl -s -H "X-MyDGX-Key: $MYDGX_API_KEY" http://127.0.0.1:8088/api/overview
 | GET | `/api/comfyui/image-models` | Image models the `comfyui-image` alias can run (Z-Image-Turbo, Qwen-Image 2.1 Turbo, MOSS-Image, FLUX 3 Klein, FLUX.1 Schnell): license, size, whether they are downloaded, the `default`, the saved choice (`selected`) and the one in use (`active`, FLUX.1 Schnell while the saved one is incomplete). |
 | PUT | `/api/comfyui/image-model` | Chooses the model behind `comfyui-image` for the gateway, Open WebUI and the AI Lab, and frees the previous one from ComfyUI's memory. Body: `id`. `404` if unknown, `409` if not downloaded. |
 | POST | `/api/comfyui/image-models/{choice_id}/download` | Downloads that model's pinned files, with their SHA-256 checked, into ComfyUI. Returns `job_id`. FLUX 3 Klein needs `HF_TOKEN` with access to its gated repository. |
+| GET | `/api/comfyui/video-models` | Video models the `comfyui-video` alias can run (LTX-2.5 Distilled, Wan 2.2 T2V A14B, Wan 2.1 T2V 1.3B), with the same fields as the image ones. `active` is Wan 2.1 while the saved choice is incomplete. |
+| PUT | `/api/comfyui/video-model` | Chooses the model behind `comfyui-video` for the gateway, Open WebUI and the AI Lab, and frees the previous one from ComfyUI's memory. Body: `id`. `404` if unknown, `409` if not downloaded. |
+| POST | `/api/comfyui/video-models/{choice_id}/download` | Downloads that model's pinned files, with their SHA-256 checked, into ComfyUI. Returns `job_id`. LTX-2.5 needs `HF_TOKEN` with access to its gated repository. |
 | GET | `/api/models/search` | Recommendations for this machine (memory, compatibility, estimated performance, HF community score). Parameters: `q`, `task`, `size`, `alignment`, `runtime`, `model_format`, `modality`, `limit`, `page`. |
 | GET | `/api/models/huggingface/search` | General Hugging Face search. Parameters: `q`, `task`, `modality`, `limit`. |
 | GET | `/api/models/huggingface/favorites` | List of favorites. |
@@ -224,7 +227,7 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/engines` | Discovered engines (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper, SearXNG, Docling OCR), their status and whether they can be controlled. |
-| POST | `/api/engines/{engine_id}/action` | Persistently enables or disables ComfyUI, Whisper, SearXNG or Docling OCR (`docling`: stopping its container unloads the OCR models and it does not start on boot unless `MYDGX_DOCLING_AUTOSTART=1`, and a user stop survives deploys). Body: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` if a loaded profile uses the engine. |
+| POST | `/api/engines/{engine_id}/action` | Persistently enables or disables ComfyUI, Whisper, SearXNG or Docling OCR (ComfyUI and Whisper: stopping first unloads their models and then drops the disk cache their weights left behind; `docling`: stopping its container unloads the OCR models and it does not start on boot unless `MYDGX_DOCLING_AUTOSTART=1`, and a user stop survives deploys). Body: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` if a loaded profile uses the engine. |
 | GET | `/api/memory-mode` | Optional services, which ones are stopped by memory mode, and free memory. |
 | POST | `/api/memory-mode/services/{service_id}` | Stops or starts an optional service (`comfyui`, `whisper`, `tts`, `open-webui`, `searxng`, `docling`). Body: `action`, `confirm` = `"<action> <service_id>"`. |
 | POST | `/api/memory-mode/release` | Frees memory: stops services, unloads Ollama and optionally stops profiles. Body: `services`, `release_ollama`, `stop_profiles`, `confirm` = `"liberar memoria"`. |
@@ -289,7 +292,7 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | POST | `/v1/audio/transcriptions` | Transcription (Whisper). |
 | POST | `/v1/audio/translations` | Audio translation into English (Whisper). |
 | POST | `/v1/audio/speech` | Speech synthesis (TTS). |
-| GET | `/v1/audio/voices` | Voices of a TTS model: `?model=ALIAS`. Forwarded to the engine's own `/v1/audio/voices`; its status code comes back unchanged. |
+| GET | `/v1/audio/voices` | Voices of a TTS model: `?model=ALIAS`, `mydgx-tts` when omitted. Forwarded to the engine's own `/v1/audio/voices`; its status code comes back unchanged. The resident TTS service has no voice list and answers with its reference voice as `default`. |
 | POST | `/infill` | llama.cpp fill-in-the-middle for editor plugins (llama.vim, Continue). Same body as llama-server's `/infill` plus `model`. `400` for other engines. |
 | POST | `/v1/videos/generations` | Synchronous video generation. |
 | POST | `/v1/videos` | Creates an asynchronous video job. |

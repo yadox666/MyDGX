@@ -400,14 +400,108 @@ def mark_unreachable(model: dict[str, Any]) -> None:
     _health_cache[health_key(model)] = (time.monotonic(), False)
 
 
+AUDIO_STT_ALIAS = "mydgx-stt"
+AUDIO_TTS_ALIAS = "mydgx-tts"
+# The Whisper service maps this name to its own default checkpoint.
+WHISPER_SERVICE_DEFAULT = "whisper"
+# service URL -> (monotonic time of the probe, /health payload or None)
+_audio_service_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+
+
+def loopback_url(url: str) -> bool:
+    try:
+        return (urlparse(url).hostname or "").casefold() in {"127.0.0.1", "localhost", "::1"}
+    except ValueError:
+        return False
+
+
+async def audio_service_health(url: str) -> dict[str, Any] | None:
+    cached = _audio_service_cache.get(url)
+    if cached:
+        probed_at, payload = cached
+        ttl = HEALTHY_CACHE_SECONDS if payload is not None else UNHEALTHY_CACHE_SECONDS
+        if time.monotonic() - probed_at < ttl:
+            return payload
+    payload = None
+    try:
+        response = await upstream_client().get(f"{url}/health", timeout=httpx.Timeout(2.0))
+        if response.status_code == 200 and isinstance(body := response.json(), dict):
+            payload = body
+    except (httpx.HTTPError, ValueError):
+        payload = None
+    _audio_service_cache[url] = (time.monotonic(), payload)
+    return payload
+
+
+async def managed_audio_routes() -> dict[str, dict[str, Any]]:
+    """Fixed aliases for the resident Whisper and TTS services, so clients such as Open WebUI keep one model name.
+
+    They only ever use what the service already holds: TTS is published while a model is loaded, and
+    Whisper falls back to its default checkpoint only when it holds none, so no request evicts a model.
+    """
+    routes: dict[str, dict[str, Any]] = {}
+    whisper_url = settings.whisper_url.rstrip("/")
+    if loopback_url(whisper_url) and (health := await audio_service_health(whisper_url)) is not None:
+        loaded = [name for name in health.get("loaded_models") or [] if isinstance(name, str) and name]
+        routes[AUDIO_STT_ALIAS] = {
+            "id": AUDIO_STT_ALIAS,
+            "name": f"Whisper · {loaded[0] if loaded else WHISPER_SERVICE_DEFAULT}",
+            "engine": "whisper",
+            "model_ref": loaded[0] if loaded else WHISPER_SERVICE_DEFAULT,
+            "model_alias": AUDIO_STT_ALIAS,
+            "task": "asr",
+            "api_protocol": "openai",
+            "endpoint_url": whisper_url,
+            "input_modalities": ["audio"],
+            "output_modalities": ["text"],
+            "timeout_seconds": 600,
+            "_profile_id": "managed-whisper",
+        }
+    tts_url = settings.tts_url.rstrip("/")
+    if loopback_url(tts_url) and (health := await audio_service_health(tts_url)) is not None:
+        loaded_tts = health.get("loaded")
+        if isinstance(loaded_tts, str) and loaded_tts:
+            reference = health.get("reference")
+            routes[AUDIO_TTS_ALIAS] = {
+                "id": AUDIO_TTS_ALIAS,
+                "name": f"MyDGX TTS · {loaded_tts}",
+                "engine": "mydgx-tts",
+                "model_ref": loaded_tts,
+                "model_alias": AUDIO_TTS_ALIAS,
+                "task": "tts",
+                "api_protocol": "openai",
+                "endpoint_url": tts_url,
+                "input_modalities": ["text"],
+                "output_modalities": ["audio"],
+                "timeout_seconds": 900,
+                "_profile_id": "managed-tts",
+                "_reference_voice": reference if isinstance(reference, str) else "",
+            }
+    return routes
+
+
+def with_managed_audio(
+    routes: dict[str, dict[str, Any]], audio: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    taken = {alias.casefold() for alias in routes}
+    return {**routes, **{alias: model for alias, model in audio.items() if alias.casefold() not in taken}}
+
+
 async def loaded_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    profile, routes = active_routes()
+    audio = await managed_audio_routes()
+    try:
+        profile, routes = active_routes()
+    except HTTPException:
+        if not audio:
+            raise
+        return {"id": "+".join(model["_profile_id"] for model in audio.values())}, audio
     health = await asyncio.gather(*(cached_model_health(model) for model in routes.values()))
-    return profile, {
+    healthy = {
         alias: model
         for (alias, model), healthy in zip(routes.items(), health)
         if healthy
     }
+    return profile, with_managed_audio(healthy, audio)
 
 
 async def close_stream(response: httpx.Response) -> None:
@@ -2682,10 +2776,14 @@ async def route_health() -> list[tuple[str, dict[str, Any], bool]]:
     try:
         _, routes = active_routes()
     except HTTPException:
-        return []
+        routes = {}
     items = sorted(routes.items())
     health = await asyncio.gather(*(cached_model_health(model) for _, model in items))
-    return [(alias, model, healthy) for (alias, model), healthy in zip(items, health)]
+    probed = [(alias, model, healthy) for (alias, model), healthy in zip(items, health)]
+    # Managed audio aliases only exist while their service answers.
+    audio = with_managed_audio(routes, await managed_audio_routes())
+    probed += [(alias, audio[alias], True) for alias in audio if alias not in routes]
+    return sorted(probed, key=lambda item: item[0])
 
 
 @app.get("/metrics", dependencies=gateway_auth, include_in_schema=False)
@@ -3117,13 +3215,16 @@ async def infill(request: Request) -> Response:
 
 @app.get("/v1/audio/voices", dependencies=gateway_auth)
 async def audio_voices(request: Request) -> Response:
-    requested = request.query_params.get("model", "")
-    if not requested:
-        return openai_error("El parámetro model es obligatorio", 400, "model_required")
+    # Open WebUI asks without a model; the managed TTS alias answers for it.
+    requested = request.query_params.get("model", "") or AUDIO_TTS_ALIAS
     route = await resolve_route(requested, "/v1/audio/voices")
     if isinstance(route, JSONResponse):
         return route
     request.state.model_alias = requested
+    if route.get("_profile_id") == "managed-tts":
+        # The resident TTS service speaks with its reference voice and has no voice list.
+        name = str(route.get("_reference_voice") or "MyDGX")
+        return JSONResponse({"voices": [{"id": "default", "name": name}]})
     try:
         upstream = await upstream_client().get(
             upstream_url(route, "/v1/audio/voices"),

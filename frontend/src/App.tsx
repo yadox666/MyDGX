@@ -6801,12 +6801,13 @@ function EnginesView({ notify }: { notify: (message: string, error?: boolean) =>
         {engine.models.length > 0 && <div className="engine-models">{engine.models.slice(0, 8).map((model) => <span key={model}>{model}</span>)}</div>}
       </Card>)}
     </div>
-    <ComfyUIImageModelsPanel notify={notify} />
+    <ComfyUIModelsPanel kind="image" notify={notify} />
+    <ComfyUIModelsPanel kind="video" notify={notify} />
     <ProfileAppsPanel notify={notify} />
   </div>;
 }
 
-type ComfyUIImageModel = {
+type ComfyUIModel = {
   id: string;
   name: string;
   license: string;
@@ -6818,25 +6819,42 @@ type ComfyUIImageModel = {
   downloadable: boolean;
 };
 
-type ComfyUIImageModels = {
+type ComfyUIModels = {
   enabled: boolean;
   default: string;
   selected: string;
   active: string;
-  models: ComfyUIImageModel[];
+  models: ComfyUIModel[];
 };
 
-function ComfyUIImageModelsPanel({ notify }: { notify: (message: string, error?: boolean) => void }) {
-  const [data, setData] = useState<ComfyUIImageModels | null>(null);
+function comfyUIModelsCopy(kind: "image" | "video") {
+  return kind === "image"
+    ? {
+      title: t("Modelo de imagen"),
+      help: t("El modelo elegido responde como comfyui-image en el gateway, en Open WebUI y en el Laboratorio IA. ComfyUI lo carga al generar; al cambiarlo se libera la memoria del anterior."),
+      chosen: (name: string) => t("{name} genera ahora las imágenes de comfyui-image", { name }),
+      seconds: (value: number) => t("~{value} s por imagen", { value }),
+    }
+    : {
+      title: t("Modelo de vídeo"),
+      help: t("El modelo elegido responde como comfyui-video en el gateway, en Open WebUI y en el Laboratorio IA. ComfyUI lo carga al generar; al cambiarlo se libera la memoria del anterior."),
+      chosen: (name: string) => t("{name} genera ahora los vídeos de comfyui-video", { name }),
+      seconds: (value: number) => t("~{value} s por clip", { value }),
+    };
+}
+
+function ComfyUIModelsPanel({ kind, notify }: { kind: "image" | "video"; notify: (message: string, error?: boolean) => void }) {
+  const [data, setData] = useState<ComfyUIModels | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<Record<string, { job: string; message: string }>>({});
+  const copy = comfyUIModelsCopy(kind);
   const load = useCallback(async () => {
     try {
-      setData(await api<ComfyUIImageModels>("/api/comfyui/image-models"));
+      setData(await api<ComfyUIModels>(`/api/comfyui/${kind}-models`));
     } catch (error) {
       notify((error as Error).message, true);
     }
-  }, [notify]);
+  }, [kind, notify]);
   useEffect(() => { void load(); }, [load]);
   const pending = Object.keys(downloads).length > 0;
   useEffect(() => {
@@ -6866,10 +6884,10 @@ function ComfyUIImageModelsPanel({ notify }: { notify: (message: string, error?:
     return () => window.clearInterval(timer);
   }, [pending, downloads, load, notify]);
 
-  async function download(model: ComfyUIImageModel) {
+  async function download(model: ComfyUIModel) {
     setBusy(model.id);
     try {
-      const result = await api<{ job_id: string }>(`/api/comfyui/image-models/${encodeURIComponent(model.id)}/download`, { method: "POST" });
+      const result = await api<{ job_id: string }>(`/api/comfyui/${kind}-models/${encodeURIComponent(model.id)}/download`, { method: "POST" });
       setDownloads((current) => ({ ...current, [model.id]: { job: result.job_id, message: t("En cola") } }));
       notify(t("Descarga de {name} añadida a la cola", { name: model.name }));
     } catch (error) {
@@ -6879,11 +6897,11 @@ function ComfyUIImageModelsPanel({ notify }: { notify: (message: string, error?:
     }
   }
 
-  async function choose(model: ComfyUIImageModel) {
+  async function choose(model: ComfyUIModel) {
     setBusy(model.id);
     try {
-      setData(await api<ComfyUIImageModels>("/api/comfyui/image-model", { method: "PUT", body: JSON.stringify({ id: model.id }) }));
-      notify(t("{name} genera ahora las imágenes de comfyui-image", { name: model.name }));
+      setData(await api<ComfyUIModels>(`/api/comfyui/${kind}-model`, { method: "PUT", body: JSON.stringify({ id: model.id }) }));
+      notify(copy.chosen(model.name));
     } catch (error) {
       notify((error as Error).message, true);
     } finally {
@@ -6893,9 +6911,9 @@ function ComfyUIImageModelsPanel({ notify }: { notify: (message: string, error?:
 
   if (!data?.enabled) return null;
   return <>
-    <SectionHeading eyebrow={t("COMFYUI")} title={t("Modelo de imagen")} action={<button className="icon-button" onClick={() => void load()} title={t("Comprobar estado")}><RefreshCw size={16} /></button>} />
+    <SectionHeading eyebrow={t("COMFYUI")} title={copy.title} action={<button className="icon-button" onClick={() => void load()} title={t("Comprobar estado")}><RefreshCw size={16} /></button>} />
     <Card className="engine-card comfyui-image-models">
-      <small>{t("El modelo elegido responde como comfyui-image en el gateway, en Open WebUI y en el Laboratorio IA. ComfyUI lo carga al generar; al cambiarlo se libera la memoria del anterior.")}</small>
+      <small>{copy.help}</small>
       {data.selected !== data.active && <small className="engine-protection warning"><TriangleAlert size={12} />{" "}{t("El modelo guardado no está completo; mientras tanto se usa {name}.", { name: data.models.find((model) => model.id === data.active)?.name ?? data.active })}</small>}
       <div className="comfyui-image-model-list">
         {data.models.map((model) => {
@@ -6905,7 +6923,7 @@ function ComfyUIImageModelsPanel({ notify }: { notify: (message: string, error?:
             <span>
               <strong>{model.name}{model.id === data.default && <span className="badge live">{t("Recomendado")}</span>}{active && <span className="badge running">{t("En uso")}</span>}</strong>
               <small>{model.description[language] || model.description.en || model.description.es}</small>
-              <small>{model.license} · {model.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB{model.seconds ? ` · ${t("~{value} s por imagen", { value: model.seconds })}` : ""}{model.gated ? ` · ${t("requiere HF_TOKEN")}` : ""}</small>
+              <small>{model.license} · {model.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB{model.seconds ? ` · ${copy.seconds(model.seconds)}` : ""}{model.gated ? ` · ${t("requiere HF_TOKEN")}` : ""}</small>
               {progress && <small><RefreshCw className="spin" size={11} />{" "}{translateServerText(progress.message)}</small>}
             </span>
             {model.installed

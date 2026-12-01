@@ -1,11 +1,12 @@
 # shellcheck shell=bash
 # configure_openwebui ROOT VERSION: (re)installs Open WebUI and points it at the components that are
-# installed right now (SearXNG, ComfyUI, Docling). Shared by deploy-from-tray.sh and
+# installed right now (SearXNG, ComfyUI, Docling, Whisper, TTS). Shared by deploy-from-tray.sh and
 # install-component.sh so both wire the same set; run from ROOT as the service user.
 configure_openwebui() {
   local root="$1" version="$2" data="$HOME/.local/share/mydgx"
   local gateway_port mydgx_port tool_api_key
   local searxng_query_url="" comfyui_workflow="" comfyui_nodes="" docling_url="" docling_key=""
+  local speech_to_text=0 text_to_speech=0
 
   gateway_port="$("$root/.venv/bin/python" -c 'from backend.main import db, gateway_runtime_config; db.initialize(); print(gateway_runtime_config()["port"])')"
   mydgx_port="$("$root/.venv/bin/python" -c 'from backend.main import settings; print(settings.port)')"
@@ -20,6 +21,9 @@ configure_openwebui() {
     docling_url="http://127.0.0.1:5001"
     docling_key="$data/docling/.api-key"
   fi
+  # Same check the dashboard uses to call these components installed.
+  [[ -f /etc/systemd/system/mydgx-whisper.service ]] && speech_to_text=1
+  [[ -f /etc/systemd/system/mydgx-tts.service ]] && text_to_speech=1
   tool_api_key="$(
     "$root/.venv/bin/python" - "$root/.env" <<'PY'
 import pathlib
@@ -55,5 +59,7 @@ PY
     "$tool_api_key" \
     "$mydgx_port" \
     "$docling_url" \
-    "$docling_key"
+    "$docling_key" \
+    "$speech_to_text" \
+    "$text_to_speech"
 }

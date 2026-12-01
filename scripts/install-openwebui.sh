@@ -19,6 +19,8 @@ MYDGX_TOOL_API_KEY="${7:-}"
 MYDGX_PORT="${8:-8088}"
 DOCLING_URL="${9:-}"
 DOCLING_KEY_FILE="${10:-}"
+SPEECH_TO_TEXT="${11:-0}"
+TEXT_TO_SPEECH="${12:-0}"
 
 fail() {
   printf 'ERROR: %s\n' "$(pick "$@")" >&2
@@ -47,6 +49,8 @@ fail() {
   fail "La URL local de Docling no es válida." "The local Docling URL is not valid."
 [[ -z "$DOCLING_URL" || ( "$DOCLING_KEY_FILE" == /* && -f "$DOCLING_KEY_FILE" && ! -L "$DOCLING_KEY_FILE" ) ]] ||
   fail "Falta la clave local de Docling." "The local Docling key is missing."
+[[ "$SPEECH_TO_TEXT" =~ ^[01]$ && "$TEXT_TO_SPEECH" =~ ^[01]$ ]] ||
+  fail "Los indicadores de voz deben valer 0 o 1." "The speech flags must be 0 or 1."
 
 OPENWEBUI_ROOT="$HOME/.local/share/mydgx/open-webui"
 VENV="$OPENWEBUI_ROOT/venv"
@@ -104,7 +108,9 @@ fi
   "$MYDGX_TOOL_API_KEY" \
   "$MYDGX_PORT" \
   "$DOCLING_URL" \
-  "$DOCLING_KEY_FILE" <<'PY'
+  "$DOCLING_KEY_FILE" \
+  "$SPEECH_TO_TEXT" \
+  "$TEXT_TO_SPEECH" <<'PY'
 import json
 import os
 import pathlib
@@ -120,6 +126,12 @@ CHAT_DEFAULTS_VERSION = "1"
 IMAGE_DEFAULTS_VERSION = "1"
 # Bump when the document defaults below change.
 DOCUMENT_DEFAULTS_VERSION = "1"
+# Bump when the audio defaults below change.
+AUDIO_DEFAULTS_VERSION = "1"
+# Fixed gateway aliases for the resident Whisper and TTS services (AUDIO_STT_ALIAS / AUDIO_TTS_ALIAS in backend/gateway.py).
+STT_MODEL = "mydgx-stt"
+TTS_MODEL = "mydgx-tts"
+TTS_VOICE = "default"
 # Open WebUI generates through the gateway alias, so the model chosen in MyDGX → Engines applies here too.
 IMAGE_CONNECTION_ID = "mydgx-gateway"
 IMAGE_MODEL = "comfyui-image"
@@ -276,6 +288,45 @@ def apply_document_defaults(database: pathlib.Path, docling_url: str, docling_ke
         connection.commit()
 
 
+def apply_audio_defaults(
+    database: pathlib.Path, gateway_url: str, kind: str, model: str, enabled: bool, first_run: bool, tts_params: dict
+) -> None:
+    """Point Open WebUI's dictation (stt) or read-aloud (tts) at the gateway; an engine the admin chose stays as it is."""
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "config" not in tables:
+            return
+
+        def read(key: str):
+            row = connection.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+            try:
+                return json.loads(row[0]) if row else None
+            except ValueError:
+                return None
+
+        def write(key: str, value) -> None:
+            connection.execute("UPDATE config SET value=? WHERE key=?", (json.dumps(value), key))
+
+        ours = (
+            read(f"audio.{kind}.engine") == "openai"
+            and str(read(f"audio.{kind}.openai.api_base_url") or "").rstrip("/") == gateway_url
+            and read(f"audio.{kind}.model") == model
+        )
+        if enabled and first_run and str(read(f"audio.{kind}.engine") or "") == "":
+            write(f"audio.{kind}.engine", "openai")
+            write(f"audio.{kind}.openai.api_base_url", gateway_url)
+            write(f"audio.{kind}.openai.api_key", "")
+            write(f"audio.{kind}.model", model)
+            if kind == "tts":
+                write("audio.tts.voice", TTS_VOICE)
+                if not read("audio.tts.openai.params"):
+                    write("audio.tts.openai.params", tts_params)
+        elif not enabled and ours:
+            # Without the service every request would fail; fall back to Open WebUI's own default.
+            write(f"audio.{kind}.engine", "")
+        connection.commit()
+
+
 env_path = pathlib.Path(sys.argv[1])
 data_dir = pathlib.Path(sys.argv[2])
 gateway_port = int(sys.argv[3])
@@ -286,6 +337,8 @@ tool_api_key = sys.argv[7]
 mydgx_port = int(sys.argv[8])
 docling_url = sys.argv[9]
 docling_key = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8").strip() if docling_url else ""
+speech_to_text = sys.argv[11] == "1"
+text_to_speech = sys.argv[12] == "1"
 existing: dict[str, str] = {}
 if env_path.is_file():
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -424,6 +477,36 @@ else:
 if existing.get("MYDGX_CHAT_DEFAULTS") != CHAT_DEFAULTS_VERSION and database.is_file():
     apply_chat_defaults(database, bool(searxng_query_url))
 values["MYDGX_CHAT_DEFAULTS"] = CHAT_DEFAULTS_VERSION
+gateway_url = f"http://127.0.0.1:{gateway_port}/v1"
+# The TTS service speaks English unless told otherwise; MYDGX_LANGUAGE is es or en.
+tts_params = {"language": "es" if os.environ.get("MYDGX_LANGUAGE") == "es" else "en"}
+audio = (
+    ("stt", "MYDGX_STT_DEFAULTS", STT_MODEL, speech_to_text),
+    ("tts", "MYDGX_TTS_DEFAULTS", TTS_MODEL, text_to_speech),
+)
+for kind, marker, model, enabled in audio:
+    prefix = f"AUDIO_{kind.upper()}"
+    if database.is_file():
+        apply_audio_defaults(
+            database, gateway_url, kind, model, enabled, existing.get(marker) != AUDIO_DEFAULTS_VERSION, tts_params
+        )
+    keys = {f"{prefix}_ENGINE", f"{prefix}_OPENAI_API_BASE_URL", f"{prefix}_OPENAI_API_KEY", f"{prefix}_MODEL"}
+    if kind == "tts":
+        keys |= {"AUDIO_TTS_VOICE", "AUDIO_TTS_OPENAI_PARAMS"}
+    if enabled:
+        values.update({
+            f"{prefix}_ENGINE": "openai",
+            f"{prefix}_OPENAI_API_BASE_URL": gateway_url,
+            f"{prefix}_OPENAI_API_KEY": "",
+            f"{prefix}_MODEL": model,
+            marker: AUDIO_DEFAULTS_VERSION,
+        })
+        if kind == "tts":
+            values["AUDIO_TTS_VOICE"] = TTS_VOICE
+            values["AUDIO_TTS_OPENAI_PARAMS"] = json.dumps(tts_params, separators=(",", ":"))
+    else:
+        for key in keys | {marker}:
+            values.pop(key, None)
 env_path.write_text(
     "".join(f"{key}={shlex.quote(str(value))}\n" for key, value in values.items()),
     encoding="utf-8",

@@ -100,6 +100,21 @@ Wan 2.1, consultar su progreso y recuperar su resultado. La conexión usa una
 credencial independiente generada durante el deployment; no reutiliza ni expone
 la clave general de MyDGX.
 
+Con Whisper instalado, el dictado del chat usa el gateway con el alias
+`mydgx-stt`; con el componente TTS instalado, la lectura en voz alta usa
+`mydgx-tts`. El modo llamada de Open WebUI combina los dos. El gateway publica
+estos alias fijos para los servicios residentes de Whisper (`:9000`) y TTS
+(`:9010`) y solo usa lo que el servicio ya tiene en memoria: `mydgx-tts` aparece
+mientras hay un modelo TTS cargado, y `mydgx-stt` usa el modelo Whisper cargado o,
+si no hay ninguno, el modelo por defecto del servicio. Ninguna petición expulsa
+un modelo de la memoria. Como pasa por el gateway, el audio también respeta la
+pausa, los filtros por alias, las métricas y el log de accesos. El idioma de la
+voz se fija con `AUDIO_TTS_OPENAI_PARAMS` (`{"language":"es"}` según el idioma
+de MyDGX) y se puede cambiar en **Admin → Audio**. En una instalación existente,
+el deployment activa cada motor una sola vez, solo si seguía con el valor por
+defecto de Open WebUI, y marca `MYDGX_STT_DEFAULTS` y `MYDGX_TTS_DEFAULTS`. Si
+desinstalas el componente, Open WebUI vuelve a su motor por defecto.
+
 Si cambia el puerto desde Preferencias, MyDGX actualiza `open-webui.env`; reinicia
 MyDGX y Open WebUI para aplicar el cambio.
 

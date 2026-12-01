@@ -1324,7 +1324,6 @@
   "Este modelo no tiene un log local que seguir",
   "Ruta inválida",
   "El modelo '{0}' no está cargado",
-  "El parámetro model es obligatorio",
   "Como máximo 64 modelos con filtros",
   "Alias de modelo inválido en los filtros",
   "Parámetro inválido en los filtros de {0}",

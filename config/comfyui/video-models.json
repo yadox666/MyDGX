@@ -1,0 +1,124 @@
+{
+  "default": "ltx-2.5",
+  "models": [
+    {
+      "id": "ltx-2.5",
+      "name": "LTX-2.5 Distilled",
+      "workflow": "ltx-2.5-distilled-t2v-api.json",
+      "license": "LTX-2 Community",
+      "gated": true,
+      "size_gb": 39.7,
+      "seconds": 81,
+      "description": {
+        "es": "Recomendado. Clips de 5 s a 1280×704 y 24 fps con audio sincronizado, unos 81 s por clip en un DGX Spark. Repositorio con acceso restringido: acepta la licencia en Hugging Face y configura HF_TOKEN. Uso comercial gratis solo por debajo de 10 M$ de ingresos.",
+        "en": "Recommended. 5 s clips at 1280×704 and 24 fps with synchronized audio, about 81 s per clip on a DGX Spark. Gated repository: accept the license on Hugging Face and set HF_TOKEN. Commercial use is free only under $10M revenue."
+      },
+      "files": [
+        {
+          "repo": "Lightricks/LTX-2.5",
+          "revision": "69ecadd4932572caf956135d41cbcdbd697aa442",
+          "filename": "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "c4279eeff115cbeaca494bd2183e7d768c38fe85a184dc6afbb7159157c44334"
+        },
+        {
+          "repo": "Lightricks/LTX-2.5",
+          "revision": "69ecadd4932572caf956135d41cbcdbd697aa442",
+          "filename": "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+          "folder": "text_encoders",
+          "sha256": "6ce688a0aa98a5fa36a9f1e6c3f42152a498cc2b53ee8c15674c64244f91487f"
+        },
+        {
+          "repo": "Lightricks/LTX-2.5",
+          "revision": "69ecadd4932572caf956135d41cbcdbd697aa442",
+          "filename": "vae/ltx-2.5-video-vae-bf16.safetensors",
+          "folder": "vae",
+          "sha256": "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3"
+        },
+        {
+          "repo": "Lightricks/LTX-2.5",
+          "revision": "69ecadd4932572caf956135d41cbcdbd697aa442",
+          "filename": "vae/ltx-2.5-audio-vae-bf16.safetensors",
+          "folder": "vae",
+          "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+        },
+        {
+          "repo": "Lightricks/LTX-2.5",
+          "revision": "69ecadd4932572caf956135d41cbcdbd697aa442",
+          "filename": "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+          "folder": "latent_upscale_models",
+          "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8"
+        }
+      ]
+    },
+    {
+      "id": "wan2.2-t2v-a14b",
+      "name": "Wan 2.2 T2V A14B",
+      "workflow": "wan2.2-t2v-a14b-4step-api.json",
+      "license": "Apache-2.0",
+      "size_gb": 38.0,
+      "seconds": 335,
+      "description": {
+        "es": "Movimiento y física muy cuidados, clips de 5 s a 1280×704 y 16 fps sin audio, unos 5-6 min por clip con el LoRA de 4 pasos. Sin restricciones de uso.",
+        "en": "Very careful motion and physics, 5 s clips at 1280×704 and 16 fps without audio, about 5-6 min per clip with the 4-step LoRA. No usage restrictions."
+      },
+      "files": [
+        {
+          "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "filename": "split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "cad711ae211c8b23455ec68cd6a190a33a3d874234a77eb57266d73f8f0e6c9f"
+        },
+        {
+          "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "filename": "split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "e71b96d7c82e638694c5e7fb98fac4bfb0e4ddc5fbbb4b1df40da8f0f1278a97"
+        },
+        {
+          "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "filename": "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+          "folder": "loras",
+          "sha256": "698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41"
+        },
+        {
+          "repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+          "revision": "5df3a4a3ed0628002308022198249dbbbd045d09",
+          "filename": "split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+          "folder": "loras",
+          "sha256": "ec95216e614b3c132c11bfb387b11feedf62163150ccc9068bca8a189771e75a"
+        },
+        {
+          "repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+          "revision": "d6258323e18f14c60d37899da97ca555f3118259",
+          "filename": "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+          "folder": "text_encoders",
+          "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+        },
+        {
+          "repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+          "revision": "d6258323e18f14c60d37899da97ca555f3118259",
+          "filename": "split_files/vae/wan_2.1_vae.safetensors",
+          "folder": "vae",
+          "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+        }
+      ]
+    },
+    {
+      "id": "wan2.1-1.3b",
+      "name": "Wan 2.1 T2V 1.3B",
+      "workflow": "",
+      "license": "Apache-2.0",
+      "size_gb": 9.6,
+      "seconds": 120,
+      "description": {
+        "es": "El modelo original de MyDGX: ligero, clips cortos de 832×480 sin audio y calidad modesta. También lo usa el benchmark de vídeo.",
+        "en": "MyDGX's original model: light, short 832×480 clips without audio and modest quality. The video benchmark also uses it."
+      },
+      "files": []
+    }
+  ]
+}

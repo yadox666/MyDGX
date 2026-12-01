@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import tempfile
@@ -42,6 +44,10 @@ class IsolatedDatabase(unittest.TestCase):
         activity = patch("backend.gateway.mark_gateway_inference")
         activity.start()
         self.addCleanup(activity.stop)
+        # Whatever answers on this machine's Whisper/TTS ports must not leak into the routes.
+        audio = patch("backend.gateway.audio_service_health", new=AsyncMock(return_value=None))
+        audio.start()
+        self.addCleanup(audio.stop)
 
     def tearDown(self) -> None:
         db.path = self.original_path
@@ -249,7 +255,104 @@ class EndpointTests(IsolatedDatabase):
         self.assertEqual(listed.json(), {"voices": ["af_bella"]})
         self.assertEqual(get.await_args.args[0], "http://127.0.0.1:8880/v1/audio/voices")
         self.assertEqual(wrong.status_code, 400)
-        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["error"]["code"], "model_not_found")
+
+
+def service_health(whisper: dict[str, Any] | None, tts: dict[str, Any] | None) -> AsyncMock:
+    by_url = {settings.whisper_url.rstrip("/"): whisper, settings.tts_url.rstrip("/"): tts}
+
+    async def probe(url: str) -> dict[str, Any] | None:
+        return by_url.get(url)
+
+    return AsyncMock(side_effect=probe)
+
+
+def streamed(body: bytes, content_type: str) -> httpx.Response:
+    return httpx.Response(
+        200, stream=httpx.ByteStream(body), headers={"content-type": content_type},
+        request=httpx.Request("POST", "http://upstream"),
+    )
+
+
+class ManagedAudioTests(IsolatedDatabase):
+    def setUp(self) -> None:
+        super().setUp()
+        gateway_module._audio_service_cache.clear()
+
+    def test_audio_aliases_only_use_what_the_services_already_hold(self) -> None:
+        idle = service_health({"loaded_models": []}, {"loaded": None})
+        busy = service_health({"loaded_models": ["large-v3"]}, {"loaded": "k2-fsa/OmniVoice", "reference": "es-ref"})
+        with patch("backend.gateway.audio_service_health", new=idle):
+            routes = asyncio.run(gateway_module.managed_audio_routes())
+        self.assertEqual(set(routes), {"mydgx-stt"})
+        self.assertEqual(routes["mydgx-stt"]["model_ref"], "whisper")
+        with patch("backend.gateway.audio_service_health", new=busy):
+            routes = asyncio.run(gateway_module.managed_audio_routes())
+        self.assertEqual(routes["mydgx-stt"]["model_ref"], "large-v3")
+        self.assertEqual(routes["mydgx-tts"]["model_ref"], "k2-fsa/OmniVoice")
+        with patch("backend.gateway.audio_service_health", new=service_health(None, None)):
+            self.assertEqual(asyncio.run(gateway_module.managed_audio_routes()), {})
+
+    def test_a_profile_alias_wins_and_audio_alone_still_publishes(self) -> None:
+        profile_stt = {**CHAT_MODEL, "task": "asr", "model_alias": "MYDGX-STT"}
+        merged = gateway_module.with_managed_audio({"MYDGX-STT": profile_stt}, {"mydgx-stt": {"task": "asr"}})
+        self.assertEqual(merged, {"MYDGX-STT": profile_stt})
+        audio = service_health({"loaded_models": []}, None)
+        no_profiles = patch("backend.gateway.active_routes", side_effect=main_module.HTTPException(503, "none"))
+        with no_profiles, patch("backend.gateway.audio_service_health", new=audio):
+            profile, routes = asyncio.run(gateway_module.loaded_routes())
+        self.assertEqual(profile["id"], "managed-whisper")
+        self.assertEqual(set(routes), {"mydgx-stt"})
+        with no_profiles, patch("backend.gateway.audio_service_health", new=service_health(None, None)):
+            with self.assertRaises(main_module.HTTPException):
+                asyncio.run(gateway_module.loaded_routes())
+
+    def test_open_webui_requests_reach_the_loaded_audio_models(self) -> None:
+        health = service_health({"loaded_models": ["large-v3"]}, {"loaded": "k2-fsa/OmniVoice", "reference": "es-ref"})
+        send = AsyncMock(side_effect=[
+            streamed(b'{"text": "hola"}', "application/json"),
+            streamed(b"RIFF-audio", "audio/wav"),
+        ])
+        with (
+            patch("backend.gateway.active_routes", return_value=({"id": "p"}, {"public-model": CHAT_MODEL})),
+            patch("backend.gateway.cached_model_health", new=AsyncMock(return_value=True)),
+            patch("backend.gateway.audio_service_health", new=health),
+            patch("httpx.AsyncClient.send", new=send),
+            TestClient(gateway_app) as gateway,
+        ):
+            listed = gateway.get("/v1/models", headers=AUTH).json()["data"]
+            running = gateway.get("/running", headers=AUTH).json()["models"]
+            voices = gateway.get("/v1/audio/voices", headers=AUTH)
+            text = gateway.post(
+                "/v1/audio/transcriptions", headers=AUTH,
+                data={"model": "mydgx-stt", "language": "es"},
+                files={"file": ("note.webm", b"audio", "application/octet-stream")},
+            )
+            spoken = gateway.post(
+                "/v1/audio/speech", headers=AUTH,
+                json={"model": "mydgx-tts", "input": "hola", "voice": "default", "language": "es"},
+            )
+        tasks = {item["id"]: item["task"] for item in listed}
+        self.assertEqual(tasks, {"public-model": "chat", "mydgx-stt": "asr", "mydgx-tts": "tts"})
+        self.assertEqual(
+            {item["id"]: item["profile_id"] for item in running},
+            {"public-model": None, "mydgx-stt": "managed-whisper", "mydgx-tts": "managed-tts"},
+        )
+        self.assertEqual(voices.json(), {"voices": [{"id": "default", "name": "es-ref"}]})
+        self.assertEqual(text.json(), {"text": "hola"})
+        transcription = send.await_args_list[0].args[0]
+        self.assertEqual(str(transcription.url), f"{settings.whisper_url.rstrip('/')}/v1/audio/transcriptions")
+        body = transcription.read()
+        self.assertIn(b"large-v3", body)
+        self.assertNotIn(b"mydgx-stt", body)
+        self.assertEqual(spoken.content, b"RIFF-audio")
+        speech = send.await_args_list[1].args[0]
+        self.assertEqual(str(speech.url), f"{settings.tts_url.rstrip('/')}/v1/audio/speech")
+        self.assertEqual(
+            json.loads(speech.read()),
+            {"model": "k2-fsa/OmniVoice", "input": "hola", "voice": "default", "language": "es"},
+        )
 
 
 class ObservabilityTests(IsolatedDatabase):

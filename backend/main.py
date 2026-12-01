@@ -1674,17 +1674,26 @@ def sync_openwebui_gateway_port(port: int) -> None:
         return
     lines = env_path.read_text(encoding="utf-8").splitlines()
     key = "OPENAI_API_BASE_URL"
-    replacement = f"{key}=http://127.0.0.1:{port}/v1"
+    url = f"http://127.0.0.1:{port}/v1"
+    # Set only when the matching component is wired in, so they are replaced but never added.
+    wired_keys = (
+        "IMAGES_OPENAI_API_BASE_URL",
+        "AUDIO_STT_OPENAI_API_BASE_URL",
+        "AUDIO_TTS_OPENAI_API_BASE_URL",
+    )
     updated: list[str] = []
     found = False
     for line in lines:
-        if line.startswith(f"{key}="):
-            updated.append(replacement)
+        name = line.split("=", 1)[0]
+        if name == key:
+            updated.append(f"{key}={url}")
             found = True
+        elif name in wired_keys:
+            updated.append(f"{name}={url}")
         else:
             updated.append(line)
     if not found:
-        updated.append(replacement)
+        updated.append(f"{key}={url}")
     temporary = env_path.with_suffix(".tmp")
     temporary.write_text("\n".join(updated) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o600)
@@ -6773,14 +6782,31 @@ def gateway_model_full_name(model: dict[str, Any]) -> str:
 
 
 def gateway_published_model(model: dict[str, Any]) -> dict[str, Any]:
+    name = str(model.get("name") or "")
+    managed_name = name.removeprefix("ComfyUI · ") if model.get("engine") == "comfyui" else ""
     return {
         "alias": str(model.get("model_alias") or model["model_ref"]),
-        "full_name": gateway_model_full_name(model),
+        "full_name": managed_name or gateway_model_full_name(model),
         "display_name": str(model.get("name") or ""),
         "engine": str(model.get("engine") or ""),
         "task": str(model.get("task") or "chat"),
         "context_length": int(model.get("_runtime_context_size") or model.get("context_size") or 0) or None,
     }
+
+
+async def gateway_managed_published_models() -> list[dict[str, Any]]:
+    """Routes MyDGX publishes outside profiles (ComfyUI, Whisper, TTS), as the gateway's /v1/models lists them."""
+    from backend import gateway as gateway_module
+
+    try:
+        _, routes = await gateway_module.loaded_routes()
+    except HTTPException:
+        return []
+    return [
+        gateway_published_model(model)
+        for model in routes.values()
+        if str(model.get("_profile_id") or "").startswith("managed-")
+    ]
 
 
 @app.get("/api/gateway/config", dependencies=secure)
@@ -6799,6 +6825,9 @@ async def gateway_config() -> dict[str, Any]:
         for model in running_profile_models(profile):
             entry = gateway_published_model(model)
             published.setdefault(entry["alias"], entry)
+    for entry in await gateway_managed_published_models():
+        if entry["alias"].casefold() not in {alias.casefold() for alias in published}:
+            published[entry["alias"]] = entry
     aliases = list(published)
     return {
         **config,
@@ -10419,13 +10448,13 @@ async def release_comfyui_memory() -> dict[str, Any]:
     return {"released": True, "models": sorted(before)}
 
 
-def comfyui_image_models_report() -> dict[str, Any]:
-    catalog = comfyui_image_catalog()
-    active = selected_comfyui_image_choice()
+def comfyui_models_report(kind: str) -> dict[str, Any]:
+    catalog = comfyui_model_catalog(kind)
+    active = selected_comfyui_model_choice(kind)
     return {
         "enabled": managed_comfyui_enabled(),
         "default": catalog["default"],
-        "selected": preference_value(COMFYUI_IMAGE_MODEL_KEY) or catalog["default"],
+        "selected": preference_value(COMFYUI_MODEL_KINDS[kind][1]) or catalog["default"],
         "active": active["id"],
         "models": [
             {
@@ -10436,7 +10465,7 @@ def comfyui_image_models_report() -> dict[str, Any]:
                 "size_gb": float(choice.get("size_gb") or 0),
                 "seconds": int(choice.get("seconds") or 0),
                 "description": choice.get("description") or {},
-                "installed": comfyui_image_choice_installed(choice),
+                "installed": comfyui_model_choice_installed(kind, choice),
                 "downloadable": bool(choice.get("files")),
             }
             for choice in catalog["models"]
@@ -10444,42 +10473,75 @@ def comfyui_image_models_report() -> dict[str, Any]:
     }
 
 
+def comfyui_image_models_report() -> dict[str, Any]:
+    return comfyui_models_report("image")
+
+
 class ComfyUIImageModelPayload(BaseModel):
     id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
 
 
-@app.get("/api/comfyui/image-models", dependencies=secure)
-async def get_comfyui_image_models() -> dict[str, Any]:
-    return await asyncio.to_thread(comfyui_image_models_report)
+COMFYUI_KIND_NOT_FOUND = {
+    "image": "Modelo de imagen no encontrado",
+    "video": "Modelo de vídeo no encontrado",
+}
 
 
-@app.put("/api/comfyui/image-model", dependencies=secure)
-async def set_comfyui_image_model(payload: ComfyUIImageModelPayload) -> dict[str, Any]:
-    choice = comfyui_image_choice(payload.id)
+async def set_comfyui_model(kind: str, choice_id: str) -> dict[str, Any]:
+    choice = comfyui_model_choice(kind, choice_id)
     if not choice:
-        raise HTTPException(status_code=404, detail="Modelo de imagen no encontrado")
-    if not await asyncio.to_thread(comfyui_image_choice_installed, choice):
+        raise HTTPException(status_code=404, detail=COMFYUI_KIND_NOT_FOUND[kind])
+    if not await asyncio.to_thread(comfyui_model_choice_installed, kind, choice):
         raise HTTPException(status_code=409, detail="Descarga el modelo antes de elegirlo")
-    previous = selected_comfyui_image_choice()["id"]
-    save_preference(COMFYUI_IMAGE_MODEL_KEY, choice["id"])
+    previous = selected_comfyui_model_choice(kind)["id"]
+    save_preference(COMFYUI_MODEL_KINDS[kind][1], choice["id"])
     if previous != choice["id"]:
         # The previous model would otherwise stay resident in unified memory until ComfyUI needs the space.
         await release_comfyui_models()
-    db.audit("comfyui.image_model", choice["id"], True, previous)
-    return await asyncio.to_thread(comfyui_image_models_report)
+    db.audit(f"comfyui.{kind}_model", choice["id"], True, previous)
+    return await asyncio.to_thread(comfyui_models_report, kind)
 
 
-@app.post("/api/comfyui/image-models/{choice_id}/download", dependencies=secure)
-async def download_comfyui_image_model(choice_id: str, background: BackgroundTasks) -> dict[str, str]:
-    choice = comfyui_image_choice(choice_id)
+def start_comfyui_model_download(kind: str, choice_id: str, background: BackgroundTasks) -> dict[str, str]:
+    choice = comfyui_model_choice(kind, choice_id)
     if not choice or not choice.get("files"):
-        raise HTTPException(status_code=404, detail="Modelo de imagen no encontrado")
+        raise HTTPException(status_code=404, detail=COMFYUI_KIND_NOT_FOUND[kind])
     if not managed_comfyui_enabled():
         raise HTTPException(status_code=409, detail="ComfyUI no está instalado en MyDGX")
     model = {"name": choice.get("name") or choice["id"], "comfyui": {"files": choice["files"]}}
     job_id = db.create_job("comfyui.download", model["name"])
     background.add_task(download_recipe_files, job_id, model)
     return {"job_id": job_id}
+
+
+@app.get("/api/comfyui/image-models", dependencies=secure)
+async def get_comfyui_image_models() -> dict[str, Any]:
+    return await asyncio.to_thread(comfyui_models_report, "image")
+
+
+@app.put("/api/comfyui/image-model", dependencies=secure)
+async def set_comfyui_image_model(payload: ComfyUIImageModelPayload) -> dict[str, Any]:
+    return await set_comfyui_model("image", payload.id)
+
+
+@app.post("/api/comfyui/image-models/{choice_id}/download", dependencies=secure)
+async def download_comfyui_image_model(choice_id: str, background: BackgroundTasks) -> dict[str, str]:
+    return start_comfyui_model_download("image", choice_id, background)
+
+
+@app.get("/api/comfyui/video-models", dependencies=secure)
+async def get_comfyui_video_models() -> dict[str, Any]:
+    return await asyncio.to_thread(comfyui_models_report, "video")
+
+
+@app.put("/api/comfyui/video-model", dependencies=secure)
+async def set_comfyui_video_model(payload: ComfyUIImageModelPayload) -> dict[str, Any]:
+    return await set_comfyui_model("video", payload.id)
+
+
+@app.post("/api/comfyui/video-models/{choice_id}/download", dependencies=secure)
+async def download_comfyui_video_model(choice_id: str, background: BackgroundTasks) -> dict[str, str]:
+    return start_comfyui_model_download("video", choice_id, background)
 
 
 def hf_architecture_profile(info: Any, selected_weight_bytes: int = 0) -> dict[str, Any]:
@@ -13877,6 +13939,7 @@ async def delete_hf_model(repo_id: str, confirm: str = Query()) -> dict[str, boo
 
 COMFYUI_MODEL_FOLDERS = (
     "checkpoints", "diffusion_models", "text_encoders", "vae", "loras", "clip_vision", "model_patches",
+    "latent_upscale_models",
 )
 
 
@@ -16249,47 +16312,80 @@ def managed_comfyui_enabled() -> bool:
 
 COMFYUI_IMAGE_MODEL_KEY = "comfyui.image_model"
 COMFYUI_LEGACY_IMAGE_MODEL = "flux1-schnell"
+COMFYUI_VIDEO_MODEL_KEY = "comfyui.video_model"
+COMFYUI_LEGACY_VIDEO_MODEL = "wan2.1-1.3b"
+# kind -> (catalog file, preference key, managed alias, legacy choice id, legacy name)
+COMFYUI_MODEL_KINDS: dict[str, tuple[str, str, str, str, str]] = {
+    "image": ("image-models.json", COMFYUI_IMAGE_MODEL_KEY, "comfyui-image", COMFYUI_LEGACY_IMAGE_MODEL, "FLUX.1 Schnell FP8"),
+    "video": ("video-models.json", COMFYUI_VIDEO_MODEL_KEY, "comfyui-video", COMFYUI_LEGACY_VIDEO_MODEL, "Wan 2.1 T2V 1.3B"),
+}
 
 
-@lru_cache(maxsize=1)
-def comfyui_image_catalog() -> dict[str, Any]:
-    """Image models the comfyui-image route can run; FLUX.1 Schnell keeps the built-in workflow."""
+@lru_cache(maxsize=2)
+def comfyui_model_catalog(kind: str) -> dict[str, Any]:
+    """Models a managed ComfyUI route can run; the legacy choice keeps the built-in workflow."""
+    filename, _, _, legacy, legacy_name = COMFYUI_MODEL_KINDS[kind]
     try:
-        catalog = json.loads((COMFYUI_WORKFLOW_DIR / "image-models.json").read_text(encoding="utf-8"))
+        catalog = json.loads((COMFYUI_WORKFLOW_DIR / filename).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         catalog = {}
     models = [item for item in catalog.get("models") or [] if isinstance(item, dict) and item.get("id")]
-    if not any(item["id"] == COMFYUI_LEGACY_IMAGE_MODEL for item in models):
-        models.append({"id": COMFYUI_LEGACY_IMAGE_MODEL, "name": "FLUX.1 Schnell FP8", "workflow": "", "files": []})
-    default = str(catalog.get("default") or COMFYUI_LEGACY_IMAGE_MODEL)
+    if not any(item["id"] == legacy for item in models):
+        models.append({"id": legacy, "name": legacy_name, "workflow": "", "files": []})
+    default = str(catalog.get("default") or legacy)
     return {"default": default, "models": models}
 
 
-def comfyui_image_choice(choice_id: str) -> dict[str, Any] | None:
-    return next((item for item in comfyui_image_catalog()["models"] if item["id"] == choice_id), None)
+def comfyui_model_choice(kind: str, choice_id: str) -> dict[str, Any] | None:
+    return next((item for item in comfyui_model_catalog(kind)["models"] if item["id"] == choice_id), None)
 
 
-def comfyui_image_choice_installed(choice: dict[str, Any]) -> bool:
+def managed_wan21_unet() -> Path:
+    return (
+        managed_comfyui_source()
+        / "models"
+        / "diffusion_models"
+        / str(COMFYUI_MANAGED_MODELS["comfyui-video"]["model_ref"])
+    )
+
+
+def comfyui_model_choice_installed(kind: str, choice: dict[str, Any]) -> bool:
     if not choice.get("workflow"):
-        return managed_flux_checkpoint().is_file()
+        return (managed_flux_checkpoint() if kind == "image" else managed_wan21_unet()).is_file()
     return not comfyui_missing_files({"comfyui": {"files": choice.get("files") or []}})
 
 
-def selected_comfyui_image_choice() -> dict[str, Any]:
-    """The saved choice, else the catalog default; an incomplete download falls back to FLUX.1 Schnell."""
-    catalog = comfyui_image_catalog()
-    for choice_id in (preference_value(COMFYUI_IMAGE_MODEL_KEY), catalog["default"]):
-        choice = comfyui_image_choice(str(choice_id or ""))
-        if choice and comfyui_image_choice_installed(choice):
+def selected_comfyui_model_choice(kind: str) -> dict[str, Any]:
+    """The saved choice, else the catalog default; an incomplete download falls back to the legacy model."""
+    _, key, _, legacy, _ = COMFYUI_MODEL_KINDS[kind]
+    catalog = comfyui_model_catalog(kind)
+    for choice_id in (preference_value(key), catalog["default"]):
+        choice = comfyui_model_choice(kind, str(choice_id or ""))
+        if choice and comfyui_model_choice_installed(kind, choice):
             return choice
-    return comfyui_image_choice(COMFYUI_LEGACY_IMAGE_MODEL) or {"id": COMFYUI_LEGACY_IMAGE_MODEL, "workflow": ""}
+    return comfyui_model_choice(kind, legacy) or {"id": legacy, "workflow": ""}
+
+
+def comfyui_image_catalog() -> dict[str, Any]:
+    return comfyui_model_catalog("image")
+
+
+def comfyui_image_choice(choice_id: str) -> dict[str, Any] | None:
+    return comfyui_model_choice("image", choice_id)
+
+
+def comfyui_image_choice_installed(choice: dict[str, Any]) -> bool:
+    return comfyui_model_choice_installed("image", choice)
+
+
+def selected_comfyui_image_choice() -> dict[str, Any]:
+    return selected_comfyui_model_choice("image")
 
 
 def managed_comfyui_model(alias: str) -> dict[str, Any]:
     model = dict(COMFYUI_MANAGED_MODELS[alias])
-    if alias != "comfyui-image":
-        return model
-    choice = selected_comfyui_image_choice()
+    kind = "image" if alias == "comfyui-image" else "video"
+    choice = selected_comfyui_model_choice(kind)
     if choice.get("workflow"):
         model.update({
             "name": f"ComfyUI · {choice['name']}",
@@ -25289,12 +25385,19 @@ async def engine_action(engine_id: str, payload: EngineActionRequest) -> dict[st
             status_code=409,
             detail=f"Detén primero los perfiles que usan este motor: {', '.join(users)}",
         )
+    if payload.action == "stop" and engine_id == "comfyui":
+        await release_comfyui_models()
+    elif payload.action == "stop" and engine_id == "whisper":
+        await release_whisper_models()
     result = await asyncio.to_thread(
         run_command,
         [str(ROOT / "start.sh"), "engine", engine_id, payload.action],
         240,
     )
     success = result.returncode == 0
+    if success and payload.action == "stop" and engine_id in {"comfyui", "whisper"}:
+        # Their weights stay in the page cache after the process exits, and on GB10 that cache competes with GPU memory.
+        await drop_page_cache()
     detail = (result.stderr or result.stdout).strip()[:1000]
     db.audit(f"engine.{payload.action}", engine_id, success, detail)
     db.log(

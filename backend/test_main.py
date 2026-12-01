@@ -97,13 +97,17 @@ settings.trusted_hosts = "testserver"
 # Muchos tests del gateway no aíslan db.path; la marca de actividad no debe
 # escribir en la base local del desarrollador.
 _gateway_activity_patch = patch("backend.gateway.mark_gateway_inference")
+# Tampoco deben aparecer rutas de audio por lo que escuche en los puertos de Whisper/TTS de esta máquina.
+_gateway_audio_patch = patch("backend.gateway.audio_service_health", new=AsyncMock(return_value=None))
 
 
 def setUpModule() -> None:
     _gateway_activity_patch.start()
+    _gateway_audio_patch.start()
 
 
 def tearDownModule() -> None:
+    _gateway_audio_patch.stop()
     _gateway_activity_patch.stop()
 
 
@@ -5244,6 +5248,8 @@ class ProfileApiTests(unittest.TestCase):
                 new=AsyncMock(return_value=[state]),
             ),
             patch("backend.main.profiles_using_engine", return_value=[]),
+            patch("backend.main.release_comfyui_models", new=AsyncMock()) as release,
+            patch("backend.main.drop_page_cache", new=AsyncMock(return_value=True)) as drop,
             TestClient(app) as client,
         ):
             stopped = client.post(
@@ -5260,6 +5266,8 @@ class ProfileApiTests(unittest.TestCase):
             command.call_args.args[0][-3:],
             ["engine", "comfyui", "stop"],
         )
+        release.assert_awaited_once()
+        drop.assert_awaited_once()
 
     def test_searxng_can_be_disabled_and_reenabled_from_engines(self) -> None:
         state = {"id": "searxng", "name": "SearXNG", "installed": True, "running": True}
@@ -8480,6 +8488,110 @@ class ComfyUIImageModelTests(unittest.TestCase):
         model = download.await_args.args[1]
         self.assertEqual(len(model["comfyui"]["files"]), 3)
         self.assertEqual(client.post("/api/comfyui/image-models/flux1-schnell/download").status_code, 404)
+
+    def install_video(self, choice_id: str) -> None:
+        choice = main_module.comfyui_model_choice("video", choice_id)
+        files = choice["files"] or [{"folder": "diffusion_models", "filename": "wan2.1_t2v_1.3B_bf16.safetensors"}]
+        for item in files:
+            target = main_module.comfyui_file_target(item)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"weights")
+
+    def test_every_video_catalog_workflow_is_a_valid_recipe_workflow(self) -> None:
+        catalog = main_module.comfyui_model_catalog("video")
+        self.assertEqual(catalog["default"], "ltx-2.5")
+        self.assertEqual(
+            {choice["id"] for choice in catalog["models"]}, {"ltx-2.5", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
+        )
+        for choice in catalog["models"]:
+            if not choice["workflow"]:
+                continue
+            with self.subTest(choice=choice["id"]):
+                workflow = main_module.load_comfyui_spec_workflow(choice["workflow"])
+                self.assertTrue(any(node["class_type"] == "SaveVideo" for node in workflow.values()))
+                referenced = {
+                    value for node in workflow.values() for value in node["inputs"].values()
+                    if isinstance(value, str) and value.endswith(".safetensors")
+                }
+                pinned = {Path(item["filename"]).name for item in choice["files"]}
+                self.assertEqual(referenced, pinned)
+                for item in choice["files"]:
+                    main_module.ComfyUIFilePayload.model_validate(item)
+                    self.assertRegex(item["revision"], r"^[0-9a-f]{40}$")
+                    self.assertRegex(item["sha256"], r"^[0-9a-f]{64}$")
+        workflow = main_module.comfyui_workflow(
+            "video-generation", "a fox in the snow", seed=11,
+            spec={"workflow": "ltx-2.5-distilled-t2v-api.json"},
+        )
+        self.assertEqual(workflow["6"]["inputs"]["text"], "a fox in the snow")
+        self.assertEqual(workflow["12"]["inputs"]["noise_seed"], 11)
+        self.assertEqual(workflow["20"]["inputs"]["noise_seed"], 42)
+        wan = main_module.comfyui_workflow(
+            "video-generation", "waves", seed=5, width=832, height=480, frames=49,
+            spec={"workflow": "wan2.2-t2v-a14b-4step-api.json"},
+        )
+        self.assertEqual(wan["12"]["inputs"]["noise_seed"], 5)
+        self.assertEqual((wan["11"]["inputs"]["width"], wan["11"]["inputs"]["length"]), (832, 49))
+        self.assertEqual((wan["12"]["inputs"]["end_at_step"], wan["13"]["inputs"]["start_at_step"]), (2, 2))
+
+    def test_comfyui_video_follows_the_installed_choice(self) -> None:
+        self.install_video("wan2.1-1.3b")
+        legacy = main_module.managed_comfyui_model("comfyui-video")
+        self.assertNotIn("comfyui", legacy)
+        self.install_video("ltx-2.5")
+        model = main_module.managed_comfyui_model("comfyui-video")
+        self.assertEqual(model["comfyui"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+        self.assertEqual((model["name"], model["model_alias"]), ("ComfyUI · LTX-2.5 Distilled", "comfyui-video"))
+        self.assertEqual(main_module.gateway_published_model(model)["full_name"], "LTX-2.5 Distilled")
+
+        client = TestClient(main_module.app)
+        with patch("backend.main.release_comfyui_models", new=AsyncMock()) as release:
+            missing = client.put("/api/comfyui/video-model", json={"id": "wan2.2-t2v-a14b"})
+            chosen = client.put("/api/comfyui/video-model", json={"id": "wan2.1-1.3b"})
+        self.assertEqual(missing.status_code, 409)
+        self.assertEqual(chosen.status_code, 200, chosen.text)
+        self.assertEqual(chosen.json()["active"], "wan2.1-1.3b")
+        self.assertEqual(release.await_count, 1)
+        self.assertNotIn("comfyui", main_module.active_model_by_alias("comfyui-video"))
+        self.assertEqual(client.put("/api/comfyui/video-model", json={"id": "nope"}).status_code, 404)
+        self.assertEqual(
+            main_module.comfyui_models_report("image")["selected"], main_module.comfyui_image_catalog()["default"],
+        )
+
+        with patch("backend.main.download_recipe_files", new=AsyncMock()) as download:
+            response = client.post("/api/comfyui/video-models/wan2.2-t2v-a14b/download")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(download.await_args.args[1]["comfyui"]["files"]), 6)
+        self.assertEqual(client.post("/api/comfyui/video-models/wan2.1-1.3b/download").status_code, 404)
+
+    def test_gateway_card_lists_the_managed_routes_the_gateway_publishes(self) -> None:
+        from backend import gateway as gateway_module
+
+        self.install("flux1-schnell")
+        self.install_video("ltx-2.5")
+        routes = {
+            alias: {**model, "_profile_id": "managed-comfyui"}
+            for alias, model in main_module.managed_comfyui_models().items()
+        }
+        routes["mydgx-stt"] = {
+            "model_alias": "mydgx-stt", "model_ref": "large-v3-turbo", "name": "Whisper · large-v3-turbo",
+            "engine": "whisper", "task": "asr", "_profile_id": "managed-whisper",
+        }
+        with (
+            patch.object(gateway_module, "loaded_routes", new=AsyncMock(return_value=({"id": "x"}, routes))),
+            patch("backend.main.running_profiles", return_value=[]),
+            patch("backend.main.service_probe", new=AsyncMock(return_value=True)),
+        ):
+            config = TestClient(main_module.app).get("/api/gateway/config").json()
+        names = {model["alias"]: model["full_name"] for model in config["models"]}
+        self.assertEqual(names, {
+            "comfyui-image": "FLUX.1 Schnell FP8",
+            "comfyui-video": "LTX-2.5 Distilled",
+            "mydgx-stt": "large-v3-turbo",
+        })
+        with patch.object(gateway_module, "loaded_routes", new=AsyncMock(side_effect=HTTPException(503))):
+            config = TestClient(main_module.app).get("/api/gateway/config").json()
+        self.assertEqual(config["models"], [])
 
 
 class ComfyUIRecipeTests(unittest.TestCase):

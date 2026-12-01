@@ -28,11 +28,6 @@ INSTALL_COMFYUI_MODELS="${MYDGX_INSTALL_COMFYUI_MODELS:-1}"
 INSTALL_HASHCAT="${MYDGX_INSTALL_HASHCAT:-1}"
 INSTALL_WHISPER="${MYDGX_INSTALL_WHISPER:-1}"
 INSTALL_TTS="${MYDGX_INSTALL_TTS:-1}"
-# Phasyn Studio is opt-in: several GB of GPU environments, and weights of up to ~240 GB that
-# only the user may download after reading their licenses. 0 never removes an existing install.
-INSTALL_PHASYN="${MYDGX_INSTALL_PHASYN:-0}"
-PHASYN_REF="${MYDGX_PHASYN_REF:-$MYDGX_PIN_PHASYN_REF}"
-PHASYN_UV_VERSION="${MYDGX_PHASYN_UV_VERSION:-$MYDGX_PIN_PHASYN_UV_VERSION}"
 WHISPER_BASE_IMAGE="${MYDGX_WHISPER_BASE_IMAGE:-$MYDGX_PIN_WHISPER_BASE_IMAGE}"
 WHISPER_MODEL="${MYDGX_WHISPER_MODEL:-$MYDGX_PIN_WHISPER_MODEL}"
 OPENWEBUI_PUBLIC_URL="${MYDGX_OPENWEBUI_PUBLIC_URL:-}"
@@ -295,8 +290,7 @@ fi
    "$INSTALL_COMFYUI_MODELS" =~ ^[01]$ &&
    "$INSTALL_HASHCAT" =~ ^[01]$ &&
    "$INSTALL_WHISPER" =~ ^[01]$ &&
-   "$INSTALL_TTS" =~ ^[01]$ &&
-   "$INSTALL_PHASYN" =~ ^[01]$ ]] ||
+   "$INSTALL_TTS" =~ ^[01]$ ]] ||
   die "Las opciones MYDGX_INSTALL_* y MYDGX_FORCE_LLAMA_CPP_BUILD deben valer 0 o 1." "MYDGX_INSTALL_* and MYDGX_FORCE_LLAMA_CPP_BUILD options must be 0 or 1."
 [[ -z "$OLLAMA_VERSION" || "$OLLAMA_VERSION" =~ ^[A-Za-z0-9._+-]+$ ]] ||
   die "MYDGX_OLLAMA_VERSION no es válida." "MYDGX_OLLAMA_VERSION is not valid."
@@ -310,10 +304,6 @@ fi
   die "MYDGX_DOCLING_AUTOSTART debe valer 0 o 1." "MYDGX_DOCLING_AUTOSTART must be 0 or 1."
 [[ "$COMFYUI_REF" =~ ^[A-Za-z0-9._/-]+$ ]] ||
   die "MYDGX_COMFYUI_REF no es válida." "MYDGX_COMFYUI_REF is not valid."
-[[ "$PHASYN_REF" =~ ^[0-9a-f]{40}$ ]] ||
-  die "MYDGX_PHASYN_REF debe ser un commit completo." "MYDGX_PHASYN_REF must be a full commit."
-[[ "$PHASYN_UV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-  die "MYDGX_PHASYN_UV_VERSION no es válida." "MYDGX_PHASYN_UV_VERSION is not valid."
 if [[ "$INSTALL_SEARXNG" == "1" && "$INSTALL_OPENWEBUI" != "1" ]]; then
   die "SearXNG requiere MYDGX_INSTALL_OPENWEBUI=1." "SearXNG requires MYDGX_INSTALL_OPENWEBUI=1."
 fi
@@ -841,13 +831,6 @@ docling_autostart="${29:-__MYDGX_EMPTY__}"
 [[ "$docling_autostart" == "__MYDGX_EMPTY__" ]] && docling_autostart=""
 install_tts="${30:-1}"
 [[ "$install_tts" =~ ^[01]$ ]] || { say "Estado de TTS no válido." "TTS state is not valid." >&2; exit 1; }
-install_phasyn="${31:-0}"
-phasyn_ref="${32:-}"
-phasyn_uv_version="${33:-}"
-[[ "$install_phasyn" =~ ^[01]$ ]] || { say "Estado de Phasyn Studio no válido." "Phasyn Studio state is not valid." >&2; exit 1; }
-[[ "$install_phasyn" == "0" ||
-   ( "$phasyn_ref" =~ ^[0-9a-f]{40}$ && "$phasyn_uv_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ) ]] ||
-  { say "La versión remota de Phasyn Studio no es válida." "Remote Phasyn Studio version is not valid." >&2; exit 1; }
 if [[ "$install_duckdns" == "0" &&
       -f /etc/systemd/system/mydgx-duckdns.timer ]]; then
   install_duckdns=1
@@ -1259,7 +1242,6 @@ chmod +x \
   "$app_root/scripts/install-searxng.sh" \
   "$app_root/scripts/searxng-container.sh" \
   "$app_root/scripts/install-docling.sh" \
-  "$app_root/scripts/install-phasyn-studio.sh" \
   "$app_root/scripts/install-whisper.sh" \
   "$app_root/scripts/install-whisper-native.sh" \
   "$app_root/scripts/install-tts.sh" \
@@ -1541,8 +1523,7 @@ component_state() {
       "$HOME/.local/share/mydgx/comfyui/comfyui.env" \
       "$HOME/.local/share/mydgx/searxng/.install-fingerprint" \
       "$HOME/.local/share/mydgx/searxng/settings.yml" \
-      "$HOME/.local/share/mydgx/docling/.install-fingerprint" \
-      "$HOME/.local/share/mydgx/phasyn-studio/.install-fingerprint"; do
+      "$HOME/.local/share/mydgx/docling/.install-fingerprint"; do
       [[ -f "$state_file" ]] && sha256sum "$state_file"
     done
     "${docker_command[@]}" image inspect --format '{{.Id}}' mydgx-whisper:20250625 2>/dev/null || true
@@ -1706,17 +1687,6 @@ if [[ "$install_comfyui" == "1" ]]; then
     "$comfyui_ref" \
     "$install_comfyui_models" ||
     optional_failed ComfyUI
-fi
-
-if [[ "$install_phasyn" == "1" ]]; then
-  log "Instalando Phasyn Studio (vídeo, visión y escalado; sin pesos de modelos)" \
-    "Installing Phasyn Studio (video, vision, and upscaling; no model weights)"
-  MYDGX_FORCE_INSTALL="$([[ "$deploy_mode" == "full" ]] && printf 1 || printf 0)" \
-    ./scripts/install-phasyn-studio.sh \
-    "$HOME/.local/share/mydgx/phasyn-studio" \
-    "$phasyn_ref" \
-    "$phasyn_uv_version" ||
-    optional_failed "Phasyn Studio"
 fi
 
 if [[ "$install_openwebui" == "1" ]]; then
@@ -1959,25 +1929,6 @@ PY
       log "ComfyUI permanece desactivado" "ComfyUI remains disabled"
     fi
   fi
-  if [[ "$install_phasyn" == "1" && -f "$HOME/.local/share/mydgx/phasyn-studio/enabled" ]]; then
-    if [[ ! -f /etc/systemd/system/mydgx-phasyn.service ]]; then
-      say "AVISO: el servicio de Phasyn Studio necesita un deploy con --repair --interactive." \
-        "WARNING: the Phasyn Studio service needs a deploy with --repair --interactive." >&2
-      optional_failed "Phasyn Studio"
-    elif systemctl is-enabled --quiet mydgx-phasyn.service; then
-      sudo -n systemctl start mydgx-phasyn || true
-      [[ "$component_restart_required" == "0" ]] ||
-        sudo -n systemctl restart mydgx-phasyn || true
-      for _ in {1..180}; do
-        curl -fsS http://127.0.0.1:8380/api/controller >/dev/null 2>&1 && break
-        sleep 1
-      done
-      curl -fsS http://127.0.0.1:8380/api/controller >/dev/null 2>&1 ||
-        optional_failed "Phasyn Studio"
-    else
-      log "Phasyn Studio permanece desactivado" "Phasyn Studio remains disabled"
-    fi
-  fi
   if [[ "$install_searxng" == "1" &&
         -f /etc/systemd/system/mydgx-searxng.service ]]; then
     if systemctl is-enabled --quiet mydgx-searxng.service; then
@@ -2044,10 +1995,6 @@ PY
   if [[ "$install_comfyui" == "1" ]]; then
     curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1 ||
       optional_failed "ComfyUI"
-  fi
-  if [[ "$install_phasyn" == "1" ]]; then
-    say "AVISO: Phasyn Studio solo funciona como servicio systemd." "WARNING: Phasyn Studio only runs as a systemd service." >&2
-    optional_failed "Phasyn Studio"
   fi
   if [[ "$install_searxng" == "1" ]]; then
     curl -fsS "http://127.0.0.1:8888/search?q=DGX&format=json" 2>/dev/null |
@@ -2269,9 +2216,6 @@ remote_args=(
   "$DOCLING_IMAGE"
   "${DOCLING_AUTOSTART:-__MYDGX_EMPTY__}"
   "$INSTALL_TTS"
-  "$INSTALL_PHASYN"
-  "$PHASYN_REF"
-  "$PHASYN_UV_VERSION"
 )
 if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
   printf '%s\n' "$sudo_password" |

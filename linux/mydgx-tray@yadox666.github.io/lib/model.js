@@ -1546,23 +1546,6 @@ export class TrayModel {
         return this._openThroughTunnel(url, `${url}system_stats`, _('ComfyUI no disponible'));
     }
 
-    get phasynAvailable() {
-        return this.overview?.services?.phasyn === true;
-    }
-
-    openPhasyn() {
-        const url = Config.phasynURL(this.connection);
-        if (!url) {
-            this.lastError = _('Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias.');
-            this._changed();
-            return false;
-        }
-        const t = this.connection.tunnel;
-        const probe = `${url}api/controller`;
-        return this._openThroughTunnel(url, probe, _('Phasyn Studio no disponible'),
-            [[probe, `${t.localPhasynPort}:${t.remotePhasynHost}:${t.remotePhasynPort}`]]);
-    }
-
     async openWebApp(app) {
         if (app.reachable === false) {
             this._reportWebAppProblem(app, fmt(_('%s no responde en el puerto %s del DGX. Revisa en Perfiles que el puerto web coincida con el que usa la app.'), app.alias, app.port));

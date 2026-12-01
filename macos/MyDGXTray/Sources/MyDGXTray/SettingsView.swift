@@ -337,8 +337,6 @@ struct SettingsView: View {
                     TextField("Puerto Gateway remoto", value: profile.tunnel.remoteGatewayPort, format: .number.grouping(.never))
                     TextField("Puerto DGX Dashboard local", value: profile.tunnel.localDGXDashboardPort, format: .number.grouping(.never))
                     TextField("Puerto DGX Dashboard remoto", value: profile.tunnel.remoteDGXDashboardPort, format: .number.grouping(.never))
-                    TextField("Puerto Phasyn Studio local", value: profile.tunnel.localPhasynPort, format: .number.grouping(.never))
-                    TextField("Puerto Phasyn Studio remoto", value: profile.tunnel.remotePhasynPort, format: .number.grouping(.never))
                 }
             }
 

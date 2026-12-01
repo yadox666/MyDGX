@@ -1334,7 +1334,6 @@
   "Privacy Filter no pudo procesar el texto": "Privacy Filter could not process the text",
   "Privacy Filter devolvió una respuesta inválida": "Privacy Filter returned an invalid response",
   "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo.": "Open WebUI stops reading scanned PDFs, images and Office documents until you start it again.",
-  "Phasyn Studio (vídeo con audio, visión y escalado) deja de responder y descarga sus modelos.": "Phasyn Studio (video with audio, vision and upscaling) stops responding and unloads its models.",
   "Preparando {0}": "Preparing {0}",
   "{0}: la instalación agotó el tiempo": "{0}: the installation timed out",
   "{0} instalado y al día": "{0} installed and up to date",

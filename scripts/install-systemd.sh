@@ -45,7 +45,6 @@ OPENWEBUI_ROOT="$SERVICE_HOME/.local/share/mydgx/open-webui"
 SEARXNG_ROOT="$SERVICE_HOME/.local/share/mydgx/searxng"
 SEARXNG_RUNNER="$ROOT/scripts/searxng-container.sh"
 COMFYUI_ROOT="$SERVICE_HOME/.local/share/mydgx/comfyui"
-PHASYN_ROOT="$SERVICE_HOME/.local/share/mydgx/phasyn-studio"
 NVME_SMART_READER="$ROOT/scripts/nvme-smart-reader.sh"
 DUCKDNS_UPDATER="$ROOT/scripts/duckdns-update.sh"
 CLOCK_CAP="$ROOT/scripts/gb10-clock-cap.sh"
@@ -77,13 +76,6 @@ if [[ -f /etc/systemd/system/mydgx-comfyui.service ]]; then
   comfyui_unit_existed=1
   systemctl is-enabled mydgx-comfyui.service >/dev/null 2>&1 &&
     comfyui_unit_was_enabled=1
-fi
-phasyn_unit_existed=0
-phasyn_unit_was_enabled=0
-if [[ -f /etc/systemd/system/mydgx-phasyn.service ]]; then
-  phasyn_unit_existed=1
-  systemctl is-enabled mydgx-phasyn.service >/dev/null 2>&1 &&
-    phasyn_unit_was_enabled=1
 fi
 searxng_unit_existed=0
 searxng_unit_was_enabled=0
@@ -142,11 +134,6 @@ if [[ "$ENABLE_COMFYUI" == "1" &&
       ! -f /etc/systemd/system/mydgx-comfyui.service ]]; then
   core_units_present=0
 fi
-if [[ -x "$PHASYN_ROOT/src/.venv/bin/phasyn-studio" &&
-      -f "$PHASYN_ROOT/enabled" &&
-      ! -f /etc/systemd/system/mydgx-phasyn.service ]]; then
-  core_units_present=0
-fi
 if [[ -x "$OPENWEBUI_ROOT/venv/bin/open-webui" &&
       ! -f /etc/systemd/system/open-webui.service ]]; then
   core_units_present=0
@@ -193,7 +180,7 @@ fi
 cat >/etc/sudoers.d/mydgx <<EOF
 Cmnd_Alias MYDGX_APT = $apt_get check, $apt_get update, $env_bin DEBIAN_FRONTEND=noninteractive $apt_get upgrade --with-new-pkgs -y
 Cmnd_Alias MYDGX_REPAIR = /usr/local/libexec/mydgx-system-repair --repair, /usr/local/libexec/mydgx-system-repair --drop-caches
-Cmnd_Alias MYDGX_SERVICES = $systemctl_bin start mydgx, $systemctl_bin stop mydgx, $systemctl_bin restart mydgx, $systemctl_bin start mydgx-gateway, $systemctl_bin stop mydgx-gateway, $systemctl_bin restart mydgx-gateway, $systemctl_bin start mydgx-repair, $systemctl_bin stop mydgx-repair, $systemctl_bin restart mydgx-repair, $systemctl_bin start mydgx-searxng, $systemctl_bin stop mydgx-searxng, $systemctl_bin restart mydgx-searxng, $systemctl_bin enable --now mydgx-searxng, $systemctl_bin disable --now mydgx-searxng, $systemctl_bin start mydgx-comfyui, $systemctl_bin stop mydgx-comfyui, $systemctl_bin restart mydgx-comfyui, $systemctl_bin enable --now mydgx-comfyui, $systemctl_bin disable --now mydgx-comfyui, $systemctl_bin start mydgx-phasyn, $systemctl_bin stop mydgx-phasyn, $systemctl_bin restart mydgx-phasyn, $systemctl_bin enable --now mydgx-phasyn, $systemctl_bin disable --now mydgx-phasyn, $systemctl_bin start mydgx-whisper, $systemctl_bin stop mydgx-whisper, $systemctl_bin restart mydgx-whisper, $systemctl_bin enable --now mydgx-whisper, $systemctl_bin disable --now mydgx-whisper, $systemctl_bin start mydgx-tts, $systemctl_bin stop mydgx-tts, $systemctl_bin start open-webui, $systemctl_bin stop open-webui, $systemctl_bin restart open-webui, $systemctl_bin start ollama, $systemctl_bin stop ollama, $systemctl_bin restart ollama, $systemctl_bin start docker, $systemctl_bin stop docker, $systemctl_bin restart docker
+Cmnd_Alias MYDGX_SERVICES = $systemctl_bin start mydgx, $systemctl_bin stop mydgx, $systemctl_bin restart mydgx, $systemctl_bin start mydgx-gateway, $systemctl_bin stop mydgx-gateway, $systemctl_bin restart mydgx-gateway, $systemctl_bin start mydgx-repair, $systemctl_bin stop mydgx-repair, $systemctl_bin restart mydgx-repair, $systemctl_bin start mydgx-searxng, $systemctl_bin stop mydgx-searxng, $systemctl_bin restart mydgx-searxng, $systemctl_bin enable --now mydgx-searxng, $systemctl_bin disable --now mydgx-searxng, $systemctl_bin start mydgx-comfyui, $systemctl_bin stop mydgx-comfyui, $systemctl_bin restart mydgx-comfyui, $systemctl_bin enable --now mydgx-comfyui, $systemctl_bin disable --now mydgx-comfyui, $systemctl_bin start mydgx-whisper, $systemctl_bin stop mydgx-whisper, $systemctl_bin restart mydgx-whisper, $systemctl_bin enable --now mydgx-whisper, $systemctl_bin disable --now mydgx-whisper, $systemctl_bin start mydgx-tts, $systemctl_bin stop mydgx-tts, $systemctl_bin start open-webui, $systemctl_bin stop open-webui, $systemctl_bin restart open-webui, $systemctl_bin start ollama, $systemctl_bin stop ollama, $systemctl_bin restart ollama, $systemctl_bin start docker, $systemctl_bin stop docker, $systemctl_bin restart docker
 Cmnd_Alias MYDGX_POWER = /usr/sbin/shutdown -h now, /usr/sbin/shutdown -r now
 Cmnd_Alias MYDGX_CLOCK_CAP = /usr/local/libexec/mydgx-gb10-clock-cap apply, /usr/local/libexec/mydgx-gb10-clock-cap clear
 Cmnd_Alias MYDGX_SOCKETS = /usr/local/libexec/mydgx-socket-owners ""
@@ -402,55 +389,6 @@ else
   rm -f /etc/systemd/system/mydgx-comfyui.service
 fi
 
-if [[ -x "$PHASYN_ROOT/src/.venv/bin/phasyn-studio" &&
-      -f "$PHASYN_ROOT/enabled" &&
-      -f "$PHASYN_ROOT/data/config/controller.json" ]]; then
-  cat >/etc/systemd/system/mydgx-phasyn.service <<EOF
-[Unit]
-Description=Phasyn Studio (video, vision and upscale) for MyDGX
-After=network-online.target mydgx.service
-PartOf=mydgx.service
-
-[Service]
-Type=simple
-User=$SERVICE_USER
-WorkingDirectory=$PHASYN_ROOT/src
-Environment=PATH=$PHASYN_ROOT/tools/bin:/usr/local/bin:/usr/bin:/bin
-Environment=XDG_CACHE_HOME=$PHASYN_ROOT/cache HF_HOME=$PHASYN_ROOT/cache/huggingface
-Environment=UV_CACHE_DIR=$PHASYN_ROOT/cache/uv UV_PYTHON_INSTALL_DIR=$PHASYN_ROOT/tools/python
-# --no-load: the controller and the Node start without models; they load from Phasyn's web UI.
-ExecStart=$PHASYN_ROOT/src/.venv/bin/phasyn-studio up --foreground --no-load --data-dir $PHASYN_ROOT/data
-# SIGINT lets "up --foreground" stop its controller and Node children before it exits.
-KillSignal=SIGINT
-Restart=on-failure
-RestartSec=10
-TimeoutStartSec=300
-TimeoutStopSec=90
-NoNewPrivileges=true
-PrivateTmp=true
-# Phasyn has no login and runs third-party model code: it sees its own folder and the GPU,
-# never the rest of the home folder (SSH keys, tokens) nor MyDGX's checkout, .env or database.
-ProtectSystem=strict
-ProtectHome=tmpfs
-BindPaths=$PHASYN_ROOT
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectControlGroups=true
-RestrictSUIDSGID=true
-RestrictRealtime=true
-LockPersonality=true
-CapabilityBoundingSet=
-SystemCallArchitectures=native
-
-[Install]
-WantedBy=multi-user.target
-EOF
-else
-  systemctl disable --now mydgx-phasyn.service >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/mydgx-phasyn.service
-fi
-
 if [[ -x "$OPENWEBUI_ROOT/venv/bin/open-webui" && -f "$OPENWEBUI_ROOT/open-webui.env" ]]; then
   openwebui_search_dependencies=""
   if [[ -f /etc/systemd/system/mydgx-searxng.service ]]; then
@@ -545,13 +483,6 @@ if [[ -f /etc/systemd/system/mydgx-comfyui.service ]]; then
     systemctl enable mydgx-comfyui.service
   else
     systemctl disable mydgx-comfyui.service
-  fi
-fi
-if [[ -f /etc/systemd/system/mydgx-phasyn.service ]]; then
-  if [[ "$phasyn_unit_existed" == "0" || "$phasyn_unit_was_enabled" == "1" ]]; then
-    systemctl enable mydgx-phasyn.service
-  else
-    systemctl disable mydgx-phasyn.service
   fi
 fi
 if [[ -f /etc/systemd/system/open-webui.service ]]; then

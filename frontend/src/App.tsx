@@ -215,7 +215,6 @@ type Config = {
   app_name: string;
   openwebui_url: string;
   comfyui_url: string;
-  phasyn_url?: string;
   dgx_dashboard_url: string;
   hf_token_configured: boolean;
   api_key_required: boolean;
@@ -2903,7 +2902,6 @@ const MEMORY_RUNTIME_LABELS: Record<string, string> = {
   gateway: t("Gateway API OpenAI compatible"),
   searxng: t("Buscador SearXNG"),
   docling: t("Servicio Docling de OCR de documentos"),
-  phasyn: t("Phasyn Studio: vídeo, visión y escalado"),
 };
 
 function measuredMemorySegments(
@@ -3511,7 +3509,6 @@ function Dashboard({
               {overview.services.dgx_dashboard && <a className="button secondary" href={config?.dgx_dashboard_url} target="_blank" rel="noreferrer">{t("DGX Dashboard")}{" "}<ExternalLink size={15} /></a>}
               <a className="button primary" href={config?.openwebui_url} target="_blank" rel="noreferrer">{t("Open WebUI")}{" "}<ChevronRight size={15} /></a>
               {overview.services.comfyui && <a className="button secondary" href={config?.comfyui_url} target="_blank" rel="noreferrer">ComfyUI <Sparkles size={15} /></a>}
-              {overview.services.phasyn && config?.phasyn_url && <a className="button secondary" href={config.phasyn_url} target="_blank" rel="noreferrer">Phasyn Studio <Film size={15} /></a>}
               {(overview.web_apps ?? []).map((app) => <WebAppButton app={app} key={app.name} />)}
             </div>
           )}
@@ -3521,7 +3518,6 @@ function Dashboard({
             {overview.services.dgx_dashboard && <a className="button secondary" href={config?.dgx_dashboard_url} target="_blank" rel="noreferrer">{t("DGX Dashboard")}{" "}<ExternalLink size={15} /></a>}
             <a className="button primary" href={config?.openwebui_url} target="_blank" rel="noreferrer">{t("Open WebUI")}{" "}<ChevronRight size={15} /></a>
             {overview.services.comfyui && <a className="button secondary" href={config?.comfyui_url} target="_blank" rel="noreferrer">ComfyUI <Sparkles size={15} /></a>}
-            {overview.services.phasyn && config?.phasyn_url && <a className="button secondary" href={config.phasyn_url} target="_blank" rel="noreferrer">Phasyn Studio <Film size={15} /></a>}
               {(overview.web_apps ?? []).map((app) => <WebAppButton app={app} key={app.name} />)}
           </div>
         )}
@@ -8978,7 +8974,7 @@ type ComponentRequirement = "docker" | "systemd" | "helper";
 type InstallableComponent = {
   id: string;
   name: string;
-  category: "chat" | "search" | "ocr" | "image" | "video" | "transcription" | "voice" | "security";
+  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security";
   status: "missing" | "outdated" | "installed";
   installed_version: string;
   pinned_version: string;
@@ -8996,7 +8992,6 @@ const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> =
   search: Search,
   ocr: ScanText,
   image: ImageIcon,
-  video: Film,
   transcription: Mic,
   voice: Volume2,
   security: KeyRound,
@@ -9032,7 +9027,6 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     whisper: t("Transcripción de voz a texto en la GPU para Open WebUI, el chat y el Laboratorio IA."),
     tts: t("Runtime CUDA de síntesis de voz; los motores (F5, Chatterbox, OmniVoice, Qwen3) se añaden desde Modelos."),
     hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
-    phasyn: t("Estudio de vídeo con audio, visión y escalado en la GPU, con su propia interfaz web (puerto 8380). Opcional: los pesos (hasta ~240 GB) se descargan desde Phasyn tras aceptar sus licencias."),
   };
   const requirementLabels: Record<ComponentRequirement, string> = {
     docker: t("Docker con acceso para el usuario de MyDGX"),

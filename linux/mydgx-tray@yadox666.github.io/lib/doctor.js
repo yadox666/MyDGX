@@ -163,13 +163,12 @@ export async function locate(connection, {includeAvahi = true} = {}) {
 
 export function localPorts(tunnel) {
     return [tunnel.localAPIPort, tunnel.localOpenWebUIPort, tunnel.localComfyUIPort,
-        tunnel.localGatewayPort, tunnel.localDGXDashboardPort, tunnel.localPhasynPort];
+        tunnel.localGatewayPort, tunnel.localDGXDashboardPort];
 }
 
 /** Moves whichever local forward uses `busy` to `replacement`; false when none uses it. */
 export function replaceLocalPort(tunnel, busy, replacement) {
-    for (const key of ['localAPIPort', 'localOpenWebUIPort', 'localComfyUIPort', 'localGatewayPort', 'localDGXDashboardPort',
-        'localPhasynPort']) {
+    for (const key of ['localAPIPort', 'localOpenWebUIPort', 'localComfyUIPort', 'localGatewayPort', 'localDGXDashboardPort']) {
         if (tunnel[key] === busy) {
             tunnel[key] = replacement;
             return true;

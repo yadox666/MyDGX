@@ -227,9 +227,9 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | Método | Ruta | Para qué |
 |---|---|---|
 | GET | `/api/engines` | Motores descubiertos (llama.cpp, Ollama, vLLM, SGLang, TensorRT-LLM, ComfyUI, Whisper, SearXNG, Docling OCR), su estado y si se pueden controlar. |
-| POST | `/api/engines/{engine_id}/action` | Activa o desactiva ComfyUI, Whisper, SearXNG, Docling OCR o Phasyn Studio (`phasyn`, solo como servicio systemd `mydgx-phasyn`) de forma persistente (ComfyUI y Whisper: al detenerlos primero se descargan sus modelos y después se vacía la caché de disco que dejan sus pesos, igual que al detener Phasyn; `docling`: detener su contenedor descarga los modelos de OCR y no arranca con el DGX salvo con `MYDGX_DOCLING_AUTOSTART=1`, y una parada del usuario se mantiene tras desplegar). Cuerpo: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` si un perfil cargado usa el motor. |
+| POST | `/api/engines/{engine_id}/action` | Activa o desactiva ComfyUI, Whisper, SearXNG o Docling OCR de forma persistente (ComfyUI y Whisper: al detenerlos primero se descargan sus modelos y después se vacía la caché de disco que dejan sus pesos; `docling`: detener su contenedor descarga los modelos de OCR y no arranca con el DGX salvo con `MYDGX_DOCLING_AUTOSTART=1`, y una parada del usuario se mantiene tras desplegar). Cuerpo: `action` (`start`/`stop`), `confirm` = `"<action> <engine_id>"`. `409` si un perfil cargado usa el motor. |
 | GET | `/api/memory-mode` | Servicios opcionales, cuáles están parados por el modo memoria y memoria libre. |
-| POST | `/api/memory-mode/services/{service_id}` | Para o arranca un servicio opcional (`comfyui`, `phasyn`, `whisper`, `tts`, `open-webui`, `searxng`, `docling`). Cuerpo: `action`, `confirm` = `"<action> <service_id>"`. |
+| POST | `/api/memory-mode/services/{service_id}` | Para o arranca un servicio opcional (`comfyui`, `whisper`, `tts`, `open-webui`, `searxng`, `docling`). Cuerpo: `action`, `confirm` = `"<action> <service_id>"`. |
 | POST | `/api/memory-mode/release` | Libera memoria: para servicios, descarga Ollama y opcionalmente detiene perfiles. Cuerpo: `services`, `release_ollama`, `stop_profiles`, `confirm` = `"liberar memoria"`. |
 | POST | `/api/memory-mode/restore` | Vuelve a arrancar lo que paró el modo memoria. Cuerpo: `confirm` = `"restaurar servicios"`. |
 

@@ -111,9 +111,6 @@ msgstr "Open Open WebUI"
 msgid "Abrir ComfyUI"
 msgstr "Open ComfyUI"
 
-msgid "Abrir Phasyn Studio"
-msgstr "Open Phasyn Studio"
-
 msgid "Abrir %s"
 msgstr "Open %s"
 
@@ -738,12 +735,6 @@ msgstr "Open WebUI unavailable"
 msgid "ComfyUI no disponible"
 msgstr "ComfyUI unavailable"
 
-msgid "Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias."
-msgstr "Phasyn Studio only listens on the DGX; turn on the SSH tunnel in Preferences."
-
-msgid "Phasyn Studio no disponible"
-msgstr "Phasyn Studio unavailable"
-
 msgid "%s no responde en el puerto %s del DGX. Revisa en Perfiles que el puerto web coincida con el que usa la app."
 msgstr "%s is not responding on DGX port %s. Check in Profiles that the web port matches the one the app uses."
 
@@ -1011,9 +1002,6 @@ msgstr "Speech synthesis on the GPU"
 msgid "Auditoría de contraseñas en GPU"
 msgstr "GPU password auditing"
 
-msgid "Vídeo con audio, visión y escalado (opcional, pesos aparte)"
-msgstr "Video with audio, vision and upscaling (optional, weights separate)"
-
 msgid "Escribe una IP (192.168.1.50) o un nombre (spark-1a2b.local)."
 msgstr "Enter an IP (192.168.1.50) or a name (spark-1a2b.local)."
 
@@ -1187,9 +1175,6 @@ msgstr "Local gateway port"
 
 msgid "Puerto local del DGX Dashboard"
 msgstr "Local DGX Dashboard port"
-
-msgid "Puerto Phasyn Studio local"
-msgstr "Local Phasyn Studio port"
 
 msgid "Acceso directo sin túnel"
 msgstr "Direct access without tunnel"

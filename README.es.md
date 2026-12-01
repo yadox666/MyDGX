@@ -977,26 +977,6 @@ aislamiento con un deployment con `--repair`.
 
 ![Workflow «MyDGX - Imagen Flux» en ComfyUI con FLUX.1 Schnell, imágenes generadas y cola de trabajos](docs/images/comfyui-flux-workflow.png)
 
-[Phasyn Studio](https://github.com/phasyn/phasyn-studio) (Apache-2.0) es opcional y no se
-instala por defecto: actívalo con `MYDGX_INSTALL_PHASYN=1`, con su casilla en el asistente
-de la bandeja o después desde **Sistema → Componentes**. Es un estudio de vídeo con audio
-(MiniMax H3), visión y escalado con interfaz web propia; en el DGX Spark (aarch64, sm_121)
-no está disponible la generación con Qwen-Image. MyDGX fija el commit
-(`MYDGX_PIN_PHASYN_REF`) y guarda `uv`, pnpm, Python y cachés dentro de
-`~/.local/share/mydgx/phasyn-studio`; Node.js ≥ 22.22.2, git y FFmpeg vienen del sistema.
-El instalador prepara sus entornos GPU (varios GB) pero nunca descarga pesos de modelos
-(hasta ~240 GB): lee sus licencias y descárgalos desde Phasyn → **Components → Model
-Weights**. La licencia de MiniMax H3 excluye algunas regiones, entre ellas la UE, y
-Qwen-Image es de uso no comercial.
-
-Phasyn no tiene login, así que solo escucha en el loopback del DGX: el controlador (la
-interfaz web) en `127.0.0.1:8380` y su nodo GPU en `127.0.0.1:8390`. Las bandejas lo
-tunelizan a `http://127.0.0.1:18380` y muestran **Abrir Phasyn Studio** mientras está
-activo. Corre como `mydgx-phasyn.service` sin cargar modelos (`up --foreground --no-load`)
-y aislado: ve su propia carpeta y la GPU, no el resto de la carpeta personal ni el código,
-el `.env` o la base de datos de MyDGX. Aparece en **Motores** y el modo memoria puede
-detenerlo. El servicio y sus reglas sudo necesitan un deployment con `--repair --interactive`.
-
 Todo lo que se descarga queda fijado: las imágenes de SearXNG y Docling por digest, ComfyUI y
 llama.cpp por commit, Open WebUI y Ollama por versión, el instalador de Ollama y
 el archivo de Hashcat por SHA-256 y el repositorio de NodeSource por la huella de

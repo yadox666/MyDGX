@@ -628,7 +628,7 @@ export class SetupWizard {
         this._summaryGroup.add(this._summaryRow);
         page.add(this._summaryGroup);
 
-        this._components = Setup.defaultComponents();
+        this._components = new Set(Setup.optionalComponents().map(item => item.id));
         this._componentsGroup = new Adw.PreferencesGroup({
             title: _('Herramientas que se instalan'),
             description: _('SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes.'),

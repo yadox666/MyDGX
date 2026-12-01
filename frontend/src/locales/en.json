@@ -2217,7 +2217,5 @@
   "Guardar descarga": "Save idle unload",
   "Filtros por alias · strip quita parámetros, defaults rellena los que falten y set fuerza el valor. No se pueden filtrar:": "Filters per alias · strip removes parameters, defaults fills in missing ones and set forces the value. Cannot be filtered:",
   "Métricas en /metrics y logs en directo en /logs/stream/access del gateway.": "Metrics at /metrics and live logs at /logs/stream/access on the gateway.",
-  "Guardar filtros": "Save filters",
-  "Phasyn Studio: vídeo, visión y escalado": "Phasyn Studio: video, vision and upscaling",
-  "Estudio de vídeo con audio, visión y escalado en la GPU, con su propia interfaz web (puerto 8380). Opcional: los pesos (hasta ~240 GB) se descargan desde Phasyn tras aceptar sus licencias.": "GPU studio for video with audio, vision and upscaling, with its own web interface (port 8380). Optional: the weights (up to ~240 GB) are downloaded from Phasyn after accepting their licenses."
+  "Guardar filtros": "Save filters"
 }

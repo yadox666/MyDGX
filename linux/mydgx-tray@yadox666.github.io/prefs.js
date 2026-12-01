@@ -381,8 +381,7 @@ export default class MyDGXPreferences extends ExtensionPreferences {
         const localComfy = spinRow(_('Puerto local de ComfyUI'), t.localComfyUIPort, 1, 65535);
         const localGateway = spinRow(_('Puerto local del gateway'), t.localGatewayPort, 1, 65535);
         const localDGX = spinRow(_('Puerto local del DGX Dashboard'), t.localDGXDashboardPort, 1, 65535);
-        const localPhasyn = spinRow(_('Puerto Phasyn Studio local'), t.localPhasynPort, 1, 65535);
-        for (const row of [tunnelEnabled, localAPI, localWebUI, localComfy, localGateway, localDGX, localPhasyn])
+        for (const row of [tunnelEnabled, localAPI, localWebUI, localComfy, localGateway, localDGX])
             tunnelGroup.add(row);
         page.add(tunnelGroup);
 
@@ -515,7 +514,6 @@ export default class MyDGXPreferences extends ExtensionPreferences {
                 localComfyUIPort: Math.round(localComfy.value),
                 localGatewayPort: Math.round(localGateway.value),
                 localDGXDashboardPort: Math.round(localDGX.value),
-                localPhasynPort: Math.round(localPhasyn.value),
             };
             c.scheme = scheme.selected === 1 ? 'https' : 'http';
             c.apiHost = apiHost.text.trim() || '127.0.0.1';

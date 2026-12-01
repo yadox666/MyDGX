@@ -234,7 +234,7 @@ enum ConnectionDoctor {
 
 extension TunnelConfiguration {
     var localPorts: [Int] {
-        [localAPIPort, localOpenWebUIPort, localComfyUIPort, localGatewayPort, localDGXDashboardPort]
+        [localAPIPort, localOpenWebUIPort, localComfyUIPort, localGatewayPort, localDGXDashboardPort, localPhasynPort]
     }
 
     /// Moves whichever local forward uses `busy` to `replacement`; false when no forward uses it.
@@ -244,6 +244,7 @@ extension TunnelConfiguration {
         if localComfyUIPort == busy { localComfyUIPort = replacement; return true }
         if localGatewayPort == busy { localGatewayPort = replacement; return true }
         if localDGXDashboardPort == busy { localDGXDashboardPort = replacement; return true }
+        if localPhasynPort == busy { localPhasynPort = replacement; return true }
         return false
     }
 }

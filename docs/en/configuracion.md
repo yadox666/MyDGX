@@ -94,6 +94,7 @@ runs at boot and then roughly every hour.
 | `LMSTUDIO_URL` | `http://127.0.0.1:1234` | LM Studio (OpenAI-compatible server). |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | ComfyUI. |
 | `COMFYUI_PUBLIC_URL` | empty | ComfyUI URL for the browser. |
+| `PHASYN_PUBLIC_URL` | `http://127.0.0.1:18380` | Phasyn Studio URL for the browser (the trays' tunnel to `127.0.0.1:8380` on the DGX). |
 | `WHISPER_URL` | `http://127.0.0.1:9000` | Transcription service. |
 | `TTS_URL` | `http://127.0.0.1:9010` | Speech synthesis service. |
 | `RIVA_URL` | `http://127.0.0.1:8002` | NVIDIA Riva. |

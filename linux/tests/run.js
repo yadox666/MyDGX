@@ -425,7 +425,11 @@ function testSetup() {
     check('docling brings open webui back', chosen.has('docling') && chosen.has('openwebui') && !chosen.has('searxng'));
     const env = Setup.componentEnvironment(Setup.toggleComponent(chosen, 'comfyui', false));
     check('component env', env.MYDGX_INSTALL_COMFYUI === '0' && env.MYDGX_INSTALL_COMFYUI_MODELS === '0' &&
-        env.MYDGX_INSTALL_SEARXNG === '0' && env.MYDGX_INSTALL_TTS === '1' && Object.keys(env).length === 8, JSON.stringify(env));
+        env.MYDGX_INSTALL_SEARXNG === '0' && env.MYDGX_INSTALL_TTS === '1' && Object.keys(env).length === 9, JSON.stringify(env));
+    const defaults = Setup.defaultComponents();
+    check('phasyn is opt-in', !defaults.has('phasyn') && defaults.has('comfyui') &&
+        Setup.componentEnvironment(defaults).MYDGX_INSTALL_PHASYN === '0' &&
+        Setup.componentEnvironment(Setup.toggleComponent(defaults, 'phasyn', true)).MYDGX_INSTALL_PHASYN === '1');
     check('unknown component ignored', Setup.componentEnvironment(['openwebui', 'rm -rf']).MYDGX_INSTALL_OPENWEBUI === '1' &&
         !Object.keys(Setup.componentEnvironment(['rm -rf'])).some(key => key.includes('RM')));
     check('banner hint', Setup.systemHint('SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13') === 'Ubuntu 24.04 · DGX OS 7');

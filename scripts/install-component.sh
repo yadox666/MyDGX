@@ -26,7 +26,7 @@ progress() {
 }
 
 case "$COMPONENT" in
-  openwebui|searxng|docling|comfyui|whisper|tts|hashcat) ;;
+  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|phasyn) ;;
   *) fail "Componente desconocido: ${COMPONENT:-vacío}" "Unknown component: ${COMPONENT:-empty}" ;;
 esac
 [[ -x "$ROOT/.venv/bin/python" ]] || fail "MyDGX no está instalado en $ROOT." "MyDGX is not installed at $ROOT."
@@ -122,6 +122,17 @@ case "$COMPONENT" in
   hashcat)
     progress 15 "Instalando Hashcat $MYDGX_PIN_HASHCAT_VERSION" "Installing Hashcat $MYDGX_PIN_HASHCAT_VERSION"
     MYDGX_HASHCAT_VERSION="$MYDGX_PIN_HASHCAT_VERSION" ./scripts/install-hashcat.sh
+    ;;
+  phasyn)
+    systemd_active || fail "Phasyn Studio necesita systemd." "Phasyn Studio requires systemd."
+    progress 10 "Instalando Phasyn Studio (entornos GPU de varios GB; los pesos se descargan después desde Phasyn)" \
+      "Installing Phasyn Studio (GPU environments of several GB; weights are downloaded later from Phasyn)"
+    ./scripts/install-phasyn-studio.sh "$DATA/phasyn-studio" "$MYDGX_PIN_PHASYN_REF" "$MYDGX_PIN_PHASYN_UV_VERSION"
+    progress 85 "Creando el servicio de Phasyn Studio" "Creating the Phasyn Studio service"
+    enable_unit mydgx-phasyn
+    [[ -f /etc/systemd/system/mydgx-phasyn.service ]] ||
+      fail "El instalador con permisos de MyDGX no conoce Phasyn Studio; ejecuta una vez un deploy con --repair --interactive." \
+        "MyDGX's privileged installer does not know Phasyn Studio yet; run a deploy with --repair --interactive once."
     ;;
 esac
 progress 100 "$COMPONENT instalado" "$COMPONENT installed"

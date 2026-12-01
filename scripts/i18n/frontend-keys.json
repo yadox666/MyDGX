@@ -2118,5 +2118,7 @@
   "Guardar descarga",
   "Filtros por alias · strip quita parámetros, defaults rellena los que falten y set fuerza el valor. No se pueden filtrar:",
   "Métricas en /metrics y logs en directo en /logs/stream/access del gateway.",
-  "Guardar filtros"
+  "Guardar filtros",
+  "Phasyn Studio: vídeo, visión y escalado",
+  "Estudio de vídeo con audio, visión y escalado en la GPU, con su propia interfaz web (puerto 8380). Opcional: los pesos (hasta ~240 GB) se descargan desde Phasyn tras aceptar sus licencias."
 ]

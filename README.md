@@ -975,6 +975,26 @@ tokens) nor MyDGX's `.env` and database. Existing installs pick up the pins with
 
 ![«MyDGX - Imagen Flux» workflow in ComfyUI with FLUX.1 Schnell, generated images and job queue](docs/images/comfyui-flux-workflow.png)
 
+[Phasyn Studio](https://github.com/phasyn/phasyn-studio) (Apache-2.0) is optional and
+not installed by default: enable it with `MYDGX_INSTALL_PHASYN=1`, with the box in the tray
+setup wizard, or later from **System → Components**. It is a studio for video with audio
+(MiniMax H3), vision and upscaling with its own web interface; on the DGX Spark (aarch64,
+sm_121) Qwen-Image generation is not available. MyDGX pins the commit
+(`MYDGX_PIN_PHASYN_REF`) and keeps `uv`, pnpm, Python and caches inside
+`~/.local/share/mydgx/phasyn-studio`; Node.js ≥ 22.22.2, git and FFmpeg come from the
+system. The installer prepares its GPU environments (several GB) but never downloads model
+weights (up to ~240 GB): read their licenses and download them from Phasyn →
+**Components → Model Weights**. The MiniMax H3 license excludes some regions, including
+the EU, and Qwen-Image is non-commercial.
+
+Phasyn has no login, so it only listens on the DGX's loopback: the controller (web UI) on
+`127.0.0.1:8380` and its GPU node on `127.0.0.1:8390`. The trays tunnel it to
+`http://127.0.0.1:18380` and show **Open Phasyn Studio** while it runs. It runs as
+`mydgx-phasyn.service` without loading models (`up --foreground --no-load`) and sandboxed:
+it sees its own folder and the GPU, not the rest of the home folder nor MyDGX's code,
+`.env` or database. It appears in **Engines**, and memory mode can stop it. The service
+and its sudo rules need one deployment with `--repair --interactive`.
+
 Everything that is downloaded is pinned: the SearXNG and Docling images by digest, ComfyUI and
 llama.cpp by commit, Open WebUI and Ollama by version, the Ollama installer and
 the Hashcat archive by SHA-256 and the NodeSource repository by its key

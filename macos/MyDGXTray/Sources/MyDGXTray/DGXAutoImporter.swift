@@ -152,6 +152,7 @@ enum DGXAutoImporter {
         profile.tunnel.localComfyUIPort = ports.comfyUI
         profile.tunnel.localGatewayPort = ports.gateway
         profile.tunnel.localDGXDashboardPort = ports.dashboard
+        profile.tunnel.localPhasynPort = ports.phasyn
         profile.deployment.sourcePath = configuration.activeConnection.deployment.sourcePath
         profile.deployment.remoteDirectory = "MyDGX-Dashboard"
         return profile
@@ -199,7 +200,7 @@ enum DGXAutoImporter {
 
     private static func allocatePorts(
         _ connections: [ConnectionProfile]
-    ) -> (api: Int, openWebUI: Int, comfyUI: Int, gateway: Int, dashboard: Int) {
+    ) -> (api: Int, openWebUI: Int, comfyUI: Int, gateway: Int, dashboard: Int, phasyn: Int) {
         let used = Set(connections.flatMap {
             [
                 $0.tunnel.localAPIPort,
@@ -207,6 +208,7 @@ enum DGXAutoImporter {
                 $0.tunnel.localComfyUIPort,
                 $0.tunnel.localGatewayPort,
                 $0.tunnel.localDGXDashboardPort,
+                $0.tunnel.localPhasynPort,
             ]
         })
         for offset in stride(from: 0, through: 40_000, by: 10_000) {
@@ -215,17 +217,18 @@ enum DGXAutoImporter {
                 openWebUI: 13_000 + offset,
                 comfyUI: 18_188 + offset,
                 gateway: 14_000 + offset,
-                dashboard: 11_000 + offset
+                dashboard: 11_000 + offset,
+                phasyn: 18_380 + offset
             )
             let ports = [
                 candidate.api, candidate.openWebUI, candidate.comfyUI,
-                candidate.gateway, candidate.dashboard,
+                candidate.gateway, candidate.dashboard, candidate.phasyn,
             ]
             if ports.allSatisfy({ $0 <= 65_535 && !used.contains($0) }) {
                 return candidate
             }
         }
-        return (65_087, 65_088, 65_089, 65_090, 65_091)
+        return (65_087, 65_088, 65_089, 65_090, 65_091, 65_092)
     }
 
     private static func candidateIdentities(

@@ -48,7 +48,7 @@ final class SparkSetupWizard: ObservableObject {
 
     /// Optional tools the first install can skip; each maps to a MYDGX_INSTALL_* switch of deploy.sh.
     enum OptionalComponent: String, CaseIterable, Identifiable {
-        case openwebui, searxng, docling, comfyui, whisper, tts, hashcat
+        case openwebui, searxng, docling, comfyui, whisper, tts, hashcat, phasyn
 
         var id: String { rawValue }
 
@@ -61,6 +61,7 @@ final class SparkSetupWizard: ObservableObject {
             case .whisper: return "Whisper"
             case .tts: return String(localized: "Voz (TTS)")
             case .hashcat: return "Hashcat"
+            case .phasyn: return "Phasyn Studio"
             }
         }
 
@@ -73,10 +74,13 @@ final class SparkSetupWizard: ObservableObject {
             case .whisper: return String(localized: "Transcripción de voz a texto")
             case .tts: return String(localized: "Síntesis de voz en la GPU")
             case .hashcat: return String(localized: "Auditoría de contraseñas en GPU")
+            case .phasyn: return String(localized: "Vídeo con audio, visión y escalado (opcional, pesos aparte)")
             }
         }
 
         var requiresOpenWebUI: Bool { self == .searxng || self == .docling }
+        /// Opt-in components start unchecked: Phasyn Studio adds several GB of GPU environments.
+        var selectedByDefault: Bool { self != .phasyn }
     }
 
     struct InstallPhase: Identifiable, Equatable {
@@ -99,7 +103,7 @@ final class SparkSetupWizard: ObservableObject {
                      markers: ["Recompilando llama.cpp"]),
         InstallPhase(id: "services", title: String(localized: "Instalar apps y servicios"), weight: 36, expectedSeconds: 900,
                      markers: ["Instalando Hashcat", "Instalando Ollama", "Docker y NVIDIA",
-                               "Instalando MyDGX", "Whisper", "runtime TTS", "ComfyUI",
+                               "Instalando MyDGX", "Whisper", "runtime TTS", "ComfyUI", "Phasyn Studio",
                                "Open WebUI", "SearXNG", "servicios systemd"]),
         InstallPhase(id: "start", title: String(localized: "Arrancar MyDGX"), weight: 5, expectedSeconds: 90,
                      markers: ["Comprobando preparación", "Descargando modelo local"]),
@@ -152,7 +156,7 @@ final class SparkSetupWizard: ObservableObject {
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var logURL: URL?
     @Published var sudoPassword = ""
-    @Published private(set) var components = Set(OptionalComponent.allCases)
+    @Published private(set) var components = Set(OptionalComponent.allCases.filter(\.selectedByDefault))
 
     let profileID = UUID().uuidString
     private static let primedKey = "SparkSetupLocalNetworkPrimed"

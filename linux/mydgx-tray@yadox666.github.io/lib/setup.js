@@ -103,7 +103,14 @@ export function optionalComponents() {
         {id: 'whisper', title: 'Whisper', detail: _('Transcripción de voz a texto')},
         {id: 'tts', title: _('Voz (TTS)'), detail: _('Síntesis de voz en la GPU')},
         {id: 'hashcat', title: 'Hashcat', detail: _('Auditoría de contraseñas en GPU')},
+        // Opt-in: several GB of GPU environments; the weights are downloaded later from Phasyn.
+        {id: 'phasyn', title: 'Phasyn Studio', detail: _('Vídeo con audio, visión y escalado (opcional, pesos aparte)'),
+            optIn: true},
     ];
+}
+
+export function defaultComponents() {
+    return new Set(optionalComponents().filter(item => !item.optIn).map(item => item.id));
 }
 
 export function toggleComponent(selected, id, enabled) {
@@ -743,14 +750,15 @@ export function candidateIdentities(config) {
 
 function allocatePorts(connections) {
     const used = new Set(connections.flatMap(c => [c.tunnel.localAPIPort, c.tunnel.localOpenWebUIPort,
-        c.tunnel.localComfyUIPort, c.tunnel.localGatewayPort, c.tunnel.localDGXDashboardPort]));
+        c.tunnel.localComfyUIPort, c.tunnel.localGatewayPort, c.tunnel.localDGXDashboardPort,
+        c.tunnel.localPhasynPort]));
     for (let offset = 0; offset <= 40000; offset += 10000) {
         const ports = {api: 18088 + offset, openWebUI: 13000 + offset, comfyUI: 18188 + offset,
-            gateway: 14000 + offset, dashboard: 11000 + offset};
+            gateway: 14000 + offset, dashboard: 11000 + offset, phasyn: 18380 + offset};
         if (Object.values(ports).every(port => port <= 65535 && !used.has(port)))
             return ports;
     }
-    return {api: 65087, openWebUI: 65088, comfyUI: 65089, gateway: 65090, dashboard: 65091};
+    return {api: 65087, openWebUI: 65088, comfyUI: 65089, gateway: 65090, dashboard: 65091, phasyn: 65092};
 }
 
 async function resolvedAddresses(host) {
@@ -785,7 +793,8 @@ export function importedProfile(device, config) {
     profile.ssh = {...profile.ssh, host: device.connectionHost, user: 'nvidia', port: device.port};
     const ports = allocatePorts(config.connections);
     profile.tunnel = {...profile.tunnel, enabled: true, localAPIPort: ports.api, localOpenWebUIPort: ports.openWebUI,
-        localComfyUIPort: ports.comfyUI, localGatewayPort: ports.gateway, localDGXDashboardPort: ports.dashboard};
+        localComfyUIPort: ports.comfyUI, localGatewayPort: ports.gateway, localDGXDashboardPort: ports.dashboard,
+        localPhasynPort: ports.phasyn};
     profile.deployment = {...profile.deployment,
         sourcePath: Config.activeConnection(config)?.deployment.sourcePath ?? ''};
     return profile;

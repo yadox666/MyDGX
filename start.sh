@@ -430,6 +430,9 @@ systemd_action() {
   if [[ -f /etc/systemd/system/mydgx-comfyui.service ]]; then
     units+=(mydgx-comfyui)
   fi
+  if [[ -f /etc/systemd/system/mydgx-phasyn.service ]]; then
+    units+=(mydgx-phasyn)
+  fi
   if [[ -f /etc/systemd/system/open-webui.service ]]; then
     units+=(open-webui)
   fi
@@ -622,7 +625,7 @@ start_whisper() {
 
 engine_action() {
   local engine="${1:-}" action="${2:-}"
-  [[ "$engine" =~ ^(comfyui|whisper|searxng|docling)$ ]] || {
+  [[ "$engine" =~ ^(comfyui|whisper|searxng|docling|phasyn)$ ]] || {
     say "Motor opcional no gestionable: $engine" "Unmanageable optional engine: $engine" >&2
     exit 2
   }
@@ -639,6 +642,12 @@ engine_action() {
   [[ "$engine" == "comfyui" ]] && unit="mydgx-comfyui"
   [[ "$engine" == "whisper" ]] && unit="mydgx-whisper"
   [[ "$engine" == "searxng" ]] && unit="mydgx-searxng"
+  [[ "$engine" == "phasyn" ]] && unit="mydgx-phasyn"
+  if [[ "$engine" == "phasyn" && ! -f "/etc/systemd/system/$unit.service" ]]; then
+    say "Phasyn Studio solo funciona como servicio systemd; instálalo desde Sistema → Componentes." \
+      "Phasyn Studio only runs as a systemd service; install it from System → Components." >&2
+    exit 1
+  fi
   if [[ -d /run/systemd/system && -f "/etc/systemd/system/$unit.service" ]]; then
     if [[ "$action" == "start" ]]; then
       sudo -n systemctl enable --now "$unit"
@@ -807,6 +816,10 @@ status() {
       state="$(systemctl is-active mydgx-comfyui.service 2>/dev/null || true) · $(systemctl is-enabled mydgx-comfyui.service 2>/dev/null || true)"
       say "Servicio ComfyUI: $state" "ComfyUI service: $state"
     fi
+    if [[ -f /etc/systemd/system/mydgx-phasyn.service ]]; then
+      state="$(systemctl is-active mydgx-phasyn.service 2>/dev/null || true) · $(systemctl is-enabled mydgx-phasyn.service 2>/dev/null || true)"
+      say "Servicio Phasyn Studio: $state" "Phasyn Studio service: $state"
+    fi
     if [[ -f /etc/systemd/system/mydgx-whisper.service ]]; then
       state="$(systemctl is-active mydgx-whisper.service 2>/dev/null || true) · $(systemctl is-enabled mydgx-whisper.service 2>/dev/null || true)"
       say "Servicio Whisper: $state" "Whisper service: $state"
@@ -871,6 +884,7 @@ logs() {
     local units=(-u mydgx.service -u mydgx-gateway.service)
     [[ -f /etc/systemd/system/mydgx-searxng.service ]] && units+=(-u mydgx-searxng.service)
     [[ -f /etc/systemd/system/mydgx-comfyui.service ]] && units+=(-u mydgx-comfyui.service)
+    [[ -f /etc/systemd/system/mydgx-phasyn.service ]] && units+=(-u mydgx-phasyn.service)
     [[ -f /etc/systemd/system/open-webui.service ]] && units+=(-u open-webui.service)
     [[ -f /etc/systemd/system/mydgx-whisper.service ]] && units+=(-u mydgx-whisper.service)
     exec sudo -n journalctl "${units[@]}" -n 100 -f

@@ -104,6 +104,9 @@ export function defaultTunnel() {
         localDGXDashboardPort: 11000,
         remoteDGXDashboardHost: '127.0.0.1',
         remoteDGXDashboardPort: 11000,
+        localPhasynPort: 18380,
+        remotePhasynHost: '127.0.0.1',
+        remotePhasynPort: 8380,
     };
 }
 
@@ -171,14 +174,15 @@ export function validateConnection(c) {
     const ports = [
         t.localAPIPort, t.remoteAPIPort, t.localOpenWebUIPort, t.remoteOpenWebUIPort,
         t.localComfyUIPort, t.remoteComfyUIPort, t.localGatewayPort, t.remoteGatewayPort,
-        t.localDGXDashboardPort, t.remoteDGXDashboardPort,
+        t.localDGXDashboardPort, t.remoteDGXDashboardPort, t.localPhasynPort, t.remotePhasynPort,
     ];
     const localPorts = new Set([
         t.localAPIPort, t.localOpenWebUIPort, t.localComfyUIPort, t.localGatewayPort, t.localDGXDashboardPort,
+        t.localPhasynPort,
     ]);
     const hosts = [t.remoteAPIHost, t.remoteOpenWebUIHost, t.remoteComfyUIHost, t.remoteGatewayHost,
-        t.remoteDGXDashboardHost];
-    if (!ports.every(isPort) || localPorts.size !== 5 || !hosts.every(h => SAFE_HOST.test(h ?? '')))
+        t.remoteDGXDashboardHost, t.remotePhasynHost];
+    if (!ports.every(isPort) || localPorts.size !== 6 || !hosts.every(h => SAFE_HOST.test(h ?? '')))
         throw new Error(_('La configuración del túnel contiene puertos no válidos.'));
     if (!SAFE_REMOTE_DIRECTORY.test(c.deployment.remoteDirectory ?? ''))
         throw new Error(_('El directorio remoto de despliegue no es válido.'));
@@ -323,6 +327,11 @@ export function comfyUIURL(c) {
     return c.tunnel.enabled
         ? `http://127.0.0.1:${c.tunnel.localComfyUIPort}/`
         : `http://${hostForURL(c.apiHost)}:8188/`;
+}
+
+// Phasyn Studio only listens on the DGX's loopback: reachable through the tunnel only.
+export function phasynURL(c) {
+    return c.tunnel.enabled ? `http://127.0.0.1:${c.tunnel.localPhasynPort}/` : null;
 }
 
 export function isDeploySource(path) {

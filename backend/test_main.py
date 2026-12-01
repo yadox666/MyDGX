@@ -8154,8 +8154,73 @@ class ComponentInstallerTests(unittest.TestCase):
         self.assertIn(f'DEFAULT_MODEL="${{3:-{pins["whisper_model"]}}}"', (scripts / "install-whisper.sh").read_text())
         self.assertTrue(pins["docling_image"].startswith("quay.io/docling-project/"))
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
-            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat",
+            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "phasyn",
         })
+        self.assertRegex(pins["phasyn_ref"], r"^[0-9a-f]{40}$")
+        self.assertRegex(pins["phasyn_uv_version"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+    def test_phasyn_status_follows_its_install_marker_and_pinned_commit(self) -> None:
+        pins = main_module.component_pins()
+        data = self.root / "data"
+        root = data / "phasyn-studio"
+        with patch("backend.main.COMPONENT_DATA_ROOT", data):
+            self.assertFalse(main_module.component_versions("phasyn", pins)[0])
+            (root / "src" / ".venv" / "bin").mkdir(parents=True)
+            (root / "src" / ".venv" / "bin" / "phasyn-studio").write_text("#!/bin/sh\n")
+            (root / "enabled").write_text("")
+            (root / "version").write_text("0" * 40 + "\n")
+            self.assertEqual(main_module.component_versions("phasyn", pins)[0::3], (True, False))
+            (root / "version").write_text(pins["phasyn_ref"] + "\n")
+            self.assertEqual(main_module.component_versions("phasyn", pins), (True, pins["phasyn_ref"], pins["phasyn_ref"], True))
+        self.assertEqual(main_module.COMPONENT_CATALOG["phasyn"]["needs"], ("systemd", "helper"))
+        self.assertEqual(main_module.OPTIONAL_SERVICES["phasyn"]["unit"], "mydgx-phasyn")
+
+    def test_phasyn_service_is_loopback_only_and_sandboxed_away_from_mydgx(self) -> None:
+        script = (main_module.ROOT / "scripts" / "install-systemd.sh").read_text(encoding="utf-8")
+        unit = script.split("mydgx-phasyn.service <<EOF", 1)[1].split("\nEOF", 1)[0]
+        for directive in (
+            "up --foreground --no-load --data-dir $PHASYN_ROOT/data", "KillSignal=SIGINT",
+            "ProtectSystem=strict", "ProtectHome=tmpfs", "BindPaths=$PHASYN_ROOT\n", "CapabilityBoundingSet=\n",
+            "NoNewPrivileges=true", "User=$SERVICE_USER",
+        ):
+            self.assertIn(directive, unit)
+        self.assertNotIn("$ROOT", unit.replace("$PHASYN_ROOT", ""))
+        self.assertNotIn("--accept-licenses", unit)
+        for action in ("start", "stop", "restart", "enable --now", "disable --now"):
+            self.assertIn(f"$systemctl_bin {action} mydgx-phasyn,", script)
+        installer = (main_module.ROOT / "scripts" / "install-phasyn-studio.sh").read_text(encoding="utf-8")
+        self.assertIn("--services foreground --no-start", installer)
+        self.assertNotIn("--accept-licenses", installer)
+        self.assertNotIn("--download-weights", installer)
+        self.assertNotIn("sudo", installer)
+
+    def test_deploy_installs_phasyn_only_when_asked(self) -> None:
+        deploy = (main_module.ROOT / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('INSTALL_PHASYN="${MYDGX_INSTALL_PHASYN:-0}"', deploy)
+        self.assertIn('install_phasyn="${31:-0}"', deploy)
+        self.assertNotIn('rm -f "$HOME/.local/share/mydgx/phasyn-studio/enabled"', deploy)
+        remote_args = deploy.split("remote_args=(", 1)[1].split(")", 1)[0].split()
+        self.assertEqual(remote_args[30:33], ['"$INSTALL_PHASYN"', '"$PHASYN_REF"', '"$PHASYN_UV_VERSION"'])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_phasyn_installer_rejects_unpinned_revisions_and_bad_ports(self) -> None:
+        script = main_module.ROOT / "scripts" / "install-phasyn-studio.sh"
+        root = self.root / "phasyn"
+        cases = [
+            ([str(root), "main", "0.13.11"], {}),
+            ([str(root), "a" * 40, "latest"], {}),
+            ([str(root), "a" * 40, "0.13.11"], {"MYDGX_PHASYN_PORT": "80"}),
+            ([str(root), "a" * 40, "0.13.11"], {"MYDGX_PHASYN_PORT": "8390"}),
+            (["relative/path", "a" * 40, "0.13.11"], {}),
+        ]
+        for arguments, extra in cases:
+            result = subprocess.run(
+                ["bash", str(script), *arguments], capture_output=True, text=True,
+                env={**os.environ, "MYDGX_LANGUAGE": "en", **extra},
+            )
+            self.assertEqual(result.returncode, 1, (arguments, extra, result.stderr))
+            self.assertIn("ERROR:", result.stderr)
+        self.assertFalse(root.exists())
 
     def test_comfyui_installs_pinned_cuda13_pytorch_from_the_pytorch_index_only(self) -> None:
         pins = main_module.component_pins()

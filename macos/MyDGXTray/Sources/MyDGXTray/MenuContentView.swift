@@ -280,6 +280,15 @@ struct MenuContentView: View {
         }
         .disabled(!model.canUseAPI)
 
+        if model.phasynAvailable {
+            Button {
+                model.openPhasyn()
+            } label: {
+                Label("Abrir Phasyn Studio", systemImage: "film")
+            }
+            .disabled(!model.canUseAPI)
+        }
+
         ForEach(model.webApps) { app in
             Button {
                 model.openWebApp(app)

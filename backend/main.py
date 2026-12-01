@@ -131,6 +131,8 @@ class Settings(BaseSettings):
     lmstudio_url: str = "http://127.0.0.1:1234"
     comfyui_url: str = "http://127.0.0.1:8188"
     comfyui_public_url: str = ""
+    # The trays tunnel local port 18380 to Phasyn's controller on the DGX (127.0.0.1:8380).
+    phasyn_public_url: str = "http://127.0.0.1:18380"
     whisper_url: str = "http://127.0.0.1:9000"
     tts_url: str = "http://127.0.0.1:9010"
     riva_url: str = "http://127.0.0.1:8002"
@@ -6517,6 +6519,7 @@ async def public_config() -> dict[str, Any]:
         "app_name": settings.app_name,
         "openwebui_url": settings.openwebui_public_url or settings.openwebui_url,
         "comfyui_url": settings.comfyui_public_url or settings.comfyui_url,
+        "phasyn_url": settings.phasyn_public_url if await asyncio.to_thread(phasyn_installed) else "",
         "dgx_dashboard_url": settings.dgx_dashboard_url,
         "hf_token_configured": bool(settings.hf_token),
         "api_key_required": bool(settings.mydgx_api_key),
@@ -7003,10 +7006,11 @@ async def update_gateway_idle_unload(payload: IdleUnloadPayload) -> dict[str, An
 @app.get("/api/overview", dependencies=secure)
 async def overview() -> dict[str, Any]:
     sample = await asyncio.to_thread(collect_metrics)
-    ollama_ok, openwebui_ok, comfyui_ok, dgx_ok = await asyncio.gather(
+    ollama_ok, openwebui_ok, comfyui_ok, phasyn_ok, dgx_ok = await asyncio.gather(
         service_probe(settings.ollama_url, "/api/tags"),
         service_probe(settings.openwebui_url),
         service_probe(settings.comfyui_url, "/system_stats"),
+        service_probe(PHASYN_URL, "/api/controller"),
         service_probe(settings.dgx_dashboard_url),
     )
     return {
@@ -7024,6 +7028,7 @@ async def overview() -> dict[str, Any]:
             "ollama": ollama_ok,
             "openwebui": openwebui_ok,
             "comfyui": comfyui_ok,
+            "phasyn": phasyn_ok,
             "dgx_dashboard": dgx_ok,
         },
         "benchmark_suite": active_benchmark_suite(),
@@ -8097,6 +8102,7 @@ MEMORY_RUNTIME_PATTERNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("gateway", "Gateway API", ("backend.gateway:app",)),
     ("searxng", "SearXNG", ("searx",)),
     ("docling", "Docling OCR", ("docling-serve", "run")),
+    ("phasyn", "Phasyn Studio", ("mydgx/phasyn-studio/",)),
 )
 _comfyui_freed_at = 0.0
 
@@ -8441,6 +8447,10 @@ DOCLING_IMPACT = "Open WebUI deja de leer PDF escaneados, imágenes y documentos
 
 def docling_installed() -> bool:
     return (DOCLING_ROOT / "enabled").is_file()
+
+
+PHASYN_URL = "http://127.0.0.1:8380"
+PHASYN_IMPACT = "Phasyn Studio (vídeo con audio, visión y escalado) deja de responder y descarga sus modelos."
 
 
 def docling_container_state() -> str:
@@ -21776,6 +21786,11 @@ OPTIONAL_SERVICES: dict[str, dict[str, str]] = {
         "unit": "mydgx-comfyui",
         "impact": "Generación de imagen y vídeo y los benchmarks de ComfyUI dejan de estar disponibles.",
     },
+    "phasyn": {
+        "name": "Phasyn Studio",
+        "unit": "mydgx-phasyn",
+        "impact": PHASYN_IMPACT,
+    },
     "whisper": {
         "name": "Whisper",
         "unit": "mydgx-whisper",
@@ -25207,6 +25222,20 @@ async def discover_serving_engines() -> list[dict[str, Any]]:
             "starts_on_boot": docling_starts_on_boot(),
         },
         {
+            "id": "phasyn",
+            "name": "Phasyn Studio",
+            "binary": None,
+            "package": None,
+            "endpoint": PHASYN_URL,
+            "probe": "/api/controller",
+            "version_paths": ["version"],
+            "capabilities": ["video-generation", "audio", "vision", "upscale", "workflows"],
+            "managed": True,
+            "controllable": True,
+            "essential": False,
+            "unit": "mydgx-phasyn",
+        },
+        {
             "id": "riva",
             "name": "NVIDIA Riva",
             "binary": None,
@@ -25371,7 +25400,7 @@ def profiles_using_engine(engine_id: str) -> list[str]:
 
 @app.post("/api/engines/{engine_id}/action", dependencies=secure)
 async def engine_action(engine_id: str, payload: EngineActionRequest) -> dict[str, Any]:
-    controllable = {"comfyui", "whisper", "searxng", "docling"}
+    controllable = {"comfyui", "whisper", "searxng", "docling", "phasyn"}
     if engine_id not in controllable:
         raise HTTPException(
             status_code=400,
@@ -25395,7 +25424,7 @@ async def engine_action(engine_id: str, payload: EngineActionRequest) -> dict[st
         240,
     )
     success = result.returncode == 0
-    if success and payload.action == "stop" and engine_id in {"comfyui", "whisper"}:
+    if success and payload.action == "stop" and engine_id in {"comfyui", "whisper", "phasyn"}:
         # Their weights stay in the page cache after the process exits, and on GB10 that cache competes with GPU memory.
         await drop_page_cache()
     detail = (result.stderr or result.stdout).strip()[:1000]
@@ -26970,7 +26999,17 @@ COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "whisper": {"name": "Whisper", "category": "transcription", "needs": ("docker", "systemd", "helper")},
     "tts": {"name": "MyDGX TTS", "category": "voice", "needs": ("docker", "systemd", "helper")},
     "hashcat": {"name": "Hashcat", "category": "security", "needs": ()},
+    "phasyn": {"name": "Phasyn Studio", "category": "video", "needs": ("systemd", "helper")},
 }
+
+
+def phasyn_root() -> Path:
+    return COMPONENT_DATA_ROOT / "phasyn-studio"
+
+
+def phasyn_installed() -> bool:
+    root = phasyn_root()
+    return (root / "enabled").is_file() and (root / "src" / ".venv" / "bin" / "phasyn-studio").is_file()
 
 
 class ComponentInstallRequest(BaseModel):
@@ -27064,6 +27103,10 @@ def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, s
         version = component_marker(data / "hashcat" / "VERSION")
         pinned = pins.get("hashcat_version", "")
         return bool(version), version, pinned, version == pinned
+    if component_id == "phasyn":
+        version = component_marker(phasyn_root() / "version")
+        pinned = pins.get("phasyn_ref", "")
+        return phasyn_installed(), version, pinned, version == pinned
     if component_id == "whisper":
         image, unit, folder, recursive = COMPONENT_WHISPER_IMAGE, "mydgx-whisper", "whisper", False
         pinned = f"{pins.get('whisper_model', '')} · {pins.get('whisper_base_image', '')}"

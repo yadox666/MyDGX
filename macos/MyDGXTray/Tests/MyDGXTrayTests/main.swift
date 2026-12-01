@@ -52,6 +52,12 @@ expect(tunnel.replaceLocalPort(18088, with: 18089) && tunnel.localAPIPort == 180
 expect(tunnel.localOpenWebUIPort == 13000, "other forwards untouched")
 expect(!tunnel.replaceLocalPort(9, with: 10), "unknown port ignored")
 expect((try? tunnel.validate()) != nil, "moved tunnel still valid")
+expect(tunnel.localPorts.contains(18380) && tunnel.remotePhasynPort == 8380, "Phasyn forward defaults")
+var clash = tunnel
+clash.localPhasynPort = clash.localComfyUIPort
+expect((try? clash.validate()) == nil, "Phasyn local port must not clash")
+let legacy = try! JSONDecoder().decode(TunnelConfiguration.self, from: Data(#"{"enabled":true}"#.utf8))
+expect(legacy.localPhasynPort == 18380 && legacy.remotePhasynHost == "127.0.0.1", "old configs get the Phasyn forward")
 
 let free = ConnectionDoctor.freeLocalPort(after: 40_000, excluding: [40_001, 40_002])
 expect(free.map { $0 > 40_002 } == true, "free port skips taken ones")

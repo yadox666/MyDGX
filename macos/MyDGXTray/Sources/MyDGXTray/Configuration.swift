@@ -171,6 +171,12 @@ struct ConnectionProfile: Codable, Equatable, Identifiable {
         return components.url
     }
 
+    /// Phasyn Studio only listens on the DGX's loopback, so it is reachable through the tunnel only.
+    var resolvedPhasynURL: URL? {
+        guard tunnel.enabled else { return nil }
+        return URL(string: "http://127.0.0.1:\(tunnel.localPhasynPort)/")
+    }
+
     func validate() throws {
         guard alias.range(of: #"^[A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ ._-]{2,60}$"#, options: .regularExpression) != nil else {
             throw ConfigurationError.invalidAlias
@@ -231,6 +237,9 @@ struct TunnelConfiguration: Codable, Equatable {
     var localDGXDashboardPort = 11000
     var remoteDGXDashboardHost = "127.0.0.1"
     var remoteDGXDashboardPort = 11000
+    var localPhasynPort = 18380
+    var remotePhasynHost = "127.0.0.1"
+    var remotePhasynPort = 8380
 
     init() {}
 
@@ -252,6 +261,9 @@ struct TunnelConfiguration: Codable, Equatable {
         localDGXDashboardPort = try container.decodeIfPresent(Int.self, forKey: .localDGXDashboardPort) ?? 11000
         remoteDGXDashboardHost = try container.decodeIfPresent(String.self, forKey: .remoteDGXDashboardHost) ?? "127.0.0.1"
         remoteDGXDashboardPort = try container.decodeIfPresent(Int.self, forKey: .remoteDGXDashboardPort) ?? 11000
+        localPhasynPort = try container.decodeIfPresent(Int.self, forKey: .localPhasynPort) ?? 18380
+        remotePhasynHost = try container.decodeIfPresent(String.self, forKey: .remotePhasynHost) ?? "127.0.0.1"
+        remotePhasynPort = try container.decodeIfPresent(Int.self, forKey: .remotePhasynPort) ?? 8380
     }
 
     func validate() throws {
@@ -260,14 +272,16 @@ struct TunnelConfiguration: Codable, Equatable {
             localComfyUIPort, remoteComfyUIPort,
             localGatewayPort, remoteGatewayPort,
             localDGXDashboardPort, remoteDGXDashboardPort,
+            localPhasynPort, remotePhasynPort,
         ]
         let localPorts = Set([
             localAPIPort, localOpenWebUIPort, localComfyUIPort,
-            localGatewayPort, localDGXDashboardPort,
+            localGatewayPort, localDGXDashboardPort, localPhasynPort,
         ])
         let safeHost = #"^[A-Za-z0-9._:-]+$"#
         guard ports.allSatisfy({ (1...65535).contains($0) }),
-              localPorts.count == 5,
+              localPorts.count == 6,
+              remotePhasynHost.range(of: safeHost, options: .regularExpression) != nil,
               remoteAPIHost.range(of: safeHost, options: .regularExpression) != nil,
               remoteOpenWebUIHost.range(of: safeHost, options: .regularExpression) != nil,
               remoteComfyUIHost.range(of: safeHost, options: .regularExpression) != nil,

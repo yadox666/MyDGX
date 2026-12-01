@@ -58,6 +58,7 @@
 "Abrir log" = "Open log";
 "Abrir MyDGXTray al iniciar sesión" = "Open MyDGXTray at login";
 "Abrir Open WebUI" = "Open Open WebUI";
+"Abrir Phasyn Studio" = "Open Phasyn Studio";
 "Abrir Terminal SSH" = "Open SSH Terminal";
 "Aceptar" = "OK";
 "Actualización abierta en Terminal." = "Update opened in Terminal.";
@@ -457,6 +458,8 @@
 "Perfil detenido: %@" = "Profile stopped: %@";
 "Perfil en cola" = "Profile queued";
 "Perfiles cargados: %lld/2" = "Loaded profiles: %lld/2";
+"Phasyn Studio no disponible" = "Phasyn Studio unavailable";
+"Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias." = "Phasyn Studio only listens on the DGX; turn on the SSH tunnel in Preferences.";
 "por internet" = "over the internet";
 "predeterminado" = "default";
 "Preferencias de MyDGX" = "MyDGX Settings";
@@ -498,6 +501,8 @@
 "Puerto local cambiado" = "Local port changed";
 "Puerto Open WebUI local" = "Local Open WebUI port";
 "Puerto Open WebUI remoto" = "Remote Open WebUI port";
+"Puerto Phasyn Studio local" = "Local Phasyn Studio port";
+"Puerto Phasyn Studio remoto" = "Remote Phasyn Studio port";
 "Puerto público/NAT" = "Public/NAT port";
 "Puertos ocupados: %@." = "Ports in use: %@.";
 "RAM libre: %@ / %@" = "Free RAM: %@ / %@";
@@ -594,6 +599,7 @@
 "Versión %@" = "Version %@";
 "Volver a autorizar este Mac…" = "Authorize this Mac again…";
 "Voz (TTS)" = "Speech (TTS)";
+"Vídeo con audio, visión y escalado (opcional, pesos aparte)" = "Video with audio, vision and upscaling (optional, weights separate)";
 "Ya configurado · SSH actualizado %@ → %@" = "Already configured · SSH updated %@ → %@";
 "Ya está configurado · puerto anunciado sin verificar" = "Already set up · advertised port not verified";
 "Ya está configurado · SSH %@" = "Already configured · SSH %@";

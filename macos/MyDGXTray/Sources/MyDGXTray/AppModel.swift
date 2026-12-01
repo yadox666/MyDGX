@@ -1253,6 +1253,42 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var phasynAvailable: Bool {
+        overview?.services["phasyn"] == true
+    }
+
+    func openPhasyn() {
+        let profile = configuration.activeConnection
+        guard let url = profile.resolvedPhasynURL else {
+            lastError = String(localized: "Phasyn Studio solo escucha en el DGX; activa el túnel SSH en Preferencias.")
+            return
+        }
+        let healthURL = url.appending(path: "api/controller")
+        let forward = "\(profile.tunnel.localPhasynPort):\(profile.tunnel.remotePhasynHost):\(profile.tunnel.remotePhasynPort)"
+        guard !operationInProgress else { return }
+        operationInProgress = true
+        operationTask = Task {
+            defer { operationInProgress = false }
+            do {
+                if !(await endpointReachable(healthURL)) {
+                    try await startTunnel(profile, extraForwards: [(healthURL, forward)])
+                }
+                for _ in 0..<20 {
+                    if await endpointReachable(healthURL) {
+                        NSWorkspace.shared.open(url)
+                        lastError = nil
+                        return
+                    }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                }
+                throw RemoteActionError.tunnelFailed
+            } catch {
+                lastError = error.localizedDescription
+                statusMessage = String(localized: "Phasyn Studio no disponible")
+            }
+        }
+    }
+
     var webApps: [WebApp] {
         overview?.webApps ?? []
     }

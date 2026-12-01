@@ -37,8 +37,6 @@ from backend.gateway_observability import (
 )
 from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_text
 from backend.main import (
-    GATEWAY_FILTER_PROTECTED,
-    GATEWAY_PROFILE_ACTIVITY_KEY,
     MultimodalRunRequest,
     ROOT,
     active_profile,
@@ -48,9 +46,7 @@ from backend.main import (
     decode_media_data_url,
     execute_managed_comfyui_edit,
     execute_multimodal_request,
-    gateway_filters,
     gateway_model_full_name,
-    gateway_pause_state,
     execute_video_job,
     gateway_runtime_config,
     grounding_config,
@@ -66,14 +62,12 @@ from backend.main import (
     running_profile_models,
     running_profiles,
     runtime_state,
-    save_preference,
-    set_gateway_pause,
     settings,
     use_published_runtime,
 )
 
 
-def openai_error(message: str, status: int, code: str) -> JSONResponse:
+def openai_error(message: str, status: int, code: str, **extra: Any) -> JSONResponse:
     return JSONResponse(
         status_code=status,
         content={
@@ -82,6 +76,7 @@ def openai_error(message: str, status: int, code: str) -> JSONResponse:
                 "type": "invalid_request_error" if status < 500 else "server_error",
                 "param": None,
                 "code": code,
+                **extra,
             }
         },
     )
@@ -119,15 +114,6 @@ def compatible_error(
 
 
 def benchmark_pause_response(anthropic: bool = False) -> JSONResponse | None:
-    if gateway_pause_state()["paused"]:
-        response = compatible_error(
-            anthropic,
-            "El gateway está en pausa; los modelos siguen cargados, reintenta más tarde",
-            503,
-            "gateway_paused",
-        )
-        response.headers["Retry-After"] = "60"
-        return response
     if not benchmark_gate_active():
         mark_gateway_inference()
         return None
@@ -188,43 +174,40 @@ def require_gateway_admin(
         raise HTTPException(status_code=401, detail="Gateway API key inválida")
 
 
-PROFILE_ACTIVITY_WRITE_INTERVAL = 5.0
-_profile_activity: dict[str, float] = {}
-_profile_activity_written = float("-inf")
-
-
 def note_model(request: Request, alias: str, model: dict[str, Any]) -> None:
-    """Label metrics with the resolved alias and record per-profile use for idle unload."""
-    global _profile_activity_written
+    """Label metrics with the resolved alias."""
     request.state.model_alias = alias
-    profile_id = model.get("_profile_id")
-    if not isinstance(profile_id, str) or profile_id.startswith("managed-"):
-        return
-    _profile_activity[profile_id] = time.time()
-    now = time.monotonic()
-    if now - _profile_activity_written < PROFILE_ACTIVITY_WRITE_INTERVAL:
-        return
-    _profile_activity_written = now
-    try:
-        save_preference(GATEWAY_PROFILE_ACTIVITY_KEY, json.dumps(_profile_activity))
-    except Exception:
-        pass
 
 
-def apply_request_filters(alias: str, payload: dict[str, Any]) -> None:
-    """Per-alias strip, defaults and set rules from Settings, applied in that order."""
-    rule = gateway_filters().get(alias)
-    if not rule:
-        return
-    for key in rule["strip"]:
-        if key not in GATEWAY_FILTER_PROTECTED:
-            payload.pop(key, None)
-    for key, value in rule["defaults"].items():
-        if key not in GATEWAY_FILTER_PROTECTED:
-            payload.setdefault(key, value)
-    for key, value in rule["set"].items():
-        if key not in GATEWAY_FILTER_PROTECTED:
-            payload[key] = value
+# Aliases published by more than one source: the first source serves, the others stay hidden.
+_alias_conflicts: list[dict[str, str]] = []
+_reported_conflicts: set[tuple[str, str, str]] = set()
+
+
+def record_alias_conflicts(conflicts: list[dict[str, str]]) -> None:
+    global _alias_conflicts
+    _alias_conflicts = conflicts
+    for conflict in conflicts:
+        key = (conflict["alias"].casefold(), conflict["profile_id"], conflict["shadowed_profile_id"])
+        if key not in _reported_conflicts:
+            _reported_conflicts.add(key)
+            print(
+                f"gateway: el alias '{conflict['alias']}' de {conflict['shadowed_profile_id']} "
+                f"queda oculto por {conflict['profile_id']}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
+def find_route(routes: dict[str, dict[str, Any]], alias: str) -> tuple[str, dict[str, Any]] | None:
+    """Aliases are unique ignoring case, so a lookup that differs only in case finds the published one."""
+    if (model := routes.get(alias)) is not None:
+        return alias, model
+    folded = alias.casefold()
+    for name, model in routes.items():
+        if name.casefold() == folded:
+            return name, model
+    return None
 
 
 def active_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -236,6 +219,21 @@ def active_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     runtime_ids = {profile["id"] for profile in runtime_profiles}
     routes: dict[str, dict[str, Any]] = {}
     route_keys: set[str] = set()
+    conflicts: list[dict[str, str]] = []
+
+    def shadowed(alias: str, profile_id: str) -> bool:
+        if alias.casefold() not in route_keys:
+            return False
+        existing = find_route(routes, alias)
+        if existing is None:
+            return True
+        conflicts.append({
+            "alias": existing[0],
+            "profile_id": str(existing[1].get("_profile_id") or ""),
+            "shadowed_profile_id": profile_id,
+        })
+        return True
+
     for profile in profiles:
         sources = (
             running_profile_models(profile)
@@ -249,7 +247,7 @@ def active_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
                 "_profile_grounding_prompt": profile.get("grounding_prompt"),
             }
             alias = model.get("model_alias") or model["model_ref"]
-            if alias.casefold() in route_keys:
+            if shadowed(alias, profile["id"]):
                 continue
             routes[alias] = model
             route_keys.add(alias.casefold())
@@ -283,9 +281,10 @@ def active_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         managed_assistant = True
     if managed_comfyui_enabled():
         for alias, source in managed_comfyui_models().items():
-            if alias.casefold() not in route_keys:
+            if not shadowed(alias, "managed-comfyui"):
                 routes[alias] = {**source, "_profile_id": "managed-comfyui"}
                 route_keys.add(alias.casefold())
+    record_alias_conflicts(conflicts)
     if not routes:
         raise HTTPException(status_code=503, detail="No hay perfiles cargados")
     profile_ids = [profile["id"] for profile in profiles]
@@ -487,7 +486,9 @@ def with_managed_audio(
     return {**routes, **{alias: model for alias, model in audio.items() if alias.casefold() not in taken}}
 
 
-async def loaded_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+async def loaded_routes(alias: str | None = None) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Healthy published routes. With an alias only that route is probed, so a dead backend does not delay
+    requests for other models."""
     audio = await managed_audio_routes()
     try:
         profile, routes = active_routes()
@@ -495,6 +496,9 @@ async def loaded_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         if not audio:
             raise
         return {"id": "+".join(model["_profile_id"] for model in audio.values())}, audio
+    if alias is not None:
+        found = find_route(routes, alias)
+        routes = {found[0]: found[1]} if found else {}
     health = await asyncio.gather(*(cached_model_health(model) for model in routes.values()))
     healthy = {
         alias: model
@@ -1308,24 +1312,44 @@ def supports_gateway_protocol(model: dict[str, Any], endpoint: str) -> bool:
     return protocol == "tts-lab" and endpoint == "/v1/audio/speech"
 
 
-async def resolve_route(model_alias: str, endpoint: str) -> dict[str, Any] | JSONResponse:
+def task_endpoints(model: dict[str, Any]) -> list[str]:
+    task = str(model.get("task") or "chat")
+    return [
+        endpoint
+        for endpoint, tasks in ENDPOINT_TASKS.items()
+        if task in tasks
+        and (endpoint != "/infill" or model.get("engine") == "llama.cpp")
+        and supports_gateway_protocol(model, endpoint)
+    ]
+
+
+async def resolve_route(requested: str, endpoint: str) -> tuple[str, dict[str, Any]] | JSONResponse:
+    """Returns the published alias and its model; only published aliases ever reach a backend."""
     try:
-        _, routes = await loaded_routes()
+        _, routes = await loaded_routes(requested)
     except HTTPException as exc:
         return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
-    model = routes.get(model_alias)
-    if not model:
+    found = find_route(routes, requested)
+    if not found:
         return openai_error(
-            f"El modelo '{model_alias}' no está cargado en el perfil activo",
+            f"El modelo '{requested}' no está cargado en el perfil activo",
             404,
             "model_not_found",
         )
+    model_alias, model = found
     unsupported = endpoint == "/infill" and model.get("engine") != "llama.cpp"
     if unsupported or (
         not supports_endpoint(model, endpoint)
         and not chat_draws_image(model, endpoint)
         and not chat_redacts_text(model, endpoint)
     ):
+        if endpoints := task_endpoints(model):
+            return openai_error(
+                f"El modelo '{model_alias}' no admite este endpoint; usa {endpoints[0]}",
+                400,
+                "capability_not_supported",
+                supported_endpoints=endpoints,
+            )
         return openai_error(
             f"El modelo '{model_alias}' no admite este endpoint",
             400,
@@ -1337,7 +1361,7 @@ async def resolve_route(model_alias: str, endpoint: str) -> dict[str, Any] | JSO
             409,
             "protocol_adapter_required",
         )
-    return model
+    return model_alias, model
 
 
 _managed_video_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1688,9 +1712,10 @@ async def managed_comfyui_edit_response(request: Request) -> Response:
         return openai_error("El campo model es obligatorio", 400, "model_required")
     if not isinstance(prompt, str) or not prompt.strip():
         return openai_error("El campo prompt es obligatorio", 400, "prompt_required")
-    model = await resolve_route(model_alias, "/v1/images/edits")
-    if isinstance(model, JSONResponse):
-        return model
+    route = await resolve_route(model_alias, "/v1/images/edits")
+    if isinstance(route, JSONResponse):
+        return route
+    model_alias, model = route
     note_model(request, model_alias, model)
     if str(model.get("api_protocol") or "") != "comfyui":
         return openai_error(
@@ -1780,10 +1805,10 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
         return openai_error("El cuerpo debe ser JSON válido", 400, "invalid_json")
     if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
         return openai_error("El campo model es obligatorio", 400, "model_required")
-    requested = payload["model"]
-    model = await resolve_route(requested, endpoint)
-    if isinstance(model, JSONResponse):
-        return model
+    route = await resolve_route(payload["model"], endpoint)
+    if isinstance(route, JSONResponse):
+        return route
+    requested, model = route
     note_model(request, requested, model)
     if chat_redacts_text(model, endpoint):
         return await redaction_chat_response(model, payload)
@@ -1808,7 +1833,6 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
             "source": "export",
         }
     else:
-        apply_request_filters(requested, payload)
         payload["model"] = upstream_model_id(model)
     if endpoint != "/v1/chat/completions":
         return await relay_upstream(model, endpoint, payload, is_tts_lab)
@@ -1925,9 +1949,10 @@ async def proxy_multipart_request(request: Request, endpoint: str) -> Response:
     requested = form.get("model")
     if not isinstance(requested, str):
         return openai_error("El campo model es obligatorio", 400, "model_required")
-    model = await resolve_route(requested, endpoint)
-    if isinstance(model, JSONResponse):
-        return model
+    route = await resolve_route(requested, endpoint)
+    if isinstance(route, JSONResponse):
+        return route
+    requested, model = route
     note_model(request, requested, model)
     fields: dict[str, str] = {}
     files: list[tuple[str, tuple[str, bytes, str]]] = []
@@ -1991,15 +2016,20 @@ async def proxy_litellm_request(request: Request, endpoint: str) -> Response:
     if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
         return compatible_error(is_anthropic, "El campo model es obligatorio", 400, "model_required")
     try:
+        # LiteLLM's configuration covers every healthy route, so all of them are probed here.
         _, routes = await loaded_routes()
     except HTTPException as exc:
         return compatible_error(is_anthropic, str(exc.detail), exc.status_code, "profile_unavailable")
-    model = routes.get(payload["model"])
-    if not model:
+    found = find_route(routes, payload["model"])
+    if not found:
         return compatible_error(
             is_anthropic, "El modelo no está cargado en el perfil activo", 404, "model_not_found"
         )
-    note_model(request, payload["model"], model)
+    alias, model = found
+    if alias != payload["model"]:
+        payload["model"] = alias
+        body = json.dumps(payload, ensure_ascii=False).encode()
+    note_model(request, alias, model)
     if str(model.get("task") or "chat") not in {"chat", "vision"}:
         return compatible_error(
             is_anthropic, "El modelo no admite conversación", 400, "capability_not_supported"
@@ -2107,11 +2137,12 @@ async def local_compact_response(request: Request) -> Response:
         _, routes = await loaded_routes()
     except HTTPException as exc:
         return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
-    model = routes.get(payload["model"])
-    if not model:
+    found = find_route(routes, payload["model"])
+    if not found:
         return openai_error(
             "El modelo no está cargado en el perfil activo", 404, "model_not_found"
         )
+    payload["model"], model = found
     note_model(request, payload["model"], model)
     if str(model.get("task") or "chat") not in {"chat", "vision"}:
         return openai_error(
@@ -2321,11 +2352,12 @@ async def response_input_tokens(request: Request) -> Response:
         _, routes = await loaded_routes()
     except HTTPException as exc:
         return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
-    model = routes.get(payload["model"])
-    if not model:
+    found = find_route(routes, payload["model"])
+    if not found:
         return openai_error(
             "El modelo no está cargado en el perfil activo", 404, "model_not_found"
         )
+    payload["model"], model = found
     request.state.model_alias = payload["model"]
     if str(model.get("task") or "chat") not in {"chat", "vision"}:
         return openai_error(
@@ -2768,7 +2800,6 @@ async def health() -> dict[str, Any]:
         "gateway": "MyDGX",
         "protocol_adapter": "ready" if adapter_binary.is_file() else "unavailable",
         "web_search": bool(config.get("web_search", True)),
-        "paused": gateway_pause_state()["paused"],
     }
 
 
@@ -2789,9 +2820,6 @@ async def route_health() -> list[tuple[str, dict[str, Any], bool]]:
 @app.get("/metrics", dependencies=gateway_auth, include_in_schema=False)
 async def prometheus_metrics() -> Response:
     extra = [
-        "# HELP mydgx_gateway_paused 1 while the gateway rejects inference requests.",
-        "# TYPE mydgx_gateway_paused gauge",
-        f"mydgx_gateway_paused {int(gateway_pause_state()['paused'])}",
         "# HELP mydgx_gateway_model_up 1 when the published model answers its health probe.",
         "# TYPE mydgx_gateway_model_up gauge",
     ]
@@ -2814,21 +2842,10 @@ async def running_models() -> dict[str, Any]:
             "healthy": healthy,
             "last_used": None if last_used is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_used)),
         })
-    return {"paused": gateway_pause_state()["paused"], "models": models_state}
-
-
-@app.post("/admin/pause", dependencies=admin_auth)
-async def pause_gateway() -> dict[str, Any]:
-    state = set_gateway_pause(True)
-    db.audit("gateway.pause", "gateway", True, "API del gateway")
-    return state
-
-
-@app.post("/admin/resume", dependencies=admin_auth)
-async def resume_gateway() -> dict[str, Any]:
-    state = set_gateway_pause(False)
-    db.audit("gateway.resume", "gateway", True, "API del gateway")
-    return state
+    return {
+        "models": models_state,
+        "alias_conflicts": list(_alias_conflicts),
+    }
 
 
 def model_log_path(alias: str) -> Path | None:
@@ -2836,9 +2853,10 @@ def model_log_path(alias: str) -> Path | None:
         _, routes = active_routes()
     except HTTPException:
         return None
-    model = routes.get(alias)
-    if not model:
+    found = find_route(routes, alias)
+    if not found:
         return None
+    model = found[1]
     profile_id = str(model.get("_profile_id") or "")
     runtime_key = str(runtime_state()[1].get(profile_id, {}).get(str(model.get("id")), ""))
     if not re.fullmatch(r"[A-Za-z0-9._-]+", profile_id) or not re.fullmatch(r"[A-Za-z0-9._-]+", runtime_key):
@@ -2877,12 +2895,13 @@ async def upstream_passthrough(alias: str, path: str, request: Request) -> Respo
     if ".." in path.split("/"):
         return openai_error("Ruta inválida", 400, "invalid_path")
     try:
-        _, routes = await loaded_routes()
+        _, routes = await loaded_routes(alias)
     except HTTPException as exc:
         return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
-    model = routes.get(alias)
-    if not model:
+    found = find_route(routes, alias)
+    if not found:
         return openai_error(f"El modelo '{alias}' no está cargado", 404, "model_not_found")
+    alias, model = found
     request.state.model_alias = alias
     maximum = int(gateway_runtime_config()["max_request_mb"]) * 1024 * 1024
     body = await request.body()
@@ -3005,25 +3024,27 @@ async def models() -> dict[str, Any]:
 @app.get("/v1/models/{model_id}", dependencies=gateway_auth)
 async def model(model_id: str) -> Any:
     try:
-        profile, routes = await loaded_routes()
+        profile, routes = await loaded_routes(model_id)
     except HTTPException as exc:
         return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
-    if model_id not in routes:
+    found = find_route(routes, model_id)
+    if not found:
         return openai_error("Modelo no cargado", 404, "model_not_found")
+    model_id, route = found
     return {
         "id": model_id,
         "object": "model",
         "created": int(time.time()),
-        "owned_by": f"mydgx:{routes[model_id].get('_profile_id') or profile['id']}",
-        "task": routes[model_id].get("task", "chat"),
-        "input_modalities": routes[model_id].get("input_modalities", ["text"]),
-        "output_modalities": routes[model_id].get("output_modalities", ["text"]),
+        "owned_by": f"mydgx:{route.get('_profile_id') or profile['id']}",
+        "task": route.get("task", "chat"),
+        "input_modalities": route.get("input_modalities", ["text"]),
+        "output_modalities": route.get("output_modalities", ["text"]),
         "context_length": int(
-            routes[model_id].get("_runtime_context_size")
-            or routes[model_id].get("context_size")
+            route.get("_runtime_context_size")
+            or route.get("context_size")
             or 8192
         ),
-        "capabilities": model_capabilities(routes[model_id]),
+        "capabilities": model_capabilities(route),
     }
 
 
@@ -3084,7 +3105,6 @@ async def internal_litellm_upstream(
         or str(model.get("task") or "chat") not in {"chat", "vision"}
     ):
         return openai_error("Modelo no disponible", 404, "model_not_found")
-    apply_request_filters(alias, payload)
     payload["model"] = upstream_model_id(model)
     apply_grounding_prompt(model, endpoint, payload)
     exclude = apply_reasoning_controls(model, payload)
@@ -3217,9 +3237,10 @@ async def infill(request: Request) -> Response:
 async def audio_voices(request: Request) -> Response:
     # Open WebUI asks without a model; the managed TTS alias answers for it.
     requested = request.query_params.get("model", "") or AUDIO_TTS_ALIAS
-    route = await resolve_route(requested, "/v1/audio/voices")
-    if isinstance(route, JSONResponse):
-        return route
+    resolved = await resolve_route(requested, "/v1/audio/voices")
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    requested, route = resolved
     request.state.model_alias = requested
     if route.get("_profile_id") == "managed-tts":
         # The resident TTS service speaks with its reference voice and has no voice list.

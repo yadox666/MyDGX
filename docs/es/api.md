@@ -75,13 +75,6 @@ curl -s -H "X-MyDGX-Key: $MYDGX_API_KEY" http://127.0.0.1:8088/api/overview
 | PUT | `/api/gateway/config` | Cambia `enabled`, `host`, `port`, `request_timeout_seconds`, `max_request_mb` y `web_search` (por defecto `true`). Host, puerto y activación requieren reiniciar el gateway. La búsqueda web se aplica al guardar. |
 | GET | `/api/gateway/grounding` | Prompt de sistema anti-alucinación: `enabled` (por defecto para todos los modelos de chat), `text`, `custom` y `default_text`. |
 | PUT | `/api/gateway/grounding` | Guarda `enabled` y `text` (vacío vuelve al texto por defecto; `{date}` se sustituye por la fecha UTC). El gateway lo añade solo a peticiones de chat o visión sin mensaje `system` o `developer` propio. Cada perfil y modelo puede forzarlo con `grounding_prompt` / `model_grounding_prompt` = `inherit`, `on` u `off`. Se aplica sin reiniciar. |
-| GET | `/api/gateway/pause` | Si el gateway está en pausa (`paused`, `since`). |
-| PUT | `/api/gateway/pause` | Cuerpo: `paused`. En pausa, las peticiones de inferencia reciben `503 gateway_paused` con `Retry-After: 60`; los modelos cargados siguen cargados. Se aplica sin reiniciar. |
-| GET | `/api/gateway/filters` | Filtros de petición por alias (`filters`) y los parámetros que nunca se pueden filtrar (`protected`). |
-| PUT | `/api/gateway/filters` | Cuerpo: `{"filters": {"ALIAS": {"strip": ["param"], "defaults": {"temperature": 0.6}, "set": {"top_k": 20}}}}`. Orden: `strip`, después `defaults` (solo si el cliente no envió el parámetro) y después `set` (siempre gana). Como máximo 64 alias y 4 KB por alias; se rechazan `model`, `messages`, `input`, `prompt`, `stream`, `tools` y campos parecidos. Se aplica sin reiniciar. |
-| GET | `/api/gateway/idle-unload` | Minutos de descarga por inactividad de cada perfil (`minutes`), el máximo y la última petición del gateway vista para cada perfil. |
-| PUT | `/api/gateway/idle-unload` | Cuerpo: `{"minutes": {"ID_PERFIL": 30}}`; `0` o ausente lo desactiva (por defecto). El watchdog detiene un perfil cargado tras esos minutos sin peticiones en el gateway. Solo cuenta el tráfico del gateway: una app que llama al puerto propio de un modelo no lo mantiene cargado. |
-
 ## Modelos
 
 | Método | Ruta | Para qué |
@@ -265,12 +258,10 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 
 | Método | Ruta | Para qué |
 |---|---|---|
-| GET | `/health` | Salud del gateway. Incluye `web_search` y `paused`. |
-| GET | `/metrics` | Métricas Prometheus: peticiones, latencia y tiempo hasta el primer byte por endpoint y alias, tokens de los bloques `usage`, peticiones en curso, `mydgx_gateway_paused` y `mydgx_gateway_model_up`. Misma autenticación que el resto del gateway. |
-| GET | `/running` | Modelos publicados con su salud, perfil y último uso en el gateway, más `paused`. Cargar y descargar sigue siendo cosa de MyDGX. |
-| POST | `/admin/pause` | Pone el gateway en pausa (ver `PUT /api/gateway/pause`). Administración: con `GATEWAY_API_KEY` configurada se exige incluso desde loopback; sin ella, solo desde loopback. |
-| POST | `/admin/resume` | Vuelve a aceptar peticiones de inferencia. Administración. |
-| GET | `/logs/stream/access` | Log de acceso en directo, una línea JSON por petición (endpoint, alias, estado, duraciones, tokens, `local` o `remote`). Nunca prompts, respuestas, cabeceras ni IPs. `?no-history` omite las líneas guardadas. También se escribe en `logs/gateway-access.log` (rota a 5 MB, 3 copias). Administración. |
+| GET | `/health` | Salud del gateway. Incluye `web_search`. |
+| GET | `/metrics` | Métricas Prometheus: peticiones, latencia y tiempo hasta el primer byte por endpoint y alias, tokens de los bloques `usage`, peticiones en curso y `mydgx_gateway_model_up`. Misma autenticación que el resto del gateway. |
+| GET | `/running` | Modelos publicados con su salud, perfil y último uso en el gateway, más `alias_conflicts` (alias ocultos porque otra fuente ya los publica). Cargar y descargar sigue siendo cosa de MyDGX. |
+| GET | `/logs/stream/access` | Log de acceso en directo, una línea JSON por petición (endpoint, alias, estado, duraciones, tokens, `local` o `remote`). Nunca prompts, respuestas, cabeceras ni IPs. `?no-history` omite las líneas guardadas. También se escribe en `logs/gateway-access.log` (rota a 5 MB, 3 copias). Administración: con `GATEWAY_API_KEY` configurada se exige incluso desde loopback; sin ella, solo desde loopback. |
 | GET | `/logs/stream/models/{alias}` | Log en directo de un modelo publicado que lanzó MyDGX (llama.cpp, Privacy Filter), con secretos censurados. `404` para motores externos. `?no-history` omite los últimos 16 KB. Administración. |
 | GET | `/upstream/{alias}/{path}` | Acceso directo al servidor propio del modelo (por ejemplo `/upstream/chat/slots` o `/upstream/chat/props`) para depurar. Reenvía la query, `content-type` y `accept`; ninguna otra cabecera. Administración. |
 | POST | `/upstream/{alias}/{path}` | El mismo acceso con cuerpo (hasta `max_request_mb`). Administración. |

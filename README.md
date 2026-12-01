@@ -1072,6 +1072,7 @@ Full model in [Security](docs/en/seguridad.md).
 - [MyDGX assistant and its API](docs/en/asistente-mydgx.md)
 - [Reproducible benchmarks and API](docs/en/benchmarks.md)
 - [OpenAI Gateway clients](docs/en/gateway-clientes.md)
+- [Gateway design decisions](docs/en/decisiones-gateway.md)
 - [Multimodal AI Lab](docs/en/laboratorio-ia.md)
 - [Safe conversion to server mode](docs/en/modo-servidor.md)
 - [MyDGXTray for macOS](macos/MyDGXTray/README.md)

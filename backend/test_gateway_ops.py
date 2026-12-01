@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -16,7 +15,7 @@ import backend.gateway as gateway_module
 import backend.main as main_module
 from backend.gateway import app as gateway_app
 from backend.gateway_observability import UsageSniffer, access_log, metrics, tail_file
-from backend.main import app, db, redact_log_text, settings
+from backend.main import db, redact_log_text, settings
 
 settings.trusted_hosts = "testserver"
 KEY = "test-only-placeholder"
@@ -93,28 +92,8 @@ class HealthCacheTests(unittest.TestCase):
         )
 
 
-class RequestFilterTests(IsolatedDatabase):
-    def test_strip_then_defaults_then_set_and_protected_fields_are_never_touched(self) -> None:
-        main_module.save_preference(main_module.GATEWAY_FILTERS_KEY, json.dumps({
-            "public-model": {
-                "strip": ["logit_bias", "model"],
-                "defaults": {"temperature": 0.6, "top_p": 0.9},
-                "set": {"top_k": 20, "stream": True},
-            },
-        }))
-        payload = {"model": "public-model", "logit_bias": {"1": 2}, "top_p": 0.5, "stream": False}
-        gateway_module.apply_request_filters("public-model", payload)
-        self.assertEqual(payload, {
-            "model": "public-model", "top_p": 0.5, "stream": False, "temperature": 0.6, "top_k": 20,
-        })
-        untouched = {"model": "other", "top_p": 0.5}
-        gateway_module.apply_request_filters("other", untouched)
-        self.assertEqual(untouched, {"model": "other", "top_p": 0.5})
-
-    def test_filters_reach_the_upstream_body_and_streams_disable_proxy_buffering(self) -> None:
-        main_module.save_preference(main_module.GATEWAY_FILTERS_KEY, json.dumps({
-            "public-model": {"strip": [], "defaults": {}, "set": {"temperature": 0.1}},
-        }))
+class StreamingTests(IsolatedDatabase):
+    def test_the_request_body_is_forwarded_as_sent_and_streams_disable_proxy_buffering(self) -> None:
         sse = httpx.Response(
             200,
             stream=httpx.ByteStream(b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'),
@@ -134,68 +113,20 @@ class RequestFilterTests(IsolatedDatabase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["x-accel-buffering"], "no")
         forwarded = json.loads(send.await_args.args[0].content)
-        self.assertEqual(forwarded["temperature"], 0.1)
+        self.assertEqual(forwarded["temperature"], 1.5)
         self.assertEqual(forwarded["model"], "public-model")
 
-    def test_dashboard_validates_filters_pause_and_idle_unload(self) -> None:
-        with TestClient(app) as client:
-            protected = client.put("/api/gateway/filters", json={"filters": {"a": {"set": {"messages": []}}}})
-            self.assertEqual(protected.status_code, 400)
-            invalid = client.put("/api/gateway/filters", json={"filters": {"a": {"strip": ["bad key"]}}})
-            self.assertEqual(invalid.status_code, 400)
-            saved = client.put("/api/gateway/filters", json={"filters": {
-                "a": {"defaults": {"temperature": 0.7}, "strip": ["seed", "seed"]},
-                "empty": {},
-            }})
-            self.assertEqual(saved.status_code, 200)
-            self.assertEqual(saved.json()["filters"], {"a": {"defaults": {"temperature": 0.7}, "set": {}, "strip": ["seed"]}})
-            self.assertIn("model", client.get("/api/gateway/filters").json()["protected"])
 
-            self.assertFalse(client.get("/api/gateway/pause").json()["paused"])
-            self.assertTrue(client.put("/api/gateway/pause", json={"paused": True}).json()["paused"])
-            self.assertFalse(client.put("/api/gateway/pause", json={"paused": False}).json()["paused"])
-
-            unknown = client.put("/api/gateway/idle-unload", json={"minutes": {"nope": 10}})
-            self.assertEqual(unknown.status_code, 404)
-            created = client.post("/api/profiles", json={
-                "name": "Proxy local", "engine": "llama.cpp", "model_ref": "internal-model",
-                "model_alias": "public-model", "model_file": "/models/model.gguf", "port": 18080,
-            })
-            profile_id = created.json()["id"]
-            too_long = client.put("/api/gateway/idle-unload", json={"minutes": {profile_id: 999_999}})
-            self.assertEqual(too_long.status_code, 400)
-            stored = client.put("/api/gateway/idle-unload", json={"minutes": {profile_id: 30}})
-            self.assertEqual(stored.json()["minutes"], {profile_id: 30})
-            off = client.put("/api/gateway/idle-unload", json={"minutes": {profile_id: 0}})
-            self.assertEqual(off.json()["minutes"], {})
-
-
-class PauseAndAdminTests(IsolatedDatabase):
-    def test_pause_rejects_inference_and_admin_endpoints_always_need_the_key(self) -> None:
-        with (
-            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "p"}, {"public-model": CHAT_MODEL}))),
-            TestClient(gateway_app) as gateway,
-        ):
-            self.assertEqual(gateway.post("/admin/pause").status_code, 401)
-            self.assertTrue(gateway.post("/admin/pause", headers=AUTH).json()["paused"])
-            self.assertTrue(gateway.get("/health").json()["paused"])
-            paused = gateway.post("/v1/chat/completions", headers=AUTH, json={"model": "public-model", "messages": []})
-            anthropic = gateway.post("/v1/messages", headers=AUTH, json={"model": "public-model", "messages": []})
-            self.assertFalse(gateway.post("/admin/resume", headers=AUTH).json()["paused"])
-        self.assertEqual(paused.status_code, 503)
-        self.assertEqual(paused.json()["error"]["code"], "gateway_paused")
-        self.assertEqual(paused.headers["retry-after"], "60")
-        self.assertEqual(anthropic.status_code, 503)
-        self.assertEqual(anthropic.json()["type"], "error")
-        actions = [row["action"] for row in db.rows("SELECT action FROM audit_events ORDER BY id")]
-        self.assertEqual(actions[-2:], ["gateway.pause", "gateway.resume"])
+class AdminTests(IsolatedDatabase):
+    def test_admin_endpoints_need_the_key_even_from_loopback(self) -> None:
+        with TestClient(gateway_app) as gateway:
+            self.assertEqual(gateway.get("/logs/stream/access").status_code, 401)
 
     def test_without_a_key_admin_endpoints_only_answer_loopback(self) -> None:
         settings.gateway_api_key = None
         with TestClient(gateway_app) as gateway:
-            refused = gateway.post("/admin/pause")
+            refused = gateway.get("/logs/stream/access")
         self.assertEqual(refused.status_code, 403)
-        self.assertFalse(main_module.gateway_pause_state()["paused"])
 
     def test_upstream_passthrough_forwards_query_and_rejects_parent_segments(self) -> None:
         slots = httpx.Response(
@@ -257,6 +188,153 @@ class EndpointTests(IsolatedDatabase):
         self.assertEqual(wrong.status_code, 400)
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(missing.json()["error"]["code"], "model_not_found")
+
+
+EMBEDDINGS_MODEL = {
+    "id": "embed", "engine": "llama.cpp", "model_ref": "bge", "model_alias": "embedder",
+    "port": 18081, "task": "embeddings", "api_protocol": "openai",
+}
+NAMED_JSON_ENDPOINTS = (
+    "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses",
+    "/v1/responses/compact", "/v1/responses/input_tokens", "/v1/messages", "/v1/messages/count_tokens",
+    "/v1/images/generations", "/v1/audio/speech", "/v1/videos/generations", "/v1/rerank", "/v1/redact",
+    "/infill",
+)
+
+
+class RoutingContainmentTests(IsolatedDatabase):
+    """Only published aliases reach a backend, and the gateway never relays a client's credentials."""
+
+    def published(self, routes: dict[str, dict[str, Any]], health: AsyncMock | None = None) -> Any:
+        return (
+            patch("backend.gateway.active_routes", return_value=({"id": "p"}, routes)),
+            patch("backend.gateway.cached_model_health", new=health or AsyncMock(return_value=True)),
+            patch.object(gateway_module.litellm_adapter, "ensure", new=AsyncMock(return_value=True)),
+        )
+
+    def test_unknown_names_never_reach_a_backend_on_any_endpoint(self) -> None:
+        upstream = AsyncMock(side_effect=AssertionError("an unknown name reached a backend"))
+        routes_patch, health_patch, adapter_patch = self.published({"public-model": CHAT_MODEL})
+        with (
+            routes_patch, health_patch, adapter_patch,
+            patch("httpx.AsyncClient.send", new=upstream),
+            patch("httpx.AsyncClient.post", new=upstream),
+            patch("httpx.AsyncClient.get", new=upstream),
+            TestClient(gateway_app) as gateway,
+        ):
+            body = {"model": "made-up", "messages": [], "input": "hola", "prompt": "x", "max_tokens": 1}
+            responses = {path: gateway.post(path, headers=AUTH, json=body) for path in NAMED_JSON_ENDPOINTS}
+            responses["/v1/audio/transcriptions"] = gateway.post(
+                "/v1/audio/transcriptions", headers=AUTH, data={"model": "made-up"},
+                files={"file": ("note.webm", b"audio", "application/octet-stream")},
+            )
+            responses["/v1/audio/voices"] = gateway.get("/v1/audio/voices?model=made-up", headers=AUTH)
+            responses["/v1/models/{id}"] = gateway.get("/v1/models/made-up", headers=AUTH)
+            responses["/upstream"] = gateway.get("/upstream/made-up/v1/models", headers=AUTH)
+        for path, response in responses.items():
+            with self.subTest(path=path):
+                self.assertEqual(response.status_code, 404, response.text)
+                if not path.startswith("/v1/messages"):
+                    self.assertEqual(response.json()["error"]["code"], "model_not_found")
+        upstream.assert_not_awaited()
+
+    def test_client_credentials_are_not_relayed_to_backends(self) -> None:
+        answer = upstream_json("http://127.0.0.1:18080/v1/chat/completions", {"choices": []})
+        send = AsyncMock(return_value=answer)
+        routes_patch, health_patch, adapter_patch = self.published({"public-model": CHAT_MODEL})
+        headers = {**AUTH, "x-api-key": KEY, "cookie": "session=placeholder"}
+        with routes_patch, health_patch, adapter_patch, patch("httpx.AsyncClient.send", new=send), TestClient(gateway_app) as gateway:
+            gateway.post("/v1/chat/completions", headers=headers, json={"model": "public-model", "messages": []})
+            gateway.post("/v1/messages", headers=headers, json={"model": "public-model", "messages": [], "max_tokens": 1})
+        self.assertEqual(send.await_count, 2)
+        for call in send.await_args_list:
+            forwarded = {name.lower() for name in call.args[0].headers}
+            self.assertFalse({"authorization", "x-api-key", "cookie"} & forwarded, forwarded)
+
+    def test_a_named_request_only_probes_its_own_backend(self) -> None:
+        health = AsyncMock(return_value=True)
+        answer = upstream_json("http://127.0.0.1:18080/v1/chat/completions", {"choices": []})
+        routes_patch, health_patch, adapter_patch = self.published(
+            {"public-model": CHAT_MODEL, "embedder": EMBEDDINGS_MODEL}, health,
+        )
+        with (
+            routes_patch, health_patch, adapter_patch,
+            patch("httpx.AsyncClient.send", new=AsyncMock(return_value=answer)),
+            TestClient(gateway_app) as gateway,
+        ):
+            gateway.post("/v1/chat/completions", headers=AUTH, json={"model": "public-model", "messages": []})
+        self.assertEqual([call.args[0]["model_alias"] for call in health.await_args_list], ["public-model"])
+
+    def test_a_wrong_endpoint_names_the_one_that_serves_the_model(self) -> None:
+        routes_patch, health_patch, adapter_patch = self.published({"embedder": EMBEDDINGS_MODEL})
+        with routes_patch, health_patch, adapter_patch, TestClient(gateway_app) as gateway:
+            english = gateway.post("/v1/chat/completions", headers=AUTH, json={"model": "embedder", "messages": []})
+            spanish = gateway.post(
+                "/v1/chat/completions", headers={**AUTH, "x-mydgx-language": "es"},
+                json={"model": "embedder", "messages": []},
+            )
+        self.assertEqual(english.status_code, 400)
+        error = english.json()["error"]
+        self.assertEqual(error["code"], "capability_not_supported")
+        self.assertEqual(error["supported_endpoints"], ["/v1/embeddings"])
+        self.assertEqual(error["message"], "Model 'embedder' does not support this endpoint; use /v1/embeddings")
+        self.assertEqual(
+            spanish.json()["error"]["message"],
+            "El modelo 'embedder' no admite este endpoint; usa /v1/embeddings",
+        )
+
+    def test_alias_lookup_ignores_case_and_answers_with_the_published_alias(self) -> None:
+        answer = upstream_json("http://127.0.0.1:18080/v1/chat/completions", {"choices": []})
+        send = AsyncMock(return_value=answer)
+        routes_patch, health_patch, adapter_patch = self.published({"public-model": CHAT_MODEL})
+        with routes_patch, health_patch, adapter_patch, patch("httpx.AsyncClient.send", new=send), TestClient(gateway_app) as gateway:
+            chat = gateway.post("/v1/chat/completions", headers=AUTH, json={"model": "Public-Model", "messages": []})
+            listed = gateway.get("/v1/models/PUBLIC-MODEL", headers=AUTH)
+            anthropic = gateway.post(
+                "/v1/messages", headers=AUTH, json={"model": "PUBLIC-model", "messages": [], "max_tokens": 1},
+            )
+        self.assertEqual(chat.status_code, 200)
+        self.assertEqual(listed.json()["id"], "public-model")
+        self.assertEqual(anthropic.status_code, 200)
+        self.assertEqual(json.loads(send.await_args_list[1].args[0].read())["model"], "public-model")
+
+    def test_duplicate_aliases_are_reported_instead_of_silently_hidden(self) -> None:
+        first = {**CHAT_MODEL, "id": "a-model"}
+        second = {**CHAT_MODEL, "id": "b-model", "model_alias": "PUBLIC-MODEL", "port": 18090}
+        models = {"profile-a": [first], "profile-b": [second]}
+        gateway_module._reported_conflicts.clear()
+        with (
+            patch("backend.gateway.running_profiles", return_value=[{"id": "profile-a"}, {"id": "profile-b"}]),
+            patch("backend.gateway.running_profile_models", side_effect=lambda profile: models[profile["id"]]),
+            patch("backend.gateway.managed_comfyui_enabled", return_value=False),
+            patch("backend.gateway.cached_model_health", new=AsyncMock(return_value=True)),
+            patch("builtins.print") as printed,
+            TestClient(gateway_app) as gateway,
+        ):
+            _, routes = gateway_module.active_routes()
+            gateway_module.active_routes()
+            running = gateway.get("/running", headers=AUTH).json()
+        self.assertEqual(list(routes), ["public-model"])
+        self.assertEqual(routes["public-model"]["_profile_id"], "profile-a")
+        self.assertEqual(
+            running["alias_conflicts"],
+            [{"alias": "public-model", "profile_id": "profile-a", "shadowed_profile_id": "profile-b"}],
+        )
+        reports = [call for call in printed.call_args_list if "public-model" in str(call.args)]
+        self.assertEqual(len(reports), 1)
+
+    def test_the_model_list_comes_from_records_not_from_the_runtime(self) -> None:
+        upstream = AsyncMock(side_effect=AssertionError("the model list asked a runtime"))
+        routes_patch, health_patch, adapter_patch = self.published({"public-model": CHAT_MODEL})
+        with (
+            routes_patch, health_patch, adapter_patch,
+            patch("httpx.AsyncClient.get", new=upstream),
+            patch("httpx.AsyncClient.send", new=upstream),
+            TestClient(gateway_app) as gateway,
+        ):
+            listed = gateway.get("/v1/models", headers=AUTH).json()["data"]
+        self.assertEqual([item["id"] for item in listed], ["public-model"])
+        upstream.assert_not_awaited()
 
 
 def service_health(whisper: dict[str, Any] | None, tts: dict[str, Any] | None) -> AsyncMock:
@@ -385,7 +463,7 @@ class ObservabilityTests(IsolatedDatabase):
         self.assertIn('mydgx_gateway_tokens_total{model="public-model",kind="prompt"} 7', scraped)
         self.assertIn('mydgx_gateway_tokens_total{model="public-model",kind="completion"} 3', scraped)
         self.assertIn('mydgx_gateway_model_up{model="public-model"} 1', scraped)
-        self.assertIn("mydgx_gateway_paused 0", scraped)
+        self.assertIn("mydgx_gateway_model_up", scraped)
         self.assertEqual(running["models"][0]["id"], "public-model")
         self.assertTrue(running["models"][0]["healthy"])
         self.assertIsNotNone(running["models"][0]["last_used"])
@@ -432,58 +510,6 @@ class ObservabilityTests(IsolatedDatabase):
         self.assertIn("loaded", text)
         self.assertNotIn("abc.def.ghi", text)
         self.assertNotIn("hunter2", text)
-
-
-class IdleUnloadTests(IsolatedDatabase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.original_ids = list(main_module._runtime_profile_ids)
-        main_module._idle_unload_since.clear()
-        self.addCleanup(main_module._idle_unload_since.clear)
-
-    def tearDown(self) -> None:
-        main_module._runtime_profile_ids[:] = self.original_ids
-        super().tearDown()
-
-    def test_only_opted_in_profiles_without_gateway_traffic_are_stopped(self) -> None:
-        main_module._runtime_profile_ids[:] = ["chat", "rag"]
-        main_module.save_preference(main_module.IDLE_UNLOAD_KEY, json.dumps({"chat": 1}))
-        stop = AsyncMock(side_effect=lambda profile_id: main_module._runtime_profile_ids.remove(profile_id))
-        with (
-            patch.object(main_module, "stop_runtime_profile", new=stop),
-            patch.object(main_module, "benchmark_is_active", return_value=False),
-        ):
-            self.assertEqual(asyncio.run(main_module.idle_unload_tick(1000.0)), [])
-            self.assertEqual(asyncio.run(main_module.idle_unload_tick(1030.0)), [])
-            main_module.save_preference(main_module.GATEWAY_PROFILE_ACTIVITY_KEY, json.dumps({"chat": 1050.0}))
-            self.assertEqual(asyncio.run(main_module.idle_unload_tick(1100.0)), [])
-            self.assertEqual(asyncio.run(main_module.idle_unload_tick(1111.0)), ["chat"])
-            self.assertEqual(asyncio.run(main_module.idle_unload_tick(99_999.0)), [])
-        stop.assert_awaited_once_with("chat")
-        self.assertEqual(main_module._runtime_profile_ids, ["rag"])
-        audit = db.rows("SELECT action, detail FROM audit_events WHERE action='profile.idle_unload'")
-        self.assertEqual(len(audit), 1)
-
-    def test_nothing_is_stopped_during_a_benchmark_or_without_configuration(self) -> None:
-        main_module._runtime_profile_ids[:] = ["chat"]
-        stop = AsyncMock()
-        with patch.object(main_module, "stop_runtime_profile", new=stop):
-            self.assertEqual(asyncio.run(main_module.idle_unload_tick(10_000.0)), [])
-            main_module.save_preference(main_module.IDLE_UNLOAD_KEY, json.dumps({"chat": 1}))
-            with patch.object(main_module, "benchmark_is_active", return_value=True):
-                self.assertEqual(asyncio.run(main_module.idle_unload_tick(20_000.0)), [])
-        stop.assert_not_awaited()
-
-    def test_gateway_records_profile_activity_for_real_profiles_only(self) -> None:
-        request = type("FakeRequest", (), {"state": type("State", (), {})()})()
-        gateway_module._profile_activity.clear()
-        gateway_module._profile_activity_written = float("-inf")
-        gateway_module.note_model(request, "public-model", {**CHAT_MODEL, "_profile_id": "managed-comfyui"})
-        self.assertEqual(main_module.gateway_profile_activity(), {})
-        before = time.time()
-        gateway_module.note_model(request, "public-model", {**CHAT_MODEL, "_profile_id": "chat"})
-        self.assertGreaterEqual(main_module.gateway_profile_activity()["chat"], before)
-        self.assertEqual(request.state.model_alias, "public-model")
 
 
 if __name__ == "__main__":

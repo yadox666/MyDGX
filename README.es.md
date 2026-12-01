@@ -1074,6 +1074,7 @@ Modelo completo en [Seguridad](docs/es/seguridad.md).
 - [Asistente MyDGX y su API](docs/es/asistente-mydgx.md)
 - [Benchmarks reproducibles y API](docs/es/benchmarks.md)
 - [Clientes del Gateway OpenAI](docs/es/gateway-clientes.md)
+- [Decisiones de diseño del gateway](docs/es/decisiones-gateway.md)
 - [Laboratorio IA multimodal](docs/es/laboratorio-ia.md)
 - [Conversión segura a modo servidor](docs/es/modo-servidor.md)
 - [MyDGXTray para macOS](macos/MyDGXTray/README.md)

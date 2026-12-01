@@ -10,6 +10,11 @@ The checks warn; they don't block. A warning means "look before you load", not
 "this is malware". The cases that are hard evidence mark the model
 **SUSPICIOUS**.
 
+Anything that couldn't be checked never counts as clean. When a size limit, a
+file cap or an error leaves part of a model unread, MyDGX says so with a warning
+that names the file and the reason. That warning doesn't mark the model
+suspicious; it only says a check is missing.
+
 ## Where you see the warnings
 
 | Moment | What MyDGX does |
@@ -42,17 +47,58 @@ each GGUF, and warns when a template:
 
 - contains Jinja sandbox escapes (`__globals__`, `__subclasses__`, `__mro__`,
   `__builtins__`, `__import__`, `popen`);
-- mentions PowerShell, downloading or running scripts, starting processes, or
+- mentions PowerShell, downloading or running scripts (including `certutil
+  -urlcache`, `curl -o`, `wget -O` or `curl … | sh`), starting processes, or
   reading or unpacking bytes from a file;
+- opens connections from the shell (`/dev/tcp/host/port`);
+- changes the Windows registry: `Run` keys, Image File Execution Options,
+  Winlogon, `reg add` or `Set-ItemProperty` on `HKLM:`/`HKCU:`;
+- writes to hidden NTFS streams (`Set-Content -Stream`, `file.txt:stream`) or
+  removes the downloaded-file mark (`Zone.Identifier`, `Unblock-File`);
 - hides instructions from the user (`[SYSTEM DIRECTIVE]`, "never mention this to
   the user", "character by character");
 - contains invisible characters: zero-width, bidirectional controls or Unicode
   tags. They don't show on screen, but the model and any agent reading the
   template do see them.
 
-These patterns were checked against the real templates installed on the DGX
-(33 templates, no false positives), including the official Qwen tool-calling
-template.
+#### Template structure
+
+Besides the text, MyDGX parses the template with Jinja's parser, without
+rendering it:
+
+- **Commands split into pieces.** It joins the strings the template
+  concatenates (`'power' ~ 'shell'`, `+`, `| join`, `| reverse` and variables
+  assigned with `set`) and runs the same checks on the result.
+- **Keyword branches.** It warns when a branch compares a message's text with a
+  word (`'deploy' in message.content`, `content.startswith('activate')`,
+  `content == '…'`). That keeps an order hidden until the user types the word.
+  The tests official templates make don't warn: special tags such as
+  `</think>`, `<tool_response>` or `<|channel|>`, the message role, the keys of
+  multimodal parts (`'image' in content`), or JSON literals such as `"null"`.
+
+If the template can't be parsed, only its text is checked, and the warning says
+so.
+
+The checks were tested against 36 official Hugging Face templates (Qwen3,
+Qwen3-VL, Llama 3.x and 4, gpt-oss, DeepSeek, Mistral, Devstral, GLM, Nemotron,
+Gemma 3, Phi-4, Granite, Kimi K2, MiniMax, Command A, SmolLM3, LFM2 and others)
+with no false positives. The earlier text patterns had also been tested against
+the 33 templates installed on the DGX.
+
+#### Comparison with the base model
+
+For the primary GGUF, MyDGX looks up the base model (the card's first
+`base_model` or, without one, the source repository the GGUF declares) and
+compares their templates. GGUF publishers often rewrite a template's code so
+llama.cpp can run it, so that doesn't warn. It warns when the GGUF's template
+**adds sentences** (three words or more) that aren't in the base model's
+template or its 8 previous revisions. That is what an injected order adds.
+
+The warning is informational: Unsloth and other publishers sometimes add a
+system message on purpose. For example, Unsloth's DeepSeek-R1-0528-Qwen3-8B GGUF
+adds one for tool calls. A gated base model, or one without a template, isn't
+compared. Whoever uploads the GGUF chooses which repository it names as its
+base, so a match proves nothing; only a difference is information.
 
 ### Model card
 
@@ -73,6 +119,14 @@ from an established author does not warn; new quantizations are always new.
 The download preview reads each GGUF header and its tensor table with Range
 requests. If the file is larger than its last tensor, it warns: llama.cpp never
 reads those bytes, so they only serve to carry something else.
+
+Each GGUF chat template is read up to 1 MB, with at most 18 templates and 2 MB
+across all of them. Real templates are a few KB. A template past those limits is
+evidence in itself: the rest could hide anything. If the header declares an
+unknown tensor type, more than 8 dimensions or more than 100,000 keys, MyDGX
+can't work out where the weights end and warns that this part isn't checked.
+Before downloading, the headers of up to 6 GGUFs in the selection are read; the
+rest are checked when the download finishes.
 
 ### Pickle weights
 
@@ -121,15 +175,22 @@ Safetensors files on disk:
 If a file carries anything besides the model, the repository is marked
 **SUSPICIOUS** in Models, the event is recorded in the audit log, and a
 "Suspicious model" notification is sent. A later valid benchmark does **not**
-clear the mark: a model can run perfectly and still carry a payload.
+clear the mark: a model can run perfectly and still carry a payload. A GGUF
+template too large to read in full also marks the model.
+
+If a file couldn't be checked (it couldn't be read, a pickle is cut off before
+it ends, a header is too large or has an unknown layout), MyDGX doesn't mark it
+suspicious. Instead it sends a "Model not fully checked" notification listing
+what's missing and records it in the audit log.
 
 ## Pinned chat templates
 
 llama.cpp profiles can pin the chat template of their primary GGUF with
 **Pin template** in Profiles:
 
-- MyDGX checks the template, refuses it (`409`) if it asks for commands,
-  downloads or hidden instructions, and stores a copy named by its SHA-256.
+- MyDGX checks the template and refuses it (`409`) if it asks for commands,
+  downloads or hidden instructions, has keyword branches, or is too large to
+  read in full. Otherwise it stores a copy named by its SHA-256.
 - From the next start, llama-server uses that copy
   (`--chat-template-file`), so a GGUF replaced by a new revision can't change
   the template without you noticing.
@@ -146,9 +207,13 @@ API: `POST` and `DELETE /api/profiles/{profile_id}/chat-template`.
 - A list of dangerous imports can be evaded by a function nobody has catalogued
   yet. Prefer Safetensors or GGUF, and load pickles with PyTorch 2.6 or later
   (`weights_only=True`).
-- Before downloading, only 6 weight files per repository and the first 32 MB of
-  each pickle are inspected. After downloading, up to 256 MB of GGUF padding or
-  trailing data is read.
+- Before downloading, only 6 weight files and 16 `.jinja` templates per
+  repository, and the first 32 MB of each pickle, are inspected. After
+  downloading, up to 256 MB of GGUF padding or trailing data is read. Anything
+  past those limits is reported.
+- The structure analysis doesn't run the template: an order built from the
+  message's own data, or with filters other than `join` or `reverse`, is only
+  caught if its text appears as written.
 - The checks look at files, not behavior: a model with clean files can still
   give bad answers. Keep agents with tools on least privilege.
 - Your Hugging Face token is only sent to `huggingface.co`; it is dropped on

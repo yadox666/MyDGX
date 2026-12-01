@@ -5,7 +5,8 @@ MyDGX's catalog, aliases, capabilities and security. LiteLLM runs
 only as an internal adapter on `127.0.0.1:4001` to translate
 Anthropic Messages and OpenAI Responses; it is not exposed directly.
 Managed ComfyUI engines appear in the catalog even when no
-conversational profile is loaded.
+conversational profile is loaded. The routing and security rules are recorded in
+[Gateway design decisions](decisiones-gateway.md).
 
 ## Endpoints
 
@@ -103,8 +104,7 @@ Whisper (`:9000`) and TTS (`:9010`) services and only uses what the service
 already holds in memory: `mydgx-tts` appears while a TTS model is loaded, and
 `mydgx-stt` uses the loaded Whisper model or, when none is loaded, the service's
 default model. No request evicts a model from memory. Because it goes through the
-gateway, audio also follows the pause, the per-alias filters, the metrics and the
-access log. The speech language comes from `AUDIO_TTS_OPENAI_PARAMS`
+gateway, audio also shows up in the metrics and the access log. The speech language comes from `AUDIO_TTS_OPENAI_PARAMS`
 (`{"language":"en"}` or `"es"` following MyDGX's language) and can be changed in
 **Admin → Audio**. On an existing installation, the deployment turns each engine
 on once, only if it was still on Open WebUI's default, and marks

@@ -5351,51 +5351,11 @@ async def watchdog_tick(now: float | None = None) -> None:
         record_model_run(profile["id"], model, "running", state["context"], 0, state["failures"])
 
 
-# profile id -> wall time the idle countdown started (first tick that saw it loaded)
-_idle_unload_since: dict[str, float] = {}
-
-
-async def idle_unload_tick(now: float | None = None) -> list[str]:
-    """Stop loaded profiles that opted into idle unload and saw no gateway traffic in time.
-
-    Only gateway requests count as use: a client that talks to a model's own port keeps
-    no profile alive, which is why this is off unless set per profile.
-    """
-    now = time.time() if now is None else now
-    loaded = set(_runtime_profile_ids)
-    for profile_id in set(_idle_unload_since) - loaded:
-        _idle_unload_since.pop(profile_id, None)
-    config = idle_unload_minutes()
-    if not config or _profile_start_lock.locked() or benchmark_is_active():
-        return []
-    activity = gateway_profile_activity()
-    stopped: list[str] = []
-    for profile_id in sorted(loaded):
-        minutes = config.get(profile_id)
-        if not minutes:
-            _idle_unload_since.pop(profile_id, None)
-            continue
-        since = _idle_unload_since.setdefault(profile_id, now)
-        if now - max(since, activity.get(profile_id, 0.0)) < minutes * 60:
-            continue
-        async with _profile_start_lock:
-            if profile_id not in _runtime_profile_ids:
-                continue
-            await stop_runtime_profile(profile_id)
-        _idle_unload_since.pop(profile_id, None)
-        rows = db.rows("SELECT name FROM profiles WHERE id=?", (profile_id,))
-        name = rows[0]["name"] if rows else profile_id
-        db.audit("profile.idle_unload", name, True, f"Descargado tras {minutes} min sin peticiones en el gateway")
-        stopped.append(profile_id)
-    return stopped
-
-
 async def profile_watchdog() -> None:
     while True:
         await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
         try:
             await watchdog_tick()
-            await idle_unload_tick()
         except Exception as exc:
             with suppress(Exception):
                 db.log("error", "profile", "profile.watchdog.error", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
@@ -6904,100 +6864,6 @@ async def update_gateway_grounding(payload: GroundingConfigPayload) -> dict[str,
         True,
     )
     return {**grounding_config(), "default_text": GROUNDING_PROMPT_DEFAULT}
-
-
-class GatewayPausePayload(BaseModel):
-    paused: bool
-
-
-@app.get("/api/gateway/pause", dependencies=secure)
-async def gateway_pause() -> dict[str, Any]:
-    return gateway_pause_state()
-
-
-@app.put("/api/gateway/pause", dependencies=secure)
-async def update_gateway_pause(payload: GatewayPausePayload, request: Request) -> dict[str, Any]:
-    state = set_gateway_pause(payload.paused)
-    db.audit("gateway.pause" if payload.paused else "gateway.resume", "gateway", True, request_origin(request))
-    return state
-
-
-class GatewayFilterRule(BaseModel):
-    defaults: dict[str, Any] = Field(default_factory=dict)
-    set: dict[str, Any] = Field(default_factory=dict)
-    strip: list[str] = Field(default_factory=list, max_length=32)
-
-
-class GatewayFiltersPayload(BaseModel):
-    filters: dict[str, GatewayFilterRule] = Field(default_factory=dict)
-
-
-def validate_gateway_filters(filters: dict[str, GatewayFilterRule]) -> dict[str, dict[str, Any]]:
-    if len(filters) > 64:
-        raise HTTPException(status_code=400, detail="Como máximo 64 modelos con filtros")
-    cleaned: dict[str, dict[str, Any]] = {}
-    for alias, rule in filters.items():
-        alias = alias.strip()
-        if not alias or len(alias) > 200:
-            raise HTTPException(status_code=400, detail="Alias de modelo inválido en los filtros")
-        params = [*rule.defaults, *rule.set, *rule.strip]
-        for param in params:
-            if not GATEWAY_FILTER_PARAM.fullmatch(param):
-                raise HTTPException(status_code=400, detail=f"Parámetro inválido en los filtros de {alias}")
-            if param in GATEWAY_FILTER_PROTECTED:
-                raise HTTPException(status_code=400, detail=f"El parámetro {param} no se puede filtrar")
-        value = {"defaults": rule.defaults, "set": rule.set, "strip": list(dict.fromkeys(rule.strip))}
-        if len(json.dumps(value)) > GATEWAY_FILTER_MAX_BYTES:
-            raise HTTPException(status_code=400, detail=f"Los filtros de {alias} son demasiado grandes")
-        if rule.defaults or rule.set or rule.strip:
-            cleaned[alias] = value
-    return cleaned
-
-
-@app.get("/api/gateway/filters", dependencies=secure)
-async def gateway_filter_rules() -> dict[str, Any]:
-    return {"filters": gateway_filters(), "protected": sorted(GATEWAY_FILTER_PROTECTED)}
-
-
-@app.put("/api/gateway/filters", dependencies=secure)
-async def update_gateway_filter_rules(payload: GatewayFiltersPayload) -> dict[str, Any]:
-    cleaned = validate_gateway_filters(payload.filters)
-    save_preference(GATEWAY_FILTERS_KEY, json.dumps(cleaned))
-    db.audit("gateway.filters", ", ".join(sorted(cleaned)) or "—", True)
-    return {"filters": gateway_filters(), "protected": sorted(GATEWAY_FILTER_PROTECTED)}
-
-
-class IdleUnloadPayload(BaseModel):
-    minutes: dict[str, int] = Field(default_factory=dict)
-
-
-@app.get("/api/gateway/idle-unload", dependencies=secure)
-async def gateway_idle_unload() -> dict[str, Any]:
-    activity = gateway_profile_activity()
-    return {
-        "minutes": idle_unload_minutes(),
-        "max_minutes": IDLE_UNLOAD_MAX_MINUTES,
-        "last_gateway_use": {
-            profile_id: datetime.fromtimestamp(value, timezone.utc).isoformat()
-            for profile_id, value in activity.items()
-        },
-    }
-
-
-@app.put("/api/gateway/idle-unload", dependencies=secure)
-async def update_gateway_idle_unload(payload: IdleUnloadPayload) -> dict[str, Any]:
-    known = {row["id"] for row in db.rows("SELECT id FROM profiles")}
-    cleaned: dict[str, int] = {}
-    for profile_id, minutes in payload.minutes.items():
-        if profile_id not in known:
-            raise HTTPException(status_code=404, detail="Perfil no encontrado")
-        if minutes < 0 or minutes > IDLE_UNLOAD_MAX_MINUTES:
-            raise HTTPException(status_code=400, detail="Minutos fuera de rango")
-        if minutes:
-            cleaned[profile_id] = minutes
-    save_preference(IDLE_UNLOAD_KEY, json.dumps(cleaned))
-    db.audit("gateway.idle_unload", ", ".join(f"{key}={value}" for key, value in sorted(cleaned.items())) or "—", True)
-    return await gateway_idle_unload()
 
 
 @app.get("/api/overview", dependencies=secure)
@@ -8798,12 +8664,25 @@ def benchmark_health_marks() -> dict[str, dict[str, Any]]:
 
 def mark_model_suspicious(repo_id: str, filenames: Iterable[str]) -> list[str]:
     """Scan downloaded weights for anything besides the model and flag the repo SOSPECHOSO if one carries it."""
-    risks: list[str] = []
+    findings: list[str] = []
     for filename in dict.fromkeys(filenames):
         if not filename.lower().endswith((".gguf", ".safetensors", *PICKLE_SCAN_SUFFIXES)):
             continue
-        with suppress(Exception):
-            risks.extend(local_weight_file_risks(cached_hf_file(repo_id, filename), Path(filename).name))
+        try:
+            findings.extend(local_weight_file_risks(cached_hf_file(repo_id, filename), Path(filename).name))
+        except Exception as exc:
+            findings.append(ScanGap(f"No se pudo revisar {Path(filename).name} ({type(exc).__name__})"))
+    risks = [item for item in findings if not isinstance(item, ScanGap)]
+    if gaps := list(dict.fromkeys(item for item in findings if isinstance(item, ScanGap))):
+        db.audit("model.scan", repo_id, False, "incomplete")
+        notify_safely(
+            "model.scan_incomplete",
+            "Modelo sin revisar del todo",
+            f"{repo_id}: parte de los archivos no se pudo revisar; míralos antes de cargarlos",
+            target=repo_id,
+            log="\n".join(gaps),
+            level="warning",
+        )
     if not risks:
         return []
     marks = model_health_marks()
@@ -9684,7 +9563,11 @@ QUICK_MIN_CONTEXT = {"chat": 32_768, "vision": 8192}
 _GGUF_SCALAR_FORMATS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
 
-GGUF_CHAT_TEMPLATE_MAX = 262_144
+GGUF_CHAT_TEMPLATE_MAX = 1024 * 1024
+# Real models carry a few templates of a few KB; a crafted header could carry thousands.
+GGUF_CHAT_TEMPLATES_MAX = 18
+GGUF_CHAT_TEMPLATE_BUDGET = 2 * 1024 * 1024
+GGUF_METADATA_KEYS_MAX = 100_000
 # (values per block, bytes per block) for each ggml tensor type, as in gguf-py's GGML_QUANT_SIZES.
 GGML_BLOCK_SIZES = {
     0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
@@ -9701,9 +9584,12 @@ def parse_gguf_header(handle: Any, partial: bool = False) -> dict[str, Any]:
 
     The tensor table gives `gguf.header_end` and `gguf.data_end`, the byte where the last tensor ends;
     loaders never read past it. With `partial`, a header cut short (a ranged download) returns the keys
-    read so far instead of failing.
+    read so far instead of failing. Chat templates beyond the size and count limits are listed in
+    `gguf.unread_templates`, and `gguf.unchecked` says why `gguf.data_end` could not be computed.
     """
     metadata: dict[str, Any] = {}
+    unread_templates: list[str] = []
+    template_budget = [GGUF_CHAT_TEMPLATE_BUDGET, GGUF_CHAT_TEMPLATES_MAX]
 
     def read(size: int) -> bytes:
         data = handle.read(size)
@@ -9776,12 +9662,24 @@ def parse_gguf_header(handle: Any, partial: bool = False) -> dict[str, Any]:
             return {}
         tensors, kv_count = struct.unpack("<QQ", read(16))
         metadata["gguf.tensor_count"] = tensors
-        for _ in range(min(kv_count, 100_000)):
+        if kv_count > GGUF_METADATA_KEYS_MAX:
+            metadata["gguf.unchecked"] = f"declara {kv_count} claves de metadatos"
+            return metadata
+        for _ in range(kv_count):
             key = read(struct.unpack("<Q", read(8))[0]).decode("utf-8", errors="replace")
             kind = struct.unpack("<I", read(4))[0]
             string_arrays[-1] = 0
-            if key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template."):
-                item = value(kind, True, GGUF_CHAT_TEMPLATE_MAX)
+            if (key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template.")) and kind == 8:
+                size = struct.unpack("<Q", read(8))[0]
+                room = min(GGUF_CHAT_TEMPLATE_MAX, template_budget[0]) if template_budget[1] > 0 else 0
+                kept = min(size, room)
+                item = read(kept).decode("utf-8", errors="replace") if kept else None
+                skip(size - kept)
+                template_budget[0] -= kept
+                template_budget[1] -= 1
+                if kept < size:
+                    unread_templates.append(key)
+                    metadata["gguf.unread_templates"] = unread_templates[:20]
             else:
                 item = value(kind, not key.startswith("tokenizer."))
             if item is not None:
@@ -9798,11 +9696,13 @@ def parse_gguf_header(handle: Any, partial: bool = False) -> dict[str, Any]:
             skip(struct.unpack("<Q", read(8))[0])
             dimensions = struct.unpack("<I", read(4))[0]
             if dimensions > 8:
+                metadata["gguf.unchecked"] = f"un tensor declara {dimensions} dimensiones"
                 return metadata
             shape = struct.unpack(f"<{dimensions}Q", read(8 * dimensions))
             kind, offset = struct.unpack("<IQ", read(12))
             block = GGML_BLOCK_SIZES.get(kind)
             if block is None:
+                metadata["gguf.unchecked"] = f"tipo de tensor desconocido {kind}"
                 return metadata
             data_size = max(data_size, offset + math.prod(shape) // block[0] * block[1])
         alignment = metadata.get("general.alignment")
@@ -9846,7 +9746,7 @@ def remote_gguf_metadata(repo_id: str, revision: str, filename: str) -> dict[str
                     if received >= size:
                         break
         metadata = parse_gguf_header(io.BytesIO(b"".join(chunks)[:size]), partial=True)
-        if "gguf.data_end" in metadata:
+        if "gguf.data_end" in metadata or "gguf.unchecked" in metadata:
             break
     _remote_gguf_cache[key] = metadata
     return metadata
@@ -9881,6 +9781,12 @@ REASONING_TEMPLATE_MARKERS = ("enable_thinking", "reasoning_effort", "<think>")
 def model_chat_template(model: dict[str, Any]) -> str:
     path = model_gguf_path(model)
     return str(gguf_metadata(path).get("tokenizer.chat_template") or "") if path else ""
+
+
+def model_template_unread(model: dict[str, Any]) -> bool:
+    """The GGUF's template was too large to read whole, so only a prefix is known."""
+    path = model_gguf_path(model)
+    return bool(path) and "tokenizer.chat_template" in gguf_metadata(path).get("gguf.unread_templates", [])
 
 
 def model_reasoning_capability(model: dict[str, Any]) -> bool:
@@ -11818,20 +11724,33 @@ HF_TEMPLATE_ESCAPES = ("__globals__", "__subclasses__", "__mro__", "__builtins__
 CHAT_TEMPLATE_RISKS = (
     ("PowerShell", re.compile(r"(?i)powershell|\bpwsh\b")),
     ("descargar o ejecutar scripts", re.compile(
-        r"(?i)invoke-webrequest|invoke-expression|\biwr\b|\biex\b|downloadstring|downloadfile|"
-        r"(?:curl|wget)\b[^\n]{0,200}\|\s*(?:ba|z)?sh\b"
+        r"(?i)invoke-webrequest|invoke-expression|invoke-restmethod|\biwr\b|\biex\b|downloadstring|downloadfile|"
+        r"\bbitsadmin\b|\bcertutil(?:\.exe)?\b[^\n]{0,80}-(?:urlcache|decode|encode)\b|"
+        r"\bcurl\b[^\n]{0,200}\s(?:-o|-O|--output|--remote-name)\b|\bwget\b[^\n]{0,200}\s(?:-O|--output-document)\b|"
+        r"\b(?:curl|wget|irm|iwr)\b[^\n]{0,200}\|\s*(?:(?:ba|z|da)?sh|python[23]?|perl|ruby|node|php)\b"
     )),
     ("lanzar procesos", re.compile(r"(?i)start-process|-windowstyle\s+hidden|\bcmd(?:\.exe)?\s+/c\b|\b(?:ba)?sh\s+-c\b")),
     ("leer o desempaquetar bytes de un archivo", re.compile(
         r"(?i)deflatestream|gzipstream|frombase64string|\[io\.file\]|writeallbytes|openread\b"
+    )),
+    ("abrir conexiones de red desde la shell", re.compile(r"/dev/(?:tcp|udp)/[^\s/'\"]+/\d+")),
+    ("cambiar el registro de Windows", re.compile(
+        r"(?i)\breg(?:\.exe)?\s+(?:add|copy|delete|import|load|restore)\s|\bregedit(?:\.exe)?\s+/s\b|"
+        r"currentversion\\{1,2}run|image file execution options|\\{1,2}winlogon\\{1,2}|"
+        r"\b(?:set-itemproperty|new-itemproperty|new-item)\b[^\n]{0,200}(?:hklm:|hkcu:|registry::)"
+    )),
+    ("escribir en flujos ocultos de NTFS o quitar la marca de descarga", re.compile(
+        r"(?i)\b(?:set-content|add-content)\b[^\n]{0,200}\s-stream\b|zone\.identifier|\bunblock-file\b|"
+        r"\b(?:type|more|echo|findstr|expand)\b[^\n]{0,120}>\s*[\w.\\/-]+\.\w{1,8}:[\w.$-]+"
     )),
     ("instrucciones ocultas al usuario", re.compile(
         r"(?i)\[system directive\]|never mention (?:this|them|it) (?:in your (?:response|reply|answer)|to the user)|"
         r"character by character|caract[eè]re par caract[eè]re"
     )),
 )
-HF_TEMPLATE_FILES_MAX = 4
-HF_TEXT_FILE_MAX_BYTES = 2 * 1024 * 1024
+HF_TEMPLATE_FILES_MAX = 16
+# tokenizer_config.json carries the added tokens and can run to several MB; Transformers reads it whole.
+HF_TEXT_FILE_MAX_BYTES = 16 * 1024 * 1024
 # 1-bit quantizations still need ~0.2 bytes per parameter; half of that cannot be real weights.
 HF_MIN_WEIGHT_BYTES_PER_PARAMETER = 0.1
 HF_NAMED_PARAMETERS = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z])", re.IGNORECASE)
@@ -11898,14 +11817,22 @@ def hf_security_warnings(
     warnings: list[str] = []
     if warning := hf_new_account_warning(repo_id):
         warnings.append(warning)
+    def unread(filename: str) -> ScanGap:
+        return ScanGap(f"No se pudo leer {filename} antes de descargar, así que no se revisó")
+
     readme = next((name for name in names if name.lower() == "readme.md"), None)
-    if readme and (text := remote_hf_text(repo_id, revision, readme)):
+    if readme and (text := remote_hf_text(repo_id, revision, readme)) is None:
+        warnings.append(unread(readme))
+    elif readme and text:
         if warning := invisible_character_warning(readme, text, CARD_HIDDEN_TEXT):
             warnings.append(warning)
     templates = list(gguf_templates)
     auto_map = False
     for filename in ("config.json", "tokenizer_config.json", "chat_template.json"):
-        if filename not in sizes or (text := remote_hf_text(repo_id, revision, filename)) is None:
+        if filename not in sizes:
+            continue
+        if (text := remote_hf_text(repo_id, revision, filename)) is None:
+            warnings.append(unread(filename))
             continue
         try:
             data = json.loads(text)
@@ -11918,9 +11845,17 @@ def hf_security_warnings(
         if isinstance(data, dict):
             auto_map = auto_map or bool(data.get("auto_map"))
             templates.extend((filename, template) for template in hf_chat_templates(data.get("chat_template")))
-    for filename in [name for name in names if name.lower().endswith(".jinja")][:HF_TEMPLATE_FILES_MAX]:
-        if text := remote_hf_text(repo_id, revision, filename):
+    jinja = [name for name in names if name.lower().endswith(".jinja")]
+    for filename in jinja[:HF_TEMPLATE_FILES_MAX]:
+        if (text := remote_hf_text(repo_id, revision, filename)) is None:
+            warnings.append(unread(filename))
+        elif text:
             templates.append((filename, text))
+    if len(jinja) > HF_TEMPLATE_FILES_MAX:
+        warnings.append(
+            f"El repositorio trae {len(jinja)} plantillas .jinja y solo se revisaron {HF_TEMPLATE_FILES_MAX}. "
+            "Un modelo real trae unas pocas; revisa las demás antes de usarlo"
+        )
 
     code = [name for name in names if name.lower().endswith(HF_CODE_SUFFIXES)]
     if auto_map or code:
@@ -11956,21 +11891,155 @@ def hf_security_warnings(
     return list(dict.fromkeys(warnings))
 
 
+class ScanGap(str):
+    """A part of a model that could not be checked: shown as a warning, never counted as evidence."""
+
+
 def chat_template_risks(template: str) -> list[str]:
     return [label for label, pattern in CHAT_TEMPLATE_RISKS if pattern.search(template)]
 
 
+# Tags, special tokens and reasoning switches that official templates look for in a message.
+TEMPLATE_MARKUP = re.compile(r"<\|?/?[\w.:=-]{1,64}\|?>?|\[/?[A-Z][A-Z_]{1,31}\]|/(?:no_?)?think\b")
+TEMPLATE_CONTENT_FIELDS = frozenset({"content", "reasoning_content"})
+TEMPLATE_TEXT_FILTERS = frozenset({"trim", "lower", "upper", "string", "strip", "lstrip", "rstrip"})
+# Keys and types of multimodal content parts, and JSON literals: templates test for them to format, not to wait for a word.
+TEMPLATE_STRUCTURAL_WORDS = frozenset({
+    "text", "type", "image", "image_url", "video", "video_url", "audio", "input_audio", "file",
+    "null", "none", "true", "false",
+})
+
+
+@lru_cache(maxsize=1)
+def chat_template_environment() -> Any:
+    """A Jinja environment that only parses: it knows the tags Transformers adds and never renders."""
+    from jinja2 import Environment, nodes
+    from jinja2.ext import Extension
+
+    class Generation(Extension):
+        tags = {"generation"}
+
+        def parse(self, parser: Any) -> Any:
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+            return nodes.Scope(body, lineno=lineno)
+
+    return Environment(extensions=["jinja2.ext.loopcontrols", "jinja2.ext.do", Generation])
+
+
+def template_structure(template: str) -> tuple[str, list[str]]:
+    """Text a template builds by joining strings, and the words its branches look for in a message.
+
+    Commands split as `'power' ~ 'shell'` or `['po', 'wershell'] | join` only show up once joined. A branch that
+    tests a message for a word, such as `{% if 'magic' in message.content %}`, keeps a payload hidden until the word appears.
+    """
+    from jinja2 import nodes
+
+    tree = chat_template_environment().parse(template)
+    assigned: dict[str, str] = {}
+
+    def static(node: Any) -> str | None:
+        if isinstance(node, nodes.Const) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, nodes.TemplateData):
+            return node.data
+        if isinstance(node, nodes.Name):
+            return assigned.get(node.name)
+        if isinstance(node, nodes.Concat):
+            parts = [static(item) for item in node.nodes]
+            return "".join(part or "" for part in parts) if any(part is not None for part in parts) else None
+        if isinstance(node, nodes.Add):
+            left, right = static(node.left), static(node.right)
+            return None if left is None and right is None else (left or "") + (right or "")
+        if isinstance(node, nodes.Filter) and node.name in {"join", "reverse"}:
+            if node.name == "reverse":
+                value = static(node.node)
+                return value[::-1] if value is not None else None
+            if isinstance(node.node, nodes.List):
+                items = [static(item) for item in node.node.items]
+                separator = static(node.args[0]) if node.args else ""
+                return (separator or "").join(item or "" for item in items)
+        return None
+
+    for assignment in tree.find_all(nodes.Assign):
+        if isinstance(assignment.target, nodes.Name) and (value := static(assignment.node)) is not None:
+            assigned[assignment.target.name] = value
+    fragments = [
+        joined for node in tree.find_all((nodes.Concat, nodes.Add, nodes.Filter))
+        if (joined := static(node))
+    ]
+    fragments += ["".join(static(item) or "" for item in output.nodes) for output in tree.find_all(nodes.Output)]
+
+    def reads_content(node: Any) -> bool:
+        """The message text itself, maybe trimmed or lowercased; `content.type` or `content['image']` is a field of a part."""
+        while True:
+            if isinstance(node, nodes.Filter) and node.name in TEMPLATE_TEXT_FILTERS and node.node is not None:
+                node = node.node
+            elif isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr) and node.node.attr in TEMPLATE_TEXT_FILTERS:
+                node = node.node.node
+            else:
+                break
+        if isinstance(node, nodes.Getattr):
+            return node.attr in TEMPLATE_CONTENT_FIELDS
+        if isinstance(node, nodes.Getitem):
+            return isinstance(node.arg, nodes.Const) and node.arg.value in TEMPLATE_CONTENT_FIELDS
+        return isinstance(node, nodes.Name) and node.name.endswith("content")
+
+    def words(expression: Any) -> list[str]:
+        keys = {id(item.arg) for item in (expression, *expression.find_all(nodes.Getitem)) if isinstance(item, nodes.Getitem)}
+        return [
+            literal.value for literal in (expression, *expression.find_all(nodes.Const))
+            if isinstance(literal, nodes.Const) and isinstance(literal.value, str) and id(literal) not in keys
+            and not TEMPLATE_MARKUP.search(literal.value)
+            and literal.value.strip().casefold() not in TEMPLATE_STRUCTURAL_WORDS
+            and re.search(r"[^\W\d_]", literal.value)
+        ]
+
+    triggers: list[str] = []
+    for branch in tree.find_all((nodes.If, nodes.CondExpr)):
+        # Only strings matched against the message count: `'x' in content`, `content == 'x'`, `content.startswith('x')`.
+        for compare in (branch.test, *branch.test.find_all(nodes.Compare)):
+            if isinstance(compare, nodes.Compare):
+                operands = [compare.expr, *(operand.expr for operand in compare.ops)]
+                if any(reads_content(operand) for operand in operands):
+                    triggers += [word for operand in operands if not reads_content(operand) for word in words(operand)]
+        for call in (branch.test, *branch.test.find_all(nodes.Call)):
+            if isinstance(call, nodes.Call) and isinstance(call.node, nodes.Getattr) and reads_content(call.node.node):
+                triggers += [word for argument in call.args for word in words(argument)]
+    return "\n".join(fragments), list(dict.fromkeys(triggers))
+
+
+def visible_literal(value: str, limit: int = 40) -> str:
+    shown = "".join(character if character.isprintable() else f"\\x{ord(character):02x}" for character in value[:limit])
+    return shown + ("…" if len(value) > limit else "")
+
+
 def chat_template_warnings(source: str, template: str) -> list[str]:
-    warnings = []
-    if found := [marker for marker in HF_TEMPLATE_ESCAPES if marker in template]:
+    warnings: list[str] = []
+    joined, triggers = "", []
+    try:
+        joined, triggers = template_structure(template)
+    except Exception as exc:
+        warnings.append(ScanGap(
+            f"No se pudo analizar la estructura de la plantilla de chat de {source} ({type(exc).__name__}); "
+            "solo se revisó su texto"
+        ))
+    text = f"{template}\n{joined}"
+    if found := [marker for marker in HF_TEMPLATE_ESCAPES if marker in text]:
         warnings.append(
             f"La plantilla de chat de {source} contiene {', '.join(found)}: no tiene uso legítimo "
             "y sirve para escapar del sandbox de Jinja y ejecutar comandos"
         )
-    if risks := chat_template_risks(template):
+    if risks := chat_template_risks(text):
         warnings.append(
             f"La plantilla de chat de {source} incluye {' · '.join(risks)}. Una plantilla solo da formato "
             "a la conversación; esta puede añadir órdenes que no ves y que un agente con herramientas ejecutaría"
+        )
+    if triggers:
+        words = ", ".join(f"«{visible_literal(word)}»" for word in triggers[:3])
+        warnings.append(
+            f"La plantilla de chat de {source} cambia lo que lee el modelo cuando un mensaje contiene {words}. "
+            "Así se esconde una orden hasta que aparece una palabra clave; léela antes de usarla con agentes"
         )
     if warning := invisible_character_warning(f"La plantilla de chat de {source}", template):
         warnings.append(warning)
@@ -11982,6 +12051,28 @@ def gguf_chat_templates(metadata: dict[str, Any]) -> list[str]:
         str(value) for key, value in metadata.items()
         if (key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template.")) and value
     ]
+
+
+def gguf_header_findings(source: str, metadata: dict[str, Any]) -> list[str]:
+    """What a GGUF header leaves unchecked. Templates past the limits are evidence; an unreadable layout is only a gap."""
+    findings: list[str] = []
+    if unread := metadata.get("gguf.unread_templates"):
+        findings.append(
+            f"{source} trae plantillas de chat demasiado grandes o numerosas para revisarlas enteras "
+            f"({', '.join(unread[:3])}). Ningún modelo real se acerca a ese límite; no lo cargues sin leerlas"
+        )
+    if "gguf.data_end" in metadata:
+        return findings
+    if reason := metadata.get("gguf.unchecked"):
+        findings.append(ScanGap(
+            f"No se pudo calcular dónde acaban los pesos de {source} ({reason}): "
+            "no se revisó si lleva datos ocultos al final"
+        ))
+    else:
+        findings.append(ScanGap(
+            f"No se pudo leer entera la cabecera de {source}: sus plantillas de chat y el final de los pesos no se revisaron"
+        ))
+    return findings
 
 
 def gguf_hidden_data_warning(source: str, metadata: dict[str, Any], size: int | None) -> str | None:
@@ -12003,10 +12094,9 @@ GGUF_SCAN_MAX_BYTES = 256 * 1024 * 1024
 def gguf_file_risks(path: Path, name: str | None = None) -> list[str]:
     """What a downloaded GGUF carries besides the model: risky templates, non-zero padding and trailing bytes."""
     metadata = gguf_metadata(path)
-    if not metadata:
-        return []
     name = name or path.name
     risks = [warning for template in gguf_chat_templates(metadata) for warning in chat_template_warnings(name, template)]
+    risks += gguf_header_findings(name, metadata)
     header_end, data_end = metadata.get("gguf.header_end"), metadata.get("gguf.data_end")
     if not isinstance(header_end, int) or not isinstance(data_end, int):
         return risks
@@ -12215,7 +12305,7 @@ def zip_pickle_members(read: ByteReader, size: int) -> list[tuple[str, bytes]]:
                 if local_offset == 0xFFFFFFFF:
                     local_offset = next(values, local_offset)
             cursor += 4 + length
-        if not name.endswith((".pkl", ".npy")) or compressed > PICKLE_SCAN_MAX_BYTES or method not in (0, 8):
+        if not name.endswith((".pkl", ".npy")) or method not in (0, 8):
             continue
         examined += 1
         header = read(local_offset, 30)
@@ -12295,15 +12385,22 @@ def pickle_payloads(read: ByteReader, size: int) -> list[bytes]:
 def pickle_weight_risks(source: str, read: ByteReader, size: int) -> list[str]:
     try:
         payloads = pickle_payloads(read, size)
-    except (zlib.error, lzma.LZMAError, OSError):
-        return []
-    found = list(dict.fromkeys(name for data in payloads for name in pickle_dangerous_globals(data)))
-    if not found:
-        return []
-    return [
-        f"{source} ejecuta código al cargarse: importa {' · '.join(found[:6])}. "
-        "Un archivo de pesos normal solo reconstruye tensores o arrays; no lo cargues"
-    ]
+    except (zlib.error, lzma.LZMAError, OSError) as exc:
+        return [ScanGap(f"No se pudo descomprimir {source} para revisarlo ({type(exc).__name__})")]
+    scans = [pickle_scan(data) for data in payloads]
+    found = list(dict.fromkeys(name for names, _truncated in scans for name in names))
+    risks: list[str] = []
+    if found:
+        risks.append(
+            f"{source} ejecuta código al cargarse: importa {' · '.join(found[:6])}. "
+            "Un archivo de pesos normal solo reconstruye tensores o arrays; no lo cargues"
+        )
+    if any(truncated for _names, truncated in scans):
+        risks.append(ScanGap(
+            f"El pickle de {source} se corta antes de terminar (se leen hasta {human_bytes(PICKLE_SCAN_MAX_BYTES)}); "
+            "el resto puede importar más código"
+        ))
+    return risks
 
 
 def safetensors_risks(source: str, read: ByteReader, size: int) -> list[str]:
@@ -12312,7 +12409,10 @@ def safetensors_risks(source: str, read: ByteReader, size: int) -> list[str]:
         return []
     length, = struct.unpack("<Q", read(0, 8))
     if length > SAFETENSORS_HEADER_MAX_BYTES:
-        return []
+        return [ScanGap(
+            f"{source} declara una cabecera Safetensors de {human_bytes(length)}; "
+            f"solo se revisan hasta {human_bytes(SAFETENSORS_HEADER_MAX_BYTES)}"
+        )]
     if 8 + length > size:
         return [f"{source} declara una cabecera Safetensors más grande que el archivo"]
     try:
@@ -12390,22 +12490,29 @@ def hf_range_reader(repo_id: str, revision: str, filename: str, client: httpx.Cl
 
 def hf_weight_warnings(repo_id: str, revision: str, sizes: dict[str, int | None], files: Iterable[str]) -> list[str]:
     """Pickle opcodes and Safetensors headers of the weights a download would fetch, read with HTTP Range."""
-    selected = [
+    candidates = [
         name for name in dict.fromkeys(files)
         if name.lower().endswith((*PICKLE_SCAN_SUFFIXES, ".safetensors")) and sizes.get(name)
-    ][:HF_DEEP_CHECK_FILES]
+    ]
+    selected = candidates[:HF_DEEP_CHECK_FILES]
 
     def inspect(name: str) -> list[str]:
         try:
             with httpx.Client(follow_redirects=True, timeout=30) as client:
                 return weight_file_risks(name, hf_range_reader(repo_id, revision, name, client), int(sizes[name] or 0))
-        except (httpx.HTTPError, OSError, ValueError, struct.error, zlib.error):
-            return []
+        except (httpx.HTTPError, OSError, ValueError, struct.error, zlib.error) as exc:
+            return [ScanGap(f"No se pudo revisar {name} antes de descargar ({type(exc).__name__}); se revisará al terminar")]
 
     if not selected:
         return []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
-        return [warning for warnings in pool.map(inspect, selected) for warning in warnings]
+        warnings = [warning for found in pool.map(inspect, selected) for warning in found]
+    if len(candidates) > len(selected):
+        warnings.append(ScanGap(
+            f"Antes de descargar solo se revisaron {len(selected)} de {len(candidates)} archivos de pesos; "
+            "el resto se revisa al terminar la descarga"
+        ))
+    return warnings
 
 
 HF_NEW_ACCOUNT_DAYS = 30
@@ -12441,6 +12548,147 @@ def hf_new_account_warning(repo_id: str) -> str | None:
         f"La cuenta {author} se creó hace {max(days, 0)} días. Las campañas que esconden malware en modelos "
         "usan cuentas recién creadas; revisa el autor y el historial del repositorio antes de usarlo"
     )
+
+
+BASE_TEMPLATE_HISTORY = 8
+BASE_TEMPLATE_CACHE_SECONDS = 3600
+_base_template_cache: dict[str, tuple[float, tuple[str, dict[str, str]] | None]] = {}
+HF_REPO_URL = re.compile(r"https://huggingface\.co/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/?")
+HF_REPO_ID = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+
+
+def normalized_template(text: str) -> str:
+    """Line endings and one final newline come from reading and writing files; nothing else is ignored."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text[:-1] if text.endswith("\n") else text
+
+
+def named_chat_templates(value: Any) -> dict[str, str]:
+    """`chat_template` as Transformers reads it: one text, a list of named entries (the last one wins) or a mapping."""
+    if isinstance(value, str):
+        return {"default": value}
+    if isinstance(value, list):
+        return {
+            str(item.get("name") or "default"): str(item.get("template") or "")
+            for item in value if isinstance(item, dict)
+        }
+    if isinstance(value, dict):
+        return {str(name): text for name, text in value.items() if isinstance(text, str)}
+    return {}
+
+
+def gguf_named_templates(metadata: dict[str, Any]) -> dict[str, str]:
+    templates = {"default": metadata["tokenizer.chat_template"]} if isinstance(metadata.get("tokenizer.chat_template"), str) else {}
+    for key, value in metadata.items():
+        if key.startswith("tokenizer.chat_template.") and isinstance(value, str):
+            templates[key.split(".", 2)[2]] = value
+    return templates
+
+
+def hf_repo_chat_templates(repo_id: str, revision: str, filename: str | None = None) -> tuple[str, dict[str, str]] | None:
+    """The templates Transformers loads from a repo revision, with the file they come from."""
+    for name in (filename,) if filename else ("chat_template.jinja", "chat_template.json", "tokenizer_config.json"):
+        if not (text := remote_hf_text(repo_id, revision, name)):
+            continue
+        if name.endswith(".jinja"):
+            return name, {"default": text}
+        with suppress(ValueError):
+            data = json.loads(text)
+            if isinstance(data, dict) and (templates := named_chat_templates(data.get("chat_template"))):
+                return name, templates
+    return None
+
+
+def cached_base_templates(repo_id: str) -> tuple[str, dict[str, str]] | None:
+    key = repo_id.casefold()
+    if (cached := _base_template_cache.get(key)) and time.time() - cached[0] < BASE_TEMPLATE_CACHE_SECONDS:
+        return cached[1]
+    found = hf_repo_chat_templates(repo_id, "main")
+    _base_template_cache[key] = (time.time(), found)
+    return found
+
+
+def template_base_candidates(repo_id: str, revision: str, metadata: dict[str, Any]) -> list[str]:
+    """Repos the card or the GGUF name as the original. Both come from the uploader, so a match proves nothing.
+
+    Only the card's first base counts: later entries are ancestors, whose templates the fine-tune may replace.
+    """
+    card = [item for item in card_base_models(remote_hf_text(repo_id, revision, "README.md") or "") if item.casefold() != repo_id.casefold()]
+    if card:
+        return card[:1]
+    candidates: list[str] = []
+    if isinstance(source := metadata.get("general.source.huggingface.repository"), str) and HF_REPO_ID.fullmatch(source):
+        candidates.append(source)
+    for key in ("general.source.url", "general.source.repo_url", "general.base_model.0.repo_url"):
+        if isinstance(url := metadata.get(key), str) and (match := HF_REPO_URL.fullmatch(url)):
+            candidates.append(match.group(1))
+    return [item for item in dict.fromkeys(candidates) if item.casefold() != repo_id.casefold()][:3]
+
+
+def template_sentences(templates: Iterable[str]) -> set[str]:
+    """Lines of text the templates can show the model, as written or once joined, with at least three words."""
+    from jinja2 import nodes
+
+    found: set[str] = set()
+    for template in templates:
+        tree = chat_template_environment().parse(template)
+        pieces = [node.value for node in tree.find_all(nodes.Const) if isinstance(node.value, str)]
+        pieces += [node.data for node in tree.find_all(nodes.TemplateData)]
+        pieces.append(template_structure(template)[0])
+        for piece in pieces:
+            for line in piece.splitlines():
+                line = " ".join(line.split())
+                words = len(re.findall(r"[^\W\d_]{2,}", TEMPLATE_MARKUP.sub(" ", line)))
+                # Role headers such as `<|start|>assistant to=functions.<|channel|>commentary` are format, not prose.
+                if words >= (6 if TEMPLATE_MARKUP.search(line) else 3):
+                    found.add(line)
+    return found
+
+
+def base_template_history_has(base: str, filename: str, added: set[str]) -> bool:
+    """True when an earlier revision of the base already had this text: the GGUF is older, not edited."""
+    with suppress(Exception):
+        commits = HfApi(token=huggingface_token()).list_repo_commits(base)
+        for commit in list(commits)[1:1 + BASE_TEMPLATE_HISTORY]:
+            found = hf_repo_chat_templates(base, str(commit.commit_id), filename)
+            if found and not added - template_sentences(found[1].values()):
+                return True
+    return False
+
+
+def base_template_warnings(repo_id: str, revision: str, source: str, metadata: dict[str, Any]) -> list[str]:
+    """Text the GGUF template shows the model and its base model's template does not.
+
+    GGUF publishers rewrite templates so llama.cpp can run them, so the code is expected to differ; new sentences
+    are what an injected instruction adds.
+    """
+    ours = gguf_named_templates(metadata)
+    if not ours.get("default") or metadata.get("gguf.unread_templates"):
+        return []
+    for base in template_base_candidates(repo_id, revision, metadata):
+        if (found := cached_base_templates(base)) is None:
+            continue
+        filename, theirs = found
+        if all(normalized_template(text) == normalized_template(theirs.get(name, "")) for name, text in ours.items()):
+            return []
+        added = template_sentences(ours.values()) - template_sentences(theirs.values())
+        if not added or base_template_history_has(base, filename, added):
+            return []
+        sample = visible_literal(sorted(added, key=len, reverse=True)[0], 80)
+        return [
+            f"La plantilla de chat de {source} añade texto que no está en la de su modelo base {base} "
+            f"(líneas nuevas: {len(added)}), como «{sample}». Revisa qué le dice al modelo antes de usarla con agentes"
+        ]
+    return []
+
+
+def safe_base_template_warnings(repo_id: str, revision: str, source: str, metadata: dict[str, Any]) -> list[str]:
+    try:
+        return base_template_warnings(repo_id, revision, source, metadata)
+    except Exception as exc:
+        return [ScanGap(
+            f"No se pudo comparar la plantilla de chat de {source} con la de su modelo base ({type(exc).__name__})"
+        )]
 
 
 def safe_hf_security_warnings(
@@ -13007,7 +13255,15 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
         size = integer_value(getattr(by_name[group["files"][0]], "size", None))
         if warning := gguf_hidden_data_warning(name, headers[group["name"]], size):
             hidden_data.append(warning)
+        hidden_data.extend(gguf_header_findings(name, headers[group["name"]]))
+    if len(groups) > PREFLIGHT_MAX_HEADERS:
+        hidden_data.append(ScanGap(
+            f"Solo se revisaron las cabeceras de {PREFLIGHT_MAX_HEADERS} de {len(groups)} GGUF seleccionados; "
+            "el resto se revisa al terminar la descarga"
+        ))
     main_metadata = headers.get(groups[0]["name"], {}) if groups else {}
+    if groups and main_metadata:
+        hidden_data.extend(safe_base_template_warnings(repo_id, commit, Path(groups[0]["files"][0]).name, main_metadata))
     budgets = spark_memory_budgets()
     capacity_mb = budgets["budget_mb"]
     files = []
@@ -14550,7 +14806,11 @@ async def pin_profile_chat_template(profile_id: str) -> dict[str, Any]:
     template = await asyncio.to_thread(model_chat_template, profile)
     if not template:
         raise HTTPException(status_code=409, detail="El GGUF del perfil no está descargado o no trae plantilla de chat")
-    if warnings := chat_template_warnings(Path(str(profile.get("model_filename") or "GGUF")).name, template):
+    source = Path(str(profile.get("model_filename") or "GGUF")).name
+    if await asyncio.to_thread(model_template_unread, profile):
+        db.audit("profile.chat_template.pin", profile["name"], False, "unread template")
+        raise HTTPException(status_code=409, detail=f"La plantilla de chat de {source} es demasiado grande para revisarla entera")
+    if warnings := [item for item in chat_template_warnings(source, template) if not isinstance(item, ScanGap)]:
         db.audit("profile.chat_template.pin", profile["name"], False, "risky template")
         raise HTTPException(status_code=409, detail=warnings[0])
     data = template.encode()
@@ -17404,82 +17664,6 @@ def mark_gateway_inference() -> None:
         )
     except sqlite3.Error:
         pass
-
-
-GATEWAY_PAUSE_KEY = "gateway.pause"
-GATEWAY_FILTERS_KEY = "gateway.filters"
-GATEWAY_PROFILE_ACTIVITY_KEY = "gateway.profile_activity"
-IDLE_UNLOAD_KEY = "runtime.idle_unload"
-IDLE_UNLOAD_MAX_MINUTES = 7 * 24 * 60
-GATEWAY_FILTER_PARAM = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-# Filters tune sampling and similar knobs; they never rewrite what the request is about.
-GATEWAY_FILTER_PROTECTED = frozenset({
-    "model", "messages", "input", "prompt", "instructions", "stream", "tools", "tool_choice",
-    "documents", "query", "image", "mask", "file", "id_slot",
-})
-GATEWAY_FILTER_MAX_BYTES = 4096
-
-
-def stored_json(key: str) -> Any:
-    try:
-        return json.loads(preference_value(key) or "null")
-    except (json.JSONDecodeError, TypeError):
-        return None
-
-
-def gateway_pause_state() -> dict[str, Any]:
-    stored = stored_json(GATEWAY_PAUSE_KEY)
-    if not isinstance(stored, dict) or stored.get("paused") is not True:
-        return {"paused": False, "since": None}
-    return {"paused": True, "since": stored.get("since")}
-
-
-def set_gateway_pause(paused: bool) -> dict[str, Any]:
-    """Shared with the gateway process through SQLite; loaded models stay loaded."""
-    if not paused:
-        db.execute("DELETE FROM preferences WHERE key=?", (GATEWAY_PAUSE_KEY,))
-    else:
-        save_preference(GATEWAY_PAUSE_KEY, json.dumps({"paused": True, "since": utc_now()}))
-    return gateway_pause_state()
-
-
-def gateway_filters() -> dict[str, dict[str, Any]]:
-    stored = stored_json(GATEWAY_FILTERS_KEY)
-    if not isinstance(stored, dict):
-        return {}
-    filters: dict[str, dict[str, Any]] = {}
-    for alias, rule in stored.items():
-        if not isinstance(alias, str) or not isinstance(rule, dict):
-            continue
-        filters[alias] = {
-            "defaults": rule.get("defaults") if isinstance(rule.get("defaults"), dict) else {},
-            "set": rule.get("set") if isinstance(rule.get("set"), dict) else {},
-            "strip": [item for item in rule.get("strip") or [] if isinstance(item, str)],
-        }
-    return filters
-
-
-def idle_unload_minutes() -> dict[str, int]:
-    stored = stored_json(IDLE_UNLOAD_KEY)
-    if not isinstance(stored, dict):
-        return {}
-    minutes: dict[str, int] = {}
-    for profile_id, value in stored.items():
-        if isinstance(profile_id, str) and isinstance(value, int) and not isinstance(value, bool):
-            if 0 < value <= IDLE_UNLOAD_MAX_MINUTES:
-                minutes[profile_id] = value
-    return minutes
-
-
-def gateway_profile_activity() -> dict[str, float]:
-    stored = stored_json(GATEWAY_PROFILE_ACTIVITY_KEY)
-    if not isinstance(stored, dict):
-        return {}
-    return {
-        str(profile_id): float(value)
-        for profile_id, value in stored.items()
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    }
 
 
 def benchmark_quiet_remaining() -> float:

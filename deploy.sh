@@ -747,6 +747,7 @@ PREPARE
 rsync -az --delete \
   --include='.env.example' \
   --include='*.env.example' \
+  --include='/config/components.env' \
   --exclude='.env' \
   --exclude='.env.*' \
   --exclude='*.env' \

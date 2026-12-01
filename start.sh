@@ -293,6 +293,25 @@ serve_gateway() {
   exec "$PYTHON" -m uvicorn backend.gateway:app --host "$gateway_host" --port "$gateway_port"
 }
 
+# Exit 0 when the pinned PyTorch is installed and sees the GPU with CUDA 13, 1 when only the
+# versions drifted (custom-node requirements can replace them), 2 when CUDA is unusable.
+comfyui_torch_state() {
+  "$1" - "$2" <<'PY'
+import importlib.metadata
+import sys
+
+pins = dict(line.strip().split("==", 1) for line in open(sys.argv[1], encoding="utf-8") if "==" in line)
+drift = [name for name, version in pins.items() if importlib.metadata.version(name) != version]
+try:
+    import torch
+    usable = (torch.version.cuda or "").startswith("13") and torch.cuda.is_available()
+except Exception:
+    usable = False
+print(f"ComfyUI PyTorch: {importlib.metadata.version('torch')}, CUDA {'OK' if usable else 'unusable'}", file=sys.stderr)
+raise SystemExit(2 if not usable else 1 if drift else 0)
+PY
+}
+
 serve_comfyui() {
   local root="$HOME/.local/share/mydgx/comfyui"
   local env_file="$root/comfyui.env"
@@ -304,6 +323,28 @@ serve_comfyui() {
   set -a
   source "$env_file"
   set +a
+  # The service sandbox hides the home folder, so caches live under ComfyUI's own folder.
+  export CUDA_CACHE_PATH="$root/cache/nv" CUDA_CACHE_MAXSIZE=4294967296 \
+    TRITON_CACHE_DIR="$root/cache/triton" HF_HOME="$root/cache/huggingface" XDG_CACHE_HOME="$root/cache"
+  mkdir -p "$CUDA_CACHE_PATH" "$TRITON_CACHE_DIR" "$HF_HOME"
+  local pins="$root/venv/torch-pins.txt" index="$root/venv/torch-index.txt" torch_state=0
+  if [[ -f "$pins" && -f "$index" ]]; then
+    comfyui_torch_state "$python" "$pins" || torch_state=$?
+    if [[ "$torch_state" != "0" ]]; then
+      say "PyTorch de ComfyUI no coincide con la versión fijada; reinstalando." \
+        "ComfyUI's PyTorch does not match the pinned version; reinstalling." >&2
+      "$python" -m pip install -q -r "$pins" --index-url "$(head -n 1 "$index")" >&2 || true
+      torch_state=0
+      comfyui_torch_state "$python" "$pins" || torch_state=$?
+    fi
+    if [[ "$torch_state" == "2" ]]; then
+      say "PyTorch de ComfyUI no puede usar la GPU con CUDA 13; actualiza ComfyUI desde Sistema → Componentes." \
+        "ComfyUI's PyTorch cannot use the GPU with CUDA 13; update ComfyUI from System → Components." >&2
+      exit 1
+    fi
+    [[ "$torch_state" == "0" ]] || say "Se arranca ComfyUI con una versión de PyTorch distinta de la fijada." \
+      "Starting ComfyUI with a PyTorch version other than the pinned one." >&2
+  fi
   exec "$python" "$COMFYUI_ROOT/main.py" \
     --listen "$COMFYUI_HOST" \
     --port "$COMFYUI_PORT" \

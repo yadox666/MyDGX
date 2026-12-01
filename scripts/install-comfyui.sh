@@ -16,6 +16,7 @@ ROOT="$HOME/.local/share/mydgx/comfyui"
 SOURCE="$ROOT/ComfyUI"
 VENV="$ROOT/venv"
 ENV_FILE="$ROOT/comfyui.env"
+TORCH_PINS="$VENV/torch-pins.txt"
 
 fail() {
   printf 'ERROR: %s\n' "$(pick "$@")" >&2
@@ -28,6 +29,19 @@ fail() {
 [[ "$INSTALL_MODELS" =~ ^[01]$ ]] || fail "Estado de modelos ComfyUI inválido." "Invalid ComfyUI models state."
 command -v git >/dev/null 2>&1 || fail "git no está instalado." "git is not installed."
 command -v python3 >/dev/null 2>&1 || fail "python3 no está instalado." "python3 is not installed."
+[[ -f "$APP_ROOT/config/components.env" ]] ||
+  fail "Faltan las versiones fijadas de MyDGX (config/components.env)." "MyDGX's pinned versions are missing (config/components.env)."
+# shellcheck source=../config/components.env
+source "$APP_ROOT/config/components.env"
+TORCH_INDEX="${MYDGX_COMFYUI_TORCH_INDEX:-$MYDGX_PIN_COMFYUI_TORCH_INDEX}"
+[[ "$TORCH_INDEX" =~ ^https://download\.pytorch\.org/whl/[a-z0-9]+$ ]] ||
+  fail "Índice de PyTorch inválido." "Invalid PyTorch index."
+torch_pins="$(printf 'torch==%s\ntorchvision==%s\ntorchaudio==%s\n' \
+  "${MYDGX_COMFYUI_TORCH:-$MYDGX_PIN_COMFYUI_TORCH}" \
+  "${MYDGX_COMFYUI_TORCHVISION:-$MYDGX_PIN_COMFYUI_TORCHVISION}" \
+  "${MYDGX_COMFYUI_TORCHAUDIO:-$MYDGX_PIN_COMFYUI_TORCHAUDIO}")"
+[[ "$torch_pins" =~ ^(torch(vision|audio)?==[0-9][A-Za-z0-9.+]*$'\n'?){3}$ ]] ||
+  fail "Versiones de PyTorch inválidas." "Invalid PyTorch versions."
 
 mkdir -p "$ROOT"
 chmod 0700 "$ROOT"
@@ -38,7 +52,9 @@ if [[ "$force_install" == "0" &&
       -d "$SOURCE/.git" &&
       -x "$VENV/bin/python" &&
       -f "$ROOT/.requested-ref" &&
-      "$(cat "$ROOT/.requested-ref")" == "$COMFYUI_REF" ]]; then
+      "$(cat "$ROOT/.requested-ref")" == "$COMFYUI_REF" &&
+      -f "$TORCH_PINS" &&
+      "$(cat "$TORCH_PINS")" == "$torch_pins" ]]; then
   prepared=1
   if [[ "$INSTALL_MODELS" == "1" ]]; then
     for model in \
@@ -73,6 +89,8 @@ if [[ ! -d "$SOURCE/.git" ]]; then
   git clone https://github.com/Comfy-Org/ComfyUI.git "$SOURCE"
 fi
 git -C "$SOURCE" fetch --tags origin
+# The unified-memory patch below edits this tracked file; restore it so checkout can move.
+git -C "$SOURCE" checkout -- comfy/model_management.py 2>/dev/null || true
 revision="$COMFYUI_REF"
 if git -C "$SOURCE" rev-parse --verify --quiet "origin/$COMFYUI_REF^{commit}" >/dev/null; then
   revision="origin/$COMFYUI_REF"
@@ -83,6 +101,7 @@ fingerprint="$(
   {
     git -C "$SOURCE" rev-parse HEAD
     sha256sum "$SOURCE/requirements.txt"
+    printf '%s\n%s\n' "$TORCH_INDEX" "$torch_pins"
     python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")'
   } | sha256sum | cut -d' ' -f1
 )"
@@ -92,10 +111,12 @@ if [[ ! -x "$VENV/bin/python" ||
   rm -rf -- "$VENV.new"
   python3 -m venv "$VENV.new"
   "$VENV.new/bin/python" -m pip install --upgrade pip
-  "$VENV.new/bin/python" -m pip install \
-    torch torchvision torchaudio \
-    --extra-index-url https://download.pytorch.org/whl/cu130
-  "$VENV.new/bin/python" -m pip install -r "$SOURCE/requirements.txt"
+  printf '%s\n' "$torch_pins" >"$VENV.new/torch-pins.txt"
+  printf '%s\n' "$TORCH_INDEX" >"$VENV.new/torch-index.txt"
+  # Only the PyTorch index: an extra index lets pip pick a newer PyPI build for another CUDA.
+  "$VENV.new/bin/python" -m pip install -r "$VENV.new/torch-pins.txt" --index-url "$TORCH_INDEX"
+  # The pins as constraints, so no requirement can replace the CUDA build.
+  "$VENV.new/bin/python" -m pip install -r "$SOURCE/requirements.txt" -c "$VENV.new/torch-pins.txt"
   # PyTorch CUDA 13 publishes nvidia-cusparselt-cu13 as a dependency even
   # though that auxiliary wheel is marked unsupported on Linux ARM64. The
   # actual GB10 build and CUDA runtime work, so validate the imports/device
@@ -110,7 +131,7 @@ import comfy
 import torch
 import transformers
 
-if not torch.cuda.is_available():
+if not (torch.version.cuda or "").startswith("13") or not torch.cuda.is_available():
     raise SystemExit(
         "PyTorch no detecta CUDA para ComfyUI"
         if os.environ.get("MYDGX_LANGUAGE") == "es"
@@ -204,6 +225,11 @@ for repo_id, filename, destination, expected in downloads:
 PY
 fi
 printf '%s\n' "$COMFYUI_REF" >"$ROOT/.requested-ref"
+fi
+
+if ! "$VENV/bin/python" "$APP_ROOT/scripts/comfyui-unified-memory.py" "$SOURCE/comfy/model_management.py"; then
+  say "No se pudo aplicar el ajuste de memoria unificada; ComfyUI funcionará sin él." \
+    "Could not apply the unified-memory fix; ComfyUI will run without it." >&2
 fi
 
 cat >"$ENV_FILE" <<EOF

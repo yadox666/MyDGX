@@ -938,6 +938,19 @@ automáticamente imagen y herramientas multimedia en Open WebUI. Puede omitirse
 con `MYDGX_INSTALL_COMFYUI=0`, descargar el runtime sin modelos mediante
 `MYDGX_INSTALL_COMFYUI_MODELS=0` o fijar la revisión con `MYDGX_COMFYUI_REF`.
 
+PyTorch, torchvision y torchaudio están fijados en `config/components.env` y salen solo
+del índice CUDA 13.0 de PyTorch, así que los requisitos de ComfyUI no pueden
+sustituirlos. Antes de cada arranque ComfyUI comprueba que su PyTorch sigue siendo la
+versión CUDA 13 fijada con la GPU disponible, y reinstala las versiones fijadas si ha
+cambiado. ComfyUI también se parchea para que, en el GB10, su cálculo de memoria libre
+cuente la memoria compartida: sin ello, un modelo cargado por MyDGX hace que ComfyUI
+descargue pesos que podría mantener y genere varias veces más lento. El servicio corre
+aislado: los nodos personalizados ven la carpeta de ComfyUI, los modelos de vídeo, el
+código de MyDGX en solo lectura y la GPU, pero no el resto de la carpeta personal (claves
+SSH, tokens) ni el `.env` y la base de datos de MyDGX. Las instalaciones existentes
+reciben las versiones fijadas con **Actualizar** en **Sistema → Componentes** y el
+aislamiento con un deployment con `--repair`.
+
 ![Workflow «MyDGX - Imagen Flux» en ComfyUI con FLUX.1 Schnell, imágenes generadas y cola de trabajos](docs/images/comfyui-flux-workflow.png)
 
 Todo lo que se descarga queda fijado: las imágenes de SearXNG y Docling por digest, ComfyUI y

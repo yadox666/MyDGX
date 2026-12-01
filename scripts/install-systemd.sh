@@ -364,7 +364,22 @@ TimeoutStartSec=600
 TimeoutStopSec=90
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+# Custom nodes are arbitrary Python: they see ComfyUI's folder, MyDGX's code read-only and the
+# GPU, never the rest of the home folder (SSH keys, tokens) nor MyDGX's .env and database.
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=$ROOT -$SERVICE_HOME/.local/share/mydgx/video-model-assets
+BindPaths=$COMFYUI_ROOT
+InaccessiblePaths=-$ROOT/.env -$ROOT/data -$ROOT/config/dgx-health-check
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

@@ -937,6 +937,18 @@ connects image and multimedia tools in Open WebUI. It can be skipped
 with `MYDGX_INSTALL_COMFYUI=0`, download the runtime without models through
 `MYDGX_INSTALL_COMFYUI_MODELS=0` or pin the revision with `MYDGX_COMFYUI_REF`.
 
+PyTorch, torchvision and torchaudio are pinned in `config/components.env` and come only
+from the PyTorch CUDA 13.0 index, so ComfyUI's requirements can't swap them. Before
+every start ComfyUI checks that its PyTorch is still the pinned CUDA 13 build with the
+GPU available and reinstalls the pins if it drifted. ComfyUI is also patched so that, on
+the GB10, its free-memory figure counts the shared memory pool: without it, a model
+loaded by MyDGX makes ComfyUI offload weights it could keep and sample several times
+slower. The service runs sandboxed: custom nodes see ComfyUI's folder, the video models,
+MyDGX's code read-only and the GPU, but not the rest of the home folder (SSH keys,
+tokens) nor MyDGX's `.env` and database. Existing installs pick up the pins with
+**Update** in **System → Components** and the sandbox with a deployment using
+`--repair`.
+
 ![«MyDGX - Imagen Flux» workflow in ComfyUI with FLUX.1 Schnell, generated images and job queue](docs/images/comfyui-flux-workflow.png)
 
 Everything that is downloaded is pinned: the SearXNG and Docling images by digest, ComfyUI and

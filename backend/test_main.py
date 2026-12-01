@@ -12,6 +12,7 @@ import hashlib
 import os
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -8054,6 +8055,80 @@ class ComponentInstallerTests(unittest.TestCase):
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
             "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat",
         })
+
+    def test_comfyui_installs_pinned_cuda13_pytorch_from_the_pytorch_index_only(self) -> None:
+        pins = main_module.component_pins()
+        self.assertTrue(pins["comfyui_torch_index"].startswith("https://download.pytorch.org/whl/cu13"))
+        for package in ("torch", "torchvision", "torchaudio"):
+            self.assertRegex(pins[f"comfyui_{package}"], r"^[0-9][0-9.]*\+cu13[0-9]$")
+        script = (main_module.ROOT / "scripts" / "install-comfyui.sh").read_text(encoding="utf-8")
+        for name in ("TORCH_INDEX", "TORCH", "TORCHVISION", "TORCHAUDIO"):
+            self.assertIn(f"$MYDGX_PIN_COMFYUI_{name}", script)
+        self.assertNotIn("--extra-index-url", script)
+        self.assertIn('-r "$SOURCE/requirements.txt" -c "$VENV.new/torch-pins.txt"', script)
+        self.assertIn("comfyui-unified-memory.py", script)
+        self.assertIn("comfyui_torch_state", (main_module.ROOT / "start.sh").read_text(encoding="utf-8"))
+
+    def test_comfyui_is_outdated_until_its_venv_has_the_pinned_pytorch(self) -> None:
+        pins = main_module.component_pins()
+        root = self.root / "comfyui"
+        (root / "venv").mkdir(parents=True)
+        (root / ".requested-ref").write_text(pins["comfyui_ref"] + "\n")
+        pin_file = root / "venv" / "torch-pins.txt"
+        current = (
+            f"torch=={pins['comfyui_torch']}\ntorchvision=={pins['comfyui_torchvision']}\n"
+            f"torchaudio=={pins['comfyui_torchaudio']}\n"
+        )
+        results = []
+        with (
+            patch("backend.main.managed_comfyui_root", return_value=root),
+            patch("backend.main.managed_comfyui_enabled", return_value=True),
+        ):
+            results.append(main_module.component_versions("comfyui", pins)[3])
+            pin_file.write_text(current.replace(pins["comfyui_torch"], "2.9.0+cu130"))
+            results.append(main_module.component_versions("comfyui", pins)[3])
+            pin_file.write_text(current)
+            results.append(main_module.component_versions("comfyui", pins)[3])
+        self.assertEqual(results, [False, False, True])
+
+    def test_unified_memory_patch_is_idempotent_and_refuses_unknown_code(self) -> None:
+        script = main_module.ROOT / "scripts" / "comfyui-unified-memory.py"
+        target = self.root / "model_management.py"
+        original = (
+            "import torch\nimport comfy.system_memory\n\n"
+            "def get_free_memory(dev=None, torch_free_too=False):\n"
+            "    if True:\n"
+            "        if True:\n"
+            "            mem_free_cuda, _ = torch.cuda.mem_get_info(dev)\n"
+            "            return mem_free_cuda\n\n"
+            "def other():\n"
+            "    pass\n"
+        )
+        target.write_text(original)
+        first = subprocess.run([sys.executable, str(script), str(target)], capture_output=True, text=True)
+        patched = target.read_text()
+        second = subprocess.run([sys.executable, str(script), str(target)], capture_output=True, text=True)
+        self.assertEqual([first.returncode, second.returncode], [0, 0])
+        self.assertEqual(target.read_text(), patched)
+        self.assertIn("mem_free_cuda = _mydgx_unified_free(dev, mem_free_cuda)", patched)
+        self.assertIn("virtual_memory_available()", patched)
+        compile(patched, str(target), "exec")
+        unknown = original.replace("mem_free_cuda, _ = torch.cuda.mem_get_info(dev)", "mem_free_cuda = 0")
+        target.write_text(unknown)
+        refused = subprocess.run([sys.executable, str(script), str(target)], capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(target.read_text(), unknown)
+
+    def test_comfyui_service_is_sandboxed_away_from_the_home_folder_and_secrets(self) -> None:
+        script = (main_module.ROOT / "scripts" / "install-systemd.sh").read_text(encoding="utf-8")
+        unit = script.split("mydgx-comfyui.service <<EOF", 1)[1].split("\nEOF", 1)[0]
+        for directive in (
+            "ProtectSystem=strict", "ProtectHome=tmpfs", "BindPaths=$COMFYUI_ROOT",
+            "InaccessiblePaths=-$ROOT/.env -$ROOT/data", "CapabilityBoundingSet=\n", "NoNewPrivileges=true",
+        ):
+            self.assertIn(directive, unit)
+        self.assertNotIn("PrivateDevices", unit)
+        self.assertNotIn("MemoryDenyWriteExecute", unit)
 
     def test_build_fingerprint_matches_the_installer_shell_pipeline(self) -> None:
         digest = shutil.which("sha256sum")

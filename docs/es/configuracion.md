@@ -212,7 +212,7 @@ Las lee `start.sh deploy` en el Mac, no el backend:
 |---|---|
 | `OPENWEBUI_VERSION` | Versión de Open WebUI (fijada por defecto). |
 | `SEARXNG_IMAGE` | Imagen de SearXNG, fijada por digest. |
-| `COMFYUI_REF` | Commit de ComfyUI. |
+| `COMFYUI_REF` | Commit de ComfyUI. Su PyTorch, torchvision, torchaudio y el índice CUDA 13.0 del que salen están fijados en `config/components.env` (`MYDGX_PIN_COMFYUI_TORCH*`). |
 | `MYDGX_INSTALL_OPENWEBUI`, `_SEARXNG`, `_DOCLING`, `_COMFYUI`, `_WHISPER`, `_TTS`, `_HASHCAT` | `0` omite ese componente (el asistente de instalación los fija según sus casillas). Las versiones fijadas están en `config/components.env`. |
 | `MYDGX_KNOWN_HOSTS` | Archivo de claves SSH de confianza (por defecto `~/.MyDGX/known_hosts`). |
 | `MYDGX_SSH_HOST_FINGERPRINT` | Huella esperada del DGX (`SHA256:...`) para despliegues no interactivos. |

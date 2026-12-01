@@ -26651,9 +26651,17 @@ def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, s
         pinned = pins.get("docling_image", "")
         return docling_installed(), image, pinned, image == pinned
     if component_id == "comfyui":
-        ref = component_marker(managed_comfyui_root() / ".requested-ref")
+        root = managed_comfyui_root()
+        ref = component_marker(root / ".requested-ref")
         pinned = pins.get("comfyui_ref", "")
-        return managed_comfyui_enabled(), ref, pinned, ref == pinned
+        torch_pins = "\n".join(
+            f"{package}=={pins.get(f'comfyui_{package}', '')}" for package in ("torch", "torchvision", "torchaudio")
+        )
+        try:
+            installed_torch = (root / "venv" / "torch-pins.txt").read_text().strip()
+        except OSError:
+            installed_torch = ""
+        return managed_comfyui_enabled(), ref, pinned, ref == pinned and installed_torch == torch_pins
     if component_id == "hashcat":
         version = component_marker(data / "hashcat" / "VERSION")
         pinned = pins.get("hashcat_version", "")

@@ -3,7 +3,7 @@ EXT := $(UUID)
 MO := $(EXT)/locale/en/LC_MESSAGES/mydgx-tray.mo
 JS := $(shell find $(EXT) -name '*.js')
 
-.PHONY: all po check test prefs-test live-test install uninstall pack release clean
+.PHONY: all po check test prefs-test live-test live-recovery-test install uninstall pack release clean
 
 all: $(MO)
 
@@ -43,6 +43,14 @@ live-test:
 	@tmp=$$(mktemp -d /tmp/mydgx-test.XXXXXX) && mkdir -p -m 700 "$$tmp/.MyDGX" && \
 	if [ -n "$$MYDGX_LIVE_KNOWN_HOSTS" ]; then cp "$$MYDGX_LIVE_KNOWN_HOSTS" "$$tmp/.MyDGX/known_hosts"; fi; \
 	HOME=$$tmp DBUS_SESSION_BUS_ADDRESS=disabled: gjs -m tests/live.js; \
+	status=$$?; rm -rf "$$tmp"; exit $$status
+
+# Same variables plus MYDGX_LIVE_HOSTNAME and MYDGX_LIVE_KNOWN_HOSTS (required): moved Spark,
+# changed host key and busy local port, against a real DGX.
+live-recovery-test:
+	@tmp=$$(mktemp -d /tmp/mydgx-test.XXXXXX) && mkdir -p -m 700 "$$tmp/.MyDGX" && \
+	cp "$$MYDGX_LIVE_KNOWN_HOSTS" "$$tmp/.MyDGX/known_hosts" && \
+	HOME=$$tmp DBUS_SESSION_BUS_ADDRESS=disabled: gjs -m tests/live-recovery.js; \
 	status=$$?; rm -rf "$$tmp"; exit $$status
 
 install: $(MO)

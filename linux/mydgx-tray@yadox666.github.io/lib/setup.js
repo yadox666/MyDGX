@@ -225,7 +225,7 @@ export function parseAddress(address, portText = '') {
     return {host, ports};
 }
 
-function looksLikeDGX(name, hostname) {
+export function looksLikeDGX(name, hostname) {
     const value = `${name} ${hostname}`.toLowerCase();
     return DGX_HINTS.some(hint => value.includes(hint));
 }
@@ -240,9 +240,10 @@ export function hasAvahi() {
 
 /**
  * Same services MyDGXTray browses with Bonjour, through Avahi. Returns
- * [{id, name, host, ipAddress, port, portVerified}] for names that look like a DGX.
+ * [{id, name, host, ipAddress, port, portVerified, dgxName}] for names that look like a DGX, or for
+ * every SSH host with `anyHost` (a renamed Spark).
  */
-export async function discover() {
+export async function discover({anyHost = false} = {}) {
     const avahi = findProgram('avahi-browse');
     if (!avahi)
         return [];
@@ -258,7 +259,7 @@ export async function discover() {
             const type = parts[4];
             const hostname = parts[6].replace(/\.$/, '');
             const address = parts[7];
-            if (!looksLikeDGX(name, hostname))
+            if (!anyHost && !looksLikeDGX(name, hostname))
                 continue;
             const isV4 = parts[2] === 'IPv4';
             const advertised = type.includes('ssh') && Number(parts[8]) > 0 ? Number(parts[8]) : 22;
@@ -273,10 +274,11 @@ export async function discover() {
         const target = entry.address || entry.hostname;
         const [advertisedProbe, alternateProbe] = await Promise.all([
             probe(target, [entry.advertised]),
-            entry.advertised === 65022 ? null : probe(target, [65022]),
+            probe(target, DEFAULT_SSH_PORTS.filter(port => port !== entry.advertised)),
         ]);
-        const port = advertisedProbe ? entry.advertised : (alternateProbe ? 65022 : entry.advertised);
+        const port = advertisedProbe ? entry.advertised : (alternateProbe?.port ?? entry.advertised);
         devices.push({
+            dgxName: looksLikeDGX(entry.name, entry.hostname),
             id: `${entry.hostname}:${port}`,
             name: entry.name,
             host: entry.hostname,

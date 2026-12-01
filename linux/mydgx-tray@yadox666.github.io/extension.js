@@ -12,6 +12,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import * as Config from './lib/config.js';
 import * as Dialogs from './lib/dialogs.js';
+import * as Doctor from './lib/doctor.js';
 import * as Jobs from './lib/jobs.js';
 import {_, fmt, formatBytes, formatGB, setGettext, setLanguage} from './lib/i18n.js';
 import {
@@ -191,6 +192,14 @@ class MyDGXIndicator extends PanelMenu.Button {
             this._separator();
             this._action(this.menu, _('Asistente de instalación Spark…'), 'tools-check-spelling-symbolic',
                 () => this._openPreferences('wizard'));
+        }
+
+        const issue = model.connectionIssue;
+        if (issue && !model.needsSetup) {
+            this._separator();
+            this._info(this.menu, Doctor.issueTitle(issue), 'mydgx-header-error');
+            this._action(this.menu, Doctor.issueAction(issue), 'preferences-system-symbolic',
+                () => this._resolveIssue(issue), !model.operationInProgress);
         }
 
         const job = model.job;
@@ -385,6 +394,42 @@ class MyDGXIndicator extends PanelMenu.Button {
             confirmLabel: _('Apagar modelo'),
         }))
             await this._model.stopQuickModel(quick);
+    }
+
+    async _resolveIssue(issue) {
+        const model = this._model;
+        switch (issue.kind) {
+        case Doctor.Issue.HOST_KEY_CHANGED: {
+            const saved = issue.trusted?.length ? issue.trusted.join('\n') : '—';
+            if (await Dialogs.confirm({
+                title: Doctor.issueTitle(issue),
+                body: `${Doctor.issueDetail(issue)}\n\n${fmt(_('Huella guardada:\n%s\n\nHuella nueva:\n%s\n\nPara comprobarla, ejecuta en el propio Spark (pantalla o consola):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'), saved, issue.offered)}`,
+                confirmLabel: _('Confiar en la nueva identidad'),
+            }))
+                await model.trustNewHostKey();
+            break;
+        }
+        case Doctor.Issue.KEY_REJECTED: {
+            const password = await Dialogs.promptPassword({
+                title: Doctor.issueTitle(issue),
+                body: `${Doctor.issueDetail(issue)}\n\n${fmt(_('Contraseña de %s en %s:'), model.connection.ssh.user, issue.host)}`,
+                confirmLabel: _('Autorizar'),
+            });
+            if (password)
+                await model.reauthorize(password);
+            break;
+        }
+        case Doctor.Issue.NOT_FOUND:
+            if (!(await model.searchForSpark()))
+                this._openPreferences('wizard');
+            break;
+        case Doctor.Issue.CERTIFICATE:
+            if (!model.useSSHTunnel())
+                this._openPreferences(null);
+            break;
+        default:
+            this._openPreferences('wizard');
+        }
     }
 
     async _confirmShutdown() {

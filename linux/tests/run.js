@@ -1,12 +1,14 @@
 // Runs the extension's non-UI modules under gjs against a fake MyDGX API.
 // Usage: make test   (sets a throwaway HOME so ~/.MyDGX is never touched)
 // No top-level await here: it would block the job queue while the GLib main loop below runs.
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Soup from 'gi://Soup?version=3.0';
 import System from 'system';
 
 import * as Config from '../mydgx-tray@yadox666.github.io/lib/config.js';
 import * as Credentials from '../mydgx-tray@yadox666.github.io/lib/credentials.js';
+import * as Doctor from '../mydgx-tray@yadox666.github.io/lib/doctor.js';
 import * as Api from '../mydgx-tray@yadox666.github.io/lib/api.js';
 import * as LocalCopies from '../mydgx-tray@yadox666.github.io/lib/localcopies.js';
 import * as Model from '../mydgx-tray@yadox666.github.io/lib/model.js';
@@ -181,16 +183,10 @@ function testConfig() {
 }
 
 function Gio_mode(path) {
-    const [ok, stat] = [true, GLib.file_test(path, GLib.FileTest.IS_REGULAR)];
-    if (!ok || !stat)
+    if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR))
         return null;
-    const out = GLib.spawn_command_line_sync(`stat -f %Lp ${path}`);
-    let text = new TextDecoder().decode(out[1]).trim();
-    if (!text) {
-        const linux = GLib.spawn_command_line_sync(`stat -c %a ${path}`);
-        text = new TextDecoder().decode(linux[1]).trim();
-    }
-    return parseInt(text, 8);
+    const info = Gio.File.new_for_path(path).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null);
+    return info.get_attribute_uint32('unix::mode') & 0o7777;
 }
 
 function testHelpers() {
@@ -541,12 +537,65 @@ async function testJobs() {
     check('runner error message', (job?.error ?? '').includes('SSH'), job?.error);
 }
 
+async function testDoctor() {
+    const kind = text => Doctor.classifyFailure(text).kind;
+    check('doctor host key', kind('@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.') === Doctor.Failure.HOST_KEY_CHANGED);
+    check('doctor rejected key', kind('nvidia@10.0.0.2: Permission denied (publickey).') === Doctor.Failure.KEY_REJECTED);
+    const busy = Doctor.classifyFailure('bind [127.0.0.1]:18088: Address already in use\nCould not request local forwarding.');
+    check('doctor busy port', busy.kind === Doctor.Failure.LOCAL_PORT_BUSY && busy.port === 18088, JSON.stringify(busy));
+    check('doctor busy listener', Doctor.classifyFailure('cannot listen to port: 13000').port === 13000);
+    check('doctor unresolved', kind('ssh: Could not resolve hostname spark.local: Name or service not known') === Doctor.Failure.HOST_NOT_RESOLVED);
+    check('doctor refused', kind('ssh: connect to host 10.0.0.9 port 22: Connection refused') === Doctor.Failure.REFUSED);
+    check('doctor timeout', kind('ssh: connect to host 10.0.0.9 port 22: Connection timed out') === Doctor.Failure.TIMED_OUT);
+    check('doctor unknown', kind('something else') === Doctor.Failure.UNKNOWN);
+
+    const c = Config.defaultConnection();
+    c.ssh = {...c.ssh, host: '192.168.1.200', port: 22, user: 'nvidia'};
+    c.lastKnownHostname = 'spark-2757';
+    const list = Doctor.candidates(c, [{host: '192.168.1.77', port: 22}]);
+    const has = (host, port) => list.some(x => x.host === host && x.port === port);
+    check('doctor skips saved address', !has('192.168.1.200', 22));
+    check('doctor other ports', has('192.168.1.200', 65022) && has('192.168.1.200', 2222));
+    check('doctor mdns name', has('spark-2757.local', 22));
+    check('doctor avahi last', list.at(-1)?.host === '192.168.1.77');
+    check('doctor no duplicates', new Set(list.map(x => `${x.host}|${x.port}`)).size === list.length);
+    c.lastKnownHostname = 'bad;name';
+    check('doctor unsafe hostname', !Doctor.candidates(c).some(x => x.host.includes(';')));
+
+    const tunnel = Config.defaultTunnel();
+    check('doctor moves busy forward', Doctor.replaceLocalPort(tunnel, tunnel.localAPIPort, 18089) && tunnel.localAPIPort === 18089);
+    check('doctor ignores unknown port', !Doctor.replaceLocalPort(tunnel, 9, 10));
+    const free = Doctor.freeLocalPort(40000, new Set([40001, 40002]));
+    check('doctor free port', free > 40002, String(free));
+    check('doctor issue waits for user', Doctor.issueNeedsUser({kind: Doctor.Issue.KEY_REJECTED}) &&
+        !Doctor.issueNeedsUser({kind: Doctor.Issue.NOT_FOUND}));
+
+    const stranger = Config.defaultConnection();
+    stranger.ssh = {...stranger.ssh, host: '127.0.0.1', port: 1, user: 'nvidia'};
+    check('doctor needs a trusted key', await Doctor.locate(stranger, {includeAvahi: false}) === null);
+
+    const key = GLib.build_filenamev([GLib.get_home_dir(), 'loose-key']);
+    GLib.file_set_contents(key, 'x');
+    GLib.chmod(key, 0o644);
+    const withKey = Config.defaultConnection();
+    withKey.ssh = {...withKey.ssh, identityFile: key};
+    let tightened = true;
+    try {
+        Ssh.validateIdentity(withKey);
+    } catch {
+        tightened = false;
+    }
+    const mode = Gio.File.new_for_path(key).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+        .get_attribute_uint32('unix::mode') & 0o777;
+    check('own loose key tightened to 600', tightened && mode === 0o600, mode.toString(8));
+}
+
 const loop = new GLib.MainLoop(null, false);
 (async () => {
     for (const [name, test] of [['config', testConfig], ['helpers', testHelpers], ['process', testProcess],
         ['credentials', testCredentials], ['client', testClient], ['localcopies', testLocalCopies],
         ['model', testModel], ['language', testLanguage], ['kinds', testKinds], ['setup', testSetup],
-        ['updater', testUpdater], ['jobs', testJobs]]) {
+        ['updater', testUpdater], ['jobs', testJobs], ['doctor', testDoctor]]) {
         printerr(`# ${name}`);
         await test();
     }

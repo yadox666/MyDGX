@@ -41,6 +41,13 @@ cd macos/MyDGXTray
 open dist/MyDGXTray.app
 ```
 
+Pruebas de la lógica sin interfaz (basta con las Command Line Tools, no hace falta
+Xcode):
+
+```bash
+./scripts/test.sh
+```
+
 Para instalarla, copia `dist/MyDGXTray.app` a `/Applications`. La aplicación se
 firma localmente de forma ad hoc; para distribuirla a otros Mac debe firmarse con
 Developer ID y notarizarse.
@@ -186,6 +193,33 @@ limitadas instaladas durante el primer despliegue.
 
 La guía completa para usuarios nuevos está en
 [`docs/es/quickstart.md`](../../docs/es/quickstart.md).
+
+## Si el Spark cambia
+
+La app se recupera sola, o te dice qué pulsar, cuando el Spark cambia:
+
+- **Nueva IP o nuevo nombre** (DHCP, cambio de hostname, otro puerto SSH): si la
+  dirección guardada no responde, prueba los puertos 22, 65022 y 2222, su nombre
+  `<hostname>.local` y los equipos SSH anunciados por Bonjour. Solo acepta el
+  equipo que presenta la misma clave de host que ya confiabas; entonces guarda la
+  dirección nueva en el perfil y te avisa.
+- **Sistema reinstalado (otra clave de host):** nunca la acepta en silencio. El menú
+  muestra **Revisar la nueva identidad…** con la huella guardada, la nueva y el
+  comando para comprobarla en el propio Spark. Solo sustituye esa entrada de
+  `~/.MyDGX/known_hosts` si confirmas.
+- **La clave de este Mac ya no está autorizada:** **Volver a autorizar este Mac…**
+  pide la contraseña del Spark una vez y vuelve a añadir la clave pública.
+- **Puerto local ocupado** por otra aplicación: el túnel pasa a un puerto libre y lo
+  guarda en el perfil.
+- **Permisos de la clave demasiado abiertos** (tras copiarla): si es tuya, la app la
+  deja en `600`.
+- **Certificado HTTPS que ya no coincide con la CA del perfil:** **Usar túnel SSH**
+  cambia el perfil al túnel, que no necesita certificado.
+- **No se encuentra el Spark:** el menú ofrece buscarlo en la red y, si no aparece,
+  abre el asistente, que actualiza el perfil existente en lugar de duplicarlo.
+
+Si hay un error sin solución automática, **Ver detalle del error…** muestra el
+mensaje completo.
 
 ## Acciones remotas
 

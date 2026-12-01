@@ -150,5 +150,14 @@
   "MyDGX está listo en %s": "MyDGX is ready on %s",
   "El perfil se ha guardado como equipo activo. MyDGX Tray abre el túnel seguro y se conecta en unos segundos.": "The profile was saved as the active device. MyDGX Tray opens the secure tunnel and connects in a few seconds.",
   "Añade los DGX que anuncian SSH en la red y aceptan alguna de tus claves (~/.ssh o ~/.MyDGX/keys). Los que ya están configurados solo actualizan el puerto SSH.": "Adds the DGX devices that advertise SSH on the network and accept one of your keys (~/.ssh or ~/.MyDGX/keys). Devices already configured only get their SSH port updated.",
-  "%d añadidos · %d ya configurados · %d sin clave válida": "%d added · %d already configured · %d without a valid key"
+  "%d añadidos · %d ya configurados · %d sin clave válida": "%d added · %d already configured · %d without a valid key",
+  "Huella guardada:\n%s\n\nHuella nueva:\n%s\n\nPara comprobarla, ejecuta en el propio Spark (pantalla o consola):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub": "Saved fingerprint:\n%s\n\nNew fingerprint:\n%s\n\nTo check it, run this on the Spark itself (screen or console):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub",
+  "Contraseña de %s en %s:": "Password for %s on %s:",
+  "El Spark ya no acepta la clave de este equipo": "The Spark no longer accepts this computer's key",
+  "Volver a autorizar este equipo…": "Authorize this computer again…",
+  "Otra aplicación usa el puerto %d de este equipo y no hay un puerto libre cercano para el túnel.": "Another app uses port %d on this computer and there is no free port nearby for the tunnel.",
+  "%s rechaza la clave SSH de este equipo. Vuelve a autorizarla desde el menú.": "%s rejects this computer's SSH key. Authorize it again from the menu.",
+  "Su identidad SSH coincide. MyDGX usa ahora %s:%d en lugar de %s.": "Its SSH identity matches. MyDGX now uses %s:%d instead of %s.",
+  "%s usa el puerto %d de este equipo; el túnel usa ahora el %d.": "%s uses port %d on this computer; the tunnel now uses %d.",
+  "Autorizando la clave de este equipo…": "Authorizing this computer's key…"
 }

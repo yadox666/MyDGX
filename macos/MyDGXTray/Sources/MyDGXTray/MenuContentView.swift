@@ -41,6 +41,23 @@ struct MenuContentView: View {
                 )
         )
 
+        if let issue = model.connectionIssue {
+            Label(issue.title, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Button {
+                model.resolveConnectionIssue()
+            } label: {
+                Label(issue.actionLabel, systemImage: "wrench.and.screwdriver")
+            }
+            .disabled(model.operationInProgress)
+        } else if model.overview == nil, let error = model.lastError, !error.isEmpty {
+            Button {
+                model.showConnectionError(error)
+            } label: {
+                Label("Ver detalle del error…", systemImage: "exclamationmark.bubble")
+            }
+        }
+
         Text(
             model.overview.map {
                 String(

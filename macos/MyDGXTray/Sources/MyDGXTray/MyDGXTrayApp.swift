@@ -48,7 +48,7 @@ struct MyDGXTrayApp: App {
         model.startPolling(
             autoConnect: !CommandLine.arguments.contains("--deploy-active")
         )
-        if model.launchedWithoutConfiguration
+        if model.launchedWithoutConfiguration || model.needsSetup
             || CommandLine.arguments.contains("--setup-assistant") {
             Task { @MainActor in model.openSetupWizard() }
         } else if CommandLine.arguments.contains("--open-preferences")

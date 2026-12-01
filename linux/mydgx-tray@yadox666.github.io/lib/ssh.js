@@ -83,10 +83,16 @@ export function hasSSH(connection) {
 export function validateIdentity(connection) {
     if (!connection.ssh.identityFile)
         return;
-    const file = Gio.File.new_for_path(expandHome(connection.ssh.identityFile));
+    const path = expandHome(connection.ssh.identityFile);
+    const file = Gio.File.new_for_path(path);
     try {
-        const info = file.query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null);
-        if ((info.get_attribute_uint32('unix::mode') & 0o077) === 0)
+        const info = file.query_info('unix::mode,unix::uid', Gio.FileQueryInfoFlags.NONE, null);
+        const mode = info.get_attribute_uint32('unix::mode');
+        if ((mode & 0o077) === 0)
+            return;
+        // Restricting the user's own key (a copy, an unzip) is what ssh asks for anyway.
+        if (info.get_attribute_uint32('unix::uid') === new Gio.Credentials().get_unix_user() &&
+            GLib.chmod(path, 0o600) === 0)
             return;
     } catch {
         // Missing file: same error.

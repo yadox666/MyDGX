@@ -662,6 +662,8 @@ private struct InstallFooterButtons: View {
         let running = wizard.facts?.mydgxInstalled == true && wizard.facts?.mydgxRunning == true
         let started = wizard.logURL != nil || wizard.installFinished
         if wizard.installing {
+            Button("Cancelar") { wizard.cancelInstall() }
+                .buttonStyle(WizardButtonStyle(prominent: false))
             Button(wizard.linkOnly ? LocalizedStringKey("Conectando…") : LocalizedStringKey("Instalando…")) {}
                 .disabled(true)
         } else if started || wizard.errorMessage != nil {

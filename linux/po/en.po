@@ -147,6 +147,18 @@ msgstr "It will be removed from the Quick profile and its memory freed."
 msgid "Apagar modelo"
 msgstr "Stop model"
 
+msgid "Huella guardada:\n%s\n\nHuella nueva:\n%s\n\nPara comprobarla, ejecuta en el propio Spark (pantalla o consola):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+msgstr "Saved fingerprint:\n%s\n\nNew fingerprint:\n%s\n\nTo check it, run this on the Spark itself (screen or console):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+
+msgid "Confiar en la nueva identidad"
+msgstr "Trust the new identity"
+
+msgid "Contraseña de %s en %s:"
+msgstr "Password for %s on %s:"
+
+msgid "Autorizar"
+msgstr "Authorize"
+
 msgid "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?"
 msgstr "The device's models and services will be stopped. The app will then check that the shutdown has completed. Are you sure you want to continue?"
 
@@ -183,8 +195,8 @@ msgstr "Can't start the profile"
 msgid "AxForge cambió la clave SSH de esta instancia. Reinicia MyDGXTray para fijar la clave de la sesión actual y vuelve a desplegar."
 msgstr "AxForge changed the SSH key for this instance. Restart MyDGXTray to pin the current session’s key, then deploy again."
 
-msgid "La identidad SSH del equipo cambió. Verifica su huella antes de actualizar known_hosts."
-msgstr "The device’s SSH identity changed. Verify its fingerprint before updating known_hosts."
+msgid "La identidad SSH del equipo cambió. Usa «Revisar la nueva identidad…» en el menú para comparar la huella y confiar en ella."
+msgstr "The machine's SSH identity changed. Use “Review the new identity…” in the menu to compare the fingerprint and trust it."
 
 msgid "SSH rechazó la autenticación. Comprueba el usuario, la clave privada y sus permisos."
 msgstr "SSH rejected authentication. Check the user, the private key, and its permissions."
@@ -381,6 +393,45 @@ msgstr "Cancel"
 msgid "Aceptar"
 msgstr "OK"
 
+msgid "La identidad SSH del Spark cambió"
+msgstr "The Spark's SSH identity changed"
+
+msgid "El Spark ya no acepta la clave de este equipo"
+msgstr "The Spark no longer accepts this computer's key"
+
+msgid "Falta la clave SSH de este perfil"
+msgstr "This profile's SSH key is missing"
+
+msgid "No se encuentra el Spark"
+msgstr "Spark not found"
+
+msgid "El certificado HTTPS de MyDGX cambió"
+msgstr "MyDGX's HTTPS certificate changed"
+
+msgid "%s responde con otra clave de host. Es normal tras reinstalar el sistema; si no lo has hecho, comprueba la huella antes de confiar."
+msgstr "%s answers with a different host key. That is normal after reinstalling the system; if you did not, check the fingerprint before trusting it."
+
+msgid "%s rechaza la clave SSH (¿sistema reinstalado o authorized_keys modificado?). Puedes volver a autorizarla con la contraseña del Spark."
+msgstr "%s rejects the SSH key (system reinstalled or authorized_keys changed?). You can authorize it again with the Spark's password."
+
+msgid "No existe %s. El asistente puede crear una clave nueva y autorizarla."
+msgstr "%s does not exist. The assistant can create a new key and authorize it."
+
+msgid "%s no responde y no se ha encontrado el Spark con su misma identidad en la red. Comprueba que esté encendido y en la misma red, o búscalo con el asistente."
+msgstr "%s does not answer and no machine with the Spark's identity was found on the network. Check that it is on and on the same network, or find it with the assistant."
+
+msgid "MyDGX presenta un certificado que no firma la CA guardada en el perfil, o ese archivo de CA ya no existe. El túnel SSH no necesita certificado."
+msgstr "MyDGX presents a certificate not signed by the CA saved in the profile, or that CA file no longer exists. The SSH tunnel needs no certificate."
+
+msgid "Revisar la nueva identidad…"
+msgstr "Review the new identity…"
+
+msgid "Volver a autorizar este equipo…"
+msgstr "Authorize this computer again…"
+
+msgid "Usar túnel SSH"
+msgstr "Use SSH tunnel"
+
 msgid "La operación se interrumpió antes de terminar. Revisa el registro."
 msgstr "The operation stopped before finishing. Check the log."
 
@@ -540,6 +591,9 @@ msgstr "Connected to %s · %s"
 msgid "MyDGX no está conectado."
 msgstr "MyDGX isn’t connected."
 
+msgid "Certificado no válido"
+msgstr "Invalid certificate"
+
 msgid "Spark saturado (memoria)"
 msgstr "Spark saturated (memory)"
 
@@ -615,8 +669,50 @@ msgstr "Couldn’t switch to LAN"
 msgid "El túnel SSH no pudo iniciarse. Revisa el log del perfil en ~/.MyDGX/logs."
 msgstr "The SSH tunnel couldn’t start. Check the profile’s log in ~/.MyDGX/logs."
 
+msgid "%s no responde por SSH y no se ha encontrado el Spark en otra dirección. Comprueba que esté encendido y en la misma red."
+msgstr "%s does not answer over SSH and the Spark was not found at another address. Check that it is on and on the same network."
+
 msgid "Túneles externos disponibles · %s"
 msgstr "External tunnels available · %s"
+
+msgid "Otra aplicación usa el puerto %d de este equipo y no hay un puerto libre cercano para el túnel."
+msgstr "Another app uses port %d on this computer and there is no free port nearby for the tunnel."
+
+msgid "%s presenta otra identidad SSH. Revísala desde el menú antes de volver a conectar."
+msgstr "%s presents a different SSH identity. Review it from the menu before connecting again."
+
+msgid "%s rechaza la clave SSH de este equipo. Vuelve a autorizarla desde el menú."
+msgstr "%s rejects this computer's SSH key. Authorize it again from the menu."
+
+msgid "El túnel SSH no pudo iniciarse: %s"
+msgstr "The SSH tunnel could not start: %s"
+
+msgid "Buscando %s en la red…"
+msgstr "Looking for %s on the network…"
+
+msgid "%s encontrado en otra dirección"
+msgstr "%s found at a new address"
+
+msgid "Su identidad SSH coincide. MyDGX usa ahora %s:%d en lugar de %s."
+msgstr "Its SSH identity matches. MyDGX now uses %s:%d instead of %s."
+
+msgid "otra aplicación"
+msgstr "another app"
+
+msgid "Puerto local cambiado"
+msgstr "Local port changed"
+
+msgid "%s usa el puerto %d de este equipo; el túnel usa ahora el %d."
+msgstr "%s uses port %d on this computer; the tunnel now uses %d."
+
+msgid "Autorizando la clave de este equipo…"
+msgstr "Authorizing this computer's key…"
+
+msgid "No se pudo autorizar la clave"
+msgstr "Could not authorize the key"
+
+msgid "No se encontró %s"
+msgstr "%s not found"
 
 msgid "Túnel activo · %s"
 msgstr "Tunnel active · %s"
@@ -1064,9 +1160,6 @@ msgstr "SSH tunnel"
 
 msgid "Redirige a este equipo la API, Open WebUI, ComfyUI, el gateway y el DGX Dashboard."
 msgstr "Forwards the API, Open WebUI, ComfyUI, the gateway and the DGX Dashboard to this computer."
-
-msgid "Usar túnel SSH"
-msgstr "Use SSH tunnel"
 
 msgid "Puerto local de la API"
 msgstr "Local API port"

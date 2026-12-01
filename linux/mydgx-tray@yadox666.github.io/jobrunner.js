@@ -27,6 +27,8 @@ const status = {
     phase: '',
     detail: '',
     error: null,
+    /** 'hostKeyChanged' or 'keyRejected' when SSH itself failed: the menu offers the same fix as the tunnel. */
+    sshFailure: null,
     log: '',
     result: null,
     phaseIndex: 0,
@@ -119,12 +121,17 @@ function logTail(path) {
 function diagnostic(profile, path) {
     const text = logTail(path);
     const lower = text.toLowerCase();
-    if (text.includes('REMOTE HOST IDENTIFICATION HAS CHANGED'))
-        return profile.kind === 'axforge'
-            ? _('AxForge cambió la clave SSH de esta instancia. Reinicia MyDGXTray para fijar la clave de la sesión actual y vuelve a desplegar.')
-            : _('La identidad SSH del equipo cambió. Verifica su huella antes de actualizar known_hosts.');
-    if (lower.includes('permission denied'))
+    if (text.includes('REMOTE HOST IDENTIFICATION HAS CHANGED')) {
+        if (profile.kind === 'axforge')
+            return _('AxForge cambió la clave SSH de esta instancia. Reinicia MyDGXTray para fijar la clave de la sesión actual y vuelve a desplegar.');
+        status.sshFailure = 'hostKeyChanged';
+        return _('La identidad SSH del equipo cambió. Usa «Revisar la nueva identidad…» en el menú para comparar la huella y confiar en ella.');
+    }
+    if (lower.includes('permission denied')) {
+        if (lower.includes('permission denied (publickey'))
+            status.sshFailure = 'keyRejected';
         return _('SSH rechazó la autenticación. Comprueba el usuario, la clave privada y sus permisos.');
+    }
     if (text.includes('sudo:'))
         return _('El equipo remoto necesita permisos sudo no interactivos para los comandos de instalación autorizados.');
     if (lower.includes('no space left'))

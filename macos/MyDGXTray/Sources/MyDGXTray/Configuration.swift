@@ -124,6 +124,8 @@ struct ConnectionProfile: Codable, Equatable, Identifiable {
     var refreshIntervalSeconds = 5
     var detectedDeviceModel: String?
     var detectedDeviceVariant: String?
+    /// Hostname the Spark reported last time, tried as <name>.local when its saved address stops answering.
+    var lastKnownHostname: String?
     var ssh = SSHConfiguration()
     var tunnel = TunnelConfiguration()
     var deployment = DeploymentConfiguration()

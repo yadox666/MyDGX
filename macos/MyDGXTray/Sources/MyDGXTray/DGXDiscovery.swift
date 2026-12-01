@@ -22,8 +22,10 @@ final class DGXDiscovery: NSObject, ObservableObject {
     private static let serviceTypes = ["_ssh._tcp.", "_sftp-ssh._tcp.", "_workstation._tcp."]
     private let browsers = serviceTypes.map { _ in NetServiceBrowser() }
     private var services: [String: NetService] = [:]
+    private let acceptsAnyHost: Bool
 
-    override init() {
+    init(acceptsAnyHost: Bool = false) {
+        self.acceptsAnyHost = acceptsAnyHost
         super.init()
         browsers.forEach { $0.delegate = self }
     }
@@ -73,7 +75,7 @@ extension DGXDiscovery: NetServiceBrowserDelegate, NetServiceDelegate {
         Task { @MainActor in
             guard let hostname = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
                   !hostname.isEmpty,
-                  Self.looksLikeDGX(serviceName: sender.name, hostname: hostname) else {
+                  acceptsAnyHost || Self.looksLikeDGX(serviceName: sender.name, hostname: hostname) else {
                 return
             }
             let addresses = Self.numericAddresses(sender.addresses)
@@ -112,7 +114,7 @@ extension DGXDiscovery: NetServiceBrowserDelegate, NetServiceDelegate {
         }
     }
 
-    private static func looksLikeDGX(serviceName: String, hostname: String) -> Bool {
+    static func looksLikeDGX(serviceName: String, hostname: String) -> Bool {
         let value = "\(serviceName) \(hostname)".lowercased()
         return ["dgx", "spark", "nvidia", "gb10", "gx10", "ascent", "pgx", "zgx", "promax", "pro-max", "fcm1253"]
             .contains { value.contains($0) }

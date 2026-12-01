@@ -4,7 +4,9 @@ import Gio from 'gi://Gio';
 import * as Config from './config.js';
 import {MyDGXClient, abortProbes, getJSON, httpReachable} from './api.js';
 import {readApiKey, writeApiKey} from './credentials.js';
+import * as Doctor from './doctor.js';
 import * as Jobs from './jobs.js';
+import * as Setup from './setup.js';
 import * as Ssh from './ssh.js';
 import {launchScript} from './terminal.js';
 import * as Updater from './updater.js';
@@ -172,6 +174,9 @@ export class TrayModel {
         this.lastError = null;
         this.poweredOff = false;
         this.undeployed = false;
+        /** A connection problem the user can fix from the menu (see lib/doctor.js). */
+        this.connectionIssue = null;
+        this._lastLocateAt = new Map();
 
         this._configText = null;
         this._isRefreshing = false;
@@ -240,6 +245,20 @@ export class TrayModel {
         this._changed();
     }
 
+    /** A deploy that failed on SSH identity or access gets the same one-click fix as the tunnel. */
+    async _offerJobFix(job) {
+        const connection = this.connection;
+        if (!job.sshFailure || job.profileID !== connection.id || connection.kind === 'axforge')
+            return;
+        const endpoint = this._selectedEndpoints.get(connection.id);
+        const host = endpoint?.host ?? connection.ssh.host;
+        if (job.sshFailure === 'keyRejected')
+            this.connectionIssue = {kind: Doctor.Issue.KEY_REJECTED, host};
+        else if (job.sshFailure === 'hostKeyChanged')
+            await this._flagHostKeyChange(host, endpoint?.port ?? connection.ssh.port);
+        this._changed();
+    }
+
     _jobFinished(job) {
         if (job.state === 'cancelled')
             return;
@@ -248,6 +267,7 @@ export class TrayModel {
                 : (job.kind === 'setup' ? _('La instalación se detuvo') : _('Error de despliegue'));
             this.lastError = job.error;
             this._notify(title, job.error ?? fmt(_('Revisa Preferencias para ver el diagnóstico de %s.'), job.alias));
+            this._offerJobFix(job);
             return;
         }
         if (job.kind === 'backup') {
@@ -585,6 +605,7 @@ export class TrayModel {
     }
 
     _resetConnectionState() {
+        this.connectionIssue = null;
         this.overview = null;
         this.profiles = [];
         this.runtime = null;
@@ -597,7 +618,24 @@ export class TrayModel {
         this._client = null;
     }
 
+    /** Keeps the Spark's own name so a profile saved with an IP can still find it as <name>.local. */
+    _rememberHostname(hostname) {
+        const label = (hostname ?? '').trim().split('.')[0];
+        const current = this.connection;
+        if (!/^[A-Za-z][A-Za-z0-9-]{0,62}$/.test(label) || current.kind === 'axforge' ||
+            current.lastKnownHostname === label)
+            return;
+        const config = cloneConfig(this.config);
+        config.connections.find(c => c.id === current.id).lastKnownHostname = label;
+        try {
+            this._saveConfig(config);
+        } catch {
+            // Only a hint for rediscovery.
+        }
+    }
+
     _cacheDetectedDevice(host) {
+        this._rememberHostname(host?.hostname);
         const model = (host?.device_model ?? '').trim();
         if (!model)
             return;
@@ -707,6 +745,7 @@ export class TrayModel {
                     this._setActivity(null);
             }
             this.lastError = null;
+            this.connectionIssue = null;
             this._notifyConnectionState(State.CONNECTED);
             await this._ensureWebAppForwards(overview.web_apps ?? []);
             await this._updateCodingAgentReadiness();
@@ -722,6 +761,14 @@ export class TrayModel {
         this.profiles = [];
         this.runtime = null;
         this.codingAgentBlockReason = _('MyDGX no está conectado.');
+        if (error?.tls && connection.scheme === 'https' && !connection.tunnel.enabled) {
+            this.apiReachable = false;
+            this.connectionIssue = {kind: Doctor.Issue.CERTIFICATE};
+            this.statusMessage = _('Certificado no válido');
+            this.lastError = Doctor.issueDetail(this.connectionIssue);
+            this._notifyConnectionState(State.DISCONNECTED);
+            return;
+        }
         if (error?.timeout && !(await this._sshIsUnavailable())) {
             this.apiReachable = false;
             if (await this._remoteMemoryIsSaturated()) {
@@ -826,6 +873,9 @@ export class TrayModel {
         for (let attempt = 0; attempt < 2; attempt++) {
             if (await this._sshStatus(['true']) === 0)
                 return false;
+            // The port answers but login fails (new host key, rejected key): on, not powered off.
+            if (this._selectedEndpoints.has(this.connection.id))
+                return false;
             if (attempt === 0)
                 await sleep(3000);
         }
@@ -912,7 +962,7 @@ export class TrayModel {
     async _recoverConnectionIfNeeded() {
         let connection = this.connection;
         if (this._userStopped || this.apiReachable || this.overview || this.operationInProgress ||
-            Date.now() < this._nextAutoReconnectAt)
+            Doctor.issueNeedsUser(this.connectionIssue) || Date.now() < this._nextAutoReconnectAt)
             return;
         const offLAN = !Ssh.endpointIsLocal(this._selectedEndpoints.get(connection.id));
         if ((!this._usable(connection) || this.connectionAvailability.get(connection.id) !== true || offLAN) &&
@@ -1004,25 +1054,60 @@ export class TrayModel {
         return new Error(_('El túnel SSH no pudo iniciarse. Revisa el log del perfil en ~/.MyDGX/logs.'));
     }
 
-    async _startTunnel(connection, extraForwards = []) {
+    async _startTunnel(connection, extraForwards = [], healing = true) {
         if (!Ssh.hasSSH(connection))
             throw new Error(_('Completa host, usuario y puerto SSH del perfil.'));
-        const endpoint = await this._selectSSHEndpoint(connection);
-        if (!endpoint)
-            throw this._tunnelFailed();
-        Ssh.validateIdentity(connection);
+        let endpoint = await this._selectSSHEndpoint(connection);
+        if (!endpoint) {
+            const moved = healing ? await this._relocate(connection) : null;
+            endpoint = moved ? await this._selectSSHEndpoint(moved) : null;
+            if (!endpoint) {
+                if (connection.kind !== 'axforge')
+                    this.connectionIssue = {kind: Doctor.Issue.NOT_FOUND, host: connection.ssh.host};
+                throw new Error(fmt(_('%s no responde por SSH y no se ha encontrado el Spark en otra dirección. Comprueba que esté encendido y en la misma red.'), connection.ssh.host));
+            }
+            connection = moved;
+        }
+        try {
+            Ssh.validateIdentity(connection);
+        } catch (error) {
+            this.connectionIssue = {kind: Doctor.Issue.IDENTITY_MISSING, path: connection.ssh.identityFile};
+            throw error;
+        }
         Config.ensureSupportLayout();
-        const forwards = [...this._forwards(connection), ...extraForwards];
 
         if (await this._controlMasterRunning(connection)) {
+            const forwards = [...this._forwards(connection), ...extraForwards];
             for (const [url, spec] of forwards) {
                 if (!(await httpReachable(url)) &&
-                    await Ssh.runControl(connection, endpoint, 'forward', ['-L', spec]) !== 0)
+                    await Ssh.runControl(connection, endpoint, 'forward', ['-L', spec]) !== 0) {
+                    const port = Number(spec.split(':')[0]);
+                    const moved = healing && !Doctor.loopbackPortIsFree(port)
+                        ? await this._moveBusyLocalPort(port, connection) : null;
+                    if (moved) {
+                        await this._startTunnel(moved, extraForwards, false);
+                        return;
+                    }
                     throw this._tunnelFailed();
+                }
             }
             this._markTunnelActive(connection, endpoint);
             return;
         }
+
+        // ssh only warns when 127.0.0.1:port is taken (it still binds ::1), so the tunnel would look up
+        // while the tray talks to the other app: move such ports before starting.
+        for (const port of Doctor.localPorts(connection.tunnel)) {
+            if (Doctor.loopbackPortIsFree(port))
+                continue;
+            const owner = await Doctor.localPortListener(port);
+            if (owner === 'ssh')
+                continue;
+            const moved = await this._moveBusyLocalPort(port, connection, owner);
+            if (moved)
+                connection = moved;
+        }
+        const forwards = [...this._forwards(connection), ...extraForwards];
 
         const socket = Ssh.controlSocket(connection);
         try {
@@ -1058,8 +1143,12 @@ export class TrayModel {
         const status = await waitForExit(proc, 30);
         if (status === null)
             proc.force_exit();
-        if (status !== 0)
-            throw this._tunnelFailed();
+        if (status !== 0) {
+            // set_stdout_file_path truncates, so the log holds only this attempt.
+            await this._recoverFromTunnelFailure(Doctor.logTail(log), connection, endpoint,
+                extraForwards, healing);
+            return;
+        }
         for (let attempt = 0; attempt < 20; attempt++) {
             if (await this._controlMasterRunning(connection)) {
                 this._markTunnelActive(connection, endpoint);
@@ -1068,6 +1157,208 @@ export class TrayModel {
             await sleep(500);
         }
         throw this._tunnelFailed();
+    }
+
+    /** Turns a failed ssh tunnel into an automatic fix (moved Spark, busy local port) or a menu action. */
+    async _recoverFromTunnelFailure(output, connection, endpoint, extraForwards, healing) {
+        const failure = Doctor.classifyFailure(output);
+        const host = endpoint?.host ?? connection.ssh.host;
+        const port = endpoint?.port ?? connection.ssh.port;
+        switch (failure.kind) {
+        case Doctor.Failure.LOCAL_PORT_BUSY: {
+            const moved = healing ? await this._moveBusyLocalPort(failure.port, connection) : null;
+            if (moved) {
+                await this._startTunnel(moved, extraForwards, false);
+                return;
+            }
+            throw new Error(fmt(_('Otra aplicación usa el puerto %d de este equipo y no hay un puerto libre cercano para el túnel.'), failure.port));
+        }
+        case Doctor.Failure.HOST_KEY_CHANGED: {
+            if (connection.kind === 'axforge')
+                throw this._tunnelFailed();
+            // Another machine may have taken the Spark's address: look for the trusted key elsewhere first.
+            const moved = healing ? await this._relocate(connection, true) : null;
+            if (moved) {
+                await this._startTunnel(moved, extraForwards, false);
+                return;
+            }
+            await this._flagHostKeyChange(host, port);
+            throw new Error(fmt(_('%s presenta otra identidad SSH. Revísala desde el menú antes de volver a conectar.'), host));
+        }
+        case Doctor.Failure.KEY_REJECTED:
+            this.connectionIssue = {kind: Doctor.Issue.KEY_REJECTED, host};
+            throw new Error(fmt(_('%s rechaza la clave SSH de este equipo. Vuelve a autorizarla desde el menú.'), host));
+        case Doctor.Failure.IDENTITY_MISSING:
+            this.connectionIssue = {kind: Doctor.Issue.IDENTITY_MISSING, path: connection.ssh.identityFile};
+            throw new Error(Doctor.issueDetail(this.connectionIssue));
+        case Doctor.Failure.HOST_NOT_RESOLVED:
+        case Doctor.Failure.REFUSED:
+        case Doctor.Failure.TIMED_OUT: {
+            const moved = healing ? await this._relocate(connection, true) : null;
+            if (moved) {
+                await this._startTunnel(moved, extraForwards, false);
+                return;
+            }
+            if (connection.kind !== 'axforge')
+                this.connectionIssue = {kind: Doctor.Issue.NOT_FOUND, host};
+            throw new Error(fmt(_('%s no responde por SSH y no se ha encontrado el Spark en otra dirección. Comprueba que esté encendido y en la misma red.'), host));
+        }
+        default: {
+            const detail = output.trim().split('\n').pop();
+            throw detail ? new Error(fmt(_('El túnel SSH no pudo iniciarse: %s'), detail)) : this._tunnelFailed();
+        }
+        }
+    }
+
+    async _flagHostKeyChange(host, port) {
+        const trusted = await Setup.knownFingerprints(host, port);
+        try {
+            const scan = await Setup.scanHostKeys(host, port);
+            if (!trusted.has(scan.fingerprint)) {
+                this.connectionIssue = {kind: Doctor.Issue.HOST_KEY_CHANGED, host, port,
+                    trusted: [...trusted].sort(), offered: scan.fingerprint, keys: scan.keys};
+            }
+        } catch {
+            // Unreachable now: the next attempt reports it.
+        }
+    }
+
+    /** Finds the Spark at a new address by its trusted host key and saves that address in the profile. */
+    async _relocate(connection, force = false) {
+        if (connection.kind === 'axforge')
+            return null;
+        const last = this._lastLocateAt.get(connection.id) ?? 0;
+        if (!force && Date.now() - last < 90000)
+            return null;
+        this._lastLocateAt.set(connection.id, Date.now());
+        this.statusMessage = fmt(_('Buscando %s en la red…'), connection.alias);
+        this._changed();
+        const located = await Doctor.locate(connection);
+        if (!located)
+            return null;
+        try {
+            // The keys match a fingerprint already trusted for this profile, so they are safe to store
+            // under the new address, replacing whatever an earlier machine left there.
+            await Setup.replaceHostKeys(located.keys, located.host, located.port);
+            const config = cloneConfig(this.config);
+            const target = config.connections.find(c => c.id === connection.id);
+            if (!target)
+                return null;
+            const previous = `${target.ssh.host}:${target.ssh.port}`;
+            target.ssh.host = located.host;
+            target.ssh.port = located.port;
+            this._saveConfig(config);
+            this.connectionIssue = null;
+            this._notify(fmt(_('%s encontrado en otra dirección'), connection.alias),
+                fmt(_('Su identidad SSH coincide. MyDGX usa ahora %s:%d en lugar de %s.'), located.host, located.port, previous));
+            return this.config.connections.find(c => c.id === connection.id) ?? null;
+        } catch (error) {
+            this.lastError = errorMessage(error);
+            return null;
+        }
+    }
+
+    /** Moves a local forward off a port another app took and saves the new port in the profile. */
+    async _moveBusyLocalPort(busy, connection, owner = null) {
+        const config = cloneConfig(this.config);
+        const target = config.connections.find(c => c.id === connection.id);
+        if (!target)
+            return null;
+        const taken = new Set(config.connections.flatMap(c => Doctor.localPorts(c.tunnel)));
+        const replacement = Doctor.freeLocalPort(busy, taken);
+        if (!replacement || !Doctor.replaceLocalPort(target.tunnel, busy, replacement))
+            return null;
+        try {
+            this._saveConfig(config);
+        } catch {
+            return null;
+        }
+        const who = owner || (await Doctor.localPortListener(busy)) || _('otra aplicación');
+        this._notify(_('Puerto local cambiado'),
+            fmt(_('%s usa el puerto %d de este equipo; el túnel usa ahora el %d.'), who, busy, replacement));
+        return this.config.connections.find(c => c.id === connection.id) ?? null;
+    }
+
+    /** Trusts the host keys shown to the user in the confirmation dialog, then reconnects. */
+    async trustNewHostKey() {
+        const issue = this.connectionIssue;
+        if (issue?.kind !== Doctor.Issue.HOST_KEY_CHANGED)
+            return;
+        try {
+            await Setup.replaceHostKeys(issue.keys, issue.host, issue.port);
+            this.connectionIssue = null;
+            this.startConnection();
+        } catch (error) {
+            this.lastError = errorMessage(error);
+            this._changed();
+        }
+    }
+
+    /** Installs this computer's public key again with the Spark password, then reconnects. */
+    async reauthorize(password) {
+        if (this.connectionIssue?.kind !== Doctor.Issue.KEY_REJECTED || !password)
+            return;
+        const connection = this.connection;
+        const endpoint = this._selectedEndpoints.get(connection.id);
+        const target = {...connection, ssh: {...connection.ssh,
+            host: endpoint?.host ?? connection.ssh.host, port: endpoint?.port ?? connection.ssh.port}};
+        this.operationInProgress = true;
+        this.statusMessage = _('Autorizando la clave de este equipo…');
+        this._changed();
+        try {
+            const identity = Config.expandHome(connection.ssh.identityFile);
+            const info = await Setup.inspectPrivateKey(identity);
+            const key = await Setup.publicKey(identity, info);
+            await Setup.installPublicKey(target, password, key);
+            this.connectionIssue = null;
+            this.operationInProgress = false;
+            this.startConnection();
+        } catch (error) {
+            this.lastError = errorMessage(error);
+            this.statusMessage = _('No se pudo autorizar la clave');
+            this.operationInProgress = false;
+            this._changed();
+        }
+    }
+
+    /** Searches the network for the Spark's identity; false when the user needs the assistant. */
+    async searchForSpark() {
+        if (this.operationInProgress)
+            return true;
+        this.operationInProgress = true;
+        let moved = null;
+        try {
+            moved = await this._relocate(this.connection, true);
+        } finally {
+            this.operationInProgress = false;
+        }
+        if (moved) {
+            this.startConnection();
+            return true;
+        }
+        this.statusMessage = fmt(_('No se encontró %s'), this.connection.alias);
+        this._changed();
+        return false;
+    }
+
+    /** Switches an https profile whose certificate fails to the SSH tunnel. */
+    useSSHTunnel() {
+        const connection = this.connection;
+        if (!Ssh.hasSSH(connection))
+            return false;
+        const config = cloneConfig(this.config);
+        const target = config.connections.find(c => c.id === connection.id);
+        target.tunnel.enabled = true;
+        target.scheme = 'http';
+        try {
+            this._saveConfig(config);
+        } catch (error) {
+            this.lastError = errorMessage(error);
+            return false;
+        }
+        this.connectionIssue = null;
+        this.startConnection();
+        return true;
     }
 
     _markTunnelActive(connection, endpoint) {

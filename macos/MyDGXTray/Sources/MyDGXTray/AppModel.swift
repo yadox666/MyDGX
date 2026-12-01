@@ -135,6 +135,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var codingAgentBlockReason: String? = String(localized: "Comprobando modelos del gateway…")
     @Published var statusMessage = String(localized: "No conectado")
     @Published var lastError: String?
+    /// A connection problem the user can fix from the menu; cleared once MyDGX answers again.
+    @Published private(set) var connectionIssue: ConnectionIssue?
+    private var lastLocateAttempt: [String: Date] = [:]
 
     private var pollingTask: Task<Void, Never>?
     private var manualRefreshTask: Task<Void, Never>?
@@ -426,6 +429,7 @@ final class AppModel: ObservableObject {
         guard !apiReachable,
               overview == nil,
               !operationInProgress,
+              !(connectionIssue?.needsUser ?? false),
               Date() >= nextAutomaticReconnectAt else {
             return
         }
@@ -611,6 +615,7 @@ final class AppModel: ObservableObject {
                 }
             }
             lastError = nil
+            connectionIssue = nil
             notifyConnectionState(.connected)
             await ensureWebAppForwards(newOverview.webApps ?? [])
             await updateCodingAgentReadiness()
@@ -620,6 +625,14 @@ final class AppModel: ObservableObject {
             profiles = []
             runtime = nil
             setCodingAgentBlockReason(String(localized: "MyDGX no está conectado."))
+            if Self.isCertificateFailure(error, profile: configuration.activeConnection) {
+                apiReachable = false
+                connectionIssue = .certificateMismatch
+                statusMessage = String(localized: "Certificado no válido")
+                lastError = ConnectionIssue.certificateMismatch.detail
+                notifyConnectionState(.disconnected)
+                return
+            }
             if (error as? URLError)?.code == .timedOut, !(await sshIsUnavailable()) {
                 apiReachable = false
                 if await remoteMemoryIsSaturated() {
@@ -686,6 +699,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// TLS rejected with the profile's CA, or the CA file itself is unusable.
+    private static func isCertificateFailure(_ error: Error, profile: ConnectionProfile) -> Bool {
+        guard profile.scheme == "https", !profile.tunnel.enabled else { return false }
+        if case ClientError.invalidCertificate = error { return true }
+        if let cocoa = error as? CocoaError, cocoa.isFileError { return !profile.caCertificatePath.isEmpty }
+        guard let code = (error as? URLError)?.code else { return false }
+        return [
+            .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+            .serverCertificateNotYetValid, .secureConnectionFailed, .cancelled,
+        ].contains(code)
+    }
+
     private func refreshConnectionAvailability() async {
         let targets = configuration.connections.map {
             (
@@ -743,6 +768,7 @@ final class AppModel: ObservableObject {
     }
 
     private func cacheDetectedDevice(_ host: HostInformation) {
+        rememberHostname(host.hostname)
         guard let model = host.deviceModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !model.isEmpty,
               let index = configuration.connections.firstIndex(
@@ -758,6 +784,22 @@ final class AppModel: ObservableObject {
         var updated = configuration
         updated.connections[index].detectedDeviceModel = model
         updated.connections[index].detectedDeviceVariant = variant
+        guard (try? ConfigurationStore.save(updated)) != nil else { return }
+        configuration = updated
+    }
+
+    /// Keeps the Spark's own name so a profile saved with an IP can still find it as <name>.local.
+    private func rememberHostname(_ value: String) {
+        let label = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ".").first.map(String.init) ?? ""
+        guard label.range(of: #"^[A-Za-z][A-Za-z0-9-]{0,62}$"#, options: .regularExpression) != nil,
+              let index = configuration.connections.firstIndex(where: { $0.id == configuration.activeConnectionID }),
+              configuration.connections[index].kind != .axforge,
+              configuration.connections[index].lastKnownHostname != label else {
+            return
+        }
+        var updated = configuration
+        updated.connections[index].lastKnownHostname = label
         guard (try? ConfigurationStore.save(updated)) != nil else { return }
         configuration = updated
     }
@@ -778,6 +820,7 @@ final class AppModel: ObservableObject {
             manualSelectionUntil = Date().addingTimeInterval(120)
         }
         self.configuration = configuration
+        connectionIssue = nil
         tunnelStateKnown = false
         requestRefresh()
     }
@@ -794,6 +837,7 @@ final class AppModel: ObservableObject {
             profiles = []
             runtime = nil
             lastConnectionState = nil
+            connectionIssue = nil
             tunnelStateKnown = false
             requestRefresh()
         } catch {
@@ -960,6 +1004,7 @@ final class AppModel: ObservableObject {
             } catch {
                 let diagnostic = deploymentDiagnostic(profile: profile)
                 lastError = diagnostic ?? error.localizedDescription
+                await offerDeploymentFix(profile: profile)
                 statusMessage = deploymentCompleted
                     ? String(localized: "Desplegado · Falló la conexión")
                     : String(localized: "Falló el despliegue")
@@ -1987,6 +2032,10 @@ final class AppModel: ObservableObject {
             if status == 0 {
                 return false
             }
+            // The port answers but login fails (new host key, rejected key): on, not powered off.
+            if selectedSSHEndpoints[configuration.activeConnectionID] != nil {
+                return false
+            }
             if attempt == 0 {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
@@ -2042,16 +2091,29 @@ final class AppModel: ObservableObject {
     }
 
     private func startTunnel(
-        _ profile: ConnectionProfile,
-        extraForwards: [(URL, String)] = []
+        _ requested: ConnectionProfile,
+        extraForwards: [(URL, String)] = [],
+        healing: Bool = true
     ) async throws {
+        var profile = requested
         guard !profile.ssh.host.isEmpty, !profile.ssh.user.isEmpty else {
             throw RemoteActionError.incompleteSSH
         }
-        guard await selectSSHEndpoint(profile) else {
-            throw RemoteActionError.tunnelFailed
+        if !(await selectSSHEndpoint(profile)) {
+            guard healing, let moved = await relocate(profile), await selectSSHEndpoint(moved) else {
+                if profile.kind != .axforge {
+                    connectionIssue = .notFound(host: profile.ssh.host)
+                }
+                throw RemoteActionError.sparkNotFound(profile.ssh.host)
+            }
+            profile = moved
         }
-        try validateSSHCredentials(profile)
+        do {
+            try validateSSHCredentials(profile)
+        } catch {
+            connectionIssue = .identityMissing(path: profile.ssh.identityFile)
+            throw error
+        }
         try SupportLayout.install()
         if await controlMasterRunning(profile) {
             let forwards = [
@@ -2079,6 +2141,13 @@ final class AppModel: ObservableObject {
             for (url, specification) in forwards {
                 if !(await endpointReachable(url)) {
                     guard await addSSHForward(profile, specification: specification) == 0 else {
+                        if healing,
+                           let port = specification.split(separator: ":").first.flatMap({ Int($0) }),
+                           !ConnectionDoctor.loopbackPortIsFree(port),
+                           let moved = await moveBusyLocalPort(port, in: profile) {
+                            try await startTunnel(moved, extraForwards: extraForwards, healing: false)
+                            return
+                        }
                         throw RemoteActionError.tunnelFailed
                     }
                 }
@@ -2088,6 +2157,13 @@ final class AppModel: ObservableObject {
             activeTunnelEndpoints[profile.id] = selectedSSHEndpoints[profile.id]
             statusMessage = String(localized: "Túnel activo · \(profile.alias)")
             return
+        }
+        // ssh only warns when 127.0.0.1:port is taken (it still binds ::1), so the tunnel would look up
+        // while the tray talks to the other app: move such ports before starting.
+        for port in profile.tunnel.localPorts where !ConnectionDoctor.loopbackPortIsFree(port) {
+            guard let owner = await localPortListener(port), owner != "ssh",
+                  let moved = await moveBusyLocalPort(port, in: profile) else { continue }
+            profile = moved
         }
         if tunnelProcess?.isRunning == true {
             tunnelProcess?.terminate()
@@ -2100,7 +2176,7 @@ final class AppModel: ObservableObject {
         let logURL = SupportLayout.logs.appendingPathComponent("tunnel-\(profile.id).log")
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let log = try FileHandle(forWritingTo: logURL)
-        try log.seekToEnd()
+        let logStart = try log.seekToEnd()
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -2163,7 +2239,8 @@ final class AppModel: ObservableObject {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = log
         process.standardError = log
-        process.terminationHandler = { [weak self] _ in
+        process.terminationHandler = { [weak self] completed in
+            guard completed.terminationStatus != 0 else { return }
             Task { @MainActor in
                 self?.tunnelRunning = false
                 self?.managedTunnelRunning = false
@@ -2173,17 +2250,246 @@ final class AppModel: ObservableObject {
         try process.run()
         tunnelProcess = process
         tunnelLog = log
-        try await Task.sleep(nanoseconds: 500_000_000)
-        guard process.isRunning else {
+        // With ControlPersist the client hands the connection to a background master and exits 0,
+        // so an exited process is only a failure when its status says so.
+        for _ in 0..<20 where process.isRunning {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            if FileManager.default.fileExists(atPath: controlSocket.path) { break }
+        }
+        var succeeded = process.isRunning || process.terminationStatus == 0
+        if !succeeded {
+            succeeded = await controlMasterRunning(profile)
+        }
+        guard succeeded else {
             tunnelProcess = nil
             log.closeFile()
             tunnelLog = nil
-            throw RemoteActionError.tunnelFailed
+            let written = (try? Data(contentsOf: logURL)).map { $0.count > logStart ? $0.suffix(from: Int(logStart)) : Data() }
+            let output = String(decoding: written ?? Data(), as: UTF8.self)
+            try await recoverFromTunnelFailure(output, profile: profile, extraForwards: extraForwards, healing: healing)
+            return
         }
         managedTunnelRunning = true
         tunnelRunning = true
         activeTunnelEndpoints[profile.id] = selectedSSHEndpoints[profile.id]
         statusMessage = String(localized: "Túnel activo · \(profile.alias)")
+    }
+
+    /// Turns a failed ssh tunnel into an automatic fix (moved Spark, busy local port) or a menu action.
+    private func recoverFromTunnelFailure(
+        _ output: String,
+        profile: ConnectionProfile,
+        extraForwards: [(URL, String)],
+        healing: Bool
+    ) async throws {
+        let failure = SSHFailure.classify(output)
+        let endpoint = selectedSSHEndpoints[profile.id]
+        let host = endpoint?.host ?? profile.ssh.host
+        let port = endpoint?.port ?? profile.ssh.port
+        switch failure {
+        case let .localPortBusy(busy):
+            if healing, let moved = await moveBusyLocalPort(busy, in: profile) {
+                try await startTunnel(moved, extraForwards: extraForwards, healing: false)
+                return
+            }
+            throw RemoteActionError.localPortBusy(busy)
+        case .hostKeyChanged:
+            guard profile.kind != .axforge else { throw RemoteActionError.tunnelFailed }
+            // Another machine may have taken the Spark's address: look for the trusted key elsewhere first.
+            if healing, let moved = await relocate(profile, force: true) {
+                try await startTunnel(moved, extraForwards: extraForwards, healing: false)
+                return
+            }
+            let trusted = await SparkSetup.knownFingerprints(host: host, port: port)
+            if let scan = try? await SparkSetup.scanHostKeys(host: host, port: port) {
+                connectionIssue = .hostKeyChanged(
+                    host: host, port: port, trusted: trusted.sorted(),
+                    offered: scan.fingerprint, keys: scan.keys
+                )
+            }
+            throw RemoteActionError.hostKeyChanged(host)
+        case .keyRejected:
+            connectionIssue = .keyRejected(host: host)
+            throw RemoteActionError.keyRejected(host)
+        case .identityMissing:
+            connectionIssue = .identityMissing(path: profile.ssh.identityFile)
+            throw RemoteActionError.unsafeIdentity
+        case .hostNotResolved, .refused, .timedOut:
+            if healing, let moved = await relocate(profile, force: true) {
+                try await startTunnel(moved, extraForwards: extraForwards, healing: false)
+                return
+            }
+            if profile.kind != .axforge { connectionIssue = .notFound(host: host) }
+            throw RemoteActionError.sparkNotFound(host)
+        case .unknown:
+            let detail = output.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+            throw detail.isEmpty ? RemoteActionError.tunnelFailed : RemoteActionError.tunnelDiagnosed(detail)
+        }
+    }
+
+    /// Finds the Spark at a new address by its trusted host key and saves that address in the profile.
+    private func relocate(_ profile: ConnectionProfile, force: Bool = false) async -> ConnectionProfile? {
+        guard profile.kind != .axforge else { return nil }
+        if !force, let last = lastLocateAttempt[profile.id], Date().timeIntervalSince(last) < 90 { return nil }
+        lastLocateAttempt[profile.id] = Date()
+        statusMessage = String(localized: "Buscando \(profile.alias) en la red…")
+        guard let located = await ConnectionDoctor.locate(profile),
+              let index = configuration.connections.firstIndex(where: { $0.id == profile.id }) else {
+            return nil
+        }
+        do {
+            // The keys match a fingerprint already trusted for this profile, so they are safe to store
+            // under the new address, replacing whatever an earlier machine left there.
+            try await SparkSetup.replaceHostKeys(located.keys, host: located.host, port: located.port)
+            var updated = configuration
+            let previous = "\(profile.ssh.host):\(profile.ssh.port)"
+            updated.connections[index].ssh.host = located.host
+            updated.connections[index].ssh.port = located.port
+            try ConfigurationStore.save(updated)
+            configuration = updated
+            connectionIssue = nil
+            AppNotifications.send(
+                title: String(localized: "\(profile.alias) encontrado en otra dirección"),
+                body: String(localized: "Su identidad SSH coincide. MyDGXTray usa ahora \(located.host):\(String(located.port)) en lugar de \(previous).")
+            )
+            return updated.connections[index]
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Moves a local forward off a port another app took and saves the new port in the profile.
+    private func moveBusyLocalPort(_ busy: Int, in profile: ConnectionProfile) async -> ConnectionProfile? {
+        guard let index = configuration.connections.firstIndex(where: { $0.id == profile.id }) else { return nil }
+        var tunnel = configuration.connections[index].tunnel
+        let taken = Set(configuration.connections.flatMap(\.tunnel.localPorts))
+        guard tunnel.localPorts.contains(busy),
+              let replacement = ConnectionDoctor.freeLocalPort(after: busy, excluding: taken),
+              tunnel.replaceLocalPort(busy, with: replacement) else {
+            return nil
+        }
+        let owner = await localPortListener(busy) ?? String(localized: "otra aplicación")
+        var updated = configuration
+        updated.connections[index].tunnel = tunnel
+        guard (try? ConfigurationStore.save(updated)) != nil else { return nil }
+        configuration = updated
+        AppNotifications.send(
+            title: String(localized: "Puerto local cambiado"),
+            body: String(localized: "\(owner) usa el puerto \(String(busy)) de este Mac; el túnel usa ahora el \(String(replacement)).")
+        )
+        return updated.connections[index]
+    }
+
+    /// Runs the fix offered in the menu for the current connection issue.
+    func resolveConnectionIssue() {
+        guard let issue = connectionIssue, !operationInProgress else { return }
+        let profile = configuration.activeConnection
+        switch issue {
+        case let .hostKeyChanged(host, port, trusted, offered, keys):
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = issue.title
+            let saved = trusted.isEmpty ? "—" : trusted.joined(separator: "\n")
+            alert.informativeText = String(localized: """
+            \(issue.detail)
+
+            Huella guardada:
+            \(saved)
+
+            Huella nueva:
+            \(offered)
+
+            Para comprobarla, ejecuta en el propio Spark (pantalla o consola):
+            ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+            """)
+            alert.addButton(withTitle: String(localized: "Confiar en la nueva identidad"))
+            alert.addButton(withTitle: String(localized: "Cancelar"))
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            Task {
+                do {
+                    try await SparkSetup.replaceHostKeys(keys, host: host, port: port)
+                    connectionIssue = nil
+                    startConnection()
+                } catch {
+                    lastError = error.localizedDescription
+                }
+            }
+        case let .keyRejected(host):
+            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            let alert = NSAlert()
+            alert.messageText = issue.title
+            alert.informativeText = String(localized: "\(issue.detail)\n\nContraseña de \(profile.ssh.user) en \(host):")
+            alert.accessoryView = field
+            alert.addButton(withTitle: String(localized: "Autorizar"))
+            alert.addButton(withTitle: String(localized: "Cancelar"))
+            alert.window.initialFirstResponder = field
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
+            let password = field.stringValue
+            field.stringValue = ""
+            operationInProgress = true
+            statusMessage = String(localized: "Autorizando la clave de este Mac…")
+            Task {
+                defer { operationInProgress = false }
+                do {
+                    let target = profileUsingSelectedSSH(profile)
+                    let identity = SparkSetup.expandedIdentity(target)
+                    let info = try await SparkSetup.inspectPrivateKey(at: identity)
+                    let publicKey = try await SparkSetup.publicKey(forPrivateKey: identity, info: info)
+                    try await SparkSetup.installPublicKey(profile: target, password: password, publicKey: publicKey)
+                    connectionIssue = nil
+                    operationInProgress = false
+                    startConnection()
+                } catch {
+                    lastError = error.localizedDescription
+                    statusMessage = String(localized: "No se pudo autorizar la clave")
+                    showConnectionError(error.localizedDescription)
+                }
+            }
+        case .identityMissing:
+            openSetupWizard()
+        case .notFound:
+            operationInProgress = true
+            Task {
+                defer { operationInProgress = false }
+                if await relocate(profile, force: true) != nil {
+                    operationInProgress = false
+                    startConnection()
+                } else {
+                    statusMessage = String(localized: "No se encontró \(profile.alias)")
+                    openSetupWizard()
+                }
+            }
+        case .certificateMismatch:
+            guard !profile.ssh.host.isEmpty, !profile.ssh.user.isEmpty,
+                  let index = configuration.connections.firstIndex(where: { $0.id == profile.id }) else {
+                openSettings()
+                return
+            }
+            var updated = configuration
+            updated.connections[index].tunnel.enabled = true
+            updated.connections[index].scheme = "http"
+            do {
+                try ConfigurationStore.save(updated)
+                configuration = updated
+                connectionIssue = nil
+                startConnection()
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    func showConnectionError(_ message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "Problema de conexión")
+        alert.informativeText = message
+        alert.addButton(withTitle: String(localized: "Aceptar"))
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     /// A cached response would report a port as reachable after its forward is gone.
@@ -2656,6 +2962,30 @@ final class AppModel: ObservableObject {
         updateDeployment(progress: progress, phase: phase, detail: text)
     }
 
+    /// A deploy that failed on SSH identity or access gets the same one-click fix as the tunnel.
+    private func offerDeploymentFix(profile: ConnectionProfile) async {
+        guard profile.kind != .axforge, profile.id == configuration.activeConnectionID else { return }
+        let url = SupportLayout.logs.appendingPathComponent("deploy-\(profile.id).log")
+        let host = selectedSSHEndpoints[profile.id]?.host ?? profile.ssh.host
+        let port = selectedSSHEndpoints[profile.id]?.port ?? profile.ssh.port
+        let text = ConnectionDoctor.logTail(url, bytes: 8_192)
+        switch SSHFailure.classify(text) {
+        case .keyRejected where !text.lowercased().contains("permission denied (publickey"):
+            break
+        case .hostKeyChanged:
+            let trusted = await SparkSetup.knownFingerprints(host: host, port: port)
+            if let scan = try? await SparkSetup.scanHostKeys(host: host, port: port), !trusted.contains(scan.fingerprint) {
+                connectionIssue = .hostKeyChanged(
+                    host: host, port: port, trusted: trusted.sorted(), offered: scan.fingerprint, keys: scan.keys
+                )
+            }
+        case .keyRejected:
+            connectionIssue = .keyRejected(host: host)
+        default:
+            break
+        }
+    }
+
     private func deploymentDiagnostic(profile: ConnectionProfile) -> String? {
         let url = SupportLayout.logs.appendingPathComponent("deploy-\(profile.id).log")
         guard let data = try? Data(contentsOf: url),
@@ -2665,7 +2995,7 @@ final class AppModel: ObservableObject {
         if text.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
             return profile.kind == .axforge
                 ? String(localized: "AxForge cambió la clave SSH de esta instancia. Reinicia MyDGXTray para fijar la clave de la sesión actual y vuelve a desplegar.")
-                : String(localized: "La identidad SSH del equipo cambió. Verifica su huella antes de actualizar known_hosts.")
+                : String(localized: "La identidad SSH del equipo cambió. Usa «Revisar la nueva identidad…» en el menú para comparar la huella y confiar en ella.")
         }
         if text.localizedCaseInsensitiveContains("permission denied") {
             return String(localized: "SSH rechazó la autenticación. Comprueba el usuario, la clave privada y sus permisos.")
@@ -2711,8 +3041,13 @@ final class AppModel: ObservableObject {
         guard !profile.ssh.identityFile.isEmpty else { return }
         let path = NSString(string: profile.ssh.identityFile).expandingTildeInPath
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              let permissions = attributes[.posixPermissions] as? NSNumber,
-              permissions.intValue & 0o077 == 0 else {
+              let permissions = attributes[.posixPermissions] as? NSNumber else {
+            throw RemoteActionError.unsafeIdentity
+        }
+        guard permissions.intValue & 0o077 != 0 else { return }
+        // Restricting the user's own key (a copy, an unzip) is what ssh asks for anyway.
+        guard (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              (try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)) != nil else {
             throw RemoteActionError.unsafeIdentity
         }
     }
@@ -2819,9 +3154,24 @@ enum RemoteActionError: LocalizedError {
     case profileJobTimedOut
     case unsafeIdentity
     case webAppUnavailable(String, Int)
+    case sparkNotFound(String)
+    case hostKeyChanged(String)
+    case keyRejected(String)
+    case localPortBusy(Int)
+    case tunnelDiagnosed(String)
 
     var errorDescription: String? {
         switch self {
+        case let .sparkNotFound(host):
+            return String(localized: "\(host) no responde por SSH y no se ha encontrado el Spark en otra dirección. Comprueba que esté encendido y en la misma red.")
+        case let .hostKeyChanged(host):
+            return String(localized: "\(host) presenta otra identidad SSH. Revísala desde el menú antes de volver a conectar.")
+        case let .keyRejected(host):
+            return String(localized: "\(host) rechaza la clave SSH de este Mac. Vuelve a autorizarla desde el menú.")
+        case let .localPortBusy(port):
+            return String(localized: "Otra aplicación usa el puerto \(String(port)) de este Mac y no hay un puerto libre cercano para el túnel.")
+        case let .tunnelDiagnosed(detail):
+            return String(localized: "El túnel SSH no pudo iniciarse: \(detail)")
         case let .backupFailed(code):
             return String(localized: "La copia de seguridad falló (código \(code)). Revisa ~/.MyDGX/logs.")
         case let .commandFailed(code):

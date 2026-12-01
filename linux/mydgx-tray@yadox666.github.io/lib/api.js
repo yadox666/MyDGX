@@ -13,15 +13,20 @@ const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
 export class ApiError extends Error {
-    constructor(message, {status = 0, timeout = false} = {}) {
+    constructor(message, {status = 0, timeout = false, tls = false} = {}) {
         super(message);
         this.status = status;
         this.timeout = timeout;
+        this.tls = tls;
     }
 }
 
 function isTimeout(error) {
     return error instanceof GLib.Error && error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT);
+}
+
+function isTLSFailure(error) {
+    return error instanceof GLib.Error && error.domain === Gio.TlsError.quark();
 }
 
 function checkIdentifier(value) {
@@ -52,7 +57,7 @@ export class MyDGXClient {
             try {
                 this._session.tls_database = Gio.TlsFileDatabase.new(ca);
             } catch {
-                throw new ApiError(_('El certificado CA configurado no es válido.'));
+                throw new ApiError(_('El certificado CA configurado no es válido.'), {tls: true});
             }
         }
     }
@@ -76,7 +81,7 @@ export class MyDGXClient {
         try {
             bytes = await this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
         } catch (error) {
-            throw new ApiError(error.message, {timeout: isTimeout(error)});
+            throw new ApiError(error.message, {timeout: isTimeout(error), tls: isTLSFailure(error)});
         }
         const text = decoder.decode(bytes.get_data() ?? new Uint8Array());
         const status = message.get_status();

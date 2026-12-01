@@ -236,11 +236,14 @@ export class SetupWizard {
         this._searching = true;
         this._spinner.spinning = true;
         try {
-            const devices = await Setup.discover();
+            const devices = await Setup.discover({anyHost: true});
             for (const device of devices) {
                 if (this._candidates.some(c => c.host === device.connectionHost))
                     continue;
                 if (!device.portVerified)
+                    continue;
+                // A renamed Spark still shows up; other SSH machines only when they look like Ubuntu/Debian.
+                if (!device.dgxName && !Setup.systemHint(device.banner))
                     continue;
                 this._upsert({
                     id: `${device.connectionHost}:${device.port}`,

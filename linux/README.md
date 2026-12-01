@@ -1,4 +1,4 @@
-# MyDGX Tray for GNOME (Debian 13)
+# MyDGX Tray for GNOME
 
 <p align="right"><a href="README.es.md">Versión en español</a></p>
 
@@ -7,7 +7,7 @@ A GNOME Shell extension with the same features and look as
 profiles, shortcuts to the Dashboard, Open WebUI, ComfyUI and web apps, coding agents, and DGX
 shutdown and reboot.
 
-Works with GNOME Shell 46, 47 and 48 (Debian 13 ships GNOME 48). The interface is in Spanish or
+Works with GNOME Shell 46 to 51 (Ubuntu 24.04 and 26.04, Debian 13, Fedora 43 to 45). It needs GNOME: on other desktops, install MyDGX from the terminal ([main README](../README.md#deployment-on-dgx-os-or-ubuntu)). The interface is in Spanish or
 English: Settings › General › Language follows the session language by default (English for any
 language other than Spanish).
 
@@ -19,9 +19,14 @@ menu; it is the same on macOS and GNOME.
 ## Installation
 
 ```bash
-sudo apt install openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext \
+# Ubuntu / Debian
+sudo apt install gjs openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext \
   rsync avahi-utils python3 git
-cd linux
+# Fedora
+sudo dnf install gjs openssh-clients libsecret gnome-extensions-app gettext rsync avahi-tools python3 git
+
+git clone https://github.com/yadox666/MyDGX.git
+cd MyDGX/linux
 ./install.sh
 ```
 
@@ -31,7 +36,8 @@ already part of GNOME) keeps the computer awake during long deployments and inst
 
 `install.sh` copies the extension to `~/.local/share/gnome-shell/extensions/mydgx-tray@yadox666.github.io`
 and enables it. On Wayland, GNOME Shell only detects new extensions at login: if the script says so,
-log out, log back in and run:
+log out and back in. MyDGX then appears in the top bar (the script already left it enabled); open
+**Spark Setup Assistant…** from its menu. If it doesn't appear, run:
 
 ```bash
 gnome-extensions enable mydgx-tray@yadox666.github.io
@@ -59,7 +65,8 @@ scp mac:~/.MyDGX/config ~/.MyDGX/config && chmod 600 ~/.MyDGX/config
 ```
 
 If the config points to an SSH key (`ssh.identityFile`), copy it to the same path too, with mode
-`600`. SSH keys with open permissions are rejected.
+`600`. If a key you own has open permissions, the extension sets it to `600`; other keys with open
+permissions are rejected.
 
 - **MyDGX API key:** stored in the GNOME keyring (libsecret). When SSH works, the extension imports it
   on its own from the DGX `.env`; you can also paste it in Settings or use **Import over SSH**. Without a keyring, it is stored in `~/.MyDGX/credentials/<account>.api-key`
@@ -100,6 +107,25 @@ Deployments, backups and installations run in a separate process (`jobrunner.js`
 you close Settings or GNOME disables the extension when the screen locks, and the menu shows their
 progress. The sudo password is passed through a pipe and is never written to disk.
 
+## If the Spark changes
+
+The extension recovers on its own, or tells you what to click, when the Spark changes:
+
+- **New IP or name** (DHCP, renamed host, another SSH port): when the saved address stops answering,
+  it tries ports 22, 65022 and 2222, the Spark's `<hostname>.local` name and the SSH hosts Avahi
+  announces. It only accepts the machine that presents the host key you already trusted; then it
+  saves the new address in the profile and notifies you.
+- **Reinstalled system (new host key):** never accepted silently. The menu shows **Review the new
+  identity…** with the saved and new fingerprints and the command to check it on the Spark itself.
+  It replaces that `~/.MyDGX/known_hosts` entry only after you confirm.
+- **This computer's key is no longer authorized:** **Authorize this computer again…** asks for the
+  Spark's password once and adds the public key back.
+- **Local port taken** by another program: the tunnel moves to a free port and saves it in the profile.
+- **HTTPS certificate no longer matches the profile's CA:** **Use SSH tunnel** switches the profile to
+  the tunnel, which needs no certificate.
+- **Spark not found:** the menu offers to search the network and, if it does not show up, opens the
+  setup assistant, which updates the existing profile instead of adding a duplicate.
+
 ## Differences from macOS
 
 Not included: "Open at login" (the extension starts with the session) and "Quit". Updates are only
@@ -126,6 +152,15 @@ MYDGX_LIVE_IDENTITY=~/.ssh/my_key make live-test
 ```
 
 `MYDGX_LIVE_PUBLIC_HOST`, `MYDGX_LIVE_PUBLIC_PORT` and `MYDGX_LIVE_KNOWN_HOSTS` are optional.
+
+The recovery scenarios (Spark at an unknown address, changed host key, busy local port) also need the
+Spark's hostname and a `known_hosts` that already trusts it:
+
+```bash
+MYDGX_LIVE_HOST=192.168.1.200 MYDGX_LIVE_USER=nvidia MYDGX_LIVE_PORT=65022 \
+MYDGX_LIVE_IDENTITY=~/.ssh/my_key MYDGX_LIVE_HOSTNAME=spark-1a2b \
+MYDGX_LIVE_KNOWN_HOSTS=~/.MyDGX/known_hosts make live-recovery-test
+```
 
 Visual test in a headless GNOME Shell (on Linux with `gnome-shell` installed; your session is not
 touched). It opens the menu, expands "Start another profile" and saves screenshots to the given

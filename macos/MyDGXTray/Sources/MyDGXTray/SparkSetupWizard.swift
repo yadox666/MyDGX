@@ -159,7 +159,7 @@ final class SparkSetupWizard: ObservableObject {
     private(set) var demoMode = false
     private var permissionBrowser: NWBrowser?
     private unowned let model: AppModel
-    private let discovery = DGXDiscovery()
+    private let discovery = DGXDiscovery(acceptsAnyHost: true)
     private var cancellables = Set<AnyCancellable>()
     private var searchTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
@@ -326,6 +326,9 @@ final class SparkSetupWizard: ObservableObject {
             Task {
                 let probe = await SparkSetup.probe(host: device.connectionHost, ports: [device.port])
                 guard probe != nil || device.portVerified else { return }
+                // A renamed Spark still shows up; other SSH machines only when they look like Ubuntu/Debian.
+                guard DGXDiscovery.looksLikeDGX(serviceName: device.name, hostname: device.host)
+                        || probe?.systemHint != nil else { return }
                 let candidate = Candidate(
                     name: device.name,
                     host: device.connectionHost,
@@ -558,6 +561,13 @@ final class SparkSetupWizard: ObservableObject {
             let needsSecret = facts?.sudoWithoutPassword != true
             if needsSecret && sudoSecret.isEmpty {
                 throw SetupError.wrongSudoPassword
+            }
+            // Key logins skip the sudo check on the connect step; a typo must not surface 20 minutes in.
+            if needsSecret, password.isEmpty {
+                currentActivity = String(localized: "Comprobando la contraseña de administrador…")
+                guard try await SparkSetup.checkSudo(profile: profile, password: sudoSecret) else {
+                    throw SetupError.wrongSudoPassword
+                }
             }
             let status = try await runDeploy(
                 source: source,

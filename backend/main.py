@@ -25652,6 +25652,35 @@ SOCKET_OWNERS_RETRY_SECONDS = 600
 _socket_owners_failed_at: float | None = None
 
 
+SOCKET_ACTIVATED_SERVICES = {"ssh": "SSH", "sshd": "SSH", "cups": "CUPS", "avahi-daemon": "mDNS", "rpcbind": "rpcbind"}
+_systemd_socket_cache: tuple[float | None, dict[int, tuple[str, str | None]]] = (None, {})
+
+
+def parse_systemd_sockets(output: str) -> dict[int, tuple[str, str | None]]:
+    units: dict[int, tuple[str, str | None]] = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or not fields[1].endswith(".socket"):
+            continue
+        port = fields[0].rpartition(":")[2] if ":" in fields[0] else ""
+        if not port.isdigit():
+            continue
+        activates = fields[2].rstrip(",")
+        units.setdefault(int(port), (fields[1], None if activates == "-" else activates))
+    return units
+
+
+def systemd_socket_units() -> dict[int, tuple[str, str | None]]:
+    global _systemd_socket_cache
+    stamp, cached = _systemd_socket_cache
+    if (stamp is not None and time.monotonic() - stamp < 30) or not shutil.which("systemctl"):
+        return cached
+    result = run_command(["systemctl", "list-sockets", "--all", "--full", "--no-legend", "--no-pager"], 5)
+    units = parse_systemd_sockets(result.stdout) if result.returncode == 0 else {}
+    _systemd_socket_cache = (time.monotonic(), units)
+    return units
+
+
 def parse_socket_owners(output: str) -> dict[tuple[str, int], list[tuple[int, str]]]:
     owners: dict[tuple[str, int], list[tuple[int, str]]] = {}
     for line in output.splitlines():
@@ -25763,17 +25792,25 @@ def listening_ports() -> dict[str, Any]:
         container = docker.get((protocol, port))
         service = mydgx.get(port) if protocol == "tcp" else None
         known = WELL_KNOWN_PORTS.get((protocol, port))
+        socket_unit = activates = None
+        if process == "systemd":
+            socket_unit, activates = systemd_socket_units().get(port, (None, None))
+            if activates:
+                stem = activates.removesuffix(".service")
+                known = SOCKET_ACTIVATED_SERVICES.get(stem, stem)
         addresses = sorted(entry["addresses"])
         ports.append({
             **entry,
             "addresses": addresses,
             "exposure": "local" if all(address_is_loopback(address) for address in addresses) else "network",
-            "application": container or service or process or known,
+            "application": container or service or (known if socket_unit else process) or known,
             "process": process,
             "user": user,
             "container": container,
             "service": service,
             "known": known,
+            "socket_unit": socket_unit,
+            "activates": activates,
         })
     ports.sort(key=lambda item: (item["port"], item["protocol"]))
     return {

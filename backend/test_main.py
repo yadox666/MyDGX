@@ -1000,6 +1000,35 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual((entry["application"], entry["process"], entry["user"]), ("sshd", "sshd", "root"))
         self.assertTrue(result["owners_visible"])
 
+    def test_socket_activated_ssh_is_named_after_its_systemd_unit(self) -> None:
+        listing = (
+            "0.0.0.0:65022                          ssh.socket                      ssh.service\n"
+            "[::]:65022                             ssh.socket                      ssh.service\n"
+            "/run/docker.sock                       docker.socket                   docker.service\n"
+            "route 1361                             systemd-networkd.socket         systemd-networkd.service\n"
+            "/run/apport.socket                     apport-forward.socket           -\n"
+        )
+        self.assertEqual(main_module.parse_systemd_sockets(listing), {65022: ("ssh.socket", "ssh.service")})
+        connections = [SimpleNamespace(
+            type=main_module.socket.SOCK_STREAM, laddr=SimpleNamespace(ip=ip, port=65022),
+            raddr=(), status="LISTEN", pid=None,
+        ) for ip in ("0.0.0.0", "::")]
+        process = MagicMock()
+        process.name.return_value = "systemd"
+        process.username.return_value = "root"
+        with (
+            patch("backend.main.psutil.net_connections", return_value=connections),
+            patch("backend.main.psutil.Process", return_value=process),
+            patch("backend.main.reserved_app_ports", return_value={}),
+            patch("backend.main.docker_published_ports", return_value={}),
+            patch("backend.main.privileged_socket_owners", return_value={("tcp", 65022): [(1, "systemd")]}),
+            patch("backend.main.systemd_socket_units", return_value={65022: ("ssh.socket", "ssh.service")}),
+        ):
+            [entry] = main_module.listening_ports()["ports"]
+        self.assertEqual(entry["application"], "SSH")
+        self.assertEqual((entry["process"], entry["socket_unit"], entry["activates"]), ("systemd", "ssh.socket", "ssh.service"))
+        self.assertEqual(entry["addresses"], ["0.0.0.0", "::"])
+
     def test_privileged_socket_reader_backs_off_after_sudo_refuses(self) -> None:
         refused = SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required")
         main_module._socket_owners_failed_at = None

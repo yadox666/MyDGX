@@ -9282,6 +9282,8 @@ type OpenPort = {
   container: string | null;
   service: string | null;
   known: string | null;
+  socket_unit?: string | null;
+  activates?: string | null;
 };
 
 type OpenPortsSnapshot = { ports: OpenPort[]; complete: boolean; error: string | null; checked_at: string; owners_visible?: boolean };
@@ -9342,7 +9344,7 @@ function OpenPortsCard() {
                 <td><strong>{item.port}</strong><small>{item.protocol.toUpperCase()}</small></td>
                 <td>
                   <strong>{item.application ?? t("Desconocida")}</strong>
-                  <small>{item.container ? t("Contenedor Docker") : item.service ? "MyDGX" : item.known && !item.process ? t("Servicio del sistema") : !item.process ? t("Proceso de otro usuario") : ""}</small>
+                  <small>{item.socket_unit ? t("Activado por systemd · {unit}", { unit: item.activates ? `${item.socket_unit} → ${item.activates}` : item.socket_unit }) : item.container ? t("Contenedor Docker") : item.service ? "MyDGX" : item.known && !item.process ? t("Servicio del sistema") : !item.process ? t("Proceso de otro usuario") : ""}</small>
                 </td>
                 <td>{item.process ? <><code>{item.process}</code>{item.user && <small>{item.user}</small>}</> : <small>—</small>}</td>
                 <td>

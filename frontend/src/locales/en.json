@@ -2163,5 +2163,6 @@
   "Local": "Local",
   "Ningún puerto coincide con el filtro.": "No port matches the filter.",
   "No hay puertos a la escucha.": "No ports are listening.",
-  "Los procesos de root y de otros usuarios aparecerán tras desplegar una vez con sudo (--repair --interactive), que instala el lector de puertos.": "Processes owned by root and other users appear after one deploy with sudo (--repair --interactive), which installs the port reader."
+  "Los procesos de root y de otros usuarios aparecerán tras desplegar una vez con sudo (--repair --interactive), que instala el lector de puertos.": "Processes owned by root and other users appear after one deploy with sudo (--repair --interactive), which installs the port reader.",
+  "Activado por systemd · {unit}": "Activated by systemd · {unit}"
 }

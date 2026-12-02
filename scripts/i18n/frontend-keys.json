@@ -2102,7 +2102,7 @@
   "Afinidad de CPU del motor",
   "Algún caso de FAITH no terminó y cuenta como 0",
   "Análisis",
-  "Añade FAITH a cada modelo de chat (unos 30-60 min por modelo)",
+  "Añade FAITH a cada modelo de chat (varias horas por modelo)",
   "Añade tool-eval-bench a cada modelo de chat (unos 12 min por modelo)",
   "Benchmark de uso de herramientas para los modelos de chat locales: elección de herramienta, parámetros, cadenas de pasos, recuperación de errores y resistencia a inyecciones.",
   "Causa raíz (CWE), severidad CVSS y técnicas ATT&CK",

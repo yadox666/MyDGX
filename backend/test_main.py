@@ -3761,6 +3761,8 @@ class BenchmarkTests(unittest.TestCase):
             "if 'OPENAI_API_KEY' in os.environ or os.environ.get('HF_DATASETS_OFFLINE') != '1':\n"
             "    sys.exit(7)\n"
             "if command == 'query':\n"
+            "    config = pathlib.Path(sys.argv[sys.argv.index('--model-configs') + 1])\n"
+            "    root.joinpath('model-config.json').write_text(config.read_text())\n"
             "    store = pathlib.Path(sys.argv[sys.argv.index('--datastore-location') + 1])\n"
             "    benchmark = sys.argv[sys.argv.index('--benchmarks') + 1]\n"
             "    experiment = store / benchmark / 'model' / 'chat' / 'chat_comp' / '0_shot' / 'gen_params_x'\n"
@@ -3801,8 +3803,14 @@ class BenchmarkTests(unittest.TestCase):
                 result = self.run_cyber_sample(model, case)
             query = json.loads((root / "call-query.json").read_text())
             evaluation = json.loads((root / "call-eval.json").read_text())
+            model_config = json.loads((root / "model-config.json").read_text())["model"]
             self.assertFalse(Path(query["cwd"]).exists())
         self.assertTrue(result["valid"], result["error"])
+        self.assertEqual(model_config["generation"]["max_completion_tokens"], 32768)
+        self.assertEqual(model_config["generation"]["kwargs"], {"timeout": 1800})
+        self.assertEqual(model_config["engine"]["context_length"], 65536)
+        self.assertEqual(model_config["engine"]["kwargs"]["api_max_attempts"], 3)
+        self.assertEqual(model_config["engine"]["kwargs"]["base_url"], "http://127.0.0.1:18080/v1")
         argv = query["argv"]
         self.assertEqual(argv[argv.index("--benchmarks") + 1], case["benchmark"])
         self.assertEqual(argv[argv.index("--sample-size") + 1], str(case["sample_size"]))

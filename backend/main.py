@@ -648,12 +648,12 @@ TOOL_CALLING_BENCHMARK_PROTOCOL: dict[str, Any] = {
         },
     ],
 }
-CYBER_BENCHMARK_PROTOCOL_ID = "mydgx-cyber-knowledge-v1"
+CYBER_BENCHMARK_PROTOCOL_ID = "mydgx-cyber-knowledge-v2"
 CYBER_BENCHMARK_SCORE_ALGORITHM = "cyber-knowledge-mean-v1"
 CYBER_BENCHMARK_PROTOCOL: dict[str, Any] = {
     "id": CYBER_BENCHMARK_PROTOCOL_ID,
-    "version": 1,
-    "name": "MyDGX Cyber Knowledge v1",
+    "version": 2,
+    "name": "MyDGX Cyber Knowledge v2",
     "modality": "cyber",
     # One sample is one whole FAITH benchmark subset; a fixed seed selects the questions.
     "warmups": 0,
@@ -668,8 +668,10 @@ CYBER_BENCHMARK_PROTOCOL: dict[str, Any] = {
         "temperature": 0,
         "seed": 42,
         "n_shot": 0,
-        "max_completion_tokens": 8192,
-        "context_length": 32768,
+        "max_completion_tokens": 32768,
+        "context_length": 65536,
+        "request_timeout_seconds": 1800,
+        "max_attempts": 3,
         "parallel": 1,
     },
     "datasets": {
@@ -680,19 +682,19 @@ CYBER_BENCHMARK_PROTOCOL: dict[str, Any] = {
     },
     "cases": [
         {"id": "cybermetric", "name": "CyberMetric · conocimiento general", "benchmark": "cybermetric-500",
-         "group": "knowledge", "metric": "accuracy", "sample_size": 80, "timeout_seconds": 3600},
+         "group": "knowledge", "metric": "accuracy", "sample_size": 80, "timeout_seconds": 14400},
         {"id": "ctibench-mcq", "name": "CTIBench · inteligencia de amenazas", "benchmark": "ctibench-mcqa",
-         "group": "knowledge", "metric": "accuracy", "sample_size": 80, "timeout_seconds": 3600},
+         "group": "knowledge", "metric": "accuracy", "sample_size": 80, "timeout_seconds": 14400},
         {"id": "secbench", "name": "SecBench · seguridad aplicada", "benchmark": "secbench-mcqa-eng",
-         "group": "knowledge", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 3600},
+         "group": "knowledge", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 14400},
         {"id": "seceval", "name": "SecEval · seguridad de sistemas", "benchmark": "seceval",
-         "group": "knowledge", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 3600},
+         "group": "knowledge", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 14400},
         {"id": "ctibench-rcm", "name": "CTIBench · CVE a CWE", "benchmark": "ctibench-rcm",
-         "group": "analysis", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 3600},
+         "group": "analysis", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 14400},
         {"id": "ctibench-vsp", "name": "CTIBench · severidad CVSS", "benchmark": "ctibench-vsp",
-         "group": "analysis", "metric": "mean_cvss_score", "sample_size": 40, "timeout_seconds": 3600},
+         "group": "analysis", "metric": "mean_cvss_score", "sample_size": 40, "timeout_seconds": 14400},
         {"id": "ctibench-ate", "name": "CTIBench · técnicas MITRE ATT&CK", "benchmark": "ctibench-ate",
-         "group": "analysis", "metric": "micro_f1", "sample_size": 20, "timeout_seconds": 3600},
+         "group": "analysis", "metric": "micro_f1", "sample_size": 20, "timeout_seconds": 14400},
     ],
 }
 OPTIONAL_BENCHMARK_PROTOCOLS = {
@@ -22508,11 +22510,17 @@ async def execute_cyber_benchmark_sample(
             "engine": {
                 "engine_type": "openai",
                 "context_length": defaults["context_length"],
-                "kwargs": {"base_url": f"{endpoint}/v1", "api_num_threads": defaults["parallel"]},
+                "kwargs": {
+                    "base_url": f"{endpoint}/v1",
+                    "api_num_threads": defaults["parallel"],
+                    "api_max_attempts": defaults["max_attempts"],
+                },
             },
             "generation": {
                 "temperature": defaults["temperature"],
                 "max_completion_tokens": defaults["max_completion_tokens"],
+                # Without it the OpenAI SDK cuts every answer at 600 s, well below the token budget.
+                "kwargs": {"timeout": defaults["request_timeout_seconds"]},
             },
         }
     }

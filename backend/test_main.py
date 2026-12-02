@@ -3721,6 +3721,9 @@ class BenchmarkTests(unittest.TestCase):
              "ollama_details": {"capabilities": ["completion"]}},
             {**base, "artifact_hash": "c" * 64, "candidate_key": "vision:c", "engine": "llama.cpp", "name": "vl",
              "protocol_id": main_module.VISION_BENCHMARK_PROTOCOL_ID, "modality": "vision"},
+            {**base, "artifact_hash": "d" * 64, "candidate_key": "ollama:d", "engine": "ollama", "name": "embed",
+             "protocol_id": main_module.EMBEDDINGS_BENCHMARK_PROTOCOL_ID, "modality": "embeddings",
+             "ollama_details": {"capabilities": ["embedding"]}},
         ]
         with (
             patch.object(main_module, "benchmark_artifact_candidates", AsyncMock(return_value=artifacts)),
@@ -3729,15 +3732,59 @@ class BenchmarkTests(unittest.TestCase):
             patch.object(main_module, "tool_eval_bench_ready", return_value=True),
         ):
             with patch.object(main_module, "faith_ready", return_value=True):
-                self.assertEqual(len(asyncio.run(main_module.benchmark_suite_candidates())), 3)
+                self.assertEqual(len(asyncio.run(main_module.benchmark_suite_candidates())), 4)
                 candidates = asyncio.run(main_module.benchmark_suite_candidates(optional=["tool-calling", "cyber"]))
             with patch.object(main_module, "faith_ready", return_value=False):
                 without_faith = asyncio.run(main_module.benchmark_suite_candidates(optional=["cyber"]))
         optional = {item["candidate_key"]: item for item in candidates if item.get("optional")}
-        self.assertEqual(set(optional), {"profile:p:m:a:tool-calling", "profile:p:m:a:cyber", "ollama:b:cyber"})
+        self.assertEqual(set(optional), {
+            "profile:p:m:a:tool-calling", "profile:p:m:a:cyber", "ollama:b:cyber",
+            "vision:c:tool-calling", "vision:c:cyber",
+        })
         self.assertEqual(optional["profile:p:m:a:cyber"]["protocol_id"], main_module.CYBER_BENCHMARK_PROTOCOL_ID)
         self.assertEqual(optional["profile:p:m:a:cyber"]["modality"], "cyber")
-        self.assertEqual(len(without_faith), 3)
+        self.assertEqual(optional["vision:c:cyber"]["protocol_id"], main_module.CYBER_BENCHMARK_PROTOCOL_ID)
+        self.assertEqual(len(without_faith), 4)
+
+    def test_optional_protocols_accept_vision_chat_models_and_reject_other_tasks(self) -> None:
+        original_path = db.path
+        messages: dict[str, str] = {}
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "optional-task.db"
+            db.initialize()
+            for task in ("vision", "embeddings"):
+                job_id = db.create_job("benchmark.run", "profile:p:m")
+                model = {"engine": "llama.cpp", "task": task, "model_ref": "m", "port": 18080}
+                with (
+                    patch("backend.main.resolve_benchmark_target", new=AsyncMock(return_value=model)),
+                    patch("backend.main.faith_ready", return_value=False),
+                ):
+                    asyncio.run(main_module.run_benchmark_job(
+                        job_id, f"run-{task}", main_module.BenchmarkRunRequest(
+                            target="profile:p:m", protocol_id=main_module.CYBER_BENCHMARK_PROTOCOL_ID,
+                        ),
+                    ))
+                messages[task] = db.rows("SELECT message FROM jobs WHERE id=?", (job_id,))[0]["message"]
+        db.path = original_path
+        self.assertIn("FAITH no está instalado", messages["vision"])
+        self.assertIn("solo admite modelos de chat", messages["embeddings"])
+
+    def test_eligible_targets_offer_optional_protocols_for_running_vision_models(self) -> None:
+        model = {"id": "m", "name": "Cyber VL", "engine": "llama.cpp", "task": "vision", "port": 18080}
+        with (
+            patch.object(main_module.settings, "ollama_url", "http://192.0.2.1:11434"),
+            patch.object(main_module, "managed_comfyui_enabled", return_value=False),
+            patch.object(main_module, "running_profiles", return_value=[{"id": "p"}]),
+            patch.object(main_module, "running_profile_models", return_value=[model]),
+            patch.object(main_module, "tool_eval_bench_ready", return_value=True),
+            patch.object(main_module, "faith_ready", return_value=True),
+        ):
+            protocols = {item["protocol_id"] for item in main_module.benchmark_eligible_targets()}
+        self.assertEqual(protocols, {
+            main_module.VISION_BENCHMARK_PROTOCOL_ID,
+            main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
+            main_module.CYBER_BENCHMARK_PROTOCOL_ID,
+        })
 
     def install_fake_faith(self, root: Path, query_count: int, error_rate: float = 0.0) -> None:
         commit = main_module.CYBER_BENCHMARK_PROTOCOL["runner"]["commit"]

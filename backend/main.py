@@ -702,6 +702,9 @@ OPTIONAL_BENCHMARK_PROTOCOLS = {
     "tool-calling": TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
     "cyber": CYBER_BENCHMARK_PROTOCOL_ID,
 }
+# A vision model is still a chat model; the optional protocols only send text.
+OPTIONAL_BENCHMARK_TASKS = frozenset({"chat", "vision"})
+OPTIONAL_BENCHMARK_BASE_PROTOCOLS = frozenset({BENCHMARK_PROTOCOL_ID, VISION_BENCHMARK_PROTOCOL_ID})
 BENCHMARK_PROTOCOLS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_PROTOCOL,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_PROTOCOL,
@@ -19927,7 +19930,7 @@ async def benchmark_suite_candidates(
     ready = await asyncio.to_thread(optional_benchmark_runners_ready)
     kinds = [kind for kind in OPTIONAL_BENCHMARK_PROTOCOLS if kind in set(optional) and ready[kind]]
     for item in candidates:
-        if item["protocol_id"] != BENCHMARK_PROTOCOL_ID or item["engine"] not in {"llama.cpp", "ollama"}:
+        if item["protocol_id"] not in OPTIONAL_BENCHMARK_BASE_PROTOCOLS or item["engine"] not in {"llama.cpp", "ollama"}:
             continue
         has_tools = any(
             str(value).casefold() == "tools"
@@ -22741,7 +22744,10 @@ async def run_benchmark_job(
                 raise RuntimeError("El protocolo de embeddings solo admite modelos de embeddings")
             if expected_task == "reranking" and task != "reranking":
                 raise RuntimeError("El protocolo de reranking solo admite rerankers")
-            if expected_task == "text" and task != "chat":
+            if request.protocol_id in OPTIONAL_BENCHMARK_PROTOCOLS.values():
+                if task not in OPTIONAL_BENCHMARK_TASKS:
+                    raise RuntimeError("Este protocolo solo admite modelos de chat")
+            elif expected_task == "text" and task != "chat":
                 raise RuntimeError("El protocolo de texto solo admite modelos de texto")
             if request.protocol_id == TOOL_CALLING_BENCHMARK_PROTOCOL_ID:
                 if not tool_eval_bench_ready():
@@ -23750,7 +23756,7 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                     has_tools = any(str(value).casefold() == "tools" for value in capabilities)
                 except (httpx.HTTPError, ValueError):
                     pass
-                if has_tools and not is_vision:
+                if has_tools:
                     values.append({
                         "target": f"ollama:{name}",
                         "name": name,
@@ -23760,16 +23766,15 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                         "protocol_id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
                         "modality": "tool-calling",
                     })
-                if not is_vision:
-                    values.append({
-                        "target": f"ollama:{name}",
-                        "name": name,
-                        "engine": "ollama",
-                        "source": "ollama",
-                        "loaded": False,
-                        "protocol_id": CYBER_BENCHMARK_PROTOCOL_ID,
-                        "modality": "cyber",
-                    })
+                values.append({
+                    "target": f"ollama:{name}",
+                    "name": name,
+                    "engine": "ollama",
+                    "source": "ollama",
+                    "loaded": False,
+                    "protocol_id": CYBER_BENCHMARK_PROTOCOL_ID,
+                    "modality": "cyber",
+                })
                 values.append({
                     "target": f"ollama:{name}",
                     "name": name,
@@ -23832,7 +23837,7 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                 "protocol_id": protocol_id,
                 "modality": BENCHMARK_PROTOCOLS[protocol_id]["modality"],
             })
-            if task == "chat" and local_benchmark_endpoint(model_endpoint(model)):
+            if task in OPTIONAL_BENCHMARK_TASKS and local_benchmark_endpoint(model_endpoint(model)):
                 base = values[-1]
                 values.append({**base, "protocol_id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID, "modality": "tool-calling"})
                 values.append({**base, "protocol_id": CYBER_BENCHMARK_PROTOCOL_ID, "modality": "cyber"})

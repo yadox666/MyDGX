@@ -110,7 +110,9 @@ la red.
 No entra en la cola automática por su duración. En la suite secuencial es
 opcional: con **Incluir uso de herramientas** marcado, cada modelo de chat de
 llama.cpp u Ollama con herramientas recibe una entrada propia de este protocolo
-además de la de texto, y la ficha de resultados es aparte.
+además de la de texto o visión, y la ficha de resultados es aparte. Los modelos
+con visión (`mmproj` o capability `vision`) cuentan como modelos de chat: el
+protocolo solo envía texto.
 
 `mydgx-cyber-knowledge-v3` mide el conocimiento de ciberseguridad de los modelos
 de chat con [FAITH](https://github.com/cisco-foundation-ai/faith) (Foundation AI
@@ -163,7 +165,8 @@ aparece. Ejecuta un subconjunto fijo y determinista de siete casos:
   resultado válido cuenta como 0 y deja el score como provisional.
 
 Tampoco entra en la cola automática. En la suite secuencial se añade con
-**Incluir ciberseguridad** a cada modelo de chat de llama.cpp u Ollama.
+**Incluir ciberseguridad** a cada modelo de chat de llama.cpp u Ollama, también
+a los que tienen visión.
 
 ### Informe de benchmarks
 

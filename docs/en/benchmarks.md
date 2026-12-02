@@ -111,7 +111,9 @@ goes out to the network.
 It is not part of the automatic queue because of its duration. In the
 sequential suite it is optional: with **Include tool calling** checked, every
 llama.cpp or tool-capable Ollama chat model gets its own entry for this protocol
-besides the text one, and its results card is separate.
+besides the text or vision one, and its results card is separate. Vision models
+(`mmproj` or the `vision` capability) count as chat models: the protocol only
+sends text.
 
 `mydgx-cyber-knowledge-v3` measures the cybersecurity knowledge of chat models
 with [FAITH](https://github.com/cisco-foundation-ai/faith) (Cisco's Foundation
@@ -162,7 +164,8 @@ protocol does not appear. It runs a fixed, deterministic subset of seven cases:
   valid result counts as 0 and makes the score provisional.
 
 It is not part of the automatic queue either. In the sequential suite,
-**Include cybersecurity** adds it to every llama.cpp or Ollama chat model.
+**Include cybersecurity** adds it to every llama.cpp or Ollama chat model,
+including vision ones.
 
 ### Benchmark report
 

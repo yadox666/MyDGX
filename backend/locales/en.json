@@ -449,6 +449,7 @@
   "Este motor necesita un adaptador de protocolo específico": "This engine needs a specific protocol adapter",
   "Este motor requiere runtime externo o Compose": "This engine requires an external runtime or Compose",
   "Este protocolo requiere un runtime externo local": "This protocol requires a local external runtime",
+  "Este protocolo solo admite modelos de chat": "This protocol only supports chat models",
   "Este tipo de trabajo no admite cancelación segura": "This job type does not support safe cancellation",
   "Evaluación para {0}: {1} GB de presupuesto seguro por capacidad y {2} GB disponibles ahora.": "Assessment for {0}: {1} GB safe capacity budget and {2} GB available now.",
   "F5-TTS v1 Base": "F5-TTS v1 Base",

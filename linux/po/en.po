@@ -699,6 +699,12 @@ msgstr "%s found at a new address"
 msgid "Su identidad SSH coincide. MyDGX usa ahora %s:%d en lugar de %s."
 msgstr "Its SSH identity matches. MyDGX now uses %s:%d instead of %s."
 
+msgid "Puertos locales recuperados"
+msgstr "Local ports restored"
+
+msgid "El túnel vuelve a usar sus puertos originales: %s."
+msgstr "The tunnel uses its original ports again: %s."
+
 msgid "otra aplicación"
 msgstr "another app"
 

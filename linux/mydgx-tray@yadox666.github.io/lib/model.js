@@ -137,6 +137,26 @@ function cloneConfig(config) {
     return JSON.parse(JSON.stringify(config));
 }
 
+// Ports the tray moved off a busy one, per profile: {id: {localAPIPort: {original, replacement}}}.
+const MOVED_PORTS_PATH = GLib.build_filenamev([Config.RUN_DIR, 'moved-ports.json']);
+
+function readMovedPorts() {
+    try {
+        const value = JSON.parse(Config.readTextFile(MOVED_PORTS_PATH) ?? '{}');
+        return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    } catch {
+        return {};
+    }
+}
+
+function writeMovedPorts(moved) {
+    try {
+        Config.writePrivateFile(MOVED_PORTS_PATH, `${JSON.stringify(moved, null, 2)}\n`);
+    } catch {
+        // Only costs the automatic restore.
+    }
+}
+
 function errorMessage(error) {
     return error?.message || String(error);
 }
@@ -1099,10 +1119,15 @@ export class TrayModel {
             return;
         }
 
+        // A master whose socket no longer answers (an earlier session, a deleted socket) still holds
+        // the ports; left alone, they would look taken by another app.
+        await this._stopOrphanedTunnels(connection);
+        connection = await this._restoreMovedPorts(connection);
+
         // ssh only warns when 127.0.0.1:port is taken (it still binds ::1), so the tunnel would look up
         // while the tray talks to the other app: move such ports before starting.
         for (const port of Doctor.localPorts(connection.tunnel)) {
-            if (Doctor.loopbackPortIsFree(port))
+            if (Doctor.loopbackPortIsFree(port) || await this._reclaimTunnelPort(port, connection))
                 continue;
             const owner = await Doctor.localPortListener(port);
             if (owner === 'ssh')
@@ -1262,14 +1287,96 @@ export class TrayModel {
         }
     }
 
+    /** Stops this profile's tunnel processes that its control socket no longer reaches. */
+    async _stopOrphanedTunnels(connection) {
+        const socket = Ssh.controlSocket(connection);
+        const orphans = Doctor.tunnelProcesses().filter(p => p.socket === socket);
+        if (!orphans.length)
+            return;
+        const live = await Doctor.controlMasterPid(socket);
+        for (const {pid} of orphans.filter(p => p.pid !== live)) {
+            this._appendTunnelLog(connection, `stopping orphaned tunnel ssh (pid ${pid}) that ${socket} no longer reaches`);
+            await Doctor.terminate(pid);
+        }
+        for (let attempt = 0; attempt < 10; attempt++) {
+            if (Doctor.localPorts(connection.tunnel).every(port => Doctor.loopbackPortIsFree(port)))
+                return;
+            await sleep(300);
+        }
+    }
+
+    /** Frees `port` when it is held by a tunnel of this extension that no control socket reaches. */
+    async _reclaimTunnelPort(port, connection) {
+        const owner = await Doctor.localPortOwner(port);
+        const socket = owner?.pid ? Doctor.tunnelControlSocket(Doctor.processCommandLine(owner.pid)) : null;
+        if (!socket || await Doctor.controlMasterPid(socket) === owner.pid)
+            return false;
+        this._appendTunnelLog(connection, `port ${port}: stopping orphaned tunnel ssh (pid ${owner.pid}, ${socket})`);
+        await Doctor.terminate(owner.pid);
+        for (let attempt = 0; attempt < 10; attempt++) {
+            if (Doctor.loopbackPortIsFree(port))
+                return true;
+            await sleep(300);
+        }
+        return false;
+    }
+
+    /** Puts back the ports _moveBusyLocalPort changed once their original port is free again. */
+    async _restoreMovedPorts(connection) {
+        const moved = readMovedPorts();
+        const entries = moved[connection.id];
+        if (!entries)
+            return connection;
+        const config = cloneConfig(this.config);
+        const target = config.connections.find(c => c.id === connection.id);
+        if (!target) {
+            delete moved[connection.id];
+            writeMovedPorts(moved);
+            return connection;
+        }
+        const restored = [];
+        for (const [key, {original, replacement}] of Object.entries(entries)) {
+            // The user chose another port since: theirs wins.
+            if (target.tunnel[key] !== replacement) {
+                delete entries[key];
+                continue;
+            }
+            const taken = new Set(config.connections.flatMap(c => Doctor.localPorts(c.tunnel)));
+            if (taken.has(original))
+                continue;
+            if (!Doctor.loopbackPortIsFree(original) && !await this._reclaimTunnelPort(original, connection))
+                continue;
+            target.tunnel[key] = original;
+            restored.push(`${replacement} → ${original}`);
+            delete entries[key];
+        }
+        if (!Object.keys(entries).length)
+            delete moved[connection.id];
+        writeMovedPorts(moved);
+        if (!restored.length)
+            return connection;
+        try {
+            this._saveConfig(config);
+        } catch {
+            return connection;
+        }
+        this._appendTunnelLog(connection, `restored local ports ${restored.join(', ')}`);
+        this._notify(_('Puertos locales recuperados'),
+            fmt(_('El túnel vuelve a usar sus puertos originales: %s.'), restored.join(', ')));
+        return this.config.connections.find(c => c.id === connection.id) ?? connection;
+    }
+
     /** Moves a local forward off a port another app took and saves the new port in the profile. */
     async _moveBusyLocalPort(busy, connection, owner = null) {
+        if (await this._reclaimTunnelPort(busy, connection))
+            return this.config.connections.find(c => c.id === connection.id) ?? null;
         const config = cloneConfig(this.config);
         const target = config.connections.find(c => c.id === connection.id);
         if (!target)
             return null;
         const taken = new Set(config.connections.flatMap(c => Doctor.localPorts(c.tunnel)));
         const replacement = Doctor.freeLocalPort(busy, taken);
+        const key = Doctor.localPortKey(target.tunnel, busy);
         if (!replacement || !Doctor.replaceLocalPort(target.tunnel, busy, replacement))
             return null;
         try {
@@ -1277,6 +1384,10 @@ export class TrayModel {
         } catch {
             return null;
         }
+        const moved = readMovedPorts();
+        const entries = moved[connection.id] ??= {};
+        entries[key] = {original: entries[key]?.original ?? busy, replacement};
+        writeMovedPorts(moved);
         const who = owner || (await Doctor.localPortListener(busy)) || _('otra aplicación');
         this._notify(_('Puerto local cambiado'),
             fmt(_('%s usa el puerto %d de este equipo; el túnel usa ahora el %d.'), who, busy, replacement));
@@ -1375,6 +1486,7 @@ export class TrayModel {
 
     async _discardStaleTunnel(connection) {
         await Ssh.runControl(connection, this._selectedEndpoints.get(connection.id), 'exit');
+        await this._stopOrphanedTunnels(connection);
         try {
             Gio.File.new_for_path(Ssh.controlSocket(connection)).delete(null);
         } catch {
@@ -1451,6 +1563,7 @@ export class TrayModel {
         return this._runOperation(async () => {
             const connection = this.connection;
             const status = await Ssh.runControl(connection, this._selectedEndpoints.get(connection.id), 'exit');
+            await this._stopOrphanedTunnels(connection);
             try {
                 Gio.File.new_for_path(Ssh.controlSocket(connection)).delete(null);
             } catch {

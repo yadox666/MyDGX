@@ -1,6 +1,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
+import {RUN_DIR} from './config.js';
 import * as Setup from './setup.js';
 import {_, fmt} from './i18n.js';
 import {execute, findProgram} from './process.js';
@@ -166,15 +167,20 @@ export function localPorts(tunnel) {
         tunnel.localGatewayPort, tunnel.localDGXDashboardPort];
 }
 
+const LOCAL_PORT_KEYS = ['localAPIPort', 'localOpenWebUIPort', 'localComfyUIPort', 'localGatewayPort', 'localDGXDashboardPort'];
+
+/** Tunnel setting that holds `port`, or null. */
+export function localPortKey(tunnel, port) {
+    return LOCAL_PORT_KEYS.find(key => tunnel[key] === port) ?? null;
+}
+
 /** Moves whichever local forward uses `busy` to `replacement`; false when none uses it. */
 export function replaceLocalPort(tunnel, busy, replacement) {
-    for (const key of ['localAPIPort', 'localOpenWebUIPort', 'localComfyUIPort', 'localGatewayPort', 'localDGXDashboardPort']) {
-        if (tunnel[key] === busy) {
-            tunnel[key] = replacement;
-            return true;
-        }
-    }
-    return false;
+    const key = localPortKey(tunnel, busy);
+    if (!key)
+        return false;
+    tunnel[key] = replacement;
+    return true;
 }
 
 export function loopbackPortIsFree(port) {
@@ -198,16 +204,97 @@ export function freeLocalPort(after, taken = new Set()) {
     return null;
 }
 
-/** Process listening on 127.0.0.1:port (from `ss`, own processes only), or null. */
-export async function localPortListener(port) {
+/** {name, pid} of the process listening on 127.0.0.1:port (from `ss`, own processes only), or null. */
+export async function localPortOwner(port) {
     const ss = findProgram('ss');
     if (!ss)
         return null;
     try {
         const {stdout} = await execute([ss, '-Hltnp', `sport = :${port}`], {timeoutSeconds: 5});
-        return stdout.match(/users:\(\("([^"]+)"/)?.[1] ?? (stdout.trim() ? '' : null);
+        const match = stdout.match(/users:\(\("([^"]+)",pid=(\d+)/);
+        if (match)
+            return {name: match[1], pid: Number(match[2])};
+        return stdout.trim() ? {name: '', pid: 0} : null;
     } catch {
         return null;
+    }
+}
+
+/** Name of the process listening on 127.0.0.1:port, '' when it belongs to another user, or null. */
+export async function localPortListener(port) {
+    return (await localPortOwner(port))?.name ?? null;
+}
+
+/** Command line of one of this user's processes, or null. */
+export function processCommandLine(pid) {
+    if (!Number.isInteger(pid) || pid <= 1)
+        return null;
+    try {
+        const dir = Gio.File.new_for_path(`/proc/${pid}`);
+        const uid = dir.query_info('unix::uid', Gio.FileQueryInfoFlags.NONE, null).get_attribute_uint32('unix::uid');
+        if (uid !== new Gio.Credentials().get_unix_user())
+            return null;
+        const [ok, contents] = GLib.file_get_contents(`/proc/${pid}/cmdline`);
+        return ok ? new TextDecoder().decode(contents).replaceAll('\0', ' ').trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Control socket of a tunnel this extension started, or null. A backgrounded ControlMaster renames
+ * itself to "ssh: <socket> [mux]", so both that and the original "ssh ... -M -S <socket>" count.
+ */
+export function tunnelControlSocket(commandLine) {
+    if (!commandLine || !/^(\S*\/)?ssh(:|\s)/.test(commandLine))
+        return null;
+    const prefix = GLib.build_filenamev([RUN_DIR, 'tunnel-']);
+    for (const word of commandLine.split(/\s+/)) {
+        if (word.startsWith(prefix) && /^[A-Za-z0-9_-]+\.sock$/.test(word.slice(prefix.length)))
+            return word;
+    }
+    return null;
+}
+
+/** pid of the ControlMaster answering on `socket`, or null when nothing answers. */
+export async function controlMasterPid(socket) {
+    try {
+        const {status, stderr} = await execute([findProgram('ssh', '/usr/bin/ssh'), '-o', 'BatchMode=yes',
+            '-S', socket, '-O', 'check', 'mydgx-tunnel'], {timeoutSeconds: 5});
+        const pid = Number(stderr.match(/pid=(\d+)/)?.[1]);
+        return status === 0 && pid > 0 ? pid : null;
+    } catch {
+        return null;
+    }
+}
+
+/** This user's tunnel ssh processes, as [{pid, socket}]. */
+export function tunnelProcesses() {
+    const found = [];
+    try {
+        const entries = Gio.File.new_for_path('/proc').enumerate_children('standard::name',
+            Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = entries.next_file(null)) !== null) {
+            const name = info.get_name();
+            if (!/^\d+$/.test(name))
+                continue;
+            const socket = tunnelControlSocket(processCommandLine(Number(name)));
+            if (socket)
+                found.push({pid: Number(name), socket});
+        }
+        entries.close(null);
+    } catch {
+        // No /proc: nothing to find.
+    }
+    return found;
+}
+
+export async function terminate(pid) {
+    try {
+        await execute([findProgram('kill', '/bin/kill'), '-TERM', String(pid)], {timeoutSeconds: 5});
+    } catch {
+        // Already gone.
     }
 }
 

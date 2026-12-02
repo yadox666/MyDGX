@@ -602,6 +602,14 @@ async function testDoctor() {
     const tunnel = Config.defaultTunnel();
     check('doctor moves busy forward', Doctor.replaceLocalPort(tunnel, tunnel.localAPIPort, 18089) && tunnel.localAPIPort === 18089);
     check('doctor ignores unknown port', !Doctor.replaceLocalPort(tunnel, 9, 10));
+    check('doctor port key', Doctor.localPortKey(tunnel, 18089) === 'localAPIPort' && Doctor.localPortKey(tunnel, 9) === null);
+    const sock = `${Config.RUN_DIR}/tunnel-mydgx-default.sock`;
+    check('doctor tunnel socket (mux title)', Doctor.tunnelControlSocket(`ssh: ${sock} [mux]`) === sock);
+    check('doctor tunnel socket (argv)',
+        Doctor.tunnelControlSocket(`/usr/bin/ssh -p 22 -M -S ${sock} -N -L 18088:127.0.0.1:8088 nvidia@spark`) === sock);
+    check('doctor foreign ssh ignored', Doctor.tunnelControlSocket('ssh: /tmp/other.sock [mux]') === null &&
+        Doctor.tunnelControlSocket(`bash -c ssh ${sock}`) === null &&
+        Doctor.tunnelControlSocket(`ssh: ${Config.RUN_DIR}/tunnel-../x.sock [mux]`) === null);
     const free = Doctor.freeLocalPort(40000, new Set([40001, 40002]));
     check('doctor free port', free > 40002, String(free));
     check('doctor issue waits for user', Doctor.issueNeedsUser({kind: Doctor.Issue.KEY_REJECTED}) &&

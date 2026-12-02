@@ -429,21 +429,24 @@ final class AppModel: ObservableObject {
         guard !apiReachable,
               overview == nil,
               !operationInProgress,
-              !(connectionIssue?.needsUser ?? false),
               Date() >= nextAutomaticReconnectAt else {
             return
         }
         let unusable = !profile.tunnel.enabled || profile.ssh.host.isEmpty || profile.ssh.user.isEmpty
         // An open SSH port is not a working connection (wrong key, other server), so while
         // disconnected a reachable LAN device also wins over a remote one that answers.
+        // A problem only the user can fix belongs to the current profile, so it must not stop
+        // the move back to a LAN device that came online again.
         let offLAN = selectedSSHEndpoints[profile.id]?.isLocalNetwork != true
         if (unusable || connectionAvailability[profile.id] != true || offLAN) && Date() >= manualSelectionUntil {
             let previous = profile
             if selectReachableProfile() {
                 await discardStaleTunnel(previous)
+                connectionIssue = nil
                 profile = configuration.activeConnection
             }
         }
+        guard !(connectionIssue?.needsUser ?? false) else { return }
         guard profile.tunnel.enabled,
               !profile.ssh.host.isEmpty,
               !profile.ssh.user.isEmpty else {

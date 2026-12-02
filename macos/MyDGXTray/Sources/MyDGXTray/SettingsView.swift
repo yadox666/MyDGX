@@ -43,8 +43,13 @@ struct SettingsView: View {
                                 isActive: profile.id == draft.activeConnectionID
                             )
                             Text(profile.alias)
+                                .foregroundStyle(profile.isEnabled ? .primary : .secondary)
                             Spacer()
-                            if profile.id == draft.activeConnectionID {
+                            if !profile.isEnabled {
+                                Text("Desactivado")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if profile.id == draft.activeConnectionID {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(.green)
                             }
@@ -258,6 +263,20 @@ struct SettingsView: View {
                         Text(kind.label).tag(kind)
                     }
                 }
+                Toggle(
+                    "Equipo activado",
+                    isOn: Binding(
+                        get: { profile.wrappedValue.isEnabled },
+                        set: { try? draft.setConnectionEnabled(id: profile.wrappedValue.id, enabled: $0) }
+                    )
+                )
+                .disabled(
+                    profile.wrappedValue.isEnabled
+                        && !draft.connections.contains { $0.id != profile.wrappedValue.id && $0.isEnabled }
+                )
+                Text("Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Button(
                     profile.wrappedValue.id == draft.activeConnectionID
                         ? String(localized: "Perfil activo")
@@ -265,7 +284,7 @@ struct SettingsView: View {
                 ) {
                     draft.activeConnectionID = profile.wrappedValue.id
                 }
-                .disabled(profile.wrappedValue.id == draft.activeConnectionID)
+                .disabled(profile.wrappedValue.id == draft.activeConnectionID || !profile.wrappedValue.isEnabled)
             }
 
             Section("API MyDGX") {

@@ -59,5 +59,23 @@ expect(free.map { $0 > 40_002 } == true, "free port skips taken ones")
 expect(ConnectionIssue.hostKeyChanged(host: "h", port: 22, trusted: [], offered: "SHA256:x", keys: "").needsUser, "host key waits for the user")
 expect(!ConnectionIssue.notFound(host: "h").needsUser, "not found keeps retrying")
 
+var devices = MyDGXConfiguration()
+var rented = ConnectionProfile()
+rented.alias = "AxForge"
+devices.connections.append(rented)
+devices.activeConnectionID = rented.id
+try? devices.setConnectionEnabled(id: rented.id, enabled: false)
+expect(devices.connections.count == 2, "disabling keeps the profile")
+expect(!devices.connections[1].isEnabled, "profile marked disabled")
+expect(devices.activeConnectionID == devices.connections[0].id, "an enabled profile takes over as active")
+expect((try? devices.setActiveConnection(id: rented.id)) == nil, "a disabled profile cannot become active")
+let saved = try! JSONEncoder().encode(devices)
+let reread = try! JSONDecoder().decode(MyDGXConfiguration.self, from: saved)
+expect(!reread.connections[1].isEnabled && reread.connections[0].isEnabled, "disabled flag survives a save")
+try? devices.setConnectionEnabled(id: rented.id, enabled: true)
+expect(devices.connections[1].disabled == nil, "re-enabling removes the key")
+let legacy = #"{"id":"a","alias":"Old","kind":"lan","scheme":"http","apiHost":"127.0.0.1","apiPort":8088,"dashboardPath":"/","apiKeyAccount":"a","caCertificatePath":"","refreshIntervalSeconds":5,"ssh":{},"tunnel":{},"deployment":{"sourcePath":"","remoteDirectory":"MyDGX-Dashboard"}}"#
+expect((try? JSONDecoder().decode(ConnectionProfile.self, from: Data(legacy.utf8)))?.isEnabled == true, "profiles saved before the option stay enabled")
+
 print(failures == 0 ? "\nall passed" : "\n\(failures) failed")
 exit(failures == 0 ? 0 : 1)

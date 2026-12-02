@@ -234,7 +234,8 @@ final class AppModel: ObservableObject {
         wakeReconnectTask?.cancel()
         wakeReconnectTask = Task {
             let profile = configuration.activeConnection
-            guard profile.tunnel.enabled,
+            guard profile.isEnabled,
+                  profile.tunnel.enabled,
                   !profile.ssh.host.isEmpty,
                   !profile.ssh.user.isEmpty else {
                 await refresh()
@@ -432,7 +433,7 @@ final class AppModel: ObservableObject {
               Date() >= nextAutomaticReconnectAt else {
             return
         }
-        let unusable = !profile.tunnel.enabled || profile.ssh.host.isEmpty || profile.ssh.user.isEmpty
+        let unusable = !profile.isEnabled || !profile.tunnel.enabled || profile.ssh.host.isEmpty || profile.ssh.user.isEmpty
         // An open SSH port is not a working connection (wrong key, other server), so while
         // disconnected a reachable LAN device also wins over a remote one that answers.
         // A problem only the user can fix belongs to the current profile, so it must not stop
@@ -447,7 +448,8 @@ final class AppModel: ObservableObject {
             }
         }
         guard !(connectionIssue?.needsUser ?? false) else { return }
-        guard profile.tunnel.enabled,
+        guard profile.isEnabled,
+              profile.tunnel.enabled,
               !profile.ssh.host.isEmpty,
               !profile.ssh.user.isEmpty else {
             return
@@ -503,7 +505,7 @@ final class AppModel: ObservableObject {
     private func selectReachableProfile(preferCurrent: Bool = true) -> Bool {
         let current = configuration.activeConnection
         let usable = configuration.connections.filter {
-            $0.tunnel.enabled && !$0.ssh.host.isEmpty && !$0.ssh.user.isEmpty
+            $0.isEnabled && $0.tunnel.enabled && !$0.ssh.host.isEmpty && !$0.ssh.user.isEmpty
         }
         func onLAN(_ profile: ConnectionProfile) -> Bool {
             selectedSSHEndpoints[profile.id]?.isLocalNetwork == true
@@ -511,9 +513,9 @@ final class AppModel: ObservableObject {
         func online(_ profile: ConnectionProfile) -> Bool {
             selectedSSHEndpoints[profile.id] != nil
         }
-        if preferCurrent, onLAN(current) { return false }
+        if preferCurrent, current.isEnabled, onLAN(current) { return false }
         let target = usable.first(where: onLAN)
-            ?? (preferCurrent && online(current) ? current : nil)
+            ?? (preferCurrent && current.isEnabled && online(current) ? current : nil)
             ?? usable.first(where: online)
         guard let target, target.id != current.id else { return false }
         var updated = configuration
@@ -541,7 +543,8 @@ final class AppModel: ObservableObject {
         await refreshConnectionAvailability()
         selectReachableProfile()
         let profile = configuration.activeConnection
-        guard profile.tunnel.enabled,
+        guard profile.isEnabled,
+              profile.tunnel.enabled,
               !profile.ssh.host.isEmpty,
               !profile.ssh.user.isEmpty else {
             return
@@ -715,7 +718,7 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshConnectionAvailability() async {
-        let targets = configuration.connections.map {
+        let targets = configuration.connections.filter(\.isEnabled).map {
             (
                 id: $0.id,
                 host: $0.ssh.host,
@@ -819,20 +822,33 @@ final class AppModel: ObservableObject {
                 account: apiKeyAccount ?? configuration.apiKeyAccount
             )
         }
-        if configuration.activeConnectionID != self.configuration.activeConnectionID {
+        let previous = self.configuration.activeConnection
+        if configuration.activeConnectionID != previous.id {
             manualSelectionUntil = Date().addingTimeInterval(120)
         }
         self.configuration = configuration
         connectionIssue = nil
         tunnelStateKnown = false
-        requestRefresh()
+        guard configuration.connections.first(where: { $0.id == previous.id })?.isEnabled == false else {
+            requestRefresh()
+            return
+        }
+        overview = nil
+        profiles = []
+        runtime = nil
+        apiReachable = false
+        lastConnectionState = nil
+        Task {
+            await discardStaleTunnel(previous)
+            requestRefresh()
+        }
     }
 
     func activateConnection(id: String) {
         do {
-            stopManagedTunnel()
             var updated = configuration
             try updated.setActiveConnection(id: id)
+            stopManagedTunnel()
             try ConfigurationStore.save(updated)
             configuration = updated
             manualSelectionUntil = Date().addingTimeInterval(120)

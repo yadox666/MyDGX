@@ -289,6 +289,26 @@ export function activeConnection(config) {
     return connections.find(c => c.id === config.activeConnectionID) ?? connections[0] ?? null;
 }
 
+// `disabled` is stored only when true, as the macOS tray does.
+export function isEnabled(c) {
+    return c?.disabled !== true;
+}
+
+/** A disabled device stays saved but is never picked; if it was active, the first enabled one takes over. */
+export function setConnectionEnabled(config, id, enabled) {
+    const connection = config.connections.find(c => c.id === id);
+    if (!connection)
+        throw new Error(_('El perfil activo no existe.'));
+    if (enabled)
+        delete connection.disabled;
+    else
+        connection.disabled = true;
+    const next = config.connections.find(isEnabled);
+    if (!enabled && config.activeConnectionID === id && next)
+        config.activeConnectionID = next.id;
+    return config;
+}
+
 export function effectiveAPIHost(c) {
     return c.tunnel.enabled ? '127.0.0.1' : c.apiHost;
 }

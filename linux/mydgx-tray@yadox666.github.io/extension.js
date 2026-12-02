@@ -230,14 +230,18 @@ class MyDGXIndicator extends PanelMenu.Button {
             for (const c of model.connections) {
                 const availability = model.connectionAvailability.get(c.id);
                 const active = c.id === model.config.activeConnectionID;
-                const state = availability === undefined
-                    ? _('Comprobando')
-                    : (availability ? _('Online') : _('Offline'));
-                const icon = availability === undefined
-                    ? 'content-loading-symbolic'
-                    : (availability ? 'emblem-ok-symbolic' : 'window-close-symbolic');
+                const enabled = Config.isEnabled(c);
+                let state = availability ? _('Online') : _('Offline');
+                let icon = availability ? 'emblem-ok-symbolic' : 'window-close-symbolic';
+                if (!enabled) {
+                    state = _('Desactivado');
+                    icon = 'media-playback-pause-symbolic';
+                } else if (availability === undefined) {
+                    state = _('Comprobando');
+                    icon = 'content-loading-symbolic';
+                }
                 this._action(devices.menu, `${active ? '✓ ' : ''}${c.alias} · ${state}`, icon,
-                    () => model.activateConnection(c.id));
+                    () => model.activateConnection(c.id), enabled);
             }
         }
 

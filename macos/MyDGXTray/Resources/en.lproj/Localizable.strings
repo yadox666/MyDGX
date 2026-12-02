@@ -182,6 +182,7 @@
 "Crear una clave segura para este Mac" = "Create a secure key for this Mac";
 "Debe existir al menos un perfil de conexión." = "There must be at least one connection profile.";
 "Debe ser un USB FAT32 montado con el nombre exacto OEMDATA." = "It must be a mounted FAT32 USB drive named exactly OEMDATA.";
+"Desactivado" = "Disabled";
 "Descargando modelo" = "Downloading model";
 "Descargando… %lld %%" = "Downloading… %lld %%";
 "Descargar e instalar %@" = "Download and install %@";
@@ -250,6 +251,7 @@
 "Enciende el Spark y conéctalo a la misma red que este Mac, por cable o Wi-Fi. MyDGX lo busca solo y detecta la marca, el modelo y el puerto de acceso." = "Start the Spark and connect it to the same network as this Mac, by cable or Wi-Fi. MyDGX finds it automatically and detects its brand, model, and access port.";
 "Entrar sin contraseña" = "Sign in without a password";
 "Equipo" = "Device";
+"Equipo activado" = "Device enabled";
 "Equipo actual" = "Current device";
 "Equipo apagado" = "Device off";
 "Equipo desconectado" = "Device disconnected";
@@ -271,6 +273,7 @@
 "Escuchando anuncios Bonjour…" = "Listening for Bonjour announcements…";
 "Ese archivo es una clave privada SSH, no un certificado. Elígelo en SSH › Clave privada y deja vacío el certificado CA." = "That file is an SSH private key, not a certificate. Choose it under SSH › Private key and leave the CA certificate empty.";
 "Ese archivo no es una clave SSH privada. Elige, por ejemplo, ~/.ssh/id_ed25519." = "That file isn’t a private SSH key. Choose one such as ~/.ssh/id_ed25519.";
+"Ese equipo está desactivado. Actívalo en Preferencias para usarlo." = "That device is disabled. Enable it in Preferences to use it.";
 "Espera a que termine la operación en curso para abrir %@" = "Wait for the current operation to finish to open %@";
 "Esperando a que %@ vuelva a responder." = "Waiting for %@ to respond again.";
 "Esperando confirmación de %@." = "Waiting for confirmation from %@.";
@@ -544,6 +547,7 @@
 "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh." = "In Local project, select a MyDGX folder that contains start.sh.";
 "Selecciona un equipo" = "Select a device";
 "Selecciona un volumen montado, escribible y etiquetado exactamente OEMDATA." = "Select a mounted, writable volume labeled exactly OEMDATA.";
+"Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta." = "When disabled, it stays saved, but MyDGXTray doesn't check it or switch to it on its own.";
 "Si no los guardas, se perderán y MyDGX seguirá usando la configuración anterior." = "If you don't save them, they'll be lost and MyDGX will keep using the previous settings.";
 "Sin clave" = "No key";
 "Sin respuesta tras reiniciar" = "No response after restart";

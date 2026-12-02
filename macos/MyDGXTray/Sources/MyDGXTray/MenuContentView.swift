@@ -97,7 +97,9 @@ struct MenuContentView: View {
                 ForEach(model.configuration.connections) { connection in
                     let availability = model.connectionAvailability[connection.id]
                     let active = connection.id == model.configuration.activeConnectionID
-                    let state = availability == nil
+                    let state = !connection.isEnabled
+                        ? String(localized: "Desactivado")
+                        : availability == nil
                         ? String(localized: "Comprobando")
                         : (availability == true ? String(localized: "Online") : String(localized: "Offline"))
                     Button {
@@ -105,13 +107,16 @@ struct MenuContentView: View {
                     } label: {
                         Label(
                             "\(active ? "✓ " : "")\(connection.alias) · \(state)",
-                            systemImage: availability == nil
+                            systemImage: !connection.isEnabled
+                                ? "pause.circle"
+                                : availability == nil
                                 ? "clock"
                                 : (availability == true
                                     ? "checkmark.circle.fill"
                                     : "xmark.circle")
                         )
                     }
+                    .disabled(!connection.isEnabled)
                 }
             } label: {
                 Label("Cambiar equipo", systemImage: "server.rack")

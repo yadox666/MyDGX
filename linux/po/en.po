@@ -30,14 +30,17 @@ msgstr "Previous models and profiles will be restored when finished."
 msgid "Cambiar equipo"
 msgstr "Switch device"
 
-msgid "Comprobando"
-msgstr "Checking"
-
 msgid "Online"
 msgstr "Online"
 
 msgid "Offline"
 msgstr "Offline"
+
+msgid "Desactivado"
+msgstr "Disabled"
+
+msgid "Comprobando"
+msgstr "Checking"
 
 msgid "Iniciar conexión y túnel"
 msgstr "Start connection and tunnel"
@@ -726,6 +729,9 @@ msgstr "Tunnel stopped · %s"
 msgid "Túnel detenido"
 msgstr "Tunnel stopped"
 
+msgid "Ese equipo está desactivado. Actívalo en Preferencias para usarlo."
+msgstr "That device is disabled. Enable it in Preferences to use it."
+
 msgid "Actualizando…"
 msgstr "Refreshing…"
 
@@ -1091,6 +1097,9 @@ msgstr "~/.MyDGX/config could not be read"
 
 msgid "Equipo activo"
 msgstr "Active device"
+
+msgid "Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta."
+msgstr "When disabled, it stays saved, but MyDGXTray doesn't check it or switch to it on its own."
 
 msgid "Editar"
 msgstr "Edit"

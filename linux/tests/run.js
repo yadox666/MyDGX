@@ -180,6 +180,43 @@ function testConfig() {
         threw = true;
     }
     check('unsafe SSH host is rejected', threw);
+
+    const rented = Config.defaultConnection();
+    rented.alias = 'AxForge';
+    const devices = {version: 2, activeConnectionID: rented.id, connections: [connection, rented]};
+    Config.setConnectionEnabled(devices, rented.id, false);
+    check('disabling keeps the device', devices.connections.length === 2 && !Config.isEnabled(rented));
+    check('an enabled device takes over as active', devices.activeConnectionID === connection.id);
+    const reread = Config.parseConfig(Config.serializeConfig(devices));
+    check('disabled flag survives a save', !Config.isEnabled(reread.connections[1]) && Config.isEnabled(reread.connections[0]));
+    Config.setConnectionEnabled(devices, rented.id, true);
+    check('re-enabling removes the key', !('disabled' in rented));
+}
+
+function testDisabledDevices() {
+    const model = new Model.TrayModel({notify() {}, launchURI() {}, clipboard: {set() {}, clearIf() {}}});
+    const spark = Config.defaultConnection();
+    spark.alias = 'Spark LAN';
+    spark.ssh = {...spark.ssh, host: '192.168.1.200', user: 'nvidia'};
+    const rented = Config.defaultConnection();
+    rented.alias = 'AxForge';
+    rented.ssh = {...rented.ssh, host: '203.0.113.7', user: 'dev'};
+    rented.tunnel = {...rented.tunnel, localAPIPort: 28088, localOpenWebUIPort: 23000, localGatewayPort: 24000};
+    rented.disabled = true;
+    model._saveConfig({version: 2, activeConnectionID: spark.id, connections: [spark, rented]});
+    model._selectedEndpoints = new Map([[rented.id, {host: '203.0.113.7', port: 22, isPublic: true}]]);
+    check('a disabled device is never picked automatically', !model._selectReachableProfile() &&
+        model.config.activeConnectionID === spark.id);
+
+    delete model.config.connections[1].disabled;
+    model._saveConfig(model.config);
+    check('an enabled internet device is picked while the LAN one is off', model._selectReachableProfile() &&
+        model.config.activeConnectionID === rented.id);
+    model.connectionIssue = {kind: 'keyRejected', host: '203.0.113.7'};
+    model._selectedEndpoints.set(spark.id, {host: '192.168.1.200', port: 65022, isPublic: false});
+    check('a rejected key on the fallback does not block the LAN device', model._selectReachableProfile() &&
+        model.config.activeConnectionID === spark.id && model.connectionIssue === null);
+    model.destroy();
 }
 
 function Gio_mode(path) {
@@ -592,7 +629,7 @@ async function testDoctor() {
 
 const loop = new GLib.MainLoop(null, false);
 (async () => {
-    for (const [name, test] of [['config', testConfig], ['helpers', testHelpers], ['process', testProcess],
+    for (const [name, test] of [['config', testConfig], ['disabled devices', testDisabledDevices], ['helpers', testHelpers], ['process', testProcess],
         ['credentials', testCredentials], ['client', testClient], ['localcopies', testLocalCopies],
         ['model', testModel], ['language', testLanguage], ['kinds', testKinds], ['setup', testSetup],
         ['updater', testUpdater], ['jobs', testJobs], ['doctor', testDoctor]]) {

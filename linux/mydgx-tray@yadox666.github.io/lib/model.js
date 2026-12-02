@@ -889,7 +889,8 @@ export class TrayModel {
     }
 
     async _refreshConnectionAvailability() {
-        const results = await Promise.all(this.config.connections.map(async c => [c.id, await Ssh.selectEndpoint(c)]));
+        const results = await Promise.all(this.config.connections.filter(Config.isEnabled)
+            .map(async c => [c.id, await Ssh.selectEndpoint(c)]));
         const latest = new Map();
         this._selectedEndpoints = new Map();
         for (const [id, endpoint] of results) {
@@ -905,7 +906,7 @@ export class TrayModel {
     }
 
     _usable(connection) {
-        return connection.tunnel.enabled && Ssh.hasSSH(connection);
+        return Config.isEnabled(connection) && connection.tunnel.enabled && Ssh.hasSSH(connection);
     }
 
     /** LAN first (the current device preferred), then whatever answers over the internet. */
@@ -914,10 +915,10 @@ export class TrayModel {
         const usable = this.config.connections.filter(c => this._usable(c));
         const onLAN = c => Ssh.endpointIsLocal(this._selectedEndpoints.get(c.id));
         const online = c => this._selectedEndpoints.has(c.id);
-        if (preferCurrent && onLAN(current))
+        if (preferCurrent && Config.isEnabled(current) && onLAN(current))
             return false;
         const target = usable.find(onLAN) ??
-            (preferCurrent && online(current) ? current : null) ??
+            (preferCurrent && Config.isEnabled(current) && online(current) ? current : null) ??
             usable.find(online);
         if (!target || target.id === current.id)
             return false;
@@ -962,8 +963,10 @@ export class TrayModel {
     async _recoverConnectionIfNeeded() {
         let connection = this.connection;
         if (this._userStopped || this.apiReachable || this.overview || this.operationInProgress ||
-            Doctor.issueNeedsUser(this.connectionIssue) || Date.now() < this._nextAutoReconnectAt)
+            Date.now() < this._nextAutoReconnectAt)
             return;
+        // A problem only the user can fix belongs to the current device, so it must not stop
+        // the move back to a LAN device that came online again.
         const offLAN = !Ssh.endpointIsLocal(this._selectedEndpoints.get(connection.id));
         if ((!this._usable(connection) || this.connectionAvailability.get(connection.id) !== true || offLAN) &&
             Date.now() >= this._manualSelectionUntil) {
@@ -973,7 +976,7 @@ export class TrayModel {
                 connection = this.connection;
             }
         }
-        if (!this._usable(connection))
+        if (Doctor.issueNeedsUser(this.connectionIssue) || !this._usable(connection))
             return;
         this._nextAutoReconnectAt = Date.now() + 15000;
         if (!this._selectedEndpoints.has(connection.id) && this.connectionAvailability.get(connection.id) !== true) {
@@ -1467,6 +1470,11 @@ export class TrayModel {
     async activateConnection(id) {
         if (this.operationInProgress || id === this.config.activeConnectionID)
             return;
+        if (!Config.isEnabled(this.config.connections.find(c => c.id === id))) {
+            this.lastError = _('Ese equipo está desactivado. Actívalo en Preferencias para usarlo.');
+            this._changed();
+            return;
+        }
         const previous = this.connection;
         if (this.managedTunnelRunning) {
             this.operationInProgress = true;

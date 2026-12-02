@@ -27,10 +27,22 @@ struct MyDGXConfiguration: Codable, Equatable {
     var resolvedOpenWebUIURL: URL? { activeConnection.resolvedOpenWebUIURL }
 
     mutating func setActiveConnection(id: String) throws {
-        guard connections.contains(where: { $0.id == id }) else {
+        guard let profile = connections.first(where: { $0.id == id }) else {
             throw ConfigurationError.profileNotFound
         }
+        guard profile.isEnabled else { throw ConfigurationError.profileDisabled }
         activeConnectionID = id
+    }
+
+    /// A disabled profile stays saved but is never picked; if it was active, the first enabled one takes over.
+    mutating func setConnectionEnabled(id: String, enabled: Bool) throws {
+        guard let index = connections.firstIndex(where: { $0.id == id }) else {
+            throw ConfigurationError.profileNotFound
+        }
+        connections[index].disabled = enabled ? nil : true
+        if !enabled, activeConnectionID == id, let next = connections.first(where: \.isEnabled) {
+            activeConnectionID = next.id
+        }
     }
 
     func validated() throws -> MyDGXConfiguration {
@@ -126,9 +138,13 @@ struct ConnectionProfile: Codable, Equatable, Identifiable {
     var detectedDeviceVariant: String?
     /// Hostname the Spark reported last time, tried as <name>.local when its saved address stops answering.
     var lastKnownHostname: String?
+    /// Stored only when true, so configs written before the option and by the Linux tray read the same.
+    var disabled: Bool?
     var ssh = SSHConfiguration()
     var tunnel = TunnelConfiguration()
     var deployment = DeploymentConfiguration()
+
+    var isEnabled: Bool { disabled != true }
 
     var effectiveAPIHost: String {
         tunnel.enabled ? "127.0.0.1" : apiHost
@@ -316,6 +332,7 @@ struct SSHConfiguration: Codable, Equatable {
 enum ConfigurationError: LocalizedError {
     case noProfiles
     case profileNotFound
+    case profileDisabled
     case duplicateProfile
     case invalidAlias
     case invalidServer
@@ -331,6 +348,8 @@ enum ConfigurationError: LocalizedError {
             return String(localized: "Debe existir al menos un perfil de conexión.")
         case .profileNotFound:
             return String(localized: "El perfil activo no existe.")
+        case .profileDisabled:
+            return String(localized: "Ese equipo está desactivado. Actívalo en Preferencias para usarlo.")
         case .duplicateProfile:
             return String(localized: "Los alias e identificadores de los perfiles deben ser únicos.")
         case .invalidAlias:

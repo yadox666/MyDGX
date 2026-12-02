@@ -218,9 +218,33 @@ export default class MyDGXPreferences extends ExtensionPreferences {
                     this._toast(error.message);
                 }
             });
+            const enabled = Config.isEnabled(connection);
+            radio.sensitive = enabled;
+            if (!enabled)
+                row.add_css_class('dim-label');
             row.add_prefix(radio);
             row.add_prefix(deviceImage(this.path, connection, 40));
             row.activatable_widget = radio;
+
+            const lastEnabled = enabled &&
+                !this._config.connections.some(c => c.id !== connection.id && Config.isEnabled(c));
+            const toggle = new Gtk.Switch({
+                active: enabled,
+                sensitive: !lastEnabled,
+                valign: Gtk.Align.CENTER,
+                tooltip_text: _('Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta.'),
+            });
+            toggle.connect('notify::active', () => {
+                if (toggle.active === Config.isEnabled(connection))
+                    return;
+                const config = Config.setConnectionEnabled(clone(this._config), connection.id, toggle.active);
+                try {
+                    this._save(config);
+                } catch (error) {
+                    this._toast(error.message);
+                }
+            });
+            row.add_suffix(toggle);
 
             const edit = new Gtk.Button({
                 icon_name: 'document-edit-symbolic',

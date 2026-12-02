@@ -76,6 +76,14 @@ search:
   formats:
     - html
     - json
+
+# DuckDuckGo answers server traffic with a CAPTCHA. Mojeek and Startpage are inactive
+# upstream because of proof-of-work CAPTCHAs, so Bing is the extra source.
+engines:
+  - name: duckduckgo
+    disabled: true
+  - name: bing
+    disabled: false
 EOF
 chmod 0600 "$ROOT/settings.yml"
 printf '%s\n' "$IMAGE" >"$ROOT/image"

@@ -2253,7 +2253,7 @@
   "Por categoría": "By category",
   "Algún caso de FAITH no terminó y cuenta como 0": "A FAITH case did not finish and counts as 0",
   "Análisis": "Analysis",
-  "Añade FAITH a cada modelo de chat (varias horas por modelo)": "Adds FAITH to every chat model (several hours per model)",
+  "Añade FAITH a cada modelo de chat (más de una hora por modelo)": "Adds FAITH to every chat model (over an hour per model)",
   "Añade tool-eval-bench a cada modelo de chat (unos 12 min por modelo)": "Adds tool-eval-bench to every chat model (about 12 min per model)",
   "Causa raíz (CWE), severidad CVSS y técnicas ATT&CK": "Root cause (CWE), CVSS severity and ATT&CK techniques",
   "Ciberseguridad": "Cybersecurity",

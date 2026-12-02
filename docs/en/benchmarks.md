@@ -113,7 +113,7 @@ sequential suite it is optional: with **Include tool calling** checked, every
 llama.cpp or tool-capable Ollama chat model gets its own entry for this protocol
 besides the text one, and its results card is separate.
 
-`mydgx-cyber-knowledge-v2` measures the cybersecurity knowledge of chat models
+`mydgx-cyber-knowledge-v3` measures the cybersecurity knowledge of chat models
 with [FAITH](https://github.com/cisco-foundation-ai/faith) (Cisco's Foundation
 AI Test Harness, Apache-2.0) 1.0.0, pinned by commit in the protocol and in
 `config/components.env`. It is installed from **Components**; without it the
@@ -129,15 +129,19 @@ protocol does not appear. It runs a fixed, deterministic subset of seven cases:
 | CTIBench VSP (CVSS) | `ctibench-vsp` | analysis | `mean_cvss_score` | 40 |
 | CTIBench ATE (ATT&CK) | `ctibench-ate` | analysis | `micro_f1` | 20 |
 
-- It uses temperature `0`, seed `42`, zero-shot (`n_shot=0`) and one request at a
-  time. Each answer may use up to 32768 tokens and 30 minutes, so models that
-  reason at length do not lose questions for running out of room; answers that
-  are still cut count as wrong and are published in `max_token_halt_rate`. Each
-  case is one sample with a 4-hour limit. The full bughunter-v8 run on the DGX
-  took about 2.5 hours with the previous 8192-token limit
-  (`mydgx-cyber-knowledge-v1`); with 32768 it takes somewhat longer on the cases
-  where the model reasons at length. There is no warmup and a single repetition
-  is measured.
+- It uses temperature `0`, seed `42` and zero-shot (`n_shot=0`). Each answer may
+  use up to 32768 tokens and 30 minutes, so models that reason at length do not
+  lose questions for running out of room; answers that are still cut count as
+  wrong and are published in `max_token_halt_rate`. Each case is one sample with
+  a 4-hour limit. There is no warmup and a single repetition is measured.
+- It sends four questions at a time. The suite loads llama.cpp models with 4
+  slots of 40960 tokens (`--parallel 4 --kv-unified-per-slot 40960`). If the
+  model is already loaded with fewer slots, FAITH uses those, and on Ollama it
+  goes one at a time. Each case stores the parallelism used (`parallel`).
+- Duration with bughunter-v8 on the DGX: serially and with the previous
+  8192-token limit (`mydgx-cyber-knowledge-v1`), the full run took 2 h 55 min.
+  With four requests at a time, SecBench went from 663 to 284 s with the same
+  score, so a little over an hour is expected.
 - Only loopback endpoints are accepted. No API key is used.
 - It works offline. The installer downloads the datasets at pinned revisions
   (CTIBench `9237e163…`, SecEval `205dab7b…`) into a dedicated cache and clones

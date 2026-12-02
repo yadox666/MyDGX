@@ -3779,11 +3779,41 @@ class BenchmarkTests(unittest.TestCase):
         )
         binary.chmod(0o755)
 
-    def run_cyber_sample(self, model: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+    def run_cyber_sample(self, model: dict[str, Any], case: dict[str, Any], slots: int = 1) -> dict[str, Any]:
         async def run() -> dict[str, Any]:
             return await main_module.execute_cyber_benchmark_sample(model, case, "job-1", asyncio.Event())
 
-        return asyncio.run(run())
+        with patch.object(main_module, "llama_server_slots", AsyncMock(return_value=slots)):
+            return asyncio.run(run())
+
+    def test_cyber_loads_llama_cpp_with_four_slots_and_never_sends_more_requests_than_slots(self) -> None:
+        protocol = main_module.CYBER_BENCHMARK_PROTOCOL_ID
+        llama = {"engine": "llama.cpp", "context_size": 131072, "parallel": 1, "kv_unified_per_slot": 0}
+        slots = main_module.cyber_benchmark_runtime(protocol, llama)
+        self.assertEqual(slots, {"parallel": 4, "kv_unified_per_slot": 1, "context_size": 40960})
+        self.assertEqual(main_module.cyber_benchmark_runtime(main_module.BENCHMARK_PROTOCOL_ID, llama), {})
+        self.assertEqual(main_module.cyber_benchmark_runtime(protocol, {"engine": "ollama"}), {})
+        profile = {
+            "model_ref": "qwen", "port": 18080, "gpu_layers": -1, "batch_size": 2048,
+            "temperature": 0, "top_p": 1, **llama, **slots,
+        }
+        args = build_llama_args("/usr/bin/llama-server", Path("/models/q.gguf"), profile)
+        self.assertEqual(args[args.index("--parallel") + 1], "4")
+        self.assertEqual(args[args.index("--kv-unified-per-slot") + 1], "40960")
+        self.assertNotIn("--ctx-size", args)
+
+        case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][0]
+        model = {"engine": "llama.cpp", "task": "chat", "model_ref": "qwen", "model_alias": "qwen", "port": 18080}
+        for server_slots, expected in ((8, 4), (2, 2), (1, 1)):
+            with self.subTest(server_slots=server_slots), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.install_fake_faith(root, case["sample_size"])
+                with patch.object(main_module, "FAITH_ROOT", root), patch.object(main_module, "set_benchmark_gate"):
+                    result = self.run_cyber_sample(model, case, slots=server_slots)
+                    config = json.loads((root / "model-config.json").read_text())["model"]
+                self.assertTrue(result["valid"], result["error"])
+                self.assertEqual(config["engine"]["kwargs"]["api_num_threads"], expected)
+                self.assertEqual(result["native"]["parallel"], expected)
 
     def test_cyber_sample_runs_pinned_faith_offline_without_gpu_cleanup_and_keeps_aggregates_only(self) -> None:
         case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][0]
@@ -3808,7 +3838,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(result["valid"], result["error"])
         self.assertEqual(model_config["generation"]["max_completion_tokens"], 32768)
         self.assertEqual(model_config["generation"]["kwargs"], {"timeout": 1800})
-        self.assertEqual(model_config["engine"]["context_length"], 65536)
+        self.assertEqual(model_config["engine"]["context_length"], 40960)
         self.assertEqual(model_config["engine"]["kwargs"]["api_max_attempts"], 3)
         self.assertEqual(model_config["engine"]["kwargs"]["base_url"], "http://127.0.0.1:18080/v1")
         argv = query["argv"]

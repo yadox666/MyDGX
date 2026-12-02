@@ -12,7 +12,7 @@ fi
 REF="${1:-a286359ed20511a32f4ebfa4625f2b8ed619c22e}"
 INSTALL_ROOT="${2:-$HOME/.local/share/mydgx/faith}"
 REPOSITORY="https://github.com/cisco-foundation-ai/faith.git"
-# Dataset revisions and mirrored repositories must match the cases of mydgx-cyber-knowledge-v2.
+# Dataset revisions and mirrored repositories must match the cases of mydgx-cyber-knowledge-v3.
 CTI_BENCH_REVISION="9237e1636ee3e168fbe5ebdcc1c571de0525e568"
 SECEVAL_REVISION="205dab7b0888a06f4b53ca7d9c7093e1326683e1"
 CYBERMETRIC_COMMIT="2f5818bd2c19350cd6cfae028b75499ebe4ffd29"

@@ -648,12 +648,12 @@ TOOL_CALLING_BENCHMARK_PROTOCOL: dict[str, Any] = {
         },
     ],
 }
-CYBER_BENCHMARK_PROTOCOL_ID = "mydgx-cyber-knowledge-v2"
+CYBER_BENCHMARK_PROTOCOL_ID = "mydgx-cyber-knowledge-v3"
 CYBER_BENCHMARK_SCORE_ALGORITHM = "cyber-knowledge-mean-v1"
 CYBER_BENCHMARK_PROTOCOL: dict[str, Any] = {
     "id": CYBER_BENCHMARK_PROTOCOL_ID,
-    "version": 2,
-    "name": "MyDGX Cyber Knowledge v2",
+    "version": 3,
+    "name": "MyDGX Cyber Knowledge v3",
     "modality": "cyber",
     # One sample is one whole FAITH benchmark subset; a fixed seed selects the questions.
     "warmups": 0,
@@ -669,10 +669,11 @@ CYBER_BENCHMARK_PROTOCOL: dict[str, Any] = {
         "seed": 42,
         "n_shot": 0,
         "max_completion_tokens": 32768,
-        "context_length": 65536,
+        "context_length": 40960,
         "request_timeout_seconds": 1800,
         "max_attempts": 3,
-        "parallel": 1,
+        # The suite loads llama.cpp with this many slots of context_length tokens each.
+        "parallel": 4,
     },
     "datasets": {
         "AI4Sec/cti-bench": {"revision": "9237e1636ee3e168fbe5ebdcc1c571de0525e568", "license": "CC-BY-NC-SA-4.0"},
@@ -22484,6 +22485,28 @@ def faith_case_metrics(case: dict[str, Any], payload: dict[str, Any]) -> dict[st
     }
 
 
+def cyber_benchmark_runtime(protocol_id: str, model: dict[str, Any]) -> dict[str, Any]:
+    """The llama.cpp slots FAITH needs; other protocols and engines keep the profile's runtime."""
+    if protocol_id != CYBER_BENCHMARK_PROTOCOL_ID or model.get("engine") != "llama.cpp":
+        return {}
+    defaults = CYBER_BENCHMARK_PROTOCOL["defaults"]
+    return {
+        "parallel": defaults["parallel"],
+        "kv_unified_per_slot": 1,
+        "context_size": defaults["context_length"],
+    }
+
+
+async def llama_server_slots(endpoint: str) -> int:
+    try:
+        async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
+            response = await client.get(f"{endpoint}/props")
+            response.raise_for_status()
+            return max(1, int(response.json().get("total_slots") or 1))
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return 1
+
+
 async def execute_cyber_benchmark_sample(
     model: dict[str, Any],
     case: dict[str, Any],
@@ -22497,6 +22520,11 @@ async def execute_cyber_benchmark_sample(
         raise RuntimeError("FAITH no está instalado en la revisión fijada")
     defaults = CYBER_BENCHMARK_PROTOCOL["defaults"]
     expected = int(case["sample_size"])
+    # More concurrent requests than server slots would queue and eat into each request's timeout.
+    parallel = (
+        min(int(defaults["parallel"]), await llama_server_slots(endpoint))
+        if model.get("engine") == "llama.cpp" else 1
+    )
     workdir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="mydgx-faith-"))
     store = workdir / "store"
     config = workdir / "model.yaml"
@@ -22512,7 +22540,7 @@ async def execute_cyber_benchmark_sample(
                 "context_length": defaults["context_length"],
                 "kwargs": {
                     "base_url": f"{endpoint}/v1",
-                    "api_num_threads": defaults["parallel"],
+                    "api_num_threads": parallel,
                     "api_max_attempts": defaults["max_attempts"],
                 },
             },
@@ -22555,6 +22583,8 @@ async def execute_cyber_benchmark_sample(
     finally:
         await asyncio.to_thread(shutil.rmtree, workdir, True)
     metrics = faith_case_metrics(case, payload) if isinstance(payload, dict) else None
+    if metrics is not None:
+        metrics["parallel"] = parallel
     error = ""
     if query_code != 0:
         error = f"FAITH terminó con código {query_code}"
@@ -22759,8 +22789,10 @@ async def run_benchmark_job(
                 db.update_job(job_id, "running", 3, f"Arrancando {model['name']}")
                 gguf_runtime_key = f"benchmark-run:{job_id}"
                 launching = True
+                slots = cyber_benchmark_runtime(request.protocol_id, model)
                 await launch_profile_model(
-                    BENCHMARK_GGUF_PROFILE, model, int(model["_benchmark_context"]), gguf_runtime_key,
+                    BENCHMARK_GGUF_PROFILE, {**model, **slots},
+                    int(slots.get("context_size") or model["_benchmark_context"]), gguf_runtime_key,
                 )
                 launching = False
             runtime["isolation"] = {
@@ -23391,10 +23423,12 @@ async def load_benchmark_suite_item(item: dict[str, Any]) -> str:
         return item["target"]
     if str(item["target"]).startswith("gguf:"):
         model = await resolve_benchmark_target(item["target"])
+        slots = cyber_benchmark_runtime(str(item.get("protocol_id") or ""), model)
         runtime_key = f"benchmark-suite:{item['suite_id']}:{item['position']}"
         try:
             await launch_profile_model(
-                BENCHMARK_GGUF_PROFILE, model, int(model["_benchmark_context"]), runtime_key,
+                BENCHMARK_GGUF_PROFILE, {**model, **slots},
+                int(slots.get("context_size") or model["_benchmark_context"]), runtime_key,
             )
         except Exception as exc:
             message = redact_log_text(f"{type(exc).__name__}: {exc}", 500)
@@ -23407,6 +23441,7 @@ async def load_benchmark_suite_item(item: dict[str, Any]) -> str:
         await load_managed_tts_model(str(model["model_ref"]))
         return item["target"]
     profile, model = benchmark_suite_model(item["profile_id"], item["model_id"])
+    model = {**model, **cyber_benchmark_runtime(str(item.get("protocol_id") or ""), model)}
     context = int(model.get("context_size") or 8192)
     runtime_key = f"benchmark-suite:{item['suite_id']}:{item['position']}"
     await launch_profile_model(profile, model, context, runtime_key)

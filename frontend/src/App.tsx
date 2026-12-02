@@ -8562,7 +8562,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const suiteInventory = activeSuite?.items ?? suiteCandidates;
   const optionalSuiteOptions: Array<{ id: BenchmarkOptionalProtocol; label: string; hint: string }> = [
     { id: "tool-calling", label: t("Incluir uso de herramientas"), hint: t("Añade tool-eval-bench a cada modelo de chat (unos 12 min por modelo)") },
-    { id: "cyber", label: t("Incluir ciberseguridad"), hint: t("Añade FAITH a cada modelo de chat (varias horas por modelo)") },
+    { id: "cyber", label: t("Incluir ciberseguridad"), hint: t("Añade FAITH a cada modelo de chat (más de una hora por modelo)") },
   ];
   const suiteTotalSize = (activeSuite ? suiteInventory : selectedSuiteCandidates).reduce(
     (total, item) => total + Number(item.artifact_size || 0),

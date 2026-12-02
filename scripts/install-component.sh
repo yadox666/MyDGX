@@ -26,7 +26,7 @@ progress() {
 }
 
 case "$COMPONENT" in
-  openwebui|searxng|docling|comfyui|whisper|tts|hashcat) ;;
+  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|tool-eval-bench|faith) ;;
   *) fail "Componente desconocido: ${COMPONENT:-vacío}" "Unknown component: ${COMPONENT:-empty}" ;;
 esac
 [[ -x "$ROOT/.venv/bin/python" ]] || fail "MyDGX no está instalado en $ROOT." "MyDGX is not installed at $ROOT."
@@ -122,6 +122,14 @@ case "$COMPONENT" in
   hashcat)
     progress 15 "Instalando Hashcat $MYDGX_PIN_HASHCAT_VERSION" "Installing Hashcat $MYDGX_PIN_HASHCAT_VERSION"
     MYDGX_HASHCAT_VERSION="$MYDGX_PIN_HASHCAT_VERSION" ./scripts/install-hashcat.sh
+    ;;
+  tool-eval-bench)
+    progress 15 "Instalando tool-eval-bench ${MYDGX_PIN_TOOL_EVAL_BENCH_REF:0:12}" "Installing tool-eval-bench ${MYDGX_PIN_TOOL_EVAL_BENCH_REF:0:12}"
+    ./scripts/install-tool-eval-bench.sh "$MYDGX_PIN_TOOL_EVAL_BENCH_REF" "$DATA/tool-eval-bench"
+    ;;
+  faith)
+    progress 15 "Instalando FAITH ${MYDGX_PIN_FAITH_REF:0:12}" "Installing FAITH ${MYDGX_PIN_FAITH_REF:0:12}"
+    ./scripts/install-faith.sh "$MYDGX_PIN_FAITH_REF" "$DATA/faith"
     ;;
 esac
 progress 100 "$COMPONENT instalado" "$COMPONENT installed"

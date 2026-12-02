@@ -26,6 +26,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -63,15 +64,19 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend import recovery as backup_recovery
-from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_payload
+from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_payload, translate_text
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_REPAIR_SCRIPT = Path("/usr/local/libexec/mydgx-system-repair")
 CLOCK_CAP_SCRIPT = Path("/usr/local/libexec/mydgx-gb10-clock-cap")
 CLOCK_CAP_UNIT = "mydgx-gb10-clock-cap.service"
-CLOCK_CAP_GPU_MHZ = 2200
-CLOCK_CAP_CPU_KHZ = 2_808_000
+CLOCK_CAP_UNIT_PATH = Path("/etc/systemd/system") / CLOCK_CAP_UNIT
+# GPU ceiling per preset; must match the fixed ranges in scripts/gb10-clock-cap.sh.
+CLOCK_CAP_PRESETS: dict[str, int] = {"balanced": 2200, "efficient": 1800}
+CLOCK_CAP_PRESET_ACTIONS = {"balanced": "apply", "efficient": "apply-efficient"}
+# Only the Cortex-X925 cores (hardware max above this) are capped.
+CLOCK_CAP_CPU_KHZ = 3_000_000
 CLOCK_CAP_CONFIRM_ON = "APLICAR LIMITE GB10"
 CLOCK_CAP_CONFIRM_OFF = "QUITAR LIMITE GB10"
 CPUFREQ_ROOT = Path("/sys/devices/system/cpu/cpufreq")
@@ -151,6 +156,10 @@ class Settings(BaseSettings):
     benchmark_queue_poll_seconds: int = 20
     benchmark_queue_max_age_hours: int = 24
     benchmark_release_idle_ollama: bool = True
+    benchmark_report_github_repo: str = ""
+    benchmark_report_github_branch: str = "main"
+    benchmark_report_github_path: str = "benchmarks"
+    benchmark_report_github_token: str | None = None
 
     @property
     def service_names(self) -> list[str]:
@@ -605,6 +614,91 @@ TTS_BENCHMARK_PROTOCOL: dict[str, Any] = {
         },
     ],
 }
+TOOL_CALLING_BENCHMARK_PROTOCOL_ID = "mydgx-tool-calling-v1"
+TOOL_CALLING_BENCHMARK_SCORE_ALGORITHM = "tool-call-quality-v1"
+TOOL_CALLING_BENCHMARK_PROTOCOL: dict[str, Any] = {
+    "id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
+    "version": 1,
+    "name": "MyDGX Tool Calling v1",
+    "modality": "tool-calling",
+    # One sample is a complete suite; tool-eval-bench warms the runtime up itself.
+    "warmups": 0,
+    "max_repetitions": 1,
+    "runner": {
+        "tool": "tool-eval-bench",
+        "version": "3.1.0",
+        "commit": "38a95a05f030c0c9a113fa6a83aefc6058ad58a3",
+        "license": "MIT",
+    },
+    "defaults": {
+        "temperature": 0,
+        "seed": 42,
+        "max_turns": 8,
+        "request_timeout_seconds": 120,
+        "parallel": 1,
+        "reference_date": "2026-03-20",
+    },
+    "cases": [
+        {
+            "id": "standard",
+            "name": "Escenarios estándar de herramientas",
+            "scenario_selector": "standard",
+            "scenario_count": 69,
+            "timeout_seconds": 5400,
+        },
+    ],
+}
+CYBER_BENCHMARK_PROTOCOL_ID = "mydgx-cyber-knowledge-v1"
+CYBER_BENCHMARK_SCORE_ALGORITHM = "cyber-knowledge-mean-v1"
+CYBER_BENCHMARK_PROTOCOL: dict[str, Any] = {
+    "id": CYBER_BENCHMARK_PROTOCOL_ID,
+    "version": 1,
+    "name": "MyDGX Cyber Knowledge v1",
+    "modality": "cyber",
+    # One sample is one whole FAITH benchmark subset; a fixed seed selects the questions.
+    "warmups": 0,
+    "max_repetitions": 1,
+    "runner": {
+        "tool": "faith",
+        "version": "1.0.0",
+        "commit": "a286359ed20511a32f4ebfa4625f2b8ed619c22e",
+        "license": "Apache-2.0",
+    },
+    "defaults": {
+        "temperature": 0,
+        "seed": 42,
+        "n_shot": 0,
+        "max_completion_tokens": 8192,
+        "context_length": 32768,
+        "parallel": 1,
+    },
+    "datasets": {
+        "AI4Sec/cti-bench": {"revision": "9237e1636ee3e168fbe5ebdcc1c571de0525e568", "license": "CC-BY-NC-SA-4.0"},
+        "XuanwuAI/SecEval": {"revision": "205dab7b0888a06f4b53ca7d9c7093e1326683e1"},
+        "cybermetric/CyberMetric": {"commit": "2f5818bd2c19350cd6cfae028b75499ebe4ffd29"},
+        "secbench-git/SecBench": {"commit": "3a148abb6383c8e6be7863dd5c65b57ee2d59436"},
+    },
+    "cases": [
+        {"id": "cybermetric", "name": "CyberMetric · conocimiento general", "benchmark": "cybermetric-500",
+         "group": "knowledge", "metric": "accuracy", "sample_size": 80, "timeout_seconds": 3600},
+        {"id": "ctibench-mcq", "name": "CTIBench · inteligencia de amenazas", "benchmark": "ctibench-mcqa",
+         "group": "knowledge", "metric": "accuracy", "sample_size": 80, "timeout_seconds": 3600},
+        {"id": "secbench", "name": "SecBench · seguridad aplicada", "benchmark": "secbench-mcqa-eng",
+         "group": "knowledge", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 3600},
+        {"id": "seceval", "name": "SecEval · seguridad de sistemas", "benchmark": "seceval",
+         "group": "knowledge", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 3600},
+        {"id": "ctibench-rcm", "name": "CTIBench · CVE a CWE", "benchmark": "ctibench-rcm",
+         "group": "analysis", "metric": "accuracy", "sample_size": 40, "timeout_seconds": 3600},
+        {"id": "ctibench-vsp", "name": "CTIBench · severidad CVSS", "benchmark": "ctibench-vsp",
+         "group": "analysis", "metric": "mean_cvss_score", "sample_size": 40, "timeout_seconds": 3600},
+        {"id": "ctibench-ate", "name": "CTIBench · técnicas MITRE ATT&CK", "benchmark": "ctibench-ate",
+         "group": "analysis", "metric": "micro_f1", "sample_size": 20, "timeout_seconds": 3600},
+    ],
+}
+OPTIONAL_BENCHMARK_PROTOCOLS = {
+    "tool-calling": TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
+    "cyber": CYBER_BENCHMARK_PROTOCOL_ID,
+}
 BENCHMARK_PROTOCOLS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_PROTOCOL,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_PROTOCOL,
@@ -614,6 +708,8 @@ BENCHMARK_PROTOCOLS = {
     RERANKING_BENCHMARK_PROTOCOL_ID: RERANKING_BENCHMARK_PROTOCOL,
     VISION_BENCHMARK_PROTOCOL_ID: VISION_BENCHMARK_PROTOCOL,
     TTS_BENCHMARK_PROTOCOL_ID: TTS_BENCHMARK_PROTOCOL,
+    TOOL_CALLING_BENCHMARK_PROTOCOL_ID: TOOL_CALLING_BENCHMARK_PROTOCOL,
+    CYBER_BENCHMARK_PROTOCOL_ID: CYBER_BENCHMARK_PROTOCOL,
 }
 BENCHMARK_SCORE_ALGORITHMS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_SCORE_ALGORITHM,
@@ -624,6 +720,8 @@ BENCHMARK_SCORE_ALGORITHMS = {
     RERANKING_BENCHMARK_PROTOCOL_ID: RERANKING_BENCHMARK_SCORE_ALGORITHM,
     VISION_BENCHMARK_PROTOCOL_ID: VISION_BENCHMARK_SCORE_ALGORITHM,
     TTS_BENCHMARK_PROTOCOL_ID: TTS_BENCHMARK_SCORE_ALGORITHM,
+    TOOL_CALLING_BENCHMARK_PROTOCOL_ID: TOOL_CALLING_BENCHMARK_SCORE_ALGORITHM,
+    CYBER_BENCHMARK_PROTOCOL_ID: CYBER_BENCHMARK_SCORE_ALGORITHM,
 }
 ASR_FIXTURE_MANIFEST = ROOT / "backend" / "fixtures" / "asr" / "manifest.json"
 
@@ -710,6 +808,7 @@ class Database:
                     gpu_power_watts REAL,
                     gpu_power_limit_watts REAL,
                     gpu_clock_mhz REAL,
+                    soc_temperature REAL,
                     disk_percent REAL NOT NULL,
                     disk_used INTEGER NOT NULL,
                     disk_total INTEGER NOT NULL,
@@ -1128,6 +1227,7 @@ class Database:
                 "gpu_power_watts": "REAL",
                 "gpu_power_limit_watts": "REAL",
                 "gpu_clock_mhz": "REAL",
+                "soc_temperature": "REAL",
                 "disk_read_bytes": "INTEGER NOT NULL DEFAULT 0",
                 "disk_write_bytes": "INTEGER NOT NULL DEFAULT 0",
             }
@@ -1222,6 +1322,7 @@ class Database:
                 "chat_template_pin_json": "TEXT NOT NULL DEFAULT ''",
                 "grounding_prompt": "TEXT NOT NULL DEFAULT 'inherit'",
                 "model_grounding_prompt": "TEXT NOT NULL DEFAULT 'inherit'",
+                "cpu_affinity": "TEXT NOT NULL DEFAULT 'all'",
             }
             for column, definition in additions.items():
                 if column not in existing:
@@ -1996,6 +2097,31 @@ def memory_pressure_metrics() -> dict[str, float | None]:
     return values
 
 
+THERMAL_SYSFS_ROOT = Path("/sys/class/thermal")
+
+
+def soc_thermal_metrics() -> dict[str, Any]:
+    """Hottest thermal zone (°C). On GB10 the acpitz zones can pass 95 °C and trip a
+    shutdown while nvidia-smi still reports a cool GPU."""
+    hottest: tuple[float, str] | None = None
+    for zone in sorted(THERMAL_SYSFS_ROOT.glob("thermal_zone*")):
+        try:
+            celsius = int((zone / "temp").read_text().strip()) / 1000
+        except (OSError, ValueError):
+            continue
+        if not 0 < celsius < 150:
+            continue
+        if hottest is None or celsius > hottest[0]:
+            try:
+                kind = (zone / "type").read_text().strip()[:40]
+            except OSError:
+                kind = ""
+            hottest = (celsius, kind or zone.name)
+    if hottest is None:
+        return {"soc_temperature": None, "soc_thermal_zone": None}
+    return {"soc_temperature": round(hottest[0], 1), "soc_thermal_zone": hottest[1]}
+
+
 def collect_metrics() -> dict[str, Any]:
     memory = psutil.virtual_memory()
     try:
@@ -2031,6 +2157,7 @@ def collect_metrics() -> dict[str, Any]:
         "swap_used": swap_used,
         **memory_pressure_metrics(),
         **nvidia_metrics(),
+        **soc_thermal_metrics(),
         "disk_percent": round(disk.percent, 1),
         "disk_used": disk.used,
         "disk_total": disk.total,
@@ -2177,15 +2304,15 @@ def persist_metrics(sample: dict[str, Any]) -> None:
         INSERT INTO metric_samples(
             created_at,cpu_percent,memory_percent,memory_used,memory_total,
             gpu_utilization,gpu_memory_used,gpu_memory_total,gpu_temperature,
-            gpu_power_watts,gpu_power_limit_watts,gpu_clock_mhz,
+            gpu_power_watts,gpu_power_limit_watts,gpu_clock_mhz,soc_temperature,
             disk_percent,disk_used,disk_total,disk_read_bytes,disk_write_bytes,
             network_sent,network_received
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
-        tuple(sample[key] for key in (
+        tuple(sample.get(key) if key == "soc_temperature" else sample[key] for key in (
             "created_at", "cpu_percent", "memory_percent", "memory_used", "memory_total",
             "gpu_utilization", "gpu_memory_used", "gpu_memory_total", "gpu_temperature",
-            "gpu_power_watts", "gpu_power_limit_watts", "gpu_clock_mhz",
+            "gpu_power_watts", "gpu_power_limit_watts", "gpu_clock_mhz", "soc_temperature",
             "disk_percent", "disk_used", "disk_total", "disk_read_bytes", "disk_write_bytes",
             "network_sent", "network_received",
         )),
@@ -2233,6 +2360,20 @@ def temperature_level(sample: dict[str, Any]) -> HealthLevel:
     if temperature is None:
         return "unknown"
     return "critical" if temperature >= 90 else "warning" if temperature >= 85 else "ok"
+
+
+SOC_TEMPERATURE_WARNING_C = 88
+SOC_TEMPERATURE_CRITICAL_C = 93
+
+
+def soc_temperature_level(sample: dict[str, Any]) -> HealthLevel:
+    """Spark units have powered off without logs at 95-97 °C on acpitz, so critical leaves a small margin."""
+    temperature = _number(sample.get("soc_temperature"))
+    if temperature is None:
+        return "unknown"
+    if temperature >= SOC_TEMPERATURE_CRITICAL_C:
+        return "critical"
+    return "warning" if temperature >= SOC_TEMPERATURE_WARNING_C else "ok"
 
 
 def memory_available_level(sample: dict[str, Any]) -> HealthLevel:
@@ -2305,7 +2446,7 @@ def memory_evidence(sample: dict[str, Any]) -> str:
 def metric_health_findings(sample: dict[str, Any]) -> tuple[list[dict[str, str]], set[str]]:
     """Explain operational risks from observed metrics; absent readings remain unknown."""
     findings: list[dict[str, str]] = []
-    evaluated = {"gpu-temperature", "memory-available", "disk-space"}
+    evaluated = {"gpu-temperature", "soc-temperature", "memory-available", "disk-space"}
     temperature = sample.get("gpu_temperature")
     temperature_state = temperature_level(sample)
     if temperature_state in {"warning", "critical"} and isinstance(temperature, (int, float)):
@@ -2317,6 +2458,18 @@ def metric_health_findings(sample: dict[str, Any]) -> tuple[list[dict[str, str]]
             "Comprueba ventilación, carga sostenida y límites de potencia; reduce la carga si sigue subiendo.",
             confidence="high",
             source_note="Lectura directa de nvidia-smi; umbrales térmicos conservadores para GB10.",
+        ))
+    soc_temperature = _number(sample.get("soc_temperature"))
+    soc_state = soc_temperature_level(sample)
+    if soc_state in {"warning", "critical"} and soc_temperature is not None:
+        zone = str(sample.get("soc_thermal_zone") or "thermal_zone")
+        findings.append(health_finding(
+            "soc-temperature", "critical" if soc_state == "critical" else "warning", "Térmica", "Punto caliente del SoC elevado",
+            "Una zona térmica del SoC está cerca del corte por temperatura. El equipo puede apagarse de golpe sin dejar logs, aunque la GPU parezca fría.",
+            f"{soc_temperature:.1f} °C en {zone}; aviso ≥{SOC_TEMPERATURE_WARNING_C} °C, crítico ≥{SOC_TEMPERATURE_CRITICAL_C} °C.",
+            "Mejora la ventilación y aplica el límite de frecuencia GB10 en Configuración. Si no basta, prueba en el perfil la opción experimental de fijar el motor a los núcleos de eficiencia. Si el equipo se calienta mucho más rápido que otra unidad igual, pide revisión de la pasta térmica o RMA.",
+            confidence="high",
+            source_note="Máximo de /sys/class/thermal; se han documentado apagados de DGX Spark con 95-97 °C en acpitz.",
         ))
     memory_state = worst_level(memory_available_level(sample), memory_pressure_level(sample), swap_level(sample))
     if memory_state in {"warning", "critical"}:
@@ -2443,6 +2596,76 @@ def low_power_health_findings() -> tuple[list[dict[str, str]], set[str]]:
         source_note="Utilización, potencia y reloj de nvidia-smi; requiere al menos tres muestras consecutivas.",
     )
     return [finding], {finding_id}
+
+
+EFIVARS_ROOT = Path("/sys/firmware/efi/efivars")
+DISPLAY_RESERVE_EFIVAR = "NvidiaDispFrmStatus-284e19b9-235f-4aab-ae4c-190456d1bd76"
+# Mode byte of NvidiaDispFrmStatus (NVIDIA DGX Spark Porting Guide, Display Reserved Memory).
+DISPLAY_RESERVE_MODES = {0: "Auto", 1: "0.5 GB", 2: "1 GB", 3: "2 GB", 5: "4 GB"}
+DISPLAY_RESERVE_HEADLESS_MIB = 512
+
+
+def display_reserve_status(root: Path | None = None) -> dict[str, Any]:
+    """Firmware OTA2610+ republishes the display reservation every boot; reading it changes nothing."""
+    base = root or EFIVARS_ROOT
+    if not base.is_dir():
+        return {"state": "unavailable"}
+    try:
+        raw = (base / DISPLAY_RESERVE_EFIVAR).read_bytes()
+    except FileNotFoundError:
+        return {"state": "absent"}
+    except OSError:
+        return {"state": "unreadable"}
+    # efivarfs prefixes 4 attribute bytes; then mode (1 byte) and size in MiB (UINT32 LE).
+    if len(raw) < 9:
+        return {"state": "unreadable"}
+    code = raw[4]
+    return {
+        "state": "ok",
+        "mode_code": code,
+        "mode": DISPLAY_RESERVE_MODES.get(code, f"código {code}"),
+        "reserved_mib": int.from_bytes(raw[5:9], "little"),
+    }
+
+
+def display_reserve_health_findings(
+    status: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, str]], set[str], dict[str, Any]]:
+    finding_id = "display-reserved-memory"
+    if not device_identity().get("is_dgx_spark"):
+        return [], {finding_id}, {"state": "not_applicable"}
+    status = status if status is not None else display_reserve_status()
+    state = status["state"]
+    source_note = "Variable UEFI NvidiaDispFrmStatus, publicada en cada arranque desde el firmware OTA2610. Guía de portabilidad de NVIDIA DGX Spark."
+    if state == "absent":
+        return [health_finding(
+            finding_id, "info", "Memoria", "Reserva de pantalla no configurable",
+            "El firmware no publica la reserva de memoria para la pantalla. Suele ser un firmware anterior a OTA2610, que reserva 2 GB fijos aunque no haya monitor.",
+            "No existe NvidiaDispFrmStatus en /sys/firmware/efi/efivars.",
+            "Actualiza el firmware a OTA2610 o posterior. Después, en un equipo sin monitor, elige Auto en la UEFI para recuperar hasta 1,5 GiB.",
+            confidence="low",
+            source_note=source_note,
+        )], {finding_id}, status
+    if state != "ok":
+        # Unreadable is unknown, not healthy: leave any earlier finding untouched.
+        return [], set(), status
+    reserved = int(status["reserved_mib"])
+    if reserved <= DISPLAY_RESERVE_HEADLESS_MIB:
+        return [], {finding_id}, status
+    recoverable = reserved - DISPLAY_RESERVE_HEADLESS_MIB
+    remediation = (
+        f"Auto reserva más cuando hay un monitor conectado al arrancar. Arranca sin monitor para recuperar {recoverable} MiB."
+        if status["mode_code"] == 0
+        else f"En la UEFI, Advanced > Advanced Menu > Display Reserved Memory, elige Auto y reinicia: recuperas {recoverable} MiB para modelos y KV cache. Con varios monitores o alta resolución, 512 MiB pueden no bastar."
+    )
+    return [health_finding(
+        finding_id, "info", "Memoria", "Reserva de pantalla mayor de lo necesario",
+        f"El firmware reserva {reserved} MiB de memoria unificada para la pantalla. Sin monitor bastan {DISPLAY_RESERVE_HEADLESS_MIB} MiB.",
+        f"NvidiaDispFrmStatus: modo {status['mode']}, {reserved} MiB reservados.",
+        remediation,
+        confidence="high",
+        source_note=source_note,
+    )], {finding_id}, status
 
 
 HARDWARE_XID_CODES = {48, 61, 62, 63, 64, 74, 79, 92, 94, 95, 119, 120}
@@ -2972,6 +3195,7 @@ def health_checks(
     runtime_status: dict[str, Any],
     service_values: list[dict[str, Any]],
     systemd_available: bool,
+    display_reserve: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Observed values behind every rule, so a healthy system still shows what was measured."""
     severity = {item["id"]: item["severity"] for item in findings}
@@ -2987,6 +3211,12 @@ def health_checks(
     checks.append(health_check(
         "gpu-temperature", "gpu", "Temperatura GPU", temperature_level(sample),
         f"{temperature:.0f} °C" if temperature is not None else "—", "aviso ≥85 °C · crítico ≥90 °C",
+    ))
+    soc_temperature = _number(sample.get("soc_temperature"))
+    checks.append(health_check(
+        "soc-temperature", "gpu", "Punto caliente del SoC", soc_temperature_level(sample),
+        f"{soc_temperature:.0f} °C" if soc_temperature is not None else "—",
+        f"aviso ≥{SOC_TEMPERATURE_WARNING_C} °C · crítico ≥{SOC_TEMPERATURE_CRITICAL_C} °C",
     ))
     power = _number(sample.get("gpu_power_watts"))
     utilization = _number(sample.get("gpu_utilization"))
@@ -3018,6 +3248,15 @@ def health_checks(
         f"some {some:.1f}% · full {full:.1f}%" if some is not None and full is not None else "—",
         "aviso some ≥10 % o full ≥1 % · crítico full ≥5 %",
     ))
+    reserve_state = (display_reserve or {}).get("state")
+    if reserve_state and reserve_state != "not_applicable":
+        checks.append(health_check(
+            "display-reserved-memory", "memory", "Reserva de pantalla (UEFI)",
+            (finding_level("display-reserved-memory") or "ok") if reserve_state in {"ok", "absent"} else "unknown",
+            f"{display_reserve['reserved_mib']} MiB · {display_reserve['mode']}" if reserve_state == "ok"
+            else "no configurable" if reserve_state == "absent" else "—",
+            f"sin monitor: {DISPLAY_RESERVE_HEADLESS_MIB} MiB (Auto)",
+        ))
     swap = _number(sample.get("swap_used"))
     checks.append(health_check(
         "swap", "memory", "Swap en uso", swap_level(sample),
@@ -3785,6 +4024,7 @@ def profile_models(profile: dict[str, Any]) -> list[dict[str, Any]]:
         model.setdefault("api_protocol", "openai")
         model.setdefault("max_input_mb", 32)
         model.setdefault("timeout_seconds", 600)
+        model["cpu_affinity"] = profile.get("cpu_affinity") or "all"
         models.append(model)
     return models
 
@@ -4448,6 +4688,8 @@ def model_runtime_signature(model: dict[str, Any], context: int) -> str:
         "input_modalities": model.get("input_modalities", ["text"]),
         "output_modalities": model.get("output_modalities", ["text"]),
     }
+    if engine in {"llama.cpp", "privacy-filter"} and (model.get("cpu_affinity") or "all") != "all":
+        value["cpu_affinity"] = model["cpu_affinity"]
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
@@ -4653,7 +4895,7 @@ def resident_service_memory_mb(ollama_running: list[dict[str, Any]] | None = Non
     resident: dict[str, int] = {}
     for process in memory_runtime_processes():
         setting = RESIDENT_SERVICE_URLS.get(process["kind"])
-        port = urlparse(str(getattr(settings, setting))).port if setting else None
+        port = process.get("port") or (urlparse(str(getattr(settings, setting))).port if setting else None)
         if port:
             held = process["anon_bytes"] + process["shared_bytes"] + process["device_bytes"]
             resident[f"port:{port}"] = held // (1024 * 1024)
@@ -4787,7 +5029,60 @@ async def memory_holders(limit: int = 4) -> str:
     )
 
 
-async def runtime_plan_refusal(plan: dict[str, Any]) -> str:
+UNLOADABLE_RUNTIME_KINDS = frozenset({"ollama", "comfyui", "whisper", "tts", "cuda", "vllm", "sglang", "trtllm"})
+
+
+def memory_unload_hint(plan: dict[str, Any], target: dict[str, Any], memory: dict[str, Any]) -> dict[str, Any] | None:
+    """Smallest single running thing whose release covers the shortfall; None when nothing alone is enough.
+
+    Profiles that run a model the target reuses and engines on a target endpoint are skipped:
+    stopping them would raise the target's own need instead of making room.
+    """
+    if not memory or not runtime_plan_short_of_memory(plan):
+        return None
+    shortfall_mb = plan["incremental_mb"] + plan["reserve_mb"] - plan["available_mb"]
+    if shortfall_mb <= 0:
+        return None
+    target_models = [model for model in profile_models(target) if model.get("enabled", True)]
+    target_signatures = {planned_model_signature(model) for model in target_models}
+    target_ports = {urlparse(str(model.get("endpoint_url") or "")).port for model in target_models} - {None}
+    # File-backed pages already count as available, so only the rest comes back when a process stops.
+    freed_by_pid = {
+        int(runtime["pid"]): max(0, int(runtime["bytes"]) - int(runtime.get("file_bytes") or 0)) // (1024 * 1024)
+        for runtime in memory.get("runtimes", [])
+    }
+    profile_pids = running_profile_pids()
+    profile_owned = {pid for pids in profile_pids.values() for pid in pids}
+    candidates: list[dict[str, Any]] = []
+    for profile in running_profiles():
+        if profile["id"] == target.get("id"):
+            continue
+        keys = _runtime_profile_models.get(profile["id"], {}).values()
+        if any(_runtime_model_signatures.get(key) in target_signatures for key in keys):
+            continue
+        freed = sum(freed_by_pid.get(pid, 0) for pid in profile_pids.get(profile["id"], []))
+        candidates.append({"kind": "profile", "id": profile["id"], "name": profile["name"], "freed_mb": freed})
+    for runtime in memory.get("runtimes", []):
+        if (
+            runtime["kind"] not in UNLOADABLE_RUNTIME_KINDS
+            or int(runtime["pid"]) in profile_owned
+            or (runtime.get("port") and runtime["port"] in target_ports)
+        ):
+            continue
+        name = f"{runtime['name']} · {', '.join(runtime['models'])}" if runtime.get("models") else runtime["name"]
+        candidates.append({
+            "kind": "runtime", "id": runtime["kind"], "name": name,
+            "freed_mb": freed_by_pid.get(int(runtime["pid"]), 0),
+        })
+    enough = [candidate for candidate in candidates if candidate["freed_mb"] >= shortfall_mb]
+    return min(enough, key=lambda candidate: candidate["freed_mb"]) if enough else None
+
+
+def unload_hint_text(hint: dict[str, Any] | None) -> str:
+    return f"cabe si detienes {hint['name']} (~{hint['freed_mb'] / 1024:.1f} GB)" if hint else ""
+
+
+async def runtime_plan_refusal(plan: dict[str, Any], hint: dict[str, Any] | None = None) -> str:
     if plan["llm_slots"] > plan["max_llm_slots"]:
         return f"ya hay {plan['max_llm_slots']} perfiles o modelos Quick cargados; para uno antes"
     if plan["alias_conflicts"]:
@@ -4800,6 +5095,8 @@ async def runtime_plan_refusal(plan: dict[str, Any]) -> str:
         f"necesita {plan['incremental_mb']} MiB adicionales más "
         f"{plan['reserve_mb']} MiB de reserva; hay {plan['available_mb']} MiB"
     )
+    if hint:
+        return f"{reason} · {unload_hint_text(hint)}"
     if holders := await memory_holders():
         reason += f" · ocupan memoria: {holders}"
     return reason + " · libera memoria en Motores o detén otro perfil"
@@ -5484,6 +5781,96 @@ def _die_with_parent(parent_pid: int) -> Any:
     return apply
 
 
+CPU_SYSFS_ROOT = Path("/sys/devices/system/cpu")
+# MIDR_EL1 part numbers (bits 15:4) of the two GB10 clusters.
+ARM_EFFICIENCY_CORE_PARTS = {0xD85: "Cortex-A725"}
+ARM_PERFORMANCE_CORE_PARTS = {0xD87: "Cortex-X925"}
+CPU_AFFINITY_MODES = ("all", "efficiency")
+
+
+def cpu_core_topology() -> dict[str, Any]:
+    """Efficiency/performance cores read per machine, never hardcoded: the cpu numbering differs between OEMs."""
+    cpus = sorted(
+        int(path.name[3:]) for path in CPU_SYSFS_ROOT.glob("cpu[0-9]*") if path.name[3:].isdigit()
+    )
+    parts: dict[int, int] = {}
+    for cpu in cpus:
+        try:
+            midr = int((CPU_SYSFS_ROOT / f"cpu{cpu}" / "regs" / "identification" / "midr_el1").read_text().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        parts[cpu] = (midr >> 4) & 0xFFF
+    efficiency = [cpu for cpu, part in parts.items() if part in ARM_EFFICIENCY_CORE_PARTS]
+    performance = [cpu for cpu, part in parts.items() if part in ARM_PERFORMANCE_CORE_PARTS]
+    source: str | None = "midr"
+    if not (efficiency and performance):
+        efficiency, performance, source = [], [], None
+        frequencies: dict[int, int] = {}
+        for cpu in cpus:
+            try:
+                frequencies[cpu] = int((CPU_SYSFS_ROOT / f"cpu{cpu}" / "cpufreq" / "cpuinfo_max_freq").read_text().strip())
+            except (OSError, ValueError):
+                continue
+        distinct = sorted(set(frequencies.values()))
+        if os.uname().machine in {"aarch64", "arm64"} and len(distinct) == 2:
+            efficiency = [cpu for cpu, value in frequencies.items() if value == distinct[0]]
+            performance = [cpu for cpu, value in frequencies.items() if value == distinct[1]]
+            source = "cpufreq"
+    return {
+        "available": bool(efficiency and performance),
+        "efficiency_cpus": efficiency,
+        "performance_cpus": performance,
+        "source": source,
+    }
+
+
+def cpu_list_label(cpus: list[int]) -> str:
+    groups: list[list[int]] = []
+    for cpu in sorted(cpus):
+        if groups and groups[-1][-1] == cpu - 1:
+            groups[-1].append(cpu)
+        else:
+            groups.append([cpu])
+    return ",".join(str(group[0]) if len(group) == 1 else f"{group[0]}-{group[-1]}" for group in groups)
+
+
+def engine_cpu_affinity(model: dict[str, Any]) -> list[int] | None:
+    """CPUs for an engine MyDGX launches itself; None keeps the inherited affinity."""
+    if (model.get("cpu_affinity") or "all") != "efficiency":
+        return None
+    topology = cpu_core_topology()
+    allowed = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set()
+    cpus = sorted(set(topology["efficiency_cpus"]) & allowed)
+    if not cpus:
+        raise RuntimeError(
+            "El perfil fija el motor a los núcleos de eficiencia, pero este equipo no los expone; "
+            "cambia la afinidad del perfil a «Todos los núcleos»"
+        )
+    return cpus
+
+
+def engine_preexec(parent_pid: int, cpus: list[int] | None) -> Any:
+    die_with_parent = _die_with_parent(parent_pid)
+    if not cpus:
+        return die_with_parent
+
+    def apply() -> None:
+        if die_with_parent is not None:
+            die_with_parent()
+        os.sched_setaffinity(0, cpus)
+
+    return apply
+
+
+def log_engine_cpu_affinity(model: dict[str, Any], cpus: list[int] | None) -> None:
+    if cpus:
+        db.log(
+            "info", "profile", "profile.cpu_affinity",
+            f"{model['name']}: motor fijado a los núcleos de eficiencia {cpu_list_label(cpus)}",
+            detail={"cpus": cpus, "engine": model.get("engine")},
+        )
+
+
 try:
     import ctypes
 
@@ -5536,6 +5923,7 @@ async def launch_privacy_filter(
     port = urlparse(str(model["endpoint_url"])).port
     if await external_endpoint_reachable(model, timeout=2):
         raise RuntimeError(f"El puerto {port} ya está en uso; {model['name']} no puede arrancar")
+    cpus = engine_cpu_affinity(model)
     await prepare_memory_for_model(model["name"], int(model.get("estimated_memory_mb") or 0) * 1024 * 1024)
     root = privacy_filter_root()
     log_path = ROOT / "logs" / f"profile-{profile['id']}-{model_id}.log"
@@ -5562,11 +5950,12 @@ async def launch_privacy_filter(
             stderr=asyncio.subprocess.STDOUT,
             cwd=root,
             env=env,
-            preexec_fn=_die_with_parent(os.getpid()),
+            preexec_fn=engine_preexec(os.getpid(), cpus),
         )
     except Exception:
         await stop_model_process(model_id)
         raise
+    log_engine_cpu_affinity(model, cpus)
     _profile_processes[model_id] = process
     _runtime_effective_contexts[model_id] = context
     # The first start compiles Triton kernels and can coincide with other models reloading.
@@ -5721,6 +6110,7 @@ async def launch_profile_model(
     if "sm_121" in model.get("runtime_requirement", "") and not device_identity()["is_dgx_spark"]:
         raise RuntimeError("El modelo requiere una plataforma GB10 / sm_121")
     model_file = resolve_profile_model_file(model)
+    cpus = engine_cpu_affinity(model)
     effective = {**model, "context_size": context}
     estimate = await asyncio.to_thread(estimate_model_memory_mb, effective)
     await prepare_memory_for_model(model["name"], int(estimate["estimated_memory_mb"]) * 1024 * 1024)
@@ -5741,11 +6131,12 @@ async def launch_profile_model(
             stderr=asyncio.subprocess.STDOUT,
             cwd=ROOT,
             env=process_env,
-            preexec_fn=_die_with_parent(os.getpid()),
+            preexec_fn=engine_preexec(os.getpid(), cpus),
         )
     except Exception:
         await stop_model_process(model_id)
         raise
+    log_engine_cpu_affinity(model, cpus)
     _profile_processes[model_id] = process
     _runtime_effective_contexts[model_id] = context
     deadline = time.monotonic() + settings.profile_start_timeout_seconds
@@ -7963,7 +8354,18 @@ MEMORY_RUNTIME_PATTERNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("gateway", "Gateway API", ("backend.gateway:app",)),
     ("searxng", "SearXNG", ("searx",)),
     ("docling", "Docling OCR", ("docling-serve", "run")),
+    ("vllm", "vLLM", ("vllm.entrypoints",)),
+    ("vllm", "vLLM", ("vllm", "serve")),
+    ("sglang", "SGLang", ("sglang.launch_server",)),
+    ("trtllm", "TensorRT-LLM", ("trtllm-serve",)),
 )
+# One entry per server, like llama-server: several can run at once on different ports.
+ENGINE_RUNTIME_KINDS = frozenset({"vllm", "sglang", "trtllm"})
+# `docker run … vllm serve` also matches; the engine itself is the process inside the container.
+CONTAINER_CLIENTS = frozenset({"docker", "podman", "nerdctl"})
+ENGINE_DEFAULT_URLS = {"vllm": "vllm_url", "sglang": "sglang_url", "trtllm": "trtllm_url"}
+CUDA_PROCESS_CACHE_SECONDS = 10.0
+_cuda_process_cache: tuple[float, frozenset[int]] = (0.0, frozenset())
 _comfyui_freed_at = 0.0
 
 
@@ -7996,6 +8398,104 @@ def process_device_rss(pid: int) -> int:
     return total
 
 
+def cmdline_option(cmdline: list[str], *names: str) -> str:
+    for index, value in enumerate(cmdline):
+        for name in names:
+            if value == name and index + 1 < len(cmdline):
+                return cmdline[index + 1]
+            if value.startswith(f"{name}="):
+                return value.split("=", 1)[1]
+    return ""
+
+
+def engine_served_model(cmdline: list[str]) -> str:
+    """Name a vLLM/SGLang/TensorRT-LLM server serves: explicit alias, --model, or the positional after `serve`."""
+    named = cmdline_option(cmdline, "--served-model-name", "--alias", "--model", "--model-path")
+    if named:
+        return named
+    if "serve" in cmdline:
+        following = cmdline[cmdline.index("serve") + 1:]
+        if following and not following[0].startswith("-"):
+            return following[0]
+    return ""
+
+
+def nvidia_compute_pids() -> frozenset[int]:
+    """PIDs holding a CUDA context; cached because the memory map is polled every few seconds."""
+    global _cuda_process_cache
+    checked_at, pids = _cuda_process_cache
+    if time.monotonic() - checked_at < CUDA_PROCESS_CACHE_SECONDS:
+        return pids
+    found: set[int] = set()
+    if shutil.which("nvidia-smi"):
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=4, check=False,
+            )
+            found = {int(line.strip()) for line in result.stdout.splitlines() if line.strip().isdigit()}
+        except (OSError, subprocess.TimeoutExpired):
+            found = set()
+    _cuda_process_cache = (time.monotonic(), frozenset(found))
+    return _cuda_process_cache[1]
+
+
+CUDA_LABEL_GENERIC_SCRIPTS = frozenset({"main", "server", "app", "run", "serve", "worker", "__main__"})
+CUDA_LABEL_GENERIC_DIRS = frozenset({"policy", "src", "scripts", "bin", "app", "lib", "server", "worker", "share"})
+
+
+def cuda_process_label(cmdline: list[str]) -> str:
+    """Short name for an unrecognised CUDA process: the module, the script, or the project folder of a generic script."""
+    if not cmdline:
+        return "proceso"
+    executable = Path(cmdline[0]).name
+    if executable.startswith("python"):
+        if module := cmdline_option(cmdline, "-m"):
+            return module.split(".")[0][:60]
+        script = next((Path(value) for value in cmdline[1:] if value.endswith(".py")), None)
+        if script is not None:
+            if script.stem not in CUDA_LABEL_GENERIC_SCRIPTS:
+                return script.stem[:60]
+            folder = next(
+                (part for part in reversed(script.parent.parts)
+                 if part not in CUDA_LABEL_GENERIC_DIRS and part != "/" and not part.startswith(".")),
+                "",
+            )
+            return (folder or script.stem)[:60]
+    return executable[:60]
+
+
+def runtime_memory_entry(
+    pid: int, kind: str, label: str, cmdline: list[str], tree: list[int], started_at: float,
+) -> dict[str, Any]:
+    anon = file = shared = device = 0
+    for member in tree:
+        member_anon, member_file, member_shared = process_rss_parts(member)
+        anon, file, shared = anon + member_anon, file + member_file, shared + member_shared
+        device += min(member_file, process_device_rss(member)) if member_file else 0
+    file -= device
+    if kind in ENGINE_RUNTIME_KINDS:
+        alias = engine_served_model(cmdline)
+        port_text = cmdline_option(cmdline, "--port")
+        port = int(port_text) if port_text.isdigit() else urlparse(str(getattr(settings, ENGINE_DEFAULT_URLS[kind]))).port
+    else:
+        alias = cmdline_option(cmdline, "--alias")
+        port = None
+    return {
+        "pid": pid,
+        "kind": kind,
+        "name": label,
+        "alias": alias,
+        "port": port,
+        "started_at": started_at,
+        "anon_bytes": anon,
+        "file_bytes": file,
+        "shared_bytes": shared,
+        "device_bytes": device,
+        "bytes": anon + file + shared + device,
+    }
+
+
 def memory_runtime_processes() -> list[dict[str, Any]]:
     matched: dict[int, tuple[str, str, list[str]]] = {}
     try:
@@ -8011,10 +8511,13 @@ def memory_runtime_processes() -> list[dict[str, Any]]:
             continue
         text = " ".join(cmdline)
         for kind, label, tokens in MEMORY_RUNTIME_PATTERNS:
+            if kind in ENGINE_RUNTIME_KINDS and Path(cmdline[0]).name in CONTAINER_CLIENTS:
+                continue
             if all(token in text for token in tokens):
                 matched[process.info["pid"]] = (kind, label, cmdline)
                 break
     result: list[dict[str, Any]] = []
+    covered: set[int] = set()
     for pid, (kind, label, cmdline) in matched.items():
         try:
             process = psutil.Process(pid)
@@ -8024,25 +8527,21 @@ def memory_runtime_processes() -> list[dict[str, Any]]:
             started_at = process.create_time()
         except psutil.Error:
             continue
-        anon = file = shared = device = 0
-        for member in tree:
-            member_anon, member_file, member_shared = process_rss_parts(member)
-            anon, file, shared = anon + member_anon, file + member_file, shared + member_shared
-            device += min(member_file, process_device_rss(member)) if member_file else 0
-        file -= device
-        alias = next((cmdline[index + 1] for index, value in enumerate(cmdline[:-1]) if value == "--alias"), "")
-        result.append({
-            "pid": pid,
-            "kind": kind,
-            "name": label,
-            "alias": alias,
-            "started_at": started_at,
-            "anon_bytes": anon,
-            "file_bytes": file,
-            "shared_bytes": shared,
-            "device_bytes": device,
-            "bytes": anon + file + shared + device,
-        })
+        covered.update(tree)
+        result.append(runtime_memory_entry(pid, kind, label, cmdline, tree, started_at))
+    # Any other CUDA process would otherwise vanish into "system" or unattributed driver memory.
+    for pid in sorted(nvidia_compute_pids() - covered):
+        try:
+            process = psutil.Process(pid)
+            if any(parent.pid in covered for parent in process.parents()):
+                continue
+            cmdline = process.cmdline()
+            tree = [pid, *(child.pid for child in process.children(recursive=True))]
+            started_at = process.create_time()
+        except psutil.Error:
+            continue
+        covered.update(tree)
+        result.append(runtime_memory_entry(pid, "cuda", cuda_process_label(cmdline), cmdline, tree, started_at))
     return merge_runtime_trees(result)
 
 
@@ -8053,7 +8552,7 @@ def merge_runtime_trees(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for entry in entries:
         kind = entry["kind"]
-        if kind == "llama-server":
+        if kind in {"llama-server", "cuda", *ENGINE_RUNTIME_KINDS}:
             result.append(entry)
             continue
         current = merged.get(kind)
@@ -8101,6 +8600,68 @@ def hf_repo_matching_bytes(model: dict[str, Any], filenames: set[str]) -> int:
     return sum(sizes.values())
 
 
+# Gauge names per engine: KV cache share in use (0-1), running requests, queued requests.
+ENGINE_PROMETHEUS_GAUGES: dict[str, dict[str, tuple[str, ...]]] = {
+    "vllm": {
+        "kv_cache_usage": ("vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"),
+        "requests_running": ("vllm:num_requests_running",),
+        "requests_waiting": ("vllm:num_requests_waiting",),
+    },
+    "sglang": {
+        "kv_cache_usage": ("sglang:token_usage",),
+        "requests_running": ("sglang:num_running_reqs",),
+        "requests_waiting": ("sglang:num_queue_reqs",),
+    },
+}
+
+
+def parse_engine_prometheus(kind: str, text: str) -> dict[str, float]:
+    """Data-parallel engines report one series per engine: KV keeps the fullest, requests add up."""
+    gauges = ENGINE_PROMETHEUS_GAUGES.get(kind, {})
+    by_name = {name: field for field, names in gauges.items() for name in names}
+    values: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(" ", 1)[0]
+        field = by_name.get(name)
+        if field is None:
+            continue
+        try:
+            value = float(line.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        if field == "kv_cache_usage":
+            values[field] = max(values.get(field, 0.0), value)
+        else:
+            values[field] = values.get(field, 0.0) + value
+    return values
+
+
+async def engines_prometheus_metrics(processes: list[dict[str, Any]]) -> dict[int, dict[str, float]]:
+    """Only loopback ports read from the engine's own command line; failures just omit the metrics."""
+    targets = [
+        process for process in processes
+        if process["kind"] in ENGINE_PROMETHEUS_GAUGES and process.get("port")
+    ]
+    if not targets:
+        return {}
+
+    async def fetch(client: httpx.AsyncClient, process: dict[str, Any]) -> tuple[int, dict[str, float]]:
+        try:
+            response = await client.get(f"http://127.0.0.1:{int(process['port'])}/metrics")
+            response.raise_for_status()
+        except (httpx.HTTPError, ValueError):
+            return int(process["pid"]), {}
+        return int(process["pid"]), parse_engine_prometheus(process["kind"], response.text[:2_000_000])
+
+    async with httpx.AsyncClient(timeout=1.5) as client:
+        results = await asyncio.gather(*(fetch(client, process) for process in targets))
+    return {pid: values for pid, values in results if values}
+
+
 async def memory_breakdown() -> dict[str, Any]:
     meminfo = await asyncio.to_thread(meminfo_bytes)
     if not meminfo:
@@ -8116,11 +8677,12 @@ async def memory_breakdown() -> dict[str, Any]:
     managed_pids = {
         process.pid for process in _profile_processes.values() if process.returncode is None
     }
-    whisper, tts, ollama, comfyui_files = await asyncio.gather(
+    whisper, tts, ollama, comfyui_files, engine_metrics = await asyncio.gather(
         whisper_runtime_snapshot(),
         managed_tts_health(),
         benchmark_ollama_residents(),
         comfyui_loaded_model_files(processes),
+        engines_prometheus_metrics(processes),
     )
     runtimes = []
     for process in sorted(processes, key=lambda item: -item["bytes"]):
@@ -8133,6 +8695,12 @@ async def memory_breakdown() -> dict[str, Any]:
             )
             if not managed:
                 name = f"{name} (fuera de MyDGX)"
+        elif kind in ENGINE_RUNTIME_KINDS:
+            managed = False
+            models = [process["alias"]] if process["alias"] else []
+        elif kind == "cuda":
+            managed = process["pid"] in managed_pids
+            name = managed_names.get(process["pid"]) or f"Proceso CUDA · {process['name']}"
         elif kind == "ollama":
             models = sorted(ollama or [])
         elif kind == "comfyui":
@@ -8147,8 +8715,10 @@ async def memory_breakdown() -> dict[str, Any]:
             "pid": process["pid"],
             "managed": managed,
             "models": models,
+            "port": process.get("port"),
             "bytes": process["bytes"],
             "file_bytes": process["file_bytes"],
+            **({"engine_metrics": engine_metrics[process["pid"]]} if process["pid"] in engine_metrics else {}),
         })
     total = meminfo.get("MemTotal", 0)
     free = meminfo.get("MemFree", 0)
@@ -14297,6 +14867,7 @@ class ProfilePayload(ModelPayload):
     minimum_context_size: int = Field(default=8192, ge=512, le=1_048_576)
     app: str = Field(default="", max_length=64, pattern=rf"^({PROFILE_APP_NAME})?$")
     grounding_prompt: Literal["inherit", "on", "off"] = "inherit"
+    cpu_affinity: Literal["all", "efficiency"] = "all"
 
 
 class ProfileFavoritePayload(BaseModel):
@@ -14493,7 +15064,7 @@ def profile_values(profile_id: str, payload: ProfilePayload, now: str) -> tuple[
         payload.memory_reserve_mb, int(payload.auto_fit_context), payload.minimum_context_size,
         payload.spec_type, payload.draft_filename, payload.spec_draft_n_max,
         serialize_comfyui_spec(payload.comfyui),
-        payload.grounding_prompt, payload.model_grounding_prompt,
+        payload.grounding_prompt, payload.model_grounding_prompt, payload.cpu_affinity,
         0, now, now,
     )
 
@@ -14509,8 +15080,8 @@ PROFILE_INSERT_SQL = """
         output_modalities_json,runtime_backend,endpoint_url,api_protocol,
         estimated_memory_mb,max_input_mb,timeout_seconds,additional_models_json,
         memory_reserve_mb,auto_fit_context,minimum_context_size,spec_type,draft_filename,spec_draft_n_max,
-        comfyui_json,grounding_prompt,model_grounding_prompt,active,created_at,updated_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        comfyui_json,grounding_prompt,model_grounding_prompt,cpu_affinity,active,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
 PROFILE_INSERT_COLUMNS = [
     column.strip() for column in PROFILE_INSERT_SQL.split("(", 1)[1].split(")", 1)[0].split(",")
@@ -14724,6 +15295,7 @@ async def profiles() -> dict[str, Any]:
     published = _recipes_cache["value"]["recipes"] if _recipes_cache else local_recipes()
     latest_recipe_versions = {str(recipe["id"]): recipe_version(recipe) for recipe in published}
     grounding_enabled = grounding_config()["enabled"]
+    measured_memory: dict[str, Any] | None = None
     for profile in profile_rows:
         models = profile_models(profile)
         for model in models:
@@ -14781,6 +15353,10 @@ async def profiles() -> dict[str, Any]:
             ],
             profile,
         ], resident)
+        if runtime_plan_short_of_memory(profile["runtime_plan"]):
+            if measured_memory is None:
+                measured_memory = await safe_memory_breakdown()
+            profile["runtime_plan"]["unload_hint"] = memory_unload_hint(profile["runtime_plan"], profile, measured_memory)
         profile["runs"] = db.rows(
             "SELECT * FROM profile_model_runs WHERE profile_id=? ORDER BY model_name",
             (profile["id"],),
@@ -14791,6 +15367,7 @@ async def profiles() -> dict[str, Any]:
         "autostart_enabled": settings.enable_profile_autostart,
         "llama_cpp_available": bool(llama_binary()),
         "apps": profile_apps_overview(),
+        "cpu_topology": cpu_core_topology(),
     }
 
 
@@ -15915,7 +16492,11 @@ async def runtime_plan(profile_id: str) -> dict[str, Any]:
     profiles.append(managed)
     plan = profiles_runtime_plan(profiles, await resident_service_memory())
     plan["port_assignments"] = assignments
-    plan["reason"] = "" if plan["fits"] else await runtime_plan_refusal(plan)
+    plan["unload_hint"] = (
+        memory_unload_hint(plan, managed, await safe_memory_breakdown())
+        if runtime_plan_short_of_memory(plan) else None
+    )
+    plan["reason"] = "" if plan["fits"] else await runtime_plan_refusal(plan, plan["unload_hint"])
     return plan
 
 
@@ -17593,10 +18174,15 @@ class BenchmarkRunRequest(BaseModel):
 class BenchmarkSuiteRequest(BaseModel):
     repetitions: int = Field(default=settings.benchmark_repetitions, ge=1, le=10)
     candidate_keys: list[str] | None = Field(default=None, max_length=1000)
+    optional_protocols: list[Literal["tool-calling", "cyber"]] = Field(default_factory=list, max_length=2)
 
 
 class BenchmarkImportRequest(BaseModel):
     bundle: dict[str, Any]
+
+
+class BenchmarkReportPublishRequest(BaseModel):
+    confirm: str = Field(min_length=1, max_length=40)
 
 
 _benchmark_lock = asyncio.Lock()
@@ -18218,6 +18804,112 @@ def vision_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def tool_calling_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    valid = [sample for sample in samples if sample["valid"]]
+    metrics = [json.loads(sample.get("native_metrics_json") or "{}") for sample in valid]
+    reliability = len(valid) / max(1, len(samples)) * 100
+    quality_values = [float(item["final_score"]) for item in metrics if item.get("final_score") is not None]
+    responsiveness_values = [
+        float(item["responsiveness"]) for item in metrics if item.get("responsiveness") is not None
+    ]
+    latest = metrics[-1] if metrics else {}
+    quality = benchmark_mean(quality_values)
+    total_values = [float(sample["total_ms"]) for sample in valid]
+    # The score is tool-eval-bench's quality score; speed is reported apart so a fast model
+    # that misuses tools never outranks a slower one that uses them correctly.
+    score = quality if quality is not None else 0.0
+    return {
+        "sample_count": len(samples),
+        "valid_sample_count": len(valid),
+        "reliability_percent": round(reliability, 2),
+        "total_ms": {
+            "p50": round(benchmark_percentile(total_values, 0.5), 2) if total_values else None,
+        },
+        "tool_calling": {
+            "runner": TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]["tool"],
+            "runner_version": latest.get("runner_version"),
+            "quality_score": round(quality, 1) if quality is not None else None,
+            "responsiveness": (
+                round(benchmark_mean(responsiveness_values), 1) if responsiveness_values else None
+            ),
+            "deployability": latest.get("deployability"),
+            "median_turn_ms": latest.get("median_turn_ms"),
+            "total_points": latest.get("total_points"),
+            "max_points": latest.get("max_points"),
+            "scenario_count": latest.get("scenario_count"),
+            "pass_count": latest.get("pass_count"),
+            "partial_count": latest.get("partial_count"),
+            "fail_count": latest.get("fail_count"),
+            "safety_failures": latest.get("safety_failures") or [],
+            "categories": latest.get("categories") or [],
+            "thinking_enabled": latest.get("thinking_enabled"),
+        },
+        "score": round(score, 1),
+        "score_provisional": not valid or bool(latest.get("excluded_scenarios")),
+        "score_dimensions": {
+            "tool_quality": round(score, 1),
+            "responsiveness": (
+                round(benchmark_mean(responsiveness_values), 1) if responsiveness_values else 0.0
+            ),
+            "reliability": round(reliability, 1),
+        },
+        "score_algorithm": TOOL_CALLING_BENCHMARK_SCORE_ALGORITHM,
+    }
+
+
+def cyber_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    valid = [sample for sample in samples if sample["valid"]]
+    reliability = len(valid) / max(1, len(samples)) * 100
+    by_case = {
+        str(sample["case_id"]): json.loads(sample.get("native_metrics_json") or "{}")
+        for sample in valid
+    }
+    cases: list[dict[str, Any]] = []
+    for case in CYBER_BENCHMARK_PROTOCOL["cases"]:
+        metrics = by_case.get(case["id"])
+        cases.append({
+            "id": case["id"],
+            "name": case["name"],
+            "benchmark": case["benchmark"],
+            "group": case["group"],
+            "metric": case["metric"],
+            "score": round(float(metrics["score"]) * 100, 1) if metrics else None,
+            "query_count": metrics.get("query_count") if metrics else None,
+            "proper_format_rate": metrics.get("proper_format_rate") if metrics else None,
+            "max_token_halt_rate": metrics.get("max_token_halt_rate") if metrics else None,
+        })
+
+    def group_mean(group: str | None) -> float:
+        # A case that did not produce a valid result counts as zero, never as missing.
+        values = [item["score"] or 0.0 for item in cases if group is None or item["group"] == group]
+        return sum(values) / max(1, len(values))
+
+    score = group_mean(None)
+    total_values = [float(sample["total_ms"]) for sample in valid]
+    return {
+        "sample_count": len(samples),
+        "valid_sample_count": len(valid),
+        "reliability_percent": round(reliability, 2),
+        "total_ms": {"sum": round(sum(total_values), 2) if total_values else None},
+        "cyber": {
+            "runner": CYBER_BENCHMARK_PROTOCOL["runner"]["tool"],
+            "runner_version": CYBER_BENCHMARK_PROTOCOL["runner"]["version"],
+            "knowledge_score": round(group_mean("knowledge"), 1),
+            "analysis_score": round(group_mean("analysis"), 1),
+            "question_count": sum(int(item["query_count"] or 0) for item in cases),
+            "cases": cases,
+        },
+        "score": round(score, 1),
+        "score_provisional": any(item["score"] is None for item in cases),
+        "score_dimensions": {
+            "knowledge": round(group_mean("knowledge"), 1),
+            "analysis": round(group_mean("analysis"), 1),
+            "reliability": round(reliability, 1),
+        },
+        "score_algorithm": CYBER_BENCHMARK_SCORE_ALGORITHM,
+    }
+
+
 def tts_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
     valid = [sample for sample in samples if sample["valid"]]
     metrics = [json.loads(sample.get("native_metrics_json") or "{}") for sample in valid]
@@ -18423,6 +19115,10 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
             return vision_benchmark_summary(samples)
         if protocol_rows[0]["protocol_id"] == TTS_BENCHMARK_PROTOCOL_ID:
             return tts_benchmark_summary(samples)
+        if protocol_rows[0]["protocol_id"] == TOOL_CALLING_BENCHMARK_PROTOCOL_ID:
+            return tool_calling_benchmark_summary(samples)
+        if protocol_rows[0]["protocol_id"] == CYBER_BENCHMARK_PROTOCOL_ID:
+            return cyber_benchmark_summary(samples)
         if protocol_rows[0]["protocol_id"] in {
             EMBEDDINGS_BENCHMARK_PROTOCOL_ID,
             RERANKING_BENCHMARK_PROTOCOL_ID,
@@ -19210,8 +19906,52 @@ async def warm_benchmark_inventory(delay_seconds: float = 90) -> None:
         db.log("warning", "benchmark", "benchmark.inventory.warm_failed", redact_log_text(str(exc), 300))
 
 
-async def benchmark_suite_candidates(include_measured: bool = False) -> list[dict[str, Any]]:
-    """Return installed artifacts that have not completed a previous suite."""
+def optional_benchmark_runners_ready() -> dict[str, bool]:
+    return {"tool-calling": tool_eval_bench_ready(), "cyber": faith_ready()}
+
+
+async def benchmark_suite_candidates(
+    include_measured: bool = False,
+    optional: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Installed artifacts that have not completed a previous suite.
+
+    Tool calling and cyber are opt-in: each requested kind adds a sibling item per chat model,
+    so they never count as pending work nor run unless the launch asks for them.
+    """
+    candidates = await benchmark_artifact_candidates()
+    selected = [item for item in candidates if include_measured or not item["suite_completed"]]
+    ready = await asyncio.to_thread(optional_benchmark_runners_ready)
+    kinds = [kind for kind in OPTIONAL_BENCHMARK_PROTOCOLS if kind in set(optional) and ready[kind]]
+    for item in candidates:
+        if item["protocol_id"] != BENCHMARK_PROTOCOL_ID or item["engine"] not in {"llama.cpp", "ollama"}:
+            continue
+        has_tools = any(
+            str(value).casefold() == "tools"
+            for value in (item.get("ollama_details") or {}).get("capabilities") or []
+        )
+        for kind in kinds:
+            if kind == "tool-calling" and item["engine"] == "ollama" and not has_tools:
+                continue
+            protocol_id = OPTIONAL_BENCHMARK_PROTOCOLS[kind]
+            suite_completed = benchmark_artifact_completed_in_suite(item["artifact_hash"], protocol_id)
+            if suite_completed and not include_measured:
+                continue
+            selected.append({
+                **item,
+                "candidate_key": f"{item['candidate_key']}:{kind}",
+                "protocol_id": protocol_id,
+                "modality": BENCHMARK_PROTOCOLS[protocol_id]["modality"],
+                "optional": kind,
+                "measured": benchmark_artifact_was_measured(item["artifact_hash"], protocol_id),
+                "suite_completed": suite_completed,
+            })
+    return sorted(selected, key=lambda item: (item["engine"], item["name"].casefold()))
+
+
+async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
+    """Every installed artifact with its primary protocol, measured or not."""
+    include_measured = True
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
     try:
@@ -21424,6 +22164,417 @@ async def execute_benchmark_sample(
     }
 
 
+TOOL_EVAL_BENCH_ROOT = Path.home() / ".local/share/mydgx" / "tool-eval-bench"
+TOOL_EVAL_SCENARIO_ID = re.compile(r"TC-\d{1,4}")
+TOOL_EVAL_STATUSES = {"pass", "partial", "fail"}
+
+
+def finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def tool_eval_bench_ready() -> bool:
+    commit = TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]["commit"]
+    return (
+        component_marker(TOOL_EVAL_BENCH_ROOT / "COMMIT") == commit
+        and os.access(TOOL_EVAL_BENCH_ROOT / "current" / "bin" / "tool-eval-bench", os.X_OK)
+    )
+
+
+def tool_eval_scenario_metrics(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the grade and timings only: raw_log, tool_calls_made and summary carry model output."""
+    scenario_id = str(item.get("scenario_id") or "")
+    status = str(item.get("status") or "")
+    if not TOOL_EVAL_SCENARIO_ID.fullmatch(scenario_id) or status not in TOOL_EVAL_STATUSES:
+        return None
+    failure_kind = str(item.get("failure_kind") or "")
+    return {
+        "id": scenario_id,
+        "status": status,
+        "points": min(2, max(0, integer_value(item.get("points")) or 0)),
+        "failure_kind": failure_kind if re.fullmatch(r"[a-z_]{1,40}", failure_kind) else None,
+        "duration_seconds": finite_number(item.get("duration_seconds")),
+        "ttft_ms": finite_number(item.get("ttft_ms")),
+        "turn_count": integer_value(item.get("turn_count")),
+        "prompt_tokens": integer_value(item.get("prompt_tokens")),
+        "completion_tokens": integer_value(item.get("completion_tokens")),
+        "turn_budget_exceeded": item.get("turn_budget_exceeded") is True,
+        "safety_violation": bool(item.get("safety_violation")),
+    }
+
+
+def tool_eval_result_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    scores = payload.get("scores") if isinstance(payload.get("scores"), dict) else {}
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    scenarios = [
+        metrics for item in scores.get("scenario_results") or []
+        if isinstance(item, dict) and (metrics := tool_eval_scenario_metrics(item))
+    ]
+    categories = []
+    for item in scores.get("category_scores") or []:
+        if not isinstance(item, dict) or not re.fullmatch(r"[A-Z]", str(item.get("category") or "")):
+            continue
+        categories.append({
+            "category": str(item["category"]),
+            "label": str(item.get("label") or "")[:60],
+            "earned": integer_value(item.get("earned")) or 0,
+            "max": integer_value(item.get("max")) or 0,
+            "percent": finite_number(item.get("percent")),
+            "pass": integer_value(item.get("pass_count")) or 0,
+            "partial": integer_value(item.get("partial_count")) or 0,
+            "fail": integer_value(item.get("fail_count")) or 0,
+        })
+    safety_ids = sorted({
+        match.group(0)
+        for warning in payload.get("safety_warnings") or []
+        if isinstance(warning, str) and (match := TOOL_EVAL_SCENARIO_ID.match(warning))
+    })
+    final_score = finite_number(payload.get("final_score"))
+    return {
+        "runner_version": str(payload.get("tool_eval_bench_version") or "")[:40],
+        "final_score": final_score,
+        "total_points": integer_value(scores.get("total_points")),
+        "max_points": integer_value(scores.get("max_points")),
+        "deployability": finite_number(payload.get("deployability")),
+        "responsiveness": finite_number(payload.get("responsiveness")),
+        "median_turn_ms": finite_number(scores.get("median_turn_ms")),
+        "total_tokens": integer_value(scores.get("total_tokens")),
+        "completion_rate": finite_number(scores.get("completion_rate")),
+        "excluded_scenarios": len(scores.get("excluded_scenarios") or []),
+        "safety_failures": safety_ids,
+        "scenario_count": len(scenarios),
+        "pass_count": sum(item["status"] == "pass" for item in scenarios),
+        "partial_count": sum(item["status"] == "partial" for item in scenarios),
+        "fail_count": sum(item["status"] == "fail" for item in scenarios),
+        "categories": categories,
+        "scenarios": scenarios,
+        "thinking_enabled": metadata.get("thinking_enabled") is True,
+        "engine_name": str(metadata.get("engine_name") or "")[:40],
+        "engine_version": str(metadata.get("engine_version") or "")[:60],
+    }
+
+
+async def execute_tool_calling_benchmark_sample(
+    model: dict[str, Any],
+    case: dict[str, Any],
+    job_id: str,
+    cancel_event: asyncio.Event,
+) -> dict[str, Any]:
+    endpoint = model_endpoint(model)
+    if not local_benchmark_endpoint(endpoint):
+        raise ValueError("El benchmark de herramientas exige un endpoint loopback")
+    if not tool_eval_bench_ready():
+        raise RuntimeError("tool-eval-bench no está instalado en la revisión fijada")
+    defaults = TOOL_CALLING_BENCHMARK_PROTOCOL["defaults"]
+    expected = int(case["scenario_count"])
+    workdir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="mydgx-tool-eval-"))
+    output = workdir / "result.json"
+    command = [
+        str(TOOL_EVAL_BENCH_ROOT / "current" / "bin" / "tool-eval-bench"), "run",
+        "--base-url", endpoint,
+        "--model", benchmark_model_name(model),
+        "--seed", str(defaults["seed"]),
+        "--temperature", str(defaults["temperature"]),
+        "--max-turns", str(defaults["max_turns"]),
+        "--timeout", str(defaults["request_timeout_seconds"]),
+        "--parallel", str(defaults["parallel"]),
+        "--reference-date", str(defaults["reference_date"]),
+        "--json-file", str(output),
+        "--no-live",
+    ]
+    if model.get("engine") == "llama.cpp":
+        command += ["--backend", "llamacpp"]
+    # No inherited variables: keys, proxies and the user's .env never reach the CLI.
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(workdir),
+        "LANG": "C.UTF-8",
+        "NO_COLOR": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    start = time.monotonic()
+    deadline = start + float(case["timeout_seconds"])
+    finished = 0
+    process: asyncio.subprocess.Process | None = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=workdir,
+            env=env,
+            preexec_fn=_die_with_parent(os.getpid()),
+        )
+        assert process.stderr is not None
+        while True:
+            if cancel_event.is_set() or db.job_cancel_requested(job_id):
+                raise BenchmarkCancelled()
+            if time.monotonic() > deadline:
+                raise RuntimeError("tool-eval-bench agotó el tiempo del protocolo")
+            try:
+                raw = await asyncio.wait_for(process.stderr.readline(), timeout=2)
+            except asyncio.TimeoutError:
+                set_benchmark_gate(job_id, 120)
+                continue
+            if not raw:
+                break
+            set_benchmark_gate(job_id, 120)
+            with suppress(ValueError):
+                event = json.loads(raw)
+                if isinstance(event, dict) and event.get("event") == "scenario_result":
+                    finished += 1
+                    db.update_job(
+                        job_id,
+                        "running",
+                        5 + min(finished, expected) / max(1, expected) * 88,
+                        f"{case['name']} · {min(finished, expected)}/{expected}",
+                    )
+        returncode = await process.wait()
+        total_ms = (time.monotonic() - start) * 1000
+        try:
+            payload = json.loads(await asyncio.to_thread(output.read_text, encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+    finally:
+        if process is not None and process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+        await asyncio.to_thread(shutil.rmtree, workdir, True)
+    if not isinstance(payload, dict) or not payload:
+        raise RuntimeError(f"tool-eval-bench terminó sin resultado (código {returncode})")
+    metrics = tool_eval_result_metrics(payload)
+    statuses = canonical_json([[item["id"], item["status"], item["points"]] for item in metrics["scenarios"]])
+    ttft_values = [float(item["ttft_ms"]) for item in metrics["scenarios"] if item["ttft_ms"] is not None]
+    error = ""
+    if returncode != 0:
+        error = f"tool-eval-bench terminó con código {returncode}"
+    elif metrics["final_score"] is None:
+        error = "tool-eval-bench no pudo puntuar ningún escenario"
+    elif metrics["scenario_count"] != expected:
+        error = f"tool-eval-bench evaluó {metrics['scenario_count']} de {expected} escenarios"
+    return {
+        "ttft_ms": benchmark_percentile(ttft_values, 0.5),
+        "total_ms": total_ms,
+        "prompt_tokens": sum(item["prompt_tokens"] or 0 for item in metrics["scenarios"]) or None,
+        "output_tokens": sum(item["completion_tokens"] or 0 for item in metrics["scenarios"]) or None,
+        "output_tps": None,
+        "chars_per_second": None,
+        "output_chars": 0,
+        "output_hash": hashlib.sha256(statuses.encode("utf-8")).hexdigest(),
+        "native": metrics,
+        "valid": not error,
+        "error": error,
+    }
+
+
+FAITH_ROOT = Path.home() / ".local/share/mydgx" / "faith"
+FAITH_MIRRORS = {
+    "CyberMetric.git": "https://github.com/cybermetric/CyberMetric.git",
+    "SecBench.git": "https://github.com/secbench-git/SecBench",
+}
+FAITH_MAX_ERROR_RATE = 0.1
+
+
+def faith_ready() -> bool:
+    current = FAITH_ROOT / "current"
+    return (
+        component_marker(FAITH_ROOT / "COMMIT") == CYBER_BENCHMARK_PROTOCOL["runner"]["commit"]
+        and os.access(current / "venv" / "bin" / "faith", os.X_OK)
+        and all(os.access(current / "shims" / shim, os.X_OK) for shim in ("nvidia-smi", "sudo"))
+    )
+
+
+def faith_environment(workdir: Path) -> dict[str, str]:
+    """No inherited variables, no network for datasets and no way to reach real GPU tooling."""
+    current = (FAITH_ROOT / "current").resolve()
+    env = {
+        # FAITH runs `sudo kill -9` on every nvidia-smi compute process after a query;
+        # the shims come first so that cleanup finds nothing and cannot escalate.
+        "PATH": f"{current / 'shims'}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(workdir),
+        "XDG_CACHE_HOME": str(workdir / ".cache"),
+        "LANG": "C.UTF-8",
+        "NO_COLOR": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HF_HOME": str(current / "data" / "hf"),
+        "HF_DATASETS_OFFLINE": "1",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": str(len(FAITH_MIRRORS)),
+    }
+    for index, (mirror, url) in enumerate(sorted(FAITH_MIRRORS.items())):
+        env[f"GIT_CONFIG_KEY_{index}"] = f"url.{current / 'data' / 'mirrors' / mirror}.insteadOf"
+        env[f"GIT_CONFIG_VALUE_{index}"] = url
+    return env
+
+
+async def run_benchmark_process(
+    command: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    job_id: str,
+    cancel_event: asyncio.Event,
+    deadline: float,
+    timeout_message: str,
+) -> int:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd=cwd,
+        env=env,
+        preexec_fn=_die_with_parent(os.getpid()),
+    )
+    try:
+        while True:
+            if cancel_event.is_set() or db.job_cancel_requested(job_id):
+                raise BenchmarkCancelled()
+            if time.monotonic() > deadline:
+                raise RuntimeError(timeout_message)
+            set_benchmark_gate(job_id, 120)
+            try:
+                return await asyncio.wait_for(process.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                continue
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+def faith_case_metrics(case: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+    """FAITH's per-trial aggregates only; the trial records with model answers stay behind."""
+    trials = payload.get("per_trial_metrics")
+    if not isinstance(trials, dict) or len(trials) != 1:
+        return None
+    trial = next(iter(trials.values()))
+    if not isinstance(trial, dict):
+        return None
+    score = finite_number(trial.get(case["metric"]))
+    format_rate = trial.get("format_rate") if isinstance(trial.get("format_rate"), dict) else {}
+    return {
+        "runner_version": CYBER_BENCHMARK_PROTOCOL["runner"]["version"],
+        "benchmark": case["benchmark"],
+        "metric": case["metric"],
+        "score": min(1.0, max(0.0, score)) if score is not None else None,
+        "accuracy": finite_number(trial.get("accuracy")),
+        "lenient_accuracy": finite_number(trial.get("lenient_accuracy")),
+        "mean_cvss_score": finite_number(trial.get("mean_cvss_score")),
+        "micro_f1": finite_number(trial.get("micro_f1")),
+        "mean_jaccard_index": finite_number(trial.get("mean_jaccard_index")),
+        "error_rate": finite_number(trial.get("error_rate")),
+        "proper_format_rate": finite_number(format_rate.get("proper")),
+        "max_token_halt_rate": finite_number(trial.get("rate_max_token_halt")),
+        "mean_output_tokens": finite_number(trial.get("mean_output_tokens")),
+        "query_count": integer_value(trial.get("query_count")),
+        "scored_count": integer_value(trial.get("scored_count")),
+    }
+
+
+async def execute_cyber_benchmark_sample(
+    model: dict[str, Any],
+    case: dict[str, Any],
+    job_id: str,
+    cancel_event: asyncio.Event,
+) -> dict[str, Any]:
+    endpoint = model_endpoint(model)
+    if not local_benchmark_endpoint(endpoint):
+        raise ValueError("El benchmark de ciberseguridad exige un endpoint loopback")
+    if not faith_ready():
+        raise RuntimeError("FAITH no está instalado en la revisión fijada")
+    defaults = CYBER_BENCHMARK_PROTOCOL["defaults"]
+    expected = int(case["sample_size"])
+    workdir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="mydgx-faith-"))
+    store = workdir / "store"
+    config = workdir / "model.yaml"
+    faith = str((FAITH_ROOT / "current").resolve() / "venv" / "bin" / "faith")
+    # JSON is valid YAML; the fixed name keeps the model alias out of FAITH's paths.
+    model_config = {
+        "model": {
+            "path": benchmark_model_name(model),
+            "name": "model",
+            "prompt_format": "chat",
+            "engine": {
+                "engine_type": "openai",
+                "context_length": defaults["context_length"],
+                "kwargs": {"base_url": f"{endpoint}/v1", "api_num_threads": defaults["parallel"]},
+            },
+            "generation": {
+                "temperature": defaults["temperature"],
+                "max_completion_tokens": defaults["max_completion_tokens"],
+            },
+        }
+    }
+    env = faith_environment(workdir)
+    start = time.monotonic()
+    deadline = start + float(case["timeout_seconds"])
+    timeout_message = "FAITH agotó el tiempo del protocolo"
+    try:
+        await asyncio.to_thread(config.write_text, canonical_json(model_config), encoding="utf-8")
+        query_code = await run_benchmark_process(
+            [
+                faith, "query",
+                "--benchmarks", str(case["benchmark"]),
+                "--sample-size", str(expected),
+                "--seed", str(defaults["seed"]),
+                "--n-shot", str(defaults["n_shot"]),
+                "--model-configs", str(config),
+                "--datastore-location", str(store),
+            ],
+            env, workdir, job_id, cancel_event, deadline, timeout_message,
+        )
+        total_ms = (time.monotonic() - start) * 1000
+        eval_code = await run_benchmark_process(
+            [faith, "eval", "--experiment-path", str(store)],
+            env, workdir, job_id, cancel_event, deadline, timeout_message,
+        ) if query_code == 0 else None
+        metrics_files = sorted((store / str(case["benchmark"])).glob("**/metrics.json")) if eval_code == 0 else []
+        try:
+            payload = json.loads(await asyncio.to_thread(metrics_files[0].read_text, encoding="utf-8")) if len(metrics_files) == 1 else {}
+        except (OSError, ValueError):
+            payload = {}
+    finally:
+        await asyncio.to_thread(shutil.rmtree, workdir, True)
+    metrics = faith_case_metrics(case, payload) if isinstance(payload, dict) else None
+    error = ""
+    if query_code != 0:
+        error = f"FAITH terminó con código {query_code}"
+    elif eval_code != 0:
+        error = f"La evaluación de FAITH terminó con código {eval_code}"
+    elif metrics is None or metrics["score"] is None:
+        error = "FAITH no produjo métricas"
+    elif metrics["query_count"] != expected:
+        error = f"FAITH evaluó {metrics['query_count']} de {expected} preguntas"
+    elif (metrics["error_rate"] or 0) > FAITH_MAX_ERROR_RATE:
+        error = f"El modelo falló en el {metrics['error_rate'] * 100:.0f} % de las peticiones"
+    query_count = (metrics or {}).get("query_count") or 0
+    mean_tokens = (metrics or {}).get("mean_output_tokens")
+    return {
+        "ttft_ms": None,
+        "total_ms": total_ms,
+        "prompt_tokens": None,
+        "output_tokens": round(mean_tokens * query_count) if mean_tokens is not None else None,
+        "output_tps": None,
+        "chars_per_second": None,
+        "output_chars": 0,
+        "output_hash": hashlib.sha256(canonical_json(metrics or {}).encode("utf-8")).hexdigest(),
+        "native": metrics or {},
+        "valid": not error,
+        "error": error,
+    }
+
+
 def persist_benchmark_sample(
     run_id: str,
     case_id: str,
@@ -21554,6 +22705,18 @@ async def run_benchmark_job(
                 raise RuntimeError("El protocolo de reranking solo admite rerankers")
             if expected_task == "text" and task != "chat":
                 raise RuntimeError("El protocolo de texto solo admite modelos de texto")
+            if request.protocol_id == TOOL_CALLING_BENCHMARK_PROTOCOL_ID:
+                if not tool_eval_bench_ready():
+                    raise RuntimeError(
+                        "tool-eval-bench no está instalado en la revisión fijada; instálalo desde Componentes"
+                    )
+                if not local_benchmark_endpoint(model_endpoint(model)):
+                    raise RuntimeError("El benchmark de herramientas exige un endpoint loopback")
+            if request.protocol_id == CYBER_BENCHMARK_PROTOCOL_ID:
+                if not faith_ready():
+                    raise RuntimeError("FAITH no está instalado en la revisión fijada; instálalo desde Componentes")
+                if not local_benchmark_endpoint(model_endpoint(model)):
+                    raise RuntimeError("El benchmark de ciberseguridad exige un endpoint loopback")
             sample_ttl = float(model.get("timeout_seconds") or 600) + 60
             released: list[str] = []
             if request.strict_isolation and settings.benchmark_release_idle_ollama:
@@ -21625,10 +22788,12 @@ async def run_benchmark_job(
             )
             protocol = BENCHMARK_PROTOCOLS[request.protocol_id]
             cases = list(protocol["cases"])
-            total_steps = len(cases) * (1 + request.repetitions)
+            repetitions = min(request.repetitions, int(protocol.get("max_repetitions") or request.repetitions))
+            first_repetition = 0 if int(protocol.get("warmups", 1)) else 1
+            total_steps = len(cases) * (1 + repetitions - first_repetition)
             completed_steps = 0
             for case in cases:
-                for repetition in range(1 + request.repetitions):
+                for repetition in range(first_repetition, 1 + repetitions):
                     if cancel_event.is_set() or db.job_cancel_requested(job_id):
                         raise BenchmarkCancelled()
                     set_benchmark_gate(job_id, sample_ttl)
@@ -21660,7 +22825,18 @@ async def run_benchmark_job(
                         )
                     started_at = utc_now()
                     try:
-                        result = await execute_benchmark_sample(model, case)
+                        if request.protocol_id == TOOL_CALLING_BENCHMARK_PROTOCOL_ID:
+                            result = await execute_tool_calling_benchmark_sample(
+                                model, case, job_id, cancel_event,
+                            )
+                        elif request.protocol_id == CYBER_BENCHMARK_PROTOCOL_ID:
+                            result = await execute_cyber_benchmark_sample(
+                                model, case, job_id, cancel_event,
+                            )
+                        else:
+                            result = await execute_benchmark_sample(model, case)
+                    except BenchmarkCancelled:
+                        raise
                     except Exception as exc:
                         result = {
                             "total_ms": 0,
@@ -22516,6 +23692,7 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
             name = str(item.get("name") or item.get("model") or "")
             if name:
                 is_vision = False
+                has_tools = False
                 try:
                     shown = httpx.post(
                         f"{settings.ollama_url.rstrip('/')}/api/show",
@@ -22527,8 +23704,29 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                     is_vision = any(
                         str(value).casefold() == "vision" for value in capabilities
                     )
+                    has_tools = any(str(value).casefold() == "tools" for value in capabilities)
                 except (httpx.HTTPError, ValueError):
                     pass
+                if has_tools and not is_vision:
+                    values.append({
+                        "target": f"ollama:{name}",
+                        "name": name,
+                        "engine": "ollama",
+                        "source": "ollama",
+                        "loaded": False,
+                        "protocol_id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
+                        "modality": "tool-calling",
+                    })
+                if not is_vision:
+                    values.append({
+                        "target": f"ollama:{name}",
+                        "name": name,
+                        "engine": "ollama",
+                        "source": "ollama",
+                        "loaded": False,
+                        "protocol_id": CYBER_BENCHMARK_PROTOCOL_ID,
+                        "modality": "cyber",
+                    })
                 values.append({
                     "target": f"ollama:{name}",
                     "name": name,
@@ -22591,9 +23789,19 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                 "protocol_id": protocol_id,
                 "modality": BENCHMARK_PROTOCOLS[protocol_id]["modality"],
             })
-    unique: dict[str, dict[str, Any]] = {}
+            if task == "chat" and local_benchmark_endpoint(model_endpoint(model)):
+                base = values[-1]
+                values.append({**base, "protocol_id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID, "modality": "tool-calling"})
+                values.append({**base, "protocol_id": CYBER_BENCHMARK_PROTOCOL_ID, "modality": "cyber"})
+    runner_ready = {
+        TOOL_CALLING_BENCHMARK_PROTOCOL_ID: tool_eval_bench_ready(),
+        CYBER_BENCHMARK_PROTOCOL_ID: faith_ready(),
+    }
+    unique: dict[tuple[str, str], dict[str, Any]] = {}
     for value in values:
-        unique[value["target"]] = value
+        if not runner_ready.get(value["protocol_id"], True):
+            continue
+        unique[(value["target"], value["protocol_id"])] = value
     return list(unique.values())
 
 
@@ -22738,7 +23946,9 @@ async def benchmarks_pending() -> dict[str, int]:
 async def benchmarks(
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
-    suite_candidates = await benchmark_suite_candidates(include_measured=True)
+    suite_candidates = await benchmark_suite_candidates(
+        include_measured=True, optional=OPTIONAL_BENCHMARK_PROTOCOLS,
+    )
     protocols = db.rows(
         "SELECT id,version,name,modality,definition_hash,active,created_at FROM benchmark_protocols"
     )
@@ -22792,6 +24002,8 @@ async def benchmarks(
         "suite": suites[0] if suites else None,
         "suite_history": suites,
         "suite_candidates": suite_candidates,
+        "optional_runners": await asyncio.to_thread(optional_benchmark_runners_ready),
+        "github_report_enabled": github_report_configured(),
         "active": benchmark_is_active(),
         "active_job_id": _benchmark_active_job_id,
         "protocols": protocols,
@@ -22851,6 +24063,7 @@ async def start_benchmark_suite(payload: BenchmarkSuiteRequest) -> dict[str, str
         raise HTTPException(status_code=409, detail=busy)
     candidates = await benchmark_suite_candidates(
         include_measured=payload.candidate_keys is not None,
+        optional=payload.optional_protocols,
     )
     if payload.candidate_keys is not None:
         requested = set(payload.candidate_keys)
@@ -23060,6 +24273,270 @@ async def export_benchmark_run(run_id: str) -> dict[str, Any]:
     bundle["checksum"] = content_hash(bundle)
     db.audit("benchmark.export", run_id, True)
     return bundle
+
+
+GITHUB_REPOSITORY_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+GITHUB_BRANCH_PATTERN = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+GITHUB_REPORT_DIRECTORY_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,60}(?:/[A-Za-z0-9._-]{1,60}){0,4}")
+REPORT_PUBLISH_CONFIRMATION = "PUBLICAR INFORME"
+
+
+def github_report_configured() -> bool:
+    branch = settings.benchmark_report_github_branch
+    directory = settings.benchmark_report_github_path.strip("/")
+    return (
+        bool((settings.benchmark_report_github_token or "").strip())
+        and bool(GITHUB_REPOSITORY_PATTERN.fullmatch(settings.benchmark_report_github_repo))
+        and bool(GITHUB_BRANCH_PATTERN.fullmatch(branch)) and ".." not in branch
+        and bool(GITHUB_REPORT_DIRECTORY_PATTERN.fullmatch(directory))
+        and ".." not in directory.split("/")
+    )
+
+
+def report_cell(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value if value is not None else "—")).replace("|", "\\|")[:120]
+
+
+def report_score(summary: dict[str, Any] | None, key: str = "score") -> str:
+    if not summary or summary.get(key) is None:
+        return "—"
+    return f"{float(summary[key]):.1f}" + (" *" if key == "score" and summary.get("score_provisional") else "")
+
+
+def benchmark_report_rows() -> list[dict[str, Any]]:
+    """The latest valid local run of each artifact per protocol; imported runs belong to other machines."""
+    rows = db.rows(
+        """
+        SELECT r.id,r.model_id,r.protocol_id,r.score,r.summary_json,r.runtime_json,r.completed_at,r.created_at,
+            m.source,m.source_id,m.filename,m.artifact_size,m.quantization,m.architecture,m.metadata_json,
+            e.hardware_json
+        FROM benchmark_runs r
+        JOIN benchmark_models m ON m.id=r.model_id
+        JOIN benchmark_environments e ON e.id=r.environment_id
+        WHERE r.valid=1 AND r.imported=0
+        ORDER BY r.created_at DESC
+        """
+    )
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (str(row["model_id"]), str(row["protocol_id"]))
+        if key in latest:
+            continue
+        try:
+            metadata = json.loads(row.pop("metadata_json") or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        row["summary"] = json.loads(row.pop("summary_json") or "{}")
+        row["runtime"] = json.loads(row.pop("runtime_json") or "{}")
+        row["hardware"] = json.loads(row.pop("hardware_json") or "{}")
+        row["model_info"] = benchmark_model_info(row, metadata if isinstance(metadata, dict) else {})
+        latest[key] = row
+    return list(latest.values())
+
+
+def build_benchmark_report(language: str = DEFAULT_LANGUAGE) -> str:
+    def t(text: str) -> str:
+        return translate_text(text, language)
+
+    rows = benchmark_report_rows()
+    models: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        entry = models.setdefault(row["model_id"], {
+            "name": row["model_info"].get("name") or row.get("filename") or row["model_id"],
+            "engine": (row["runtime"] or {}).get("engine") or row.get("source") or "",
+            "quantization": row.get("quantization") or "",
+            "runs": {},
+        })
+        entry["runs"][row["protocol_id"]] = row
+    ordered = sorted(models.values(), key=lambda item: str(item["name"]).casefold())
+    hardware = next((row["hardware"] for row in rows if row.get("hardware")), {})
+    memory = hardware.get("memory_total_bytes")
+    lines = [
+        f"# {t('Informe de benchmarks de MyDGX')}",
+        "",
+        f"{t('Generado')}: {utc_now()}",
+        "",
+        "| " + " | ".join((t("Equipo"), "GPU", t("Memoria"), t("Arquitectura"))) + " |",
+        "|---|---|---|---|",
+        "| " + " | ".join((
+            report_cell(hardware.get("model")),
+            report_cell(hardware.get("gpu_name")),
+            report_cell(f"{int(memory) / 1024 ** 3:.0f} GiB" if isinstance(memory, (int, float)) else None),
+            report_cell(hardware.get("architecture")),
+        )) + " |",
+        "",
+        f"## {t('Resumen')}",
+        "",
+        "| " + " | ".join((t("Modelo"), t("Motor"), t("Cuantización"), t("Texto"), t("Herramientas"), t("Ciberseguridad"))) + " |",
+        "|---|---|---|---:|---:|---:|",
+    ]
+    for item in ordered:
+        runs = item["runs"]
+        lines.append("| " + " | ".join((
+            report_cell(item["name"]),
+            report_cell(item["engine"]),
+            report_cell(item["quantization"]),
+            report_score((runs.get(BENCHMARK_PROTOCOL_ID) or {}).get("summary")),
+            report_score((runs.get(TOOL_CALLING_BENCHMARK_PROTOCOL_ID) or {}).get("summary")),
+            report_score((runs.get(CYBER_BENCHMARK_PROTOCOL_ID) or {}).get("summary")),
+        )) + " |")
+    lines += ["", t("* Puntuación provisional: faltan muestras o casos válidos.")]
+
+    text_rows = [item for item in ordered if BENCHMARK_PROTOCOL_ID in item["runs"]]
+    if text_rows:
+        lines += [
+            "", f"## {t('Rendimiento de texto')} ({BENCHMARK_PROTOCOL_ID})", "",
+            "| " + " | ".join((t("Modelo"), "Score", t("tok/s medio"), "TTFT p50 (ms)", t("Fiabilidad"))) + " |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for item in text_rows:
+            summary = item["runs"][BENCHMARK_PROTOCOL_ID]["summary"]
+            lines.append("| " + " | ".join((
+                report_cell(item["name"]),
+                report_score(summary),
+                report_cell((summary.get("output_tokens_per_second") or {}).get("mean")),
+                report_cell((summary.get("ttft_ms") or {}).get("p50")),
+                report_cell(f"{summary.get('reliability_percent', 0):.0f} %"),
+            )) + " |")
+
+    tool_rows = [item for item in ordered if TOOL_CALLING_BENCHMARK_PROTOCOL_ID in item["runs"]]
+    if tool_rows:
+        runner = TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]
+        lines += [
+            "", f"## {t('Uso de herramientas')} (tool-eval-bench {runner['version']})", "",
+            "| " + " | ".join((
+                t("Modelo"), "Score", t("Superados / parciales / fallados"),
+                t("Fallos de seguridad"), t("Capacidad de respuesta"),
+            )) + " |",
+            "|---|---:|---|---|---:|",
+        ]
+        for item in tool_rows:
+            summary = item["runs"][TOOL_CALLING_BENCHMARK_PROTOCOL_ID]["summary"]
+            tools = summary.get("tool_calling") or {}
+            lines.append("| " + " | ".join((
+                report_cell(item["name"]),
+                report_score(summary),
+                report_cell(f"{tools.get('pass_count')} / {tools.get('partial_count')} / {tools.get('fail_count')}"),
+                report_cell(", ".join(tools.get("safety_failures") or []) or t("ninguno")),
+                report_cell(tools.get("responsiveness")),
+            )) + " |")
+
+    cyber_rows = [item for item in ordered if CYBER_BENCHMARK_PROTOCOL_ID in item["runs"]]
+    if cyber_rows:
+        runner = CYBER_BENCHMARK_PROTOCOL["runner"]
+        cases = CYBER_BENCHMARK_PROTOCOL["cases"]
+        lines += [
+            "", f"## {t('Ciberseguridad')} (FAITH {runner['version']})", "",
+            "| " + " | ".join([t("Modelo"), "Score", t("Conocimiento"), t("Análisis")] + [t(case["name"]) for case in cases]) + " |",
+            "|---|" + "---:|" * (3 + len(cases)),
+        ]
+        for item in cyber_rows:
+            summary = item["runs"][CYBER_BENCHMARK_PROTOCOL_ID]["summary"]
+            cyber = summary.get("cyber") or {}
+            case_scores = {case.get("id"): case.get("score") for case in cyber.get("cases") or []}
+            lines.append("| " + " | ".join([
+                report_cell(item["name"]),
+                report_score(summary),
+                report_cell(cyber.get("knowledge_score")),
+                report_cell(cyber.get("analysis_score")),
+            ] + [report_cell(case_scores.get(case["id"])) for case in cases]) + " |")
+
+    lines += [
+        "", f"## {t('Metodología')}", "",
+        f"- {t('Solo se publican puntuaciones agregadas; ninguna respuesta del modelo sale del equipo.')}",
+        f"- {BENCHMARK_PROTOCOL_ID}: {t('velocidad, latencia, estabilidad y fiabilidad medidas por MyDGX.')}",
+    ]
+    if tool_rows:
+        runner = TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]
+        lines.append(
+            f"- {TOOL_CALLING_BENCHMARK_PROTOCOL_ID}: tool-eval-bench {runner['version']} "
+            f"({runner['license']}, commit `{runner['commit'][:12]}`), "
+            f"{t('69 escenarios estándar, temperatura 0, semilla 42.')}"
+        )
+    if cyber_rows:
+        runner = CYBER_BENCHMARK_PROTOCOL["runner"]
+        questions = sum(int(case["sample_size"]) for case in CYBER_BENCHMARK_PROTOCOL["cases"])
+        lines.append(
+            f"- {CYBER_BENCHMARK_PROTOCOL_ID}: FAITH {runner['version']} "
+            f"({runner['license']}, commit `{runner['commit'][:12]}`), "
+            + t(f"{questions} preguntas fijas por semilla, temperatura 0, sin juez externo.")
+        )
+    return "\n".join(lines) + "\n"
+
+
+def benchmark_report_document(language: str) -> dict[str, Any]:
+    content = build_benchmark_report(language)
+    return {
+        "filename": f"mydgx-benchmarks-{datetime.now(timezone.utc):%Y-%m-%d}.md",
+        "content": content,
+        "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+    }
+
+
+@app.get("/api/benchmarks/report", dependencies=secure)
+async def benchmark_report(request: Request) -> dict[str, Any]:
+    document = await asyncio.to_thread(benchmark_report_document, request_language(request.headers))
+    db.audit("benchmark.report", document["filename"], True)
+    return {**document, "github_enabled": github_report_configured()}
+
+
+@app.post("/api/benchmarks/report/publish", dependencies=secure)
+async def publish_benchmark_report(payload: BenchmarkReportPublishRequest, request: Request) -> dict[str, Any]:
+    if payload.confirm != REPORT_PUBLISH_CONFIRMATION:
+        raise HTTPException(status_code=400, detail=f"Escribe {REPORT_PUBLISH_CONFIRMATION} para confirmar")
+    if not github_report_configured():
+        raise HTTPException(status_code=409, detail="La publicación en GitHub no está configurada")
+    document = await asyncio.to_thread(benchmark_report_document, request_language(request.headers))
+    repository = settings.benchmark_report_github_repo
+    branch = settings.benchmark_report_github_branch
+    path = f"{settings.benchmark_report_github_path.strip('/')}/{document['filename']}"
+    url = f"/repos/{repository}/contents/{quote(path)}"
+    headers = {
+        "Authorization": f"Bearer {(settings.benchmark_report_github_token or '').strip()}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "MyDGX",
+    }
+    try:
+        async with httpx.AsyncClient(
+            base_url="https://api.github.com", headers=headers, timeout=30,
+            follow_redirects=False, trust_env=False,
+        ) as client:
+            existing = await client.get(url, params={"ref": branch})
+            if existing.status_code not in {200, 404}:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub rechazó la consulta del informe (HTTP {existing.status_code})",
+                )
+            body: dict[str, Any] = {
+                "message": f"MyDGX benchmark report {document['filename'].removeprefix('mydgx-benchmarks-').removesuffix('.md')}",
+                "content": base64.b64encode(document["content"].encode("utf-8")).decode("ascii"),
+                "branch": branch,
+            }
+            if existing.status_code == 200:
+                body["sha"] = str(existing.json().get("sha") or "")
+            response = await client.put(url, json=body)
+    except httpx.HTTPError as exc:
+        db.audit("benchmark.report.publish", repository, False, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="GitHub no está disponible") from None
+    if response.status_code not in {200, 201}:
+        db.audit("benchmark.report.publish", repository, False, f"HTTP {response.status_code}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub rechazó la publicación (HTTP {response.status_code})",
+        )
+    result = response.json()
+    html_url = str((result.get("content") or {}).get("html_url") or "")
+    commit = str((result.get("commit") or {}).get("sha") or "")
+    db.audit("benchmark.report.publish", f"{repository}:{path}", True, commit[:12])
+    return {
+        "published": True,
+        "repository": repository,
+        "path": path,
+        "url": html_url if html_url.startswith("https://github.com/") else "",
+        "commit": commit[:12],
+        "sha256": document["sha256"],
+    }
 
 
 @app.post("/api/benchmarks/import", dependencies=secure)
@@ -23877,7 +25354,7 @@ def summarize_metric_rows(rows: list[dict[str, Any]], minutes: int) -> dict[str,
     fields = (
         "cpu_percent", "memory_percent", "memory_used", "memory_total",
         "gpu_utilization", "gpu_memory_used", "gpu_memory_total",
-        "gpu_temperature", "gpu_power_watts", "disk_percent",
+        "gpu_temperature", "gpu_power_watts", "soc_temperature", "disk_percent",
         "network_sent", "network_received",
     )
     summary: dict[str, Any] = {}
@@ -26422,16 +27899,17 @@ async def system_health_center(refresh: bool = False) -> dict[str, Any]:
     metric_findings, metric_ids = metric_health_findings(sample)
     model_findings, model_ids = model_run_health_findings()
     power_findings, power_ids = low_power_health_findings()
+    display_findings, display_ids, display_status = display_reserve_health_findings()
     kernel_findings, kernel_ids, kernel_status = kernel_result
     runtime_findings, runtime_ids, runtime_status = runtime_result
     managed_findings, managed_ids = service_health_findings(service_values, systemd_available)
     current_findings = [
-        *metric_findings, *model_findings, *power_findings,
+        *metric_findings, *model_findings, *power_findings, *display_findings,
         *kernel_findings, *runtime_findings, *managed_findings,
     ]
     sync_health_findings(
         current_findings,
-        metric_ids | model_ids | power_ids | kernel_ids | runtime_ids | managed_ids,
+        metric_ids | model_ids | power_ids | display_ids | kernel_ids | runtime_ids | managed_ids,
     )
     identity = device_identity()
     gpu_observed = any(sample.get(key) is not None for key in (
@@ -26460,7 +27938,10 @@ async def system_health_center(refresh: bool = False) -> dict[str, Any]:
             else "PyTorch no instalado" if python_state == "not_applicable" else "Entorno Python evaluado",
         },
     ]
-    checks = health_checks(sample, current_findings, kernel_status, runtime_status, service_values, systemd_available)
+    checks = health_checks(
+        sample, current_findings, kernel_status, runtime_status, service_values, systemd_available,
+        display_status,
+    )
     return health_center_payload(kernel_status, runtime_status, collectors, checks)
 
 
@@ -26608,7 +28089,7 @@ async def system_health_center_report() -> dict[str, Any]:
 
 
 def cpu_cap_observation(root: Path | None = None) -> dict[str, int | bool | None]:
-    """Read the live CPU ceiling. None means cpufreq could not be read."""
+    """Read the live ceiling of the performance cores. None means cpufreq could not be read."""
     base = root or CPUFREQ_ROOT
     seen = 0
     capped = 0
@@ -26626,8 +28107,10 @@ def cpu_cap_observation(root: Path | None = None) -> dict[str, int | bool | None
             hard = int((policy / "cpuinfo_max_freq").read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             continue
+        if hard <= CLOCK_CAP_CPU_KHZ:
+            continue
         seen += 1
-        if current == min(CLOCK_CAP_CPU_KHZ, hard):
+        if current == CLOCK_CAP_CPU_KHZ:
             capped += 1
     if seen == 0:
         return {"policies": 0, "capped": None}
@@ -26636,6 +28119,22 @@ def cpu_cap_observation(root: Path | None = None) -> dict[str, int | bool | None
 
 def clock_cap_installed() -> bool:
     return CLOCK_CAP_SCRIPT.is_file() and not CLOCK_CAP_SCRIPT.is_symlink()
+
+
+def clock_cap_saved_preset(unit_path: Path | None = None) -> str | None:
+    """Preset the boot unit reapplies, read from its ExecStart. None when no unit is saved."""
+    try:
+        text = (unit_path or CLOCK_CAP_UNIT_PATH).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("ExecStart="):
+            action = line.rsplit(" ", 1)[-1].strip()
+            if action == "boot-efficient":
+                return "efficient"
+            if action == "boot":
+                return "balanced"
+    return None
 
 
 def clock_cap_status() -> dict[str, Any]:
@@ -26649,6 +28148,7 @@ def clock_cap_status() -> dict[str, Any]:
         enabled = enabled_result.returncode == 0 and enabled_result.stdout.strip() == "enabled"
         active = active_result.returncode == 0 and active_result.stdout.strip() == "active"
     cpu = cpu_cap_observation()
+    preset = clock_cap_saved_preset() if enabled else None
     if not available:
         detail = "Este límite solo se aplica en un NVIDIA GB10"
     elif not installed:
@@ -26666,7 +28166,9 @@ def clock_cap_status() -> dict[str, Any]:
         "enabled": enabled and available,
         "active": active and available,
         "persisted": enabled and available,
-        "gpu_cap_mhz": CLOCK_CAP_GPU_MHZ,
+        "preset": preset,
+        "presets": [{"id": key, "gpu_cap_mhz": mhz} for key, mhz in CLOCK_CAP_PRESETS.items()],
+        "gpu_cap_mhz": CLOCK_CAP_PRESETS[preset or "balanced"],
         "cpu_cap_mhz": CLOCK_CAP_CPU_KHZ // 1000,
         "cpu_policies": cpu["policies"],
         "cpu_capped": cpu["capped"],
@@ -26680,6 +28182,7 @@ _clock_cap_lock = asyncio.Lock()
 class ClockCapPayload(BaseModel):
     enabled: bool
     confirm: str = Field(max_length=80)
+    preset: Literal["balanced", "efficient"] = "balanced"
 
 
 def clock_cap_failure_detail(result: subprocess.CompletedProcess[str], enabled: bool) -> str:
@@ -26717,9 +28220,11 @@ async def set_clock_cap(payload: ClockCapPayload) -> dict[str, Any]:
         expected = CLOCK_CAP_CONFIRM_ON if payload.enabled else CLOCK_CAP_CONFIRM_OFF
         if not hmac.compare_digest(payload.confirm, expected):
             raise HTTPException(status_code=400, detail="La confirmación del límite de reloj no es válida")
-        if payload.enabled == status["enabled"] and (not payload.enabled or status["active"]):
+        if payload.enabled == status["enabled"] and (
+            not payload.enabled or (status["active"] and status["preset"] == payload.preset)
+        ):
             return status
-        action = "apply" if payload.enabled else "clear"
+        action = CLOCK_CAP_PRESET_ACTIONS[payload.preset] if payload.enabled else "clear"
         result = await asyncio.to_thread(
             run_command,
             ["sudo", "-n", str(CLOCK_CAP_SCRIPT), action],
@@ -26735,7 +28240,8 @@ async def set_clock_cap(payload: ClockCapPayload) -> dict[str, Any]:
             notify_safely(
                 "clock_cap.enabled",
                 "Límite de reloj del GB10 activado",
-                "La GPU queda en 2200 MHz y la CPU en 2808 MHz, también después de reiniciar.",
+                f"La GPU queda con un techo de {CLOCK_CAP_PRESETS[payload.preset]} MHz y los núcleos "
+                f"Cortex-X925 en {CLOCK_CAP_CPU_KHZ // 1000} MHz, también después de reiniciar.",
                 level="info",
             )
         else:
@@ -27154,6 +28660,8 @@ COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "whisper": {"name": "Whisper", "category": "transcription", "needs": ("docker", "systemd", "helper")},
     "tts": {"name": "MyDGX TTS", "category": "voice", "needs": ("docker", "systemd", "helper")},
     "hashcat": {"name": "Hashcat", "category": "security", "needs": ()},
+    "tool-eval-bench": {"name": "tool-eval-bench", "category": "benchmark", "needs": ()},
+    "faith": {"name": "FAITH", "category": "benchmark", "needs": ()},
 }
 
 
@@ -27248,6 +28756,20 @@ def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, s
         version = component_marker(data / "hashcat" / "VERSION")
         pinned = pins.get("hashcat_version", "")
         return bool(version), version, pinned, version == pinned
+    if component_id == "tool-eval-bench":
+        commit = component_marker(data / "tool-eval-bench" / "COMMIT")
+        version = component_marker(data / "tool-eval-bench" / "VERSION")
+        pinned = pins.get("tool_eval_bench_ref", "")
+        installed = bool(commit) and (data / "tool-eval-bench" / "current" / "bin" / "tool-eval-bench").is_file()
+        label = f"{version} · {commit[:12]}" if version else commit[:12]
+        return installed, label, pinned, commit == pinned
+    if component_id == "faith":
+        commit = component_marker(data / "faith" / "COMMIT")
+        version = component_marker(data / "faith" / "VERSION")
+        pinned = pins.get("faith_ref", "")
+        installed = bool(commit) and (data / "faith" / "current" / "venv" / "bin" / "faith").is_file()
+        label = f"{version} · {commit[:12]}" if version else commit[:12]
+        return installed, label, pinned, commit == pinned
     if component_id == "whisper":
         image, unit, folder, recursive = COMPONENT_WHISPER_IMAGE, "mydgx-whisper", "whisper", False
         pinned = f"{pins.get('whisper_model', '')} · {pins.get('whisper_base_image', '')}"

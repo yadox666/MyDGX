@@ -12,6 +12,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  FileText,
   Eye,
   DatabaseBackup,
   FileArchive,
@@ -66,6 +67,7 @@ import {
   MemoryStick,
   Lock,
   LockOpen,
+  Wrench,
 } from "lucide-react";
 import { CSSProperties, FocusEvent, FormEvent, ReactNode, createElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -135,6 +137,8 @@ type Metrics = {
   gpu_temperature: number | null;
   gpu_power_watts: number | null;
   gpu_power_limit_watts: number | null;
+  soc_temperature?: number | null;
+  soc_thermal_zone?: string | null;
   disk_percent: number;
   disk_used: number;
   disk_total: number;
@@ -207,9 +211,13 @@ type MemoryBreakdown = {
     pid: number;
     managed: boolean;
     models: string[];
+    port?: number | null;
     bytes: number;
+    engine_metrics?: { kv_cache_usage?: number; requests_running?: number; requests_waiting?: number };
   }>;
 };
+
+type UnloadHint = { kind: "profile" | "runtime"; id: string; name: string; freed_mb: number };
 
 type Config = {
   app_name: string;
@@ -1680,7 +1688,7 @@ type BenchmarkSummary = {
   valid_sample_count: number;
   reliability_percent: number;
   ttft_ms?: { p50?: number | null; p95?: number | null };
-  total_ms: { mean?: number | null; p50?: number | null; p95?: number | null };
+  total_ms: { mean?: number | null; p50?: number | null; p95?: number | null; sum?: number | null };
   output_tokens_per_second?: {
     mean?: number | null;
     p50?: number | null;
@@ -1740,6 +1748,41 @@ type BenchmarkSummary = {
     normalized_concept_recall?: number | null;
     method?: string;
     fixture_sha256?: string;
+  };
+  tool_calling?: {
+    runner?: string;
+    runner_version?: string | null;
+    quality_score?: number | null;
+    responsiveness?: number | null;
+    deployability?: number | null;
+    median_turn_ms?: number | null;
+    total_points?: number | null;
+    max_points?: number | null;
+    scenario_count?: number | null;
+    pass_count?: number | null;
+    partial_count?: number | null;
+    fail_count?: number | null;
+    safety_failures?: string[];
+    categories?: Array<{ category: string; label: string; earned: number; max: number; percent: number | null }>;
+    thinking_enabled?: boolean | null;
+  };
+  cyber?: {
+    runner?: string;
+    runner_version?: string | null;
+    knowledge_score?: number | null;
+    analysis_score?: number | null;
+    question_count?: number | null;
+    cases?: Array<{
+      id: string;
+      name: string;
+      benchmark: string;
+      group: "knowledge" | "analysis";
+      metric: string;
+      score?: number | null;
+      query_count?: number | null;
+      proper_format_rate?: number | null;
+      max_token_halt_rate?: number | null;
+    }>;
   };
   audio_validation?: {
     integrity_percent?: number | null;
@@ -1822,6 +1865,16 @@ type BenchmarkSuiteCandidate = {
   runnable?: boolean;
   blocked_reason?: string;
   variant?: string;
+  optional?: BenchmarkOptionalProtocol;
+};
+
+type BenchmarkOptionalProtocol = "tool-calling" | "cyber";
+
+type BenchmarkReportDocument = {
+  filename: string;
+  content: string;
+  sha256: string;
+  github_enabled: boolean;
 };
 
 type BenchmarkRun = {
@@ -1939,6 +1992,8 @@ type BenchmarksResponse = {
   }>;
   runs: BenchmarkRun[];
   score_algorithm: string;
+  optional_runners?: Partial<Record<BenchmarkOptionalProtocol, boolean>>;
+  github_report_enabled?: boolean;
 };
 
 type SystemLogEntry = {
@@ -2411,6 +2466,7 @@ type Profile = ModelConfig & {
   app: string;
   grounding_prompt?: GroundingMode;
   grounding_prompt_models?: number;
+  cpu_affinity?: "all" | "efficiency";
   read_only?: boolean;
   recipe_id?: string;
   recipe_version?: number;
@@ -2435,6 +2491,7 @@ type Profile = ModelConfig & {
     available_mb: number;
     alias_conflicts: string[];
     port_conflicts: number[];
+    unload_hint?: UnloadHint | null;
   };
   runs: Array<{ model_id: string; status: string; effective_context?: number; detail: string }>;
   downloaded: boolean;
@@ -2462,6 +2519,7 @@ type ProfilesResponse = {
     states: Record<string, ProfileAppState>;
     web?: Record<string, { alias: string; port: number; url: string }>;
   };
+  cpu_topology?: { available: boolean; efficiency_cpus: number[]; performance_cpus: number[]; source: string | null };
 };
 
 type WebApp = {
@@ -2902,7 +2960,24 @@ const MEMORY_RUNTIME_LABELS: Record<string, string> = {
   gateway: t("Gateway API OpenAI compatible"),
   searxng: t("Buscador SearXNG"),
   docling: t("Servicio Docling de OCR de documentos"),
+  vllm: t("Servidor vLLM"),
+  sglang: t("Servidor SGLang"),
+  trtllm: t("Servidor TensorRT-LLM"),
+  cuda: t("Proceso CUDA"),
 };
+
+function unloadHintText(hint: UnloadHint) {
+  return t("cabe si detienes {name} (~{size} GB)", { name: hint.name, size: (hint.freed_mb / 1024).toFixed(1) });
+}
+
+function engineMetricsText(metrics: NonNullable<MemoryBreakdown["runtimes"][number]["engine_metrics"]>) {
+  return [
+    metrics.kv_cache_usage != null ? t("KV cache en uso: {pct} %.", { pct: (metrics.kv_cache_usage * 100).toFixed(0) }) : "",
+    metrics.requests_running != null || metrics.requests_waiting != null
+      ? t("Peticiones: {running} en curso, {waiting} en cola.", { running: metrics.requests_running ?? 0, waiting: metrics.requests_waiting ?? 0 })
+      : "",
+  ].filter(Boolean).join(" ");
+}
 
 function measuredMemorySegments(
   memory: MemoryBreakdown,
@@ -2917,6 +2992,9 @@ function measuredMemorySegments(
         `${MEMORY_RUNTIME_LABELS[runtime.kind] ?? runtime.kind} · PID ${runtime.pid}.`,
         runtime.models.length ? t("Modelos en memoria: {join}.", { join: runtime.models.join(", ") }) : "",
         t("Memoria real del proceso: pesos, KV cache y buffers CUDA en la memoria unificada."),
+        runtime.kind === "vllm" ? t("vLLM reserva la memoria de su KV cache al arrancar, se use o no.") : "",
+        runtime.engine_metrics ? engineMetricsText(runtime.engine_metrics) : "",
+        runtime.kind === "cuda" ? t("Proceso con contexto CUDA que MyDGX no reconoce; se identifica por nvidia-smi.") : "",
         runtime.managed ? "" : t("No lo lanzó MyDGX: no se detiene al vaciar memoria para benchmarks."),
       ].filter(Boolean).join(" "),
     }));
@@ -3235,6 +3313,7 @@ type TelemetryPoint = {
   memory: number;
   gpu: number | null;
   temperature: number | null;
+  socTemperature: number | null;
   power: number | null;
   networkRx: number;
   networkTx: number;
@@ -3255,6 +3334,10 @@ function metricState(value: number | null, warning: number, critical: number) {
   if (value >= critical) return "critical";
   if (value >= warning) return "warning";
   return "normal";
+}
+
+function worstMetricState(...states: ReturnType<typeof metricState>[]) {
+  return (["critical", "warning", "normal"] as const).find((state) => states.includes(state)) ?? "unavailable";
 }
 
 function TelemetryChartCard({
@@ -3427,6 +3510,7 @@ function Dashboard({
       memory: item.memory_percent,
       gpu: item.gpu_utilization,
       temperature: item.gpu_temperature,
+      socTemperature: item.soc_temperature ?? null,
       power: item.gpu_power_watts,
       networkRx: rate(item.network_received, previous?.network_received),
       networkTx: rate(item.network_sent, previous?.network_sent),
@@ -3538,6 +3622,11 @@ function Dashboard({
             <div className="quick-resource-copy"><small>{t("Temperatura GPU")}</small><strong>{m.gpu_temperature == null ? "—" : `${m.gpu_temperature} °C`}</strong></div>
             {m.gpu_temperature != null && <QuickScale value={m.gpu_temperature} min={30} max={100} />}
           </div>
+          {m.soc_temperature != null && <div className="quick-resource-row" title={t("Zona térmica más caliente ({zone}). El DGX Spark puede apagarse sin logs hacia 95 °C aunque la GPU parezca fría.", { zone: m.soc_thermal_zone ?? "thermal_zone" })}>
+            <div className="quick-icon"><Thermometer /></div>
+            <div className="quick-resource-copy"><small>{t("Punto caliente del SoC")}</small><strong>{`${m.soc_temperature.toFixed(0)} °C`}</strong></div>
+            <QuickScale value={m.soc_temperature} min={30} max={100} />
+          </div>}
           <div className="quick-resource-row traffic">
             <div className="quick-icon"><Plug /></div>
             <div className="quick-resource-copy"><small>{t("Consumo GPU")}</small><strong>{m.gpu_power_watts == null ? "—" : `${m.gpu_power_watts.toFixed(1)} W`}{m.gpu_power_limit_watts ? <b>{t("de {value} W", { value: m.gpu_power_limit_watts.toFixed(0) })}</b> : null}</strong></div>
@@ -3646,11 +3735,20 @@ function Dashboard({
             domain={[0, 100]}
           />
           <TelemetryChartCard
-            title={t("Temperatura GPU")}
+            title={t("Temperatura GPU y SoC")}
             data={telemetryData}
-            series={[{ key: "temperature", label: t("Temperatura"), color: "#ed5f5f", unit: "°C" }]}
-            current={displayedMetrics.gpu_temperature == null ? t("No disponible") : `${displayedMetrics.gpu_temperature.toFixed(1)} °C`}
-            status={metricState(displayedMetrics.gpu_temperature, 75, 85)}
+            series={[
+              { key: "temperature", label: "GPU", color: "#ed5f5f", unit: "°C" },
+              ...(displayedMetrics.soc_temperature != null ? [{ key: "socTemperature" as const, label: t("SoC (punto caliente)"), color: "#f0a22e", unit: "°C" }] : []),
+            ]}
+            current={[
+              displayedMetrics.gpu_temperature == null ? null : `GPU ${displayedMetrics.gpu_temperature.toFixed(1)} °C`,
+              displayedMetrics.soc_temperature == null ? null : `SoC ${displayedMetrics.soc_temperature.toFixed(1)} °C`,
+            ].filter(Boolean).join(" · ") || t("No disponible")}
+            status={worstMetricState(
+              metricState(displayedMetrics.gpu_temperature, 75, 85),
+              metricState(displayedMetrics.soc_temperature ?? null, 88, 93),
+            )}
             domain={[0, 100]}
           />
           <TelemetryChartCard
@@ -6163,6 +6261,7 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
               : runtimePlan.port_conflicts.length
                 ? t("Puertos en uso por otro perfil encendido: {join}", { join: runtimePlan.port_conflicts.join(", ") })
                 : t("Necesita {toFixed} GB más y hay {toFixed2} GB libres", { toFixed: (runtimePlan.incremental_mb / 1024).toFixed(1), toFixed2: (Math.max(0, runtimePlan.available_mb - runtimePlan.reserve_mb) / 1024).toFixed(1) })
+                  + (runtimePlan.unload_hint ? ` · ${unloadHintText(runtimePlan.unload_hint)}` : "")
             : "";
     const startJob = jobs.find((job) => (
       job.kind === "profile.prepare-start"
@@ -6199,6 +6298,7 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
             {profile.active ? <span className="badge live">{t("Predeterminado")}</span> : null}
             {running ? <span className="badge running">{t("Cargado")}</span> : null}
             {profile.grounding_prompt_models ? <span className="badge grounding" title={t("{count} modelo(s) de chat reciben el prompt anti-alucinación cuando la petición no trae mensaje de sistema", { count: profile.grounding_prompt_models })}>{t("Anti-alucinación")}</span> : null}
+            {profile.cpu_affinity === "efficiency" ? <span className="badge cpu-affinity" title={t("Experimental: llama.cpp y Privacy Filter corren solo en los núcleos de eficiencia para generar menos calor")}>{t("Núcleos de eficiencia")}</span> : null}
             {profile.chat_template_pin ? <span
               className={`badge${profile.chat_template_pin.same_model && !profile.chat_template_pin.embedded_changed ? "" : " warning"}`}
               title={!profile.chat_template_pin.same_model
@@ -6480,6 +6580,7 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
               </div>
               <GroundingModeField label={t("En este perfil")} inheritLabel={t("Heredar de Configuración")} value={form.grounding_prompt} onChange={(value) => setField("grounding_prompt", value)} />
             </div>
+            <CpuAffinityEditor topology={data?.cpu_topology} value={form.cpu_affinity ?? "all"} threads={form.threads} onChange={(value) => setField("cpu_affinity", value)} />
             <div className="wide capacity-editor">
               <div>
                 <strong>{t("App del perfil")}</strong>
@@ -7677,11 +7778,13 @@ function StorageMap({ storage, onRefresh }: {
   );
 }
 
-type BenchmarkCategoryId = "all" | "text" | "voice" | "image" | "vision" | "retrieval";
+type BenchmarkCategoryId = "all" | "text" | "tools" | "cyber" | "voice" | "image" | "vision" | "retrieval";
 
 const BENCHMARK_CATEGORIES: Array<{ id: BenchmarkCategoryId; label: string; icon: typeof Gauge; color: string; modalities: string[] }> = [
   { id: "all", label: t("Todos"), icon: Gauge, color: "var(--accent)", modalities: [] },
   { id: "text", label: t("Texto"), icon: MessageSquare, color: "#68b929", modalities: ["text-generation"] },
+  { id: "tools", label: t("Herramientas"), icon: Wrench, color: "#d4703a", modalities: ["tool-calling"] },
+  { id: "cyber", label: t("Ciberseguridad"), icon: ShieldCheck, color: "#d64561", modalities: ["cyber"] },
   { id: "voice", label: t("Voz"), icon: Mic, color: "#3e8fdc", modalities: ["automatic-speech-recognition", "text-to-speech"] },
   { id: "image", label: t("Imagen y vídeo"), icon: ImageIcon, color: "#c05bd6", modalities: ["image-generation", "video-generation"] },
   { id: "vision", label: t("Visión"), icon: Eye, color: "#e09a2b", modalities: ["vision"] },
@@ -7690,6 +7793,8 @@ const BENCHMARK_CATEGORIES: Array<{ id: BenchmarkCategoryId; label: string; icon
 
 const MODALITY_LABELS: Record<string, string> = {
   "text-generation": t("Generación de texto"),
+  "tool-calling": t("Uso de herramientas"),
+  cyber: t("Ciberseguridad"),
   "automatic-speech-recognition": t("Reconocimiento de voz"),
   "text-to-speech": t("Síntesis de voz"),
   "image-generation": t("Generación de imagen"),
@@ -7727,6 +7832,18 @@ const MODALITY_METRICS: Record<string, BenchmarkMetric[]> = {
     { key: "ttft", label: t("Primer token"), hint: t("TTFT p50 · menor es mejor"), better: "lower", value: (s) => finite(s.ttft_ms?.p50), format: fmtMs },
     { key: "stability", label: t("Estabilidad"), hint: t("Variación entre repeticiones"), better: "higher", value: (s) => finite(s.score_dimensions?.stability), format: (v) => `${v.toFixed(0)}/100` },
     { key: "memory", label: t("Memoria pico"), hint: t("Memoria unificada máxima durante el run"), better: "lower", value: (s) => finite(s.resources?.max_memory_bytes), format: (v) => bytes(v) },
+  ],
+  "tool-calling": [
+    { key: "quality", label: t("Calidad"), hint: t("Puntuación de tool-eval-bench sobre 100"), better: "higher", value: (s) => finite(s.tool_calling?.quality_score), format: (v) => `${v.toFixed(0)}/100` },
+    { key: "passed", label: t("Superados"), hint: t("Escenarios superados por completo"), better: "higher", value: (s) => finite(s.tool_calling?.pass_count), format: (v) => v.toFixed(0) },
+    { key: "safety", label: t("Fallos de seguridad"), hint: t("Escenarios críticos de inyección o seguridad fallados · menor es mejor"), better: "lower", value: (s) => (s.tool_calling ? (s.tool_calling.safety_failures ?? []).length : null), format: (v) => v.toFixed(0) },
+    { key: "turn", label: t("Turno mediano"), hint: t("Latencia mediana por turno · menor es mejor"), better: "lower", value: (s) => finite(s.tool_calling?.median_turn_ms), format: fmtMs },
+  ],
+  cyber: [
+    { key: "score", label: t("Puntuación"), hint: t("Media de los siete casos de FAITH sobre 100"), better: "higher", value: (s) => (s.cyber ? finite(s.score) : null), format: (v) => `${v.toFixed(1)}/100` },
+    { key: "knowledge", label: t("Conocimiento"), hint: t("CyberMetric, CTIBench MCQ, SecBench y SecEval"), better: "higher", value: (s) => finite(s.cyber?.knowledge_score), format: (v) => `${v.toFixed(1)}/100` },
+    { key: "analysis", label: t("Análisis"), hint: t("Causa raíz (CWE), severidad CVSS y técnicas ATT&CK"), better: "higher", value: (s) => finite(s.cyber?.analysis_score), format: (v) => `${v.toFixed(1)}/100` },
+    { key: "duration", label: t("Duración"), hint: t("Tiempo total del run · menor es mejor"), better: "lower", value: (s) => finite(s.total_ms?.sum), format: (v) => `${(v / 60_000).toFixed(1)} min` },
   ],
   "automatic-speech-recognition": [
     { key: "rtf", label: t("Tiempo real"), hint: t("RTF: proceso / duración del audio · menor es mejor"), better: "lower", value: (s) => finite(s.real_time_factor?.mean), format: (v) => `${v.toFixed(3)} RTF` },
@@ -8017,7 +8134,7 @@ function BenchmarkModelCard({
         <strong title={run.source_id}>{shortModelName(run)}</strong>
         <div className="bmc-badges">
           <span className={`badge ${run.valid ? "live" : ""}`}>{run.valid ? t("Válido") : run.status}</span>
-          {run.summary.score_provisional ? <span className="badge" title={t("Con una sola repetición no se puede medir la estabilidad")}>{t("Provisional")}</span> : null}
+          {run.summary.score_provisional ? <span className="badge" title={modality === "cyber" ? t("Algún caso de FAITH no terminó y cuenta como 0") : t("Con una sola repetición no se puede medir la estabilidad")}>{t("Provisional")}</span> : null}
           {parameterLabel(info) && <span className="badge">{parameterLabel(info)}</span>}
           {run.quantization && <span className="badge">{run.quantization}</span>}
           {run.imported ? <span className="badge">{t("Importado")}</span> : null}
@@ -8100,7 +8217,10 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const knownCandidateCompletion = useRef<Map<string, boolean>>(new Map());
   const selectionTouched = useRef(false);
   const [suiteInventoryOpen, setSuiteInventoryOpen] = useState(true);
+  const [optionalProtocols, setOptionalProtocols] = useState<Set<BenchmarkOptionalProtocol>>(new Set());
+  const [reportAction, setReportAction] = useState<"download" | "publish" | "">("");
   const benchmarkJobs = jobs.filter((job) => job.kind === "benchmark.run").slice(0, 8);
+  const includesCandidate = (item: BenchmarkSuiteCandidate) => !item.optional || optionalProtocols.has(item.optional);
 
   const load = useCallback(async () => {
     try {
@@ -8164,7 +8284,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
       + t("en el histórico y la inferencia quedará pausada durante la medición. ¿Continuar?"),
       { confirmLabel: t("Repetir benchmark") },
     )) return;
-    setRerunningArtifact(run.artifact_hash);
+    setRerunningArtifact(`${run.artifact_hash}|${run.protocol_id}`);
     try {
       await api("/api/benchmarks/runs", {
         method: "POST",
@@ -8187,7 +8307,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   async function startSuite() {
     if (!data) return;
     const selectedCandidates = data.suite_candidates.filter(
-      (item) => item.runnable !== false && selectedCandidateKeys.has(item.candidate_key),
+      (item) => includesCandidate(item) && item.runnable !== false && selectedCandidateKeys.has(item.candidate_key),
     );
     if (!selectedCandidates.length) return;
     const totalSize = selectedCandidates.reduce(
@@ -8209,6 +8329,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         body: JSON.stringify({
           repetitions,
           candidate_keys: selectedCandidates.map((item) => item.candidate_key),
+          optional_protocols: [...new Set(selectedCandidates.flatMap((item) => (item.optional ? [item.optional] : [])))],
         }),
       });
       notify(t("Suite de benchmarks iniciada"));
@@ -8285,6 +8406,45 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     }
   }
 
+  async function downloadReport() {
+    setReportAction("download");
+    try {
+      const report = await api<BenchmarkReportDocument>("/api/benchmarks/report");
+      const url = URL.createObjectURL(new Blob([report.content], { type: "text/markdown;charset=utf-8" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = report.filename;
+      anchor.click();
+      URL.revokeObjectURL(url);
+      notify(t("Informe descargado"));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setReportAction("");
+    }
+  }
+
+  async function publishReport() {
+    const phrase = "PUBLICAR INFORME";
+    const typed = await promptDialog(
+      t("Se subirá el informe de benchmarks al repositorio de GitHub configurado en el DGX. Solo incluye métricas agregadas, sin hostname ni respuestas de los modelos. Escribe {phrase} para confirmar.", { phrase }),
+      { title: t("Publicar en GitHub"), confirmLabel: t("Publicar"), placeholder: phrase, maxLength: 40 },
+    );
+    if (typed == null) return;
+    setReportAction("publish");
+    try {
+      const result = await api<{ repository: string; path: string; url?: string; commit: string }>("/api/benchmarks/report/publish", {
+        method: "POST",
+        body: JSON.stringify({ confirm: typed.trim() }),
+      });
+      notify(t("Informe publicado en {repository}/{path} ({commit})", { repository: result.repository, path: result.path, commit: result.commit }));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setReportAction("");
+    }
+  }
+
   async function importRun(file: File | undefined) {
     if (!file) return;
     try {
@@ -8347,9 +8507,10 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     comparableByModality.set(modality, items);
   }
   const artifactGroups = Array.from(data.runs.reduce((groups, run) => {
-    const runs = groups.get(run.artifact_hash) ?? [];
+    const key = `${run.artifact_hash}|${run.protocol_id}`;
+    const runs = groups.get(key) ?? [];
     runs.push(run);
-    groups.set(run.artifact_hash, runs);
+    groups.set(key, runs);
     return groups;
   }, new Map<string, BenchmarkRun[]>()).values()).map((runs) => {
     const run = runs.find((item) => item.status === "completed" && item.valid) ?? runs[0];
@@ -8391,13 +8552,18 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const suiteJob = activeSuite
     ? jobs.find((job) => job.id === activeSuite.job_id)
     : undefined;
-  const selectableCandidates = data.suite_candidates.filter((item) => item.runnable !== false);
+  const suiteCandidates = data.suite_candidates.filter(includesCandidate);
+  const selectableCandidates = suiteCandidates.filter((item) => item.runnable !== false);
   const selectedSuiteCandidates = selectableCandidates.filter(
     (item) => selectedCandidateKeys.has(item.candidate_key),
   );
   const pendingSuiteCount = selectableCandidates.filter((item) => !item.suite_completed).length;
-  const blockedSuiteCount = data.suite_candidates.length - selectableCandidates.length;
-  const suiteInventory = activeSuite?.items ?? data.suite_candidates;
+  const blockedSuiteCount = suiteCandidates.length - selectableCandidates.length;
+  const suiteInventory = activeSuite?.items ?? suiteCandidates;
+  const optionalSuiteOptions: Array<{ id: BenchmarkOptionalProtocol; label: string; hint: string }> = [
+    { id: "tool-calling", label: t("Incluir uso de herramientas"), hint: t("Añade tool-eval-bench a cada modelo de chat (unos 12 min por modelo)") },
+    { id: "cyber", label: t("Incluir ciberseguridad"), hint: t("Añade FAITH a cada modelo de chat (unos 30-60 min por modelo)") },
+  ];
   const suiteTotalSize = (activeSuite ? suiteInventory : selectedSuiteCandidates).reduce(
     (total, item) => total + Number(item.artifact_size || 0),
     0,
@@ -8463,6 +8629,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         <div className="bx-modalities">
           {[
             { category: "text", title: t("Texto"), metrics: t("tok/s · primer token · estabilidad") },
+            { category: "cyber", title: t("Ciberseguridad"), metrics: t("opcional · conocimiento · análisis CTI") },
             { category: "voice", title: t("Voz"), metrics: t("tiempo real (RTF) · error de palabras · inteligibilidad") },
             { category: "image", title: t("Imagen y vídeo"), metrics: t("tiempo de generación · integridad · reproducibilidad") },
             { category: "vision", title: t("Visión"), metrics: t("latencia · conceptos reconocidos") },
@@ -8682,6 +8849,26 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
               <input type="number" min={1} max={10} value={repetitions} onChange={(event) => setRepetitions(Math.max(1, Math.min(10, Number(event.target.value))))} />
             </label>
             <label className="checkbox" title={t("Detiene el tráfico del resto de servicios durante cada medición")}><input type="checkbox" checked={strictIsolation} onChange={(event) => setStrictIsolation(event.target.checked)} /><span>{t("Aislamiento estricto")}</span></label>
+            {optionalSuiteOptions.map((option) => {
+              const ready = Boolean(data.optional_runners?.[option.id]);
+              return <label key={option.id} className="checkbox" title={ready ? option.hint : t("Instálalo desde Componentes para poder incluirlo")}>
+                <input
+                  type="checkbox"
+                  disabled={!ready}
+                  checked={ready && optionalProtocols.has(option.id)}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setOptionalProtocols((current) => {
+                      const next = new Set(current);
+                      if (checked) next.add(option.id);
+                      else next.delete(option.id);
+                      return next;
+                    });
+                  }}
+                />
+                <span>{option.label}</span>
+              </label>;
+            })}
           </div>}
           {activeSuite
             ? <button
@@ -8771,17 +8958,19 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
             <option value="name">{t("Por nombre")}</option>
           </select>
           <label className="button secondary benchmark-import"><Download size={14} />{" "}{t("Importar JSON")}<input type="file" accept="application/json,.json" onChange={(event) => { void importRun(event.target.files?.[0]); event.target.value = ""; }} /></label>
+          <button className="button secondary" disabled={!validRuns.length || reportAction !== ""} title={t("Informe Markdown con texto, herramientas y ciberseguridad por modelo")} onClick={() => void downloadReport()}><FileText size={14} />{" "}{reportAction === "download" ? t("Generando…") : t("Descargar informe")}</button>
+          {data.github_report_enabled && <button className="button secondary" disabled={!validRuns.length || reportAction !== ""} title={t("Sube el informe al repositorio configurado en BENCHMARK_REPORT_GITHUB_REPO")} onClick={() => void publishReport()}><Upload size={14} />{" "}{reportAction === "publish" ? t("Publicando…") : t("Publicar en GitHub")}</button>}
         </div>}
       />
       {visibleGroups.length ? <div className="benchmark-model-grid">
         {visibleGroups.map(({ runs, run, modality }) => <BenchmarkModelCard
-          key={run.artifact_hash}
+          key={`${run.artifact_hash}|${run.protocol_id}`}
           run={run}
           runs={runs}
           modality={modality}
           peers={comparableByModality.get(modality) ?? [run]}
           active={Boolean(data.active)}
-          rerunning={rerunningArtifact === run.artifact_hash}
+          rerunning={rerunningArtifact === `${run.artifact_hash}|${run.protocol_id}`}
           detailLoading={detailLoading}
           onRerun={() => void rerunBenchmark(run)}
           onOpen={() => void openRun(run.id)}
@@ -8878,6 +9067,13 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
               </> : detailModality === "reranking" ? <>
                 <Card><small>NDCG</small><strong>{detail.summary.ranking_quality?.ndcg_mean == null ? "—" : `${(Number(detail.summary.ranking_quality.ndcg_mean) * 100).toFixed(1)}%`}</strong><span>{t("Ordenación esperada")}</span></Card>
                 <Card><small>MRR</small><strong>{detail.summary.ranking_quality?.mrr_mean == null ? "—" : `${(Number(detail.summary.ranking_quality.mrr_mean) * 100).toFixed(1)}%`}</strong><span>{t("Primer resultado relevante")}</span></Card>
+              </> : detailModality === "tool-calling" ? <>
+                <Card><small>{t("Escenarios")}</small><strong>{detail.summary.tool_calling?.scenario_count == null ? "—" : `${detail.summary.tool_calling.pass_count ?? 0} / ${detail.summary.tool_calling.partial_count ?? 0} / ${detail.summary.tool_calling.fail_count ?? 0}`}</strong><span>{t("Superados / parciales / fallados · {points}/{max} puntos", { points: detail.summary.tool_calling?.total_points ?? "—", max: detail.summary.tool_calling?.max_points ?? "—" })}</span></Card>
+                <Card><small>{t("Fallos de seguridad")}</small><strong>{detail.summary.tool_calling ? (detail.summary.tool_calling.safety_failures ?? []).length : "—"}</strong><span>{(detail.summary.tool_calling?.safety_failures ?? []).join(", ") || t("Sin fallos críticos de inyección")}</span></Card>
+                {(detail.summary.tool_calling?.categories ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por categoría")}</small><dl>{(detail.summary.tool_calling?.categories ?? []).map((item) => <span key={item.category}><dt>{item.category} · {item.label}</dt><dd>{item.earned}/{item.max}</dd></span>)}</dl><span>tool-eval-bench {detail.summary.tool_calling?.runner_version ?? ""}</span></Card>}
+              </> : detailModality === "cyber" ? <>
+                <Card><small>{t("Conocimiento / análisis")}</small><strong>{detail.summary.cyber?.knowledge_score == null ? "—" : `${detail.summary.cyber.knowledge_score.toFixed(1)} / ${Number(detail.summary.cyber.analysis_score ?? 0).toFixed(1)}`}</strong><span>{t("{count} preguntas evaluadas", { count: detail.summary.cyber?.question_count ?? 0 })}</span></Card>
+                {(detail.summary.cyber?.cases ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por caso")}</small><dl>{(detail.summary.cyber?.cases ?? []).map((item) => <span key={item.id} title={`${item.benchmark} · ${item.metric}`}><dt>{item.name}</dt><dd>{item.score == null ? t("sin resultado") : `${item.score.toFixed(1)}/100`}</dd></span>)}</dl><span>FAITH {detail.summary.cyber?.runner_version ?? ""}</span></Card>}
               </> : <>
                 <Card><small>{t("TTFT p50 / p95")}</small><strong>{detail.summary.ttft_ms?.p50 == null ? "—" : `${Number(detail.summary.ttft_ms.p50).toFixed(0)} / ${Number(detail.summary.ttft_ms.p95 ?? 0).toFixed(0)} ms`}</strong><span>{t("Primer token")}</span></Card>
                 <Card><small>{t("Throughput")}</small><strong>{detail.summary.output_tokens_per_second?.mean == null ? "—" : `${Number(detail.summary.output_tokens_per_second.mean).toFixed(1)} tok/s`}</strong><span>{detail.summary.characters_per_second?.mean == null ? t("Sin normalizar") : `${Number(detail.summary.characters_per_second.mean).toFixed(0)} chars/s`}</span></Card>
@@ -8974,7 +9170,7 @@ type ComponentRequirement = "docker" | "systemd" | "helper";
 type InstallableComponent = {
   id: string;
   name: string;
-  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security";
+  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "benchmark";
   status: "missing" | "outdated" | "installed";
   installed_version: string;
   pinned_version: string;
@@ -8995,6 +9191,7 @@ const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> =
   transcription: Mic,
   voice: Volume2,
   security: KeyRound,
+  benchmark: Wrench,
 };
 
 function shortComponentVersion(value: string): string {
@@ -9027,6 +9224,8 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     whisper: t("Transcripción de voz a texto en la GPU para Open WebUI, el chat y el Laboratorio IA."),
     tts: t("Runtime CUDA de síntesis de voz; los motores (F5, Chatterbox, OmniVoice, Qwen3) se añaden desde Modelos."),
     hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
+    "tool-eval-bench": t("Benchmark de uso de herramientas para los modelos de chat locales: elección de herramienta, parámetros, cadenas de pasos, recuperación de errores y resistencia a inyecciones."),
+    faith: t("FAITH de Cisco: mide el conocimiento de ciberseguridad de los modelos de chat locales con CyberMetric, CTIBench, SecBench y SecEval, sin conexión."),
   };
   const requirementLabels: Record<ComponentRequirement, string> = {
     docker: t("Docker con acceso para el usuario de MyDGX"),
@@ -9312,7 +9511,7 @@ function HealthCenterPanel({ health, loading, onRefresh, notify }: {
   const collectors = health.diagnosis.collectors;
   const working = collectors.filter((collector) => collector.status !== "error").length;
   const groups: Array<{ kind: HealthCheck["kind"]; label: string; icon: ReactNode }> = [
-    { kind: "gpu", label: "GPU", icon: <Cpu size={15} /> },
+    { kind: "gpu", label: t("GPU y SoC"), icon: <Cpu size={15} /> },
     { kind: "memory", label: t("Memoria unificada"), icon: <MemoryStick size={15} /> },
     { kind: "storage", label: t("Almacenamiento"), icon: <HardDrive size={15} /> },
     { kind: "kernel", label: t("Kernel · arranque actual"), icon: <Terminal size={15} /> },
@@ -10275,6 +10474,8 @@ type ClockCapStatus = {
   enabled: boolean;
   active: boolean;
   persisted: boolean;
+  preset: ClockCapPreset | null;
+  presets: { id: ClockCapPreset; gpu_cap_mhz: number }[];
   gpu_cap_mhz: number;
   cpu_cap_mhz: number;
   cpu_policies: number;
@@ -10282,32 +10483,47 @@ type ClockCapStatus = {
   detail: string;
 };
 
+type ClockCapPreset = "balanced" | "efficient";
+
 function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [status, setStatus] = useState<ClockCapStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [choice, setChoice] = useState<ClockCapPreset>("balanced");
   const load = useCallback(() => {
     api<ClockCapStatus>("/api/system/clock-cap")
-      .then(setStatus)
+      .then((next) => {
+        setStatus(next);
+        if (next.preset) setChoice(next.preset);
+      })
       .catch((error) => notify((error as Error).message, true));
   }, [notify]);
   useEffect(() => { load(); }, [load]);
 
-  async function toggle(enabled: boolean) {
+  const gpuMhz = (preset: ClockCapPreset) =>
+    status?.presets.find((item) => item.id === preset)?.gpu_cap_mhz ?? (preset === "efficient" ? 1800 : 2200);
+  const cpuMhz = status?.cpu_cap_mhz ?? 3000;
+
+  async function apply(enabled: boolean, preset: ClockCapPreset) {
     if (!status?.ready || busy) return;
     const message = enabled
-      ? t("Se limitará la GPU a 2200 MHz y la CPU a 2808 MHz ahora, y el mismo límite se volverá a aplicar en cada arranque. No se reinicia el equipo ni se cambia el kernel. Los modelos cargados siguen en marcha; la prefill puede ir un poco más lenta. ¿Aplicar el límite?")
+      ? t("Se limitará la GPU a {gpu} MHz y los núcleos de rendimiento (Cortex-X925) a {cpu} MHz ahora, y el mismo límite se volverá a aplicar en cada arranque. Los núcleos de eficiencia no cambian. No se reinicia el equipo ni se cambia el kernel. Los modelos cargados siguen en marcha; la prefill puede ir un poco más lenta. ¿Aplicar el límite?", { gpu: gpuMhz(preset), cpu: cpuMhz })
       : t("Se devuelven la GPU y la CPU a sus relojes de fábrica ahora, y el próximo arranque ya no los limitará. Sin este límite, una carga fuerte puede acercarse al corte de alimentación de algunos GB10, cerca de 88 W en la GPU, y apagar el equipo de golpe. No lo quites en medio de un trabajo que no puedas interrumpir. ¿Quitar el límite?");
     if (!await confirmDialog(message, {
       tone: "danger",
       confirmLabel: enabled ? t("Aplicar límite") : t("Quitar límite"),
       title: t("Límite de reloj del GB10"),
-    })) return;
+    })) {
+      if (status.preset) setChoice(status.preset);
+      return;
+    }
     setBusy(true);
     try {
-      setStatus(await api<ClockCapStatus>("/api/system/clock-cap", {
+      const next = await api<ClockCapStatus>("/api/system/clock-cap", {
         method: "PUT",
-        body: JSON.stringify({ enabled, confirm: enabled ? "APLICAR LIMITE GB10" : "QUITAR LIMITE GB10" }),
-      }));
+        body: JSON.stringify({ enabled, preset, confirm: enabled ? "APLICAR LIMITE GB10" : "QUITAR LIMITE GB10" }),
+      });
+      setStatus(next);
+      if (next.preset) setChoice(next.preset);
       notify(enabled
         ? t("Límite de reloj aplicado. Se mantiene después de reiniciar.")
         : t("Límite de reloj quitado. El próximo arranque tampoco lo aplica."));
@@ -10335,8 +10551,29 @@ function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) =
     <div className="card-kicker"><Gauge size={16} />{" "}{t("Límite de reloj del GB10")}</div>
     <div className="clock-cap-warning">
       <TriangleAlert size={16} />
-      <p>{t("No cambia el kernel, no reinicia y no detiene modelos ni servicios. La GPU queda con un techo de 2200 MHz y puede bajar en reposo; la CPU queda a 2808 MHz. Sirve para alejarse del corte de alimentación que algunos GB10 sufren cerca de 88 W en la GPU. Quitar el límite devuelve los relojes de fábrica y ese riesgo vuelve.")}</p>
+      <p>{t("No cambia el kernel, no reinicia y no detiene modelos ni servicios. La GPU queda con un techo y puede bajar en reposo; los núcleos de rendimiento (Cortex-X925) quedan a {cpu} MHz y los de eficiencia no cambian. Sirve para alejarse del corte de alimentación que algunos GB10 sufren cerca de 88 W en la GPU y baja la temperatura sin perder velocidad de generación. Quitar el límite devuelve los relojes de fábrica y ese riesgo vuelve.", { cpu: cpuMhz })}</p>
     </div>
+    <label className="settings-row clock-cap-switch">
+      <span>
+        <strong>{t("Techo de la GPU")}</strong>
+        <small>{choice === "efficient"
+          ? t("Eficiente: en las medidas del foro de NVIDIA gasta un 8 % menos energía por token que 2200 MHz y genera un 2 % más lento; la prefill sí baja.")
+          : t("Equilibrado: prefill casi completa y bastante menos consumo que sin límite.")}</small>
+      </span>
+      <select
+        value={choice}
+        disabled={!status?.ready || busy}
+        onChange={(event) => {
+          const preset = event.target.value as ClockCapPreset;
+          setChoice(preset);
+          if (status?.enabled) void apply(true, preset);
+        }}
+        aria-label={t("Techo de la GPU")}
+      >
+        <option value="balanced">{t("Equilibrado · {mhz} MHz", { mhz: gpuMhz("balanced") })}</option>
+        <option value="efficient">{t("Eficiente · {mhz} MHz", { mhz: gpuMhz("efficient") })}</option>
+      </select>
+    </label>
     <label className="settings-row clock-cap-switch">
       <span>
         <strong>{t("Mantener el límite")}</strong>
@@ -10347,7 +10584,7 @@ function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) =
         role="switch"
         checked={Boolean(status?.enabled)}
         disabled={!status?.ready || busy}
-        onChange={(event) => { void toggle(event.target.checked); }}
+        onChange={(event) => { void apply(event.target.checked, choice); }}
         aria-label={t("Mantener el límite de reloj del GB10")}
       />
     </label>
@@ -10369,6 +10606,53 @@ function GroundingModeField({ label, inheritLabel, value, onChange }: { label: s
     <option value="on">{t("Activado")}</option>
     <option value="off">{t("Desactivado")}</option>
   </select></label>;
+}
+
+function cpuListLabel(cpus: number[]) {
+  const groups: number[][] = [];
+  for (const cpu of [...cpus].sort((a, b) => a - b)) {
+    const last = groups[groups.length - 1];
+    if (last && last[last.length - 1] === cpu - 1) last.push(cpu);
+    else groups.push([cpu]);
+  }
+  return groups.map((group) => group.length === 1 ? String(group[0]) : `${group[0]}-${group[group.length - 1]}`).join(",");
+}
+
+function CpuAffinityEditor({ topology, value, threads, onChange }: {
+  topology?: ProfilesResponse["cpu_topology"];
+  value: NonNullable<Profile["cpu_affinity"]>;
+  threads: number;
+  onChange: (value: NonNullable<Profile["cpu_affinity"]>) => void;
+}) {
+  const cpus = topology?.available ? cpuListLabel(topology.efficiency_cpus) : "";
+  const count = topology?.efficiency_cpus.length ?? 0;
+  const pinned = value === "efficiency";
+  return <div className="wide capacity-editor cpu-affinity-editor">
+    <div>
+      <strong>{t("Afinidad de CPU del motor")}{" "}<span className="badge">{t("Experimental")}</span></strong>
+      <small>{t("Solo afecta a los motores que arranca MyDGX: llama.cpp y Privacy Filter. vLLM, Ollama y los endpoints externos no cambian.")}</small>
+    </div>
+    <label>{t("Núcleos del motor")}
+      <select value={value} onChange={(event) => onChange(event.target.value as NonNullable<Profile["cpu_affinity"]>)}>
+        <option value="all">{t("Todos los núcleos (recomendado)")}</option>
+        <option value="efficiency" disabled={!topology?.available && !pinned}>{topology?.available ? t("Solo núcleos de eficiencia ({cpus})", { cpus }) : t("Solo núcleos de eficiencia (no detectados)")}</option>
+      </select>
+    </label>
+    <div className="cpu-affinity-notes">
+      <p><b>{t("Qué hace:")}</b>{" "}{t("fija el proceso del motor y todos sus hilos a los núcleos Cortex-A725 del GB10. Los Cortex-X925, más rápidos y más calientes, dejan de ejecutarlo, y el SoC genera menos calor.")}</p>
+      <p><b>{t("Cuándo puede hacer falta:")}</b>{" "}{t("cuando el punto caliente del SoC (en Salud o Telemetría) se acerca a 90 °C o los supera, o cuando el equipo se apaga de golpe sin dejar logs mientras la GPU parece fría. Prueba antes el límite de frecuencia GB10 de Configuración, que reduce el calor de la CPU sin este coste y suele bastar.")}</p>
+      {!topology?.available && <p className="profile-warning"><TriangleAlert size={14} />{t("Este equipo no expone núcleos de eficiencia detectables. La opción solo funciona en un GB10 con Linux; si queda activada, el motor no arrancará.")}</p>}
+      {pinned && <div className="profile-warning cpu-affinity-warning">
+        <TriangleAlert size={14} />
+        <div>
+          <p><b>{t("Coste:")}</b>{" "}{t("el motor entero corre en núcleos más lentos. En el foro de NVIDIA, vLLM fue un 43 % más lento al fijar todo el proceso; fijar solo su hilo EngineCore no tuvo coste, pero MyDGX no puede fijar hilos sueltos. Mide con un benchmark antes y después.")}</p>
+          {count > 0 && threads > count && <p>{t("El perfil usa {threads} hilos de CPU y solo hay {count} núcleos de eficiencia; baja los hilos a {count} o menos.", { threads, count })}</p>}
+          <p><b>{t("Es un parche:")}</b>{" "}{t("si este equipo se calienta mucho más rápido que otra unidad igual con la misma carga, la causa probable es la pasta térmica o el contacto del disipador. Pide una revisión o un RMA.")}</p>
+          <p>{t("Se aplica al arrancar cada modelo; si el perfil ya está cargado, reinícialo.")}</p>
+        </div>
+      </div>}
+    </div>
+  </div>;
 }
 
 function GroundingSettingsCard({ notify }: { notify: (message: string, error?: boolean) => void }) {

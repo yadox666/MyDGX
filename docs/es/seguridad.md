@@ -57,7 +57,7 @@ Cada rechazo queda en los logs como `http.cross_site_blocked`.
 - `/etc/sudoers.d/mydgx` concede solo una lista cerrada: las órdenes APT de
   actualización, el script de reparación, `systemctl` sobre los servicios de
   MyDGX, el apagado y el programa de límite de reloj solo con los argumentos
-  fijos `apply` y `clear`. **Nunca** `NOPASSWD: ALL`. El navegador no puede
+  fijos `apply`, `apply-efficient` y `clear`. **Nunca** `NOPASSWD: ALL`. El navegador no puede
   enviar comandos arbitrarios. El límite de reloj exige además la frase
   `APLICAR LIMITE GB10` o `QUITAR LIMITE GB10` después del diálogo de
   Configuración.
@@ -111,7 +111,10 @@ procesos completo.
   Node.js llega del repositorio APT firmado de NodeSource, con la huella de su
   clave verificada. hashcat se comprueba por SHA-256. El instalador nativo de
   Claude Code exige `MYDGX_CLAUDE_INSTALLER_SHA256`.
-- **Versiones fijadas.** Open WebUI por versión, SearXNG por digest de imagen,
+- **Versiones fijadas.** tool-eval-bench por commit y con sus dependencias
+  fijadas al `uv.lock` de esa revisión. FAITH por commit, con dependencias
+  fijadas, datasets en revisiones fijas y shims que bloquean su `sudo kill -9` a
+  los procesos de la GPU. Open WebUI por versión, SearXNG por digest de imagen,
   ComfyUI por commit y llama.cpp b12669 por commit verificado.
 
 ## Servicios multimodales

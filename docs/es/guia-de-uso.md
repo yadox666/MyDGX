@@ -27,7 +27,14 @@ combinaciones que no caben.
 - Telemetría en tiempo real: GPU, CPU, memoria unificada, temperatura, consumo,
   red y disco, con histórico configurable.
 - **Mapa de memoria**: qué ocupa la memoria (perfiles, Ollama, servicios,
-  sistema y caché de páginas) y cuánto queda libre de verdad.
+  sistema y caché de páginas) y cuánto queda libre de verdad. También muestra
+  los servidores vLLM, SGLang y TensorRT-LLM arrancados fuera de MyDGX, con el
+  modelo que sirven, y cualquier otro proceso con contexto CUDA que liste
+  `nvidia-smi`. Para vLLM y SGLang, el detalle añade el uso del KV cache y las
+  peticiones en curso y en cola, leídos de su `/metrics`.
+- Si un perfil no cabe solo por falta de memoria libre, su tarjeta indica qué
+  detener para que quepa: el perfil o servicio más pequeño que libera lo
+  suficiente por sí solo.
 - Consumo de inferencia por modelo en la última hora.
 - Actividad reciente de trabajos y descargas.
 

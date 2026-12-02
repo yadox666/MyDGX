@@ -64,7 +64,7 @@ curl -s -H "X-MyDGX-Key: $MYDGX_API_KEY" http://127.0.0.1:8088/api/overview
 | POST | `/api/auth/logout` | Ends the session by deleting the cookie. |
 | GET | `/api/config` | Public configuration: service URLs, whether an HF token or keys are configured (booleans only), enabled features. |
 | GET | `/api/overview` | Current telemetry, machine identity, services, running benchmark suite, memory map, loaded profiles (`running_profiles`) and active web apps (`web_apps`: `name`, `alias`, `port`, `url`, `state`, `reachable`). |
-| GET | `/api/metrics/history` | Host history. Parameters: `minutes`, or ISO `start` and `end`. |
+| GET | `/api/metrics/history` | Host history. Parameters: `minutes`, or ISO `start` and `end`. Each sample includes `soc_temperature`, the maximum of `/sys/class/thermal` in °C, or `null` when there are no thermal zones. |
 | GET | `/api/metrics/models` | Per-model telemetry. Parameters: `minutes`, `profile_id`. |
 | GET | `/api/settings/env` | `.env` parameters editable from Settings (current value, default value, limits and whether they require a restart) and `hf_token_configured`. The token is never returned. |
 | PUT | `/api/settings/env` | Changes those parameters in `.env` and in memory. Body: `values` (key → value), `hf_token` (verified with Hugging Face before saving) or `clear_hf_token`. Authentication, network and privileged-operation keys are not accepted. |
@@ -123,7 +123,7 @@ plan report the occupied slots in `llm_slots` and `max_llm_slots`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/profiles` | Profiles with models, memory plan, execution status, available apps (`apps`, with alias and web port in `apps.web`) and runtime status. |
+| GET | `/api/profiles` | Profiles with models, memory plan, execution status, available apps (`apps`, with alias and web port in `apps.web`), runtime status and detected cores (`cpu_topology`). Each profile accepts `cpu_affinity` = `all` (default) or `efficiency`, experimental: pins llama.cpp and Privacy Filter to the efficiency cores at launch; if the machine does not expose them, the model does not start. |
 | POST | `/api/profiles` | Creates a profile (body `ProfilePayload`, see below). |
 | PUT | `/api/profiles/{profile_id}` | Replaces a profile's configuration. On a recipe, it keeps the link and marks it as edited (`recipe_modified`), so it stops updating itself. |
 | GET | `/api/profiles/recipes` | Recipe catalog from GitHub (`source: github`) or, offline, the local copy (`source: local` and `error`). Each recipe has `version`, `changelog`, `categories` (`text`, `code`, `vision`, `embeddings`, `image`, `video`, `audio`) and `description` (`es`, `en`), `memory_gib`, `installed_version` (0 when not installed) `installed_ids`, `missing_models` (models of the installed recipe not yet downloaded) and `running`. `?refresh=true` skips the 5-minute cache. |
@@ -137,7 +137,7 @@ plan report the occupied slots in `llm_slots` and `max_llm_slots`.
 | POST | `/api/profiles/{profile_id}/download` | Downloads all of the profile's missing models. Returns `job_id`. |
 | POST | `/api/profiles/{profile_id}/models/{model_id}/download` | Downloads a single model of the profile. |
 | POST | `/api/profiles/{profile_id}/activate` | Marks it as default (started when MyDGX starts) without loading it. |
-| GET | `/api/profiles/{profile_id}/runtime-plan` | Combined plan before starting: required memory, alias and port conflicts, reassignments. |
+| GET | `/api/profiles/{profile_id}/runtime-plan` | Combined plan before starting: required memory, alias and port conflicts, reassignments. When only free memory is short, `unload_hint` (`kind` = `profile` or `runtime`, `id`, `name`, `freed_mb`) names the smallest thing whose stop makes room; `null` when nothing is enough on its own. Memory a vLLM, SGLang or TensorRT-LLM server already holds on the profile's port is not counted twice. |
 | POST | `/api/profiles/{profile_id}/start` | Prepares (downloads whatever is missing) and starts the profile. Returns `job_id` (`profile.prepare-start`, cancelable). |
 | POST | `/api/profiles/{profile_id}/stop` | Stops a loaded profile and its app. |
 | POST | `/api/profiles/{profile_id}/chat-template` | Pins the chat template of the primary GGUF: checks it, stores a copy under its SHA-256, and llama-server uses that copy (`--chat-template-file`) from the next start. `409` if the template asks for commands, downloads or hidden instructions. |
@@ -183,12 +183,14 @@ Task and format details in [AI Lab](laboratorio-ia.md).
 | GET | `/api/benchmarks` | Runs, queue, running suite and scoring algorithm. Parameter: `limit`. |
 | GET | `/api/benchmarks/pending` | Number of installed, runnable models that have not completed the suite yet (`pending`). Used by the sidebar counter. |
 | POST | `/api/benchmarks/runs` | Measures a target. Body: `target`, `protocol_id`, `repetitions`, `strict_isolation`. |
-| POST | `/api/benchmarks/suite` | Launches a suite over several candidates. Body: `repetitions`, `candidate_keys`. |
+| POST | `/api/benchmarks/suite` | Launches a suite over several candidates. Body: `repetitions`, `candidate_keys`, `optional_protocols` (`tool-calling`, `cyber`; empty by default, so tool calling and cybersecurity only run when requested). |
 | POST | `/api/benchmarks/suite/{suite_id}/stop` | Stops the suite and restores the previous state. |
 | POST | `/api/benchmarks/queue/{entry_id}/skip` | Removes a model from the automatic queue. |
 | GET | `/api/benchmarks/runs/{run_id}` | Details of a run. |
 | GET | `/api/benchmarks/runs/{run_id}/export` | Exports the run as a verifiable bundle. |
 | POST | `/api/benchmarks/import` | Imports an exported bundle. Body: `bundle`. |
+| GET | `/api/benchmarks/report` | Markdown report with each model's latest valid run for text, tool calling and cybersecurity, in the request's language. No hostname, IP or model answers. Returns `filename`, `content`, `sha256` and `github_enabled`. |
+| POST | `/api/benchmarks/report/publish` | Uploads the report to GitHub (`BENCHMARK_REPORT_GITHUB_*`). Body: `confirm` = `"PUBLICAR INFORME"`. 409 when not configured. Returns `repository`, `path`, `url` and `commit`. |
 
 Full methodology in [Benchmarks](benchmarks.md).
 
@@ -242,15 +244,15 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | GET | `/api/system/versions` | System, kernel, CUDA, driver and runtime versions. |
 | GET | `/api/system/ports` | Listening TCP ports and bound UDP ports with the owning application: Docker container, MyDGX service, process name and user, or well-known system service. `exposure` is `local` when every address is loopback, otherwise `network`. Processes owned by root or other users are resolved through the read-only `/usr/local/libexec/mydgx-socket-owners` helper (`ss -lntup`, no arguments allowed by sudoers); `owners_visible` is `false` until it is installed. Never returns command-line arguments. |
 | GET | `/api/system/integrity` | Integrity of the kernel, DKMS, NVIDIA packages, llama.cpp and services. |
-| GET | `/api/system/clock-cap` | GB10 clock cap: whether this machine is a GB10, whether the installed program is present, and whether the 2200 MHz GPU / 2808 MHz CPU limit is active and saved for the next boot. |
-| PUT | `/api/system/clock-cap` | Applies or removes that limit now and across reboot. Does not reboot and does not change the kernel. Body: `enabled` and `confirm` = `"APLICAR LIMITE GB10"` or `"QUITAR LIMITE GB10"`. `400` on the wrong machine or confirmation, `409` if the program is not installed, `502` if the change did not stick. |
+| GET | `/api/system/clock-cap` | GB10 clock cap: whether this machine is a GB10, whether the installed program is present, and whether the limit is active and saved for the next boot. `preset` is the saved GPU ceiling (`balanced` = 2200 MHz, `efficient` = 1800 MHz, `null` when off), `presets` lists both, and `cpu_cap_mhz` is the 3000 MHz Cortex-X925 ceiling. |
+| PUT | `/api/system/clock-cap` | Applies or removes that limit now and across reboot. Does not reboot and does not change the kernel. Body: `enabled`, `preset` (`balanced` by default, or `efficient`) and `confirm` = `"APLICAR LIMITE GB10"` or `"QUITAR LIMITE GB10"`. Sending another `preset` while it is on applies it again. `400` on the wrong machine or confirmation, `409` if the program is not installed, `502` if the change did not stick. |
 | GET | `/api/services` | Managed systemd services and containers. |
 | POST | `/api/services/action` | `start`, `stop` or `restart` of a service in `MANAGED_SERVICES`. Requires `ENABLE_SERVICE_CONTROL=true`. Body: `name`, `action`, `confirm` = `"<action> <name>"`. |
 | GET | `/api/updates` | Upgradable APT packages, with category and whether they are security updates. |
 | POST | `/api/updates/apply` | Applies APT updates. Requires `ENABLE_SYSTEM_UPDATES=true` and 5 GB free. Body: `confirm` = `"ACTUALIZAR MYDGX"`. Returns `job_id`. |
 | GET | `/api/updates/firmware` | Pending firmware according to fwupd (device, current and new version, notes, whether it needs a restart), pending restart, and ConnectX-7 status. Cached for 10 minutes; `?refresh=true` forces a new check. |
 | POST | `/api/updates/firmware/apply` | Installs pending firmware with `fwupdmgr update`, without restarting. Requires `ENABLE_FIRMWARE_UPDATES=true` and no running jobs. Body: `confirm` = `"ACTUALIZAR FIRMWARE"`. Returns `job_id`. |
-| GET | `/api/components` | Optional components of this MyDGX version (Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat): `status` (`missing`, `outdated`, `installed`), installed and pinned versions (from `config/components.env`), unmet requirements (`docker`, `systemd`, `helper`) and the running `component.install` job. |
+| GET | `/api/components` | Optional components of this MyDGX version (Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat, tool-eval-bench, FAITH): `status` (`missing`, `outdated`, `installed`), installed and pinned versions (from `config/components.env`), unmet requirements (`docker`, `systemd`, `helper`) and the running `component.install` job. |
 | POST | `/api/components/{component_id}/install` | Installs or updates one component to its pinned version as a `component.install` job. Body: `confirm` = `"INSTALAR <ID>"` (for example `"INSTALAR WHISPER"`). One job at a time; refused during system maintenance or with unmet requirements (409). Returns `job_id`. |
 | POST | `/api/system/repair` | Repairs the NVIDIA runtime, DKMS and llama.cpp. Requires `ENABLE_SYSTEM_UPDATES=true`. Body: `confirm` = `"REPARAR MYDGX"`. Returns `job_id`. |
 

@@ -19,24 +19,28 @@ bloque del menú; es el mismo en macOS y en GNOME.
 ## Instalación
 
 ```bash
-# Ubuntu / Debian
-sudo apt install gjs openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext \
-  rsync avahi-utils python3 git
-# Fedora
-sudo dnf install gjs openssh-clients libsecret gnome-extensions-app gettext rsync avahi-tools python3 git
-
 git clone https://github.com/yadox666/MyDGX.git
 cd MyDGX/linux
 ./install.sh
 ```
 
-`rsync` hace falta para desplegar MyDGX en el DGX, `avahi-utils` para descubrirlo en la red y `git`
-para empaquetar el código de MyDGX dentro de la extensión. `gnome-session-inhibit` (paquete
-`gnome-session-bin`, ya incluido en GNOME) evita que el equipo se suspenda durante despliegues e
-instalaciones largas.
+Ejecútalo con tu usuario, sin `sudo`. `install.sh` instala con `apt` o `dnf` los paquetes que falten
+(pide la contraseña de sudo una vez): `gjs`, el cliente SSH, libsecret, `gettext`, `rsync` para
+desplegar MyDGX en el DGX, Avahi para descubrirlo en la red, `python3`, `git` y `gnome-session-bin`
+(`gnome-session-inhibit` evita que el equipo se suspenda durante despliegues largos). Con `--no-deps`
+se salta ese paso.
+
+También funciona con una copia de la carpeta sin `.git` (o sin `git` instalado): el script empaqueta
+entonces el código de MyDGX de la carpeta superior, siguiendo `.gitignore` y sin incluir nunca ficheros
+`.env`.
+
+Si la extensión ya está instalada, `install.sh` la compara con esta copia y solo la sustituye si algo
+cambió (otra versión u otros ficheros). `./install.sh --check` solo informa del estado y sale con 1 si
+hace falta actualizar; `--force` la reinstala igualmente.
 
 `install.sh` copia la extensión a `~/.local/share/gnome-shell/extensions/mydgx-tray@yadox666.github.io`
-y la activa. En Wayland, GNOME Shell solo detecta extensiones nuevas al iniciar sesión: si el script lo
+y la activa. Tras una actualización, cierra sesión y vuelve a entrar (en X11, `Alt`+`F2`, `r`) para
+cargar el código nuevo. En Wayland, GNOME Shell solo detecta extensiones nuevas al iniciar sesión: si el script lo
 indica, cierra sesión y vuelve a entrar. MyDGX aparece entonces en la barra superior (el script ya la
 dejó activada); abre **Asistente de instalación Spark…** desde su menú. Si no aparece, ejecuta:
 

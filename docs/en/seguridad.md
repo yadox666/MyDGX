@@ -56,8 +56,8 @@ Each rejection is recorded in the logs as `http.cross_site_blocked`.
   change is audited and posts a notification.
 - `/etc/sudoers.d/mydgx` grants only a closed list: the APT update
   commands, the repair script, `systemctl` on the MyDGX services,
-  shutdown, and the clock-cap program with the fixed arguments `apply`
-  and `clear` only. **Never** `NOPASSWD: ALL`. The browser cannot send
+  shutdown, and the clock-cap program with the fixed arguments `apply`,
+  `apply-efficient` and `clear` only. **Never** `NOPASSWD: ALL`. The browser cannot send
   arbitrary commands. The clock cap also requires the confirmation phrase
   `APLICAR LIMITE GB10` or `QUITAR LIMITE GB10` after the Settings dialog.
 - The assistant only **proposes** actions. They run when the user
@@ -110,7 +110,10 @@ group is stopped.
   Node.js comes from NodeSource's signed APT repository, with its key
   fingerprint verified. hashcat is checked by SHA-256. The native
   Claude Code installer requires `MYDGX_CLAUDE_INSTALLER_SHA256`.
-- **Pinned versions.** Open WebUI by version, SearXNG by image digest,
+- **Pinned versions.** tool-eval-bench by commit, with its dependencies pinned
+  to that revision's `uv.lock`. FAITH by commit, with pinned dependencies,
+  datasets at fixed revisions and shims that block its `sudo kill -9` of GPU
+  processes. Open WebUI by version, SearXNG by image digest,
   ComfyUI by commit and llama.cpp b12669 by verified commit.
 
 ## Multimodal services

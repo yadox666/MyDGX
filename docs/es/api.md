@@ -64,7 +64,7 @@ curl -s -H "X-MyDGX-Key: $MYDGX_API_KEY" http://127.0.0.1:8088/api/overview
 | POST | `/api/auth/logout` | Cierra la sesión borrando la cookie. |
 | GET | `/api/config` | Configuración pública: URLs de servicios, si hay token HF o claves configuradas (solo booleanos), funciones activadas. |
 | GET | `/api/overview` | Telemetría actual, identidad del equipo, servicios, suite de benchmarks en curso, mapa de memoria, perfiles cargados (`running_profiles`) y apps web activas (`web_apps`: `name`, `alias`, `port`, `url`, `state`, `reachable`). |
-| GET | `/api/metrics/history` | Histórico del host. Parámetros: `minutes`, o `start` y `end` ISO. |
+| GET | `/api/metrics/history` | Histórico del host. Parámetros: `minutes`, o `start` y `end` ISO. Cada muestra incluye `soc_temperature`, el máximo de `/sys/class/thermal` en °C, o `null` si no hay zonas térmicas. |
 | GET | `/api/metrics/models` | Telemetría por modelo. Parámetros: `minutes`, `profile_id`. |
 | GET | `/api/settings/env` | Parámetros del `.env` editables desde Configuración (valor actual, valor por defecto, límites y si requieren reinicio) y `hf_token_configured`. El token nunca se devuelve. |
 | PUT | `/api/settings/env` | Cambia esos parámetros en `.env` y en memoria. Cuerpo: `values` (clave → valor), `hf_token` (se verifica con Hugging Face antes de guardarlo) o `clear_hf_token`. Las claves de autenticación, red y operaciones privilegiadas no se aceptan. |
@@ -123,7 +123,7 @@ arranque informan de las plazas ocupadas en `llm_slots` y `max_llm_slots`.
 
 | Método | Ruta | Para qué |
 |---|---|---|
-| GET | `/api/profiles` | Perfiles con modelos, plan de memoria, estado de ejecución, apps disponibles (`apps`, con alias y puerto web en `apps.web`) y estado del runtime. |
+| GET | `/api/profiles` | Perfiles con modelos, plan de memoria, estado de ejecución, apps disponibles (`apps`, con alias y puerto web en `apps.web`), estado del runtime y núcleos detectados (`cpu_topology`). Cada perfil acepta `cpu_affinity` = `all` (por defecto) o `efficiency`, experimental: fija llama.cpp y Privacy Filter a los núcleos de eficiencia al arrancar; si el equipo no los expone, el modelo no arranca. |
 | POST | `/api/profiles` | Crea un perfil (cuerpo `ProfilePayload`, ver abajo). |
 | PUT | `/api/profiles/{profile_id}` | Reemplaza la configuración de un perfil. En una receta, conserva el vínculo y la marca como editada (`recipe_modified`), así que deja de actualizarse sola. |
 | GET | `/api/profiles/recipes` | Catálogo de recetas de GitHub (`source: github`) o, sin conexión, la copia local (`source: local` y `error`). Cada receta trae `version`, `changelog`, `categories` (`text`, `code`, `vision`, `embeddings`, `image`, `video`, `audio`) y `description` (`es`, `en`), `memory_gib`, `installed_version` (0 si no está instalada) `installed_ids`, `missing_models` (modelos de la receta instalada que faltan por descargar) y `running`. `?refresh=true` ignora la caché de 5 minutos. |
@@ -137,7 +137,7 @@ arranque informan de las plazas ocupadas en `llm_slots` y `max_llm_slots`.
 | POST | `/api/profiles/{profile_id}/download` | Descarga todos los modelos que falten del perfil. Devuelve `job_id`. |
 | POST | `/api/profiles/{profile_id}/models/{model_id}/download` | Descarga un único modelo del perfil. |
 | POST | `/api/profiles/{profile_id}/activate` | Lo marca como predeterminado (se arranca al iniciar MyDGX) sin cargarlo. |
-| GET | `/api/profiles/{profile_id}/runtime-plan` | Plan conjunto antes de arrancar: memoria necesaria, conflictos de alias y puertos, reasignaciones. |
+| GET | `/api/profiles/{profile_id}/runtime-plan` | Plan conjunto antes de arrancar: memoria necesaria, conflictos de alias y puertos, reasignaciones. Si solo falta memoria libre, `unload_hint` (`kind` = `profile` o `runtime`, `id`, `name`, `freed_mb`) indica lo más pequeño que, detenido, deja sitio; `null` si nada basta por sí solo. La memoria que ya ocupa un servidor vLLM, SGLang o TensorRT-LLM en el puerto del perfil no se cuenta dos veces. |
 | POST | `/api/profiles/{profile_id}/start` | Prepara (descarga lo que falte) y arranca el perfil. Devuelve `job_id` (`profile.prepare-start`, cancelable). |
 | POST | `/api/profiles/{profile_id}/stop` | Detiene un perfil cargado y su app. |
 | POST | `/api/profiles/{profile_id}/chat-template` | Fija la plantilla de chat del GGUF principal: la revisa, guarda una copia con su SHA-256 y llama-server usa esa copia (`--chat-template-file`) desde el siguiente arranque. `409` si la plantilla pide comandos, descargas o instrucciones ocultas. |
@@ -183,12 +183,14 @@ Detalle de tareas y formatos en [Laboratorio IA](laboratorio-ia.md).
 | GET | `/api/benchmarks` | Ejecuciones, cola, suite en curso y algoritmo de puntuación. Parámetro: `limit`. |
 | GET | `/api/benchmarks/pending` | Número de modelos instalados ejecutables que aún no han completado la suite (`pending`). Lo usa el contador del menú lateral. |
 | POST | `/api/benchmarks/runs` | Mide un objetivo. Cuerpo: `target`, `protocol_id`, `repetitions`, `strict_isolation`. |
-| POST | `/api/benchmarks/suite` | Lanza una suite sobre varios candidatos. Cuerpo: `repetitions`, `candidate_keys`. |
+| POST | `/api/benchmarks/suite` | Lanza una suite sobre varios candidatos. Cuerpo: `repetitions`, `candidate_keys`, `optional_protocols` (`tool-calling`, `cyber`; vacío por defecto, así que herramientas y ciberseguridad solo se ejecutan si se piden). |
 | POST | `/api/benchmarks/suite/{suite_id}/stop` | Detiene la suite y restaura el estado previo. |
 | POST | `/api/benchmarks/queue/{entry_id}/skip` | Quita un modelo de la cola automática. |
 | GET | `/api/benchmarks/runs/{run_id}` | Detalle de una ejecución. |
 | GET | `/api/benchmarks/runs/{run_id}/export` | Exporta la ejecución como paquete verificable. |
 | POST | `/api/benchmarks/import` | Importa un paquete exportado. Cuerpo: `bundle`. |
+| GET | `/api/benchmarks/report` | Informe Markdown con el último run válido de cada modelo en texto, herramientas y ciberseguridad, en el idioma de la petición. Sin hostname, IP ni respuestas del modelo. Devuelve `filename`, `content`, `sha256` y `github_enabled`. |
+| POST | `/api/benchmarks/report/publish` | Sube el informe a GitHub (`BENCHMARK_REPORT_GITHUB_*`). Cuerpo: `confirm` = `"PUBLICAR INFORME"`. 409 si no está configurado. Devuelve `repository`, `path`, `url` y `commit`. |
 
 Metodología completa en [Benchmarks](benchmarks.md).
 
@@ -242,15 +244,15 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | GET | `/api/system/versions` | Versiones de sistema, kernel, CUDA, driver y runtimes. |
 | GET | `/api/system/ports` | Puertos TCP a la escucha y UDP enlazados con la aplicación que los usa: contenedor Docker, servicio de MyDGX, nombre y usuario del proceso o servicio conocido del sistema. `exposure` es `local` si todas las direcciones son de loopback y `network` en otro caso. Los procesos de root o de otros usuarios se resuelven con el lector de solo lectura `/usr/local/libexec/mydgx-socket-owners` (`ss -lntup`, sudoers no admite argumentos); `owners_visible` es `false` hasta que se instala. Nunca devuelve argumentos de línea de comandos. |
 | GET | `/api/system/integrity` | Integridad de kernel, DKMS, paquetes NVIDIA, llama.cpp y servicios. |
-| GET | `/api/system/clock-cap` | Límite de reloj del GB10: si este equipo es un GB10, si el programa instalado está presente y si el límite de GPU a 2200 MHz y CPU a 2808 MHz está activo y guardado para el próximo arranque. |
-| PUT | `/api/system/clock-cap` | Aplica o quita ese límite ahora y tras reiniciar. No reinicia y no cambia el kernel. Cuerpo: `enabled` y `confirm` = `"APLICAR LIMITE GB10"` o `"QUITAR LIMITE GB10"`. `400` si el equipo o la confirmación no valen, `409` si el programa no está instalado, `502` si el cambio no quedó aplicado. |
+| GET | `/api/system/clock-cap` | Límite de reloj del GB10: si este equipo es un GB10, si el programa instalado está presente y si el límite está activo y guardado para el próximo arranque. `preset` es el techo de GPU guardado (`balanced` = 2200 MHz, `efficient` = 1800 MHz, `null` sin límite), `presets` lista los dos y `cpu_cap_mhz` es el techo de 3000 MHz de los Cortex-X925. |
+| PUT | `/api/system/clock-cap` | Aplica o quita ese límite ahora y tras reiniciar. No reinicia y no cambia el kernel. Cuerpo: `enabled`, `preset` (`balanced` por defecto, o `efficient`) y `confirm` = `"APLICAR LIMITE GB10"` o `"QUITAR LIMITE GB10"`. Enviar otro `preset` con el límite activo lo vuelve a aplicar. `400` si el equipo o la confirmación no valen, `409` si el programa no está instalado, `502` si el cambio no quedó aplicado. |
 | GET | `/api/services` | Servicios systemd y contenedores gestionados. |
 | POST | `/api/services/action` | `start`, `stop` o `restart` de un servicio de `MANAGED_SERVICES`. Requiere `ENABLE_SERVICE_CONTROL=true`. Cuerpo: `name`, `action`, `confirm` = `"<action> <name>"`. |
 | GET | `/api/updates` | Paquetes APT actualizables, con categoría y si son de seguridad. |
 | POST | `/api/updates/apply` | Aplica actualizaciones APT. Requiere `ENABLE_SYSTEM_UPDATES=true`, 5 GB libres. Cuerpo: `confirm` = `"ACTUALIZAR MYDGX"`. Devuelve `job_id`. |
 | GET | `/api/updates/firmware` | Firmware pendiente según fwupd (dispositivo, versión actual y nueva, notas, si requiere reinicio), reinicio pendiente y estado de la ConnectX-7. Caché de 10 minutos; `?refresh=true` fuerza la consulta. |
 | POST | `/api/updates/firmware/apply` | Instala el firmware pendiente con `fwupdmgr update`, sin reiniciar. Requiere `ENABLE_FIRMWARE_UPDATES=true` y que no haya trabajos en curso. Cuerpo: `confirm` = `"ACTUALIZAR FIRMWARE"`. Devuelve `job_id`. |
-| GET | `/api/components` | Componentes opcionales de esta versión de MyDGX (Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat): `status` (`missing`, `outdated`, `installed`), versión instalada y fijada (de `config/components.env`), requisitos que faltan (`docker`, `systemd`, `helper`) y el trabajo `component.install` en curso. |
+| GET | `/api/components` | Componentes opcionales de esta versión de MyDGX (Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat, tool-eval-bench, FAITH): `status` (`missing`, `outdated`, `installed`), versión instalada y fijada (de `config/components.env`), requisitos que faltan (`docker`, `systemd`, `helper`) y el trabajo `component.install` en curso. |
 | POST | `/api/components/{component_id}/install` | Instala o actualiza un componente a su versión fijada como trabajo `component.install`. Cuerpo: `confirm` = `"INSTALAR <ID>"` (por ejemplo `"INSTALAR WHISPER"`). Un trabajo cada vez; se rechaza durante el mantenimiento del sistema o si faltan requisitos (409). Devuelve `job_id`. |
 | POST | `/api/system/repair` | Repara runtime NVIDIA, DKMS y llama.cpp. Requiere `ENABLE_SYSTEM_UPDATES=true`. Cuerpo: `confirm` = `"REPARAR MYDGX"`. Devuelve `job_id`. |
 

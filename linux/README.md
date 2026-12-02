@@ -19,23 +19,26 @@ menu; it is the same on macOS and GNOME.
 ## Installation
 
 ```bash
-# Ubuntu / Debian
-sudo apt install gjs openssh-client gir1.2-secret-1 gnome-shell-extension-prefs gettext \
-  rsync avahi-utils python3 git
-# Fedora
-sudo dnf install gjs openssh-clients libsecret gnome-extensions-app gettext rsync avahi-tools python3 git
-
 git clone https://github.com/yadox666/MyDGX.git
 cd MyDGX/linux
 ./install.sh
 ```
 
-`rsync` is needed to deploy MyDGX on the DGX, `avahi-utils` to discover it on the network, and `git`
-to bundle the MyDGX source into the extension. `gnome-session-inhibit` (package `gnome-session-bin`,
-already part of GNOME) keeps the computer awake during long deployments and installations.
+Run it as your own user, not with `sudo`. `install.sh` installs the missing packages with `apt` or
+`dnf` (asking for your sudo password once): `gjs`, the SSH client, libsecret, `gettext`, `rsync` to
+deploy MyDGX on the DGX, Avahi to discover it on the network, `python3`, `git` and
+`gnome-session-bin` (`gnome-session-inhibit` keeps the computer awake during long deployments). Use
+`--no-deps` to skip that step.
+
+A copy of the folder without `.git` (or without `git` installed) works too: the script then packs the
+MyDGX source from the parent folder, following `.gitignore` and never including `.env` files.
+
+If the extension is already installed, `install.sh` compares it with this checkout and only copies it
+when something changed (another version or other files). `./install.sh --check` only reports the
+status and exits with 1 when an update is needed; `--force` reinstalls anyway.
 
 `install.sh` copies the extension to `~/.local/share/gnome-shell/extensions/mydgx-tray@yadox666.github.io`
-and enables it. On Wayland, GNOME Shell only detects new extensions at login: if the script says so,
+and enables it. After an update, log out and back in (on X11, `Alt`+`F2`, `r`) to load the new code. On Wayland, GNOME Shell only detects new extensions at login: if the script says so,
 log out and back in. MyDGX then appears in the top bar (the script already left it enabled); open
 **Spark Setup Assistant…** from its menu. If it doesn't appear, run:
 

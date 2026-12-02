@@ -76,6 +76,98 @@ Audio and transcription live only in memory. Intelligibility is measured by a
 round-trip with local Whisper; if it is unavailable or fails, that dimension is
 zero, the score stays provisional, and no unmeasured quality is claimed.
 
+`mydgx-tool-calling-v1` measures how chat models use tools, which decides
+whether they work as agents in OpenCode, Claude Code or Codex. The text
+protocol measures speed; this one measures whether the model picks the right
+tool, fills in parameters correctly, chains steps, recovers from errors,
+refuses when it should and resists prompt injection. It runs the 69 standard
+scenarios of [tool-eval-bench](https://github.com/SeraphimSerapis/tool-eval-bench)
+(MIT) at version 3.1.0, pinned by commit in the protocol and in
+`config/components.env`. It is installed from **Components**; without it the
+protocol does not appear. The tools are mocked: nothing real runs and nothing
+goes out to the network.
+
+- It uses temperature `0`, seed `42`, 8 turns per scenario, 120 s per request
+  and one scenario at a time. Each sample is the full suite (about 12 minutes
+  with the DGX's llama.cpp model), so there is no separate warm-up and a single repetition
+  is measured.
+- It only accepts loopback endpoints of llama.cpp, Ollama (models with the
+  `tools` capability) or other local engines.
+- The process starts with no inherited variables, with `HOME` in a temporary
+  directory deleted afterwards and with `PYTHON_DOTENV_DISABLED=1`: it reads no
+  `.env` and receives no keys. The external reviewer and answer auditor are not
+  used.
+- Only the status, points, failure kind, latencies and tokens of each scenario
+  are stored. The conversation log, the calls the model made and the summaries
+  are not persisted, because they contain model output.
+- The score (`tool-call-quality-v1`) is tool-eval-bench's quality score out of
+  100. Responsiveness and reliability are published as separate dimensions, so a
+  fast model that misuses tools never outranks a slower one that uses them
+  correctly. Failed safety-critical scenarios are listed in
+  `tool_calling.safety_failures`.
+- The sample is invalid unless all 69 scenarios are graded. It stays provisional
+  if tool-eval-bench excludes scenarios because of server failures.
+
+It is not part of the automatic queue because of its duration. In the
+sequential suite it is optional: with **Include tool calling** checked, every
+llama.cpp or tool-capable Ollama chat model gets its own entry for this protocol
+besides the text one, and its results card is separate.
+
+`mydgx-cyber-knowledge-v1` measures the cybersecurity knowledge of chat models
+with [FAITH](https://github.com/cisco-foundation-ai/faith) (Cisco's Foundation
+AI Test Harness, Apache-2.0) 1.0.0, pinned by commit in the protocol and in
+`config/components.env`. It is installed from **Components**; without it the
+protocol does not appear. It runs a fixed, deterministic subset of seven cases:
+
+| Case | FAITH benchmark | Group | Metric | Questions |
+|---|---|---|---|---|
+| CyberMetric | `cybermetric-500` | knowledge | accuracy | 80 |
+| CTIBench MCQ | `ctibench-mcqa` | knowledge | accuracy | 80 |
+| SecBench | `secbench-mcqa-eng` | knowledge | accuracy | 40 |
+| SecEval | `seceval` | knowledge | accuracy | 40 |
+| CTIBench RCM (CWE) | `ctibench-rcm` | analysis | accuracy | 40 |
+| CTIBench VSP (CVSS) | `ctibench-vsp` | analysis | `mean_cvss_score` | 40 |
+| CTIBench ATE (ATT&CK) | `ctibench-ate` | analysis | `micro_f1` | 20 |
+
+- It uses temperature `0`, seed `42`, zero-shot (`n_shot=0`), 8192 output tokens
+  per question and one request at a time. Each case is one sample; the full run
+  takes 30 to 60 minutes with the DGX's llama.cpp model. There is no warmup and a
+  single repetition is measured.
+- Only loopback endpoints are accepted. No API key is used.
+- It works offline. The installer downloads the datasets at pinned revisions
+  (CTIBench `9237e163…`, SecEval `205dab7b…`) into a dedicated cache and clones
+  local mirrors of CyberMetric and SecBench, verifying the commit. During the
+  run, `HF_HUB_OFFLINE`, `HF_DATASETS_OFFLINE` and `url.<mirror>.insteadOf`
+  prevent any download. CTIBench is licensed CC-BY-NC-SA-4.0.
+- FAITH tries to kill GPU processes with `sudo kill -9` when it finishes. MyDGX
+  neutralizes this with two shims (`nvidia-smi` and `sudo` that only return an
+  error) at the front of `PATH`, so it never touches other processes.
+- The process starts with a clean environment, `HOME` in a temporary directory
+  that is deleted afterwards, and no inherited variables.
+- Only each case's aggregate metrics are stored (score, questions, proper format,
+  token-limit halts, mean tokens). Questions and model answers are not persisted.
+- A sample is invalid if FAITH does not evaluate every question of the case or
+  more than 10% of requests fail.
+- The score (`cyber-knowledge-mean-v1`) is the mean of the seven cases out of
+  100. Knowledge and analysis means are published separately. A case without a
+  valid result counts as 0 and makes the score provisional.
+
+It is not part of the automatic queue either. In the sequential suite,
+**Include cybersecurity** adds it to every llama.cpp or Ollama chat model.
+
+### Benchmark report
+
+**Download report** generates a Markdown file with each model's latest valid run
+for text, tool calling and cybersecurity: a summary table, per-protocol detail
+and the methodology. It names the device model, GPU, memory and architecture, but
+not the hostname, IP or any model answers.
+
+**Publish to GitHub** only appears when the DGX has `BENCHMARK_REPORT_GITHUB_REPO`
+and `BENCHMARK_REPORT_GITHUB_TOKEN` set (see [configuration](configuracion.md)).
+It asks you to type `PUBLICAR INFORME`, creates or updates
+`BENCHMARK_REPORT_GITHUB_PATH/mydgx-benchmarks-YYYY-MM-DD.md` on the configured
+branch and only talks to `api.github.com`. The token never leaves the backend.
+
 The suite includes:
 
 - one warm-up sample per case, excluded from the score;
@@ -302,10 +394,10 @@ Loaded profiles use `profile:PROFILE_ID:MODEL_ID`.
 `POST /api/benchmarks/suite`
 
 ```json
-{"repetitions": 3}
+{"repetitions": 3, "optional_protocols": ["tool-calling", "cyber"]}
 ```
 
-Returns `suite_id` and `job_id`. It rejects the start if there is another job, active
+`optional_protocols` is optional and empty by default. Returns `suite_id` and `job_id`. It rejects the start if there is another job, active
 llama.cpp inference, another suite, or no pending model.
 
 ### Stop and restore
@@ -339,6 +431,14 @@ The server limits the bundle to 10 MiB and validates schema, checksum, fingerpri
 protocol, and maximum counts. Imported runs are flagged and do not
 overwrite existing results.
 
+### Report
+
+`GET /api/benchmarks/report` returns `filename`, `content` (Markdown), `sha256` and
+`github_enabled`.
+
+`POST /api/benchmarks/report/publish` with `{"confirm": "PUBLICAR INFORME"}`
+uploads it to GitHub. It answers 409 when publishing is not configured.
+
 ### Cancel
 
 `POST /api/jobs/JOB_ID/cancel`
@@ -358,7 +458,18 @@ BENCHMARK_RELEASE_IDLE_OLLAMA=true
 
 `BENCHMARK_AUTO_AFTER_DOWNLOAD` is replaced by `BENCHMARK_AUTO_NEW_MODELS`.
 
-No additional keys are needed.
+Benchmarks need no keys. Only publishing the report to GitHub uses a token, which
+goes in the DGX's `.env`:
+
+```dotenv
+BENCHMARK_REPORT_GITHUB_REPO=owner/repo
+BENCHMARK_REPORT_GITHUB_BRANCH=main
+BENCHMARK_REPORT_GITHUB_PATH=benchmarks
+BENCHMARK_REPORT_GITHUB_TOKEN=YOUR_GITHUB_TOKEN
+```
+
+Use a fine-grained token limited to that repository with
+**Contents: read and write**.
 
 ## Security and privacy
 
@@ -370,6 +481,10 @@ No additional keys are needed.
   vectors, scores, and orders, never queries or documents.
 - In vision, neither the response nor a copy of the generated fixture is saved.
 - In TTS, no audio or transcription is saved; only hashes and metrics.
+- Tool calling and cybersecurity store no conversations, questions or answers;
+  only aggregate metrics.
+- The benchmark report only contains aggregates. The GitHub token is never
+  returned, never written to the audit log and never sent to any other host.
 - The model card is truncated and goes through redaction before import.
 - An imported bundle is untrusted information and never runs code.
 - Private repositories may be identifiable by their name; review the

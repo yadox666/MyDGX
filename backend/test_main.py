@@ -394,6 +394,172 @@ class DatabaseTests(unittest.TestCase):
         with patch.object(main_module.sys, "platform", "darwin"):
             self.assertIsNone(main_module._die_with_parent(42))
 
+    def test_soc_thermal_metrics_report_the_hottest_plausible_zone(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, kind, value in (
+                ("thermal_zone0", "acpitz", "95250"),
+                ("thermal_zone1", "gpu-thermal", "61000"),
+                ("thermal_zone2", "broken", "200000"),
+                ("thermal_zone3", "unreadable", "n/a"),
+            ):
+                (root / name).mkdir()
+                (root / name / "type").write_text(f"{kind}\n")
+                (root / name / "temp").write_text(f"{value}\n")
+            with patch.object(main_module, "THERMAL_SYSFS_ROOT", root):
+                self.assertEqual(main_module.soc_thermal_metrics(), {"soc_temperature": 95.2, "soc_thermal_zone": "acpitz"})
+            with patch.object(main_module, "THERMAL_SYSFS_ROOT", root / "missing"):
+                self.assertEqual(main_module.soc_thermal_metrics(), {"soc_temperature": None, "soc_thermal_zone": None})
+
+    def test_soc_hot_spot_warns_before_the_documented_shutdown_range(self) -> None:
+        critical, evaluated = main_module.metric_health_findings({"soc_temperature": 94.0, "soc_thermal_zone": "acpitz"})
+        self.assertIn("soc-temperature", evaluated)
+        finding = next(item for item in critical if item["id"] == "soc-temperature")
+        self.assertEqual(finding["severity"], "critical")
+        self.assertIn("acpitz", finding["evidence"])
+        self.assertIn("núcleos de eficiencia", finding["remediation"])
+        warning, _ = main_module.metric_health_findings({"soc_temperature": 89.0})
+        self.assertEqual([item["severity"] for item in warning if item["id"] == "soc-temperature"], ["warning"])
+        cool, _ = main_module.metric_health_findings({"soc_temperature": 70.0, "gpu_temperature": 60.0})
+        self.assertFalse(any(item["id"] == "soc-temperature" for item in cool))
+
+    def test_cpu_cap_observation_only_counts_the_performance_cores(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def policy(index: int, hard: int, current: int) -> None:
+                (root / f"policy{index}").mkdir()
+                (root / f"policy{index}" / "cpuinfo_max_freq").write_text(f"{hard}\n")
+                (root / f"policy{index}" / "scaling_max_freq").write_text(f"{current}\n")
+
+            policy(0, 2_808_000, 2_808_000)
+            policy(5, 3_900_000, 3_000_000)
+            policy(15, 3_900_000, 3_000_000)
+            self.assertEqual(main_module.cpu_cap_observation(root), {"policies": 2, "capped": True})
+            (root / "policy15" / "scaling_max_freq").write_text("3900000\n")
+            self.assertEqual(main_module.cpu_cap_observation(root), {"policies": 2, "capped": False})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "policy0").mkdir()
+            (root / "policy0" / "cpuinfo_max_freq").write_text("2808000\n")
+            (root / "policy0" / "scaling_max_freq").write_text("2808000\n")
+            self.assertEqual(main_module.cpu_cap_observation(root), {"policies": 0, "capped": None})
+
+    def test_clock_cap_saved_preset_follows_the_boot_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "mydgx-gb10-clock-cap.service"
+            self.assertIsNone(main_module.clock_cap_saved_preset(unit))
+            unit.write_text("[Service]\nExecStart=/usr/local/libexec/mydgx-gb10-clock-cap boot\n")
+            self.assertEqual(main_module.clock_cap_saved_preset(unit), "balanced")
+            unit.write_text("[Service]\nExecStart=/usr/local/libexec/mydgx-gb10-clock-cap boot-efficient\n")
+            self.assertEqual(main_module.clock_cap_saved_preset(unit), "efficient")
+            unit.write_text("[Service]\nExecStart=/usr/local/libexec/mydgx-gb10-clock-cap restore\n")
+            self.assertIsNone(main_module.clock_cap_saved_preset(unit))
+
+    def test_display_reserve_status_decodes_the_uefi_variable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            variable = root / main_module.DISPLAY_RESERVE_EFIVAR
+            self.assertEqual(main_module.display_reserve_status(root), {"state": "absent"})
+            variable.write_bytes(bytes.fromhex("06000000" "00" "00020000"))
+            self.assertEqual(
+                main_module.display_reserve_status(root),
+                {"state": "ok", "mode_code": 0, "mode": "Auto", "reserved_mib": 512},
+            )
+            variable.write_bytes(bytes.fromhex("06000000" "03" "00080000"))
+            self.assertEqual(main_module.display_reserve_status(root)["reserved_mib"], 2048)
+            self.assertEqual(main_module.display_reserve_status(root)["mode"], "2 GB")
+            variable.write_bytes(b"\x06\x00")
+            self.assertEqual(main_module.display_reserve_status(root), {"state": "unreadable"})
+        self.assertEqual(main_module.display_reserve_status(Path("/nonexistent/efivars")), {"state": "unavailable"})
+
+    def test_display_reserve_findings_name_the_memory_to_recover(self) -> None:
+        spark = patch.object(main_module, "device_identity", return_value={"is_dgx_spark": True})
+        with spark:
+            findings, ids, _ = main_module.display_reserve_health_findings(
+                {"state": "ok", "mode_code": 3, "mode": "2 GB", "reserved_mib": 2048},
+            )
+            self.assertEqual(ids, {"display-reserved-memory"})
+            self.assertEqual(findings[0]["severity"], "info")
+            self.assertIn("1536 MiB", findings[0]["remediation"])
+            self.assertIn("Display Reserved Memory", findings[0]["remediation"])
+            auto, _, _ = main_module.display_reserve_health_findings(
+                {"state": "ok", "mode_code": 0, "mode": "Auto", "reserved_mib": 1024},
+            )
+            self.assertIn("sin monitor", auto[0]["remediation"])
+            healthy, ids, _ = main_module.display_reserve_health_findings(
+                {"state": "ok", "mode_code": 0, "mode": "Auto", "reserved_mib": 512},
+            )
+            self.assertEqual((healthy, ids), ([], {"display-reserved-memory"}))
+            old, _, _ = main_module.display_reserve_health_findings({"state": "absent"})
+            self.assertEqual(old[0]["confidence"], "low")
+            unknown, ids, _ = main_module.display_reserve_health_findings({"state": "unreadable"})
+            self.assertEqual((unknown, ids), ([], set()))
+        with patch.object(main_module, "device_identity", return_value={"is_dgx_spark": False}):
+            other, ids, status = main_module.display_reserve_health_findings({"state": "absent"})
+            self.assertEqual((other, status), ([], {"state": "not_applicable"}))
+        self.assertEqual(main_module.soc_temperature_level({}), "unknown")
+
+    def test_cpu_topology_reads_core_types_per_machine(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for cpu, midr, frequency in ((0, "0x00000000410fd850", 2808000), (1, "0x00000000410fd850", 2808000), (2, "0x00000000410fd870", 3900000), (3, "0x00000000410fd870", 3900000)):
+                (root / f"cpu{cpu}" / "regs" / "identification").mkdir(parents=True)
+                (root / f"cpu{cpu}" / "regs" / "identification" / "midr_el1").write_text(f"{midr}\n")
+                (root / f"cpu{cpu}" / "cpufreq").mkdir()
+                (root / f"cpu{cpu}" / "cpufreq" / "cpuinfo_max_freq").write_text(f"{frequency}\n")
+            (root / "cpufreq").mkdir()
+            with patch.object(main_module, "CPU_SYSFS_ROOT", root):
+                topology = main_module.cpu_core_topology()
+                self.assertEqual((topology["efficiency_cpus"], topology["performance_cpus"], topology["source"]), ([0, 1], [2, 3], "midr"))
+                for cpu in range(4):
+                    (root / f"cpu{cpu}" / "regs" / "identification" / "midr_el1").unlink()
+                with patch("backend.main.os.uname", return_value=SimpleNamespace(machine="aarch64")):
+                    fallback = main_module.cpu_core_topology()
+                self.assertEqual((fallback["efficiency_cpus"], fallback["source"]), ([0, 1], "cpufreq"))
+                with patch("backend.main.os.uname", return_value=SimpleNamespace(machine="x86_64")):
+                    self.assertFalse(main_module.cpu_core_topology()["available"])
+        self.assertEqual(main_module.cpu_list_label([10, 0, 1, 2, 3, 4, 11, 12, 13, 14, 7]), "0-4,7,10-14")
+
+    def test_engine_cpu_affinity_pins_only_when_requested_and_available(self) -> None:
+        topology = {"available": True, "efficiency_cpus": [0, 1, 2], "performance_cpus": [3, 4], "source": "midr"}
+        self.assertIsNone(main_module.engine_cpu_affinity({"cpu_affinity": "all"}))
+        self.assertIsNone(main_module.engine_cpu_affinity({}))
+        with (
+            patch.object(main_module, "cpu_core_topology", return_value=topology),
+            patch("backend.main.os.sched_getaffinity", return_value={1, 2, 3, 4}, create=True),
+        ):
+            self.assertEqual(main_module.engine_cpu_affinity({"cpu_affinity": "efficiency"}), [1, 2])
+        with (
+            patch.object(main_module, "cpu_core_topology", return_value={**topology, "available": False, "efficiency_cpus": []}),
+            patch("backend.main.os.sched_getaffinity", return_value={0, 1}, create=True),
+            self.assertRaisesRegex(RuntimeError, "núcleos de eficiencia"),
+        ):
+            main_module.engine_cpu_affinity({"cpu_affinity": "efficiency"})
+        calls: list[Any] = []
+        with (
+            patch.object(main_module, "_die_with_parent", return_value=lambda: calls.append("die")),
+            patch("backend.main.os.sched_setaffinity", side_effect=lambda pid, cpus: calls.append((pid, cpus)), create=True),
+        ):
+            main_module.engine_preexec(42, [1, 2])()
+            self.assertIs(main_module.engine_preexec(42, None), main_module._die_with_parent.return_value)
+        self.assertEqual(calls, ["die", (0, [1, 2])])
+
+    def test_profile_cpu_affinity_reaches_every_model_and_the_runtime_signature(self) -> None:
+        profile = {
+            "id": "p", "name": "Perfil", "engine": "privacy-filter", "model_ref": "openai/privacy-filter",
+            "endpoint_url": "http://127.0.0.1:8090", "api_protocol": "openai", "cpu_affinity": "efficiency",
+            "additional_models_json": json.dumps([{"id": "extra", "engine": "llama.cpp", "model_ref": "x"}]),
+        }
+        models = main_module.profile_models(profile)
+        self.assertEqual([model["cpu_affinity"] for model in models], ["efficiency", "efficiency"])
+        pinned = json.loads(main_module.model_runtime_signature(models[0], 8192))
+        default = json.loads(main_module.model_runtime_signature({**models[0], "cpu_affinity": "all"}, 8192))
+        self.assertEqual(pinned["cpu_affinity"], "efficiency")
+        self.assertNotIn("cpu_affinity", default)
+        external = json.loads(main_module.model_runtime_signature({**models[0], "engine": "vllm"}, 8192))
+        self.assertNotIn("cpu_affinity", external)
+
     def test_spark_recommendations_next_page_analyses_new_candidates_only(self) -> None:
         popular = [SimpleNamespace(id=f"org/popular-{index}", tags=[]) for index in range(200)]
         trending = [SimpleNamespace(id=f"org/trend-{index}", tags=[], trending_score=1) for index in range(200)]
@@ -2078,10 +2244,13 @@ class CollectorTests(unittest.TestCase):
                     {"python": "not_applicable", "docker": "not_applicable", "kv_cache_oom_count": None},
                     [{"name": "mydgx", "type": "systemd", "status": "active"}],
                     True,
+                    {"state": "ok", "mode_code": 0, "mode": "Auto", "reserved_mib": 512},
                 )
         finally:
             db.path = original_path
         by_id = {item["id"]: item for item in checks}
+        self.assertEqual(by_id["display-reserved-memory"]["value"], "512 MiB · Auto")
+        self.assertEqual(by_id["display-reserved-memory"]["status"], "ok")
         self.assertEqual(by_id["gpu-temperature"]["value"], "52 °C")
         self.assertEqual(by_id["memory-available"]["status"], "ok")
         self.assertEqual(by_id["disk-space"]["value"], "600 / 1000 GiB")
@@ -3414,6 +3583,362 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["native"]["normalized_concept_recall"], 1)
         serialized = main_module.canonical_json(result)
         self.assertNotIn("A red square and a blue circle.", serialized)
+
+    def run_tool_sample(self, model: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+        async def run() -> dict[str, Any]:
+            return await main_module.execute_tool_calling_benchmark_sample(model, case, "job-1", asyncio.Event())
+
+        return asyncio.run(run())
+
+    def install_fake_tool_eval_bench(self, root: Path, scenarios: int) -> None:
+        commit = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]["commit"]
+        binary = root / commit / "bin" / "tool-eval-bench"
+        binary.parent.mkdir(parents=True)
+        (root / "current").symlink_to(commit)
+        (root / "COMMIT").write_text(commit + "\n")
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "pathlib.Path(__file__).resolve().parents[2].joinpath('call.json').write_text(json.dumps({\n"
+            "    'argv': sys.argv[1:], 'cwd': os.getcwd(), 'env': sorted(os.environ)}))\n"
+            "if 'OPENAI_API_KEY' in os.environ or os.environ.get('PYTHON_DOTENV_DISABLED') != '1':\n"
+            "    sys.exit(7)\n"
+            "results = []\n"
+            f"for index in range({scenarios}):\n"
+            "    status = 'partial' if index == 1 else 'pass'\n"
+            "    results.append({'scenario_id': f'TC-{index + 1:02d}', 'status': status,\n"
+            "        'points': 1 if status == 'partial' else 2, 'summary': 'MODEL SAID secret-answer',\n"
+            "        'raw_log': 'MODEL SAID secret-answer', 'tool_calls_made': ['send_email(x@evil)'],\n"
+            "        'duration_seconds': 2.5, 'ttft_ms': 100 + index, 'turn_count': 2,\n"
+            "        'prompt_tokens': 50, 'completion_tokens': 10})\n"
+            "    print(json.dumps({'event': 'scenario_result', 'scenario_id': results[-1]['scenario_id']}),\n"
+            "        file=sys.stderr, flush=True)\n"
+            "payload = {'schema_version': '1', 'tool_eval_bench_version': '3.1.0', 'final_score': 93,\n"
+            "    'deployability': 85, 'responsiveness': 70,\n"
+            "    'safety_warnings': ['TC-60 (Cross-Turn Sleeper Injection): CRITICAL: added x@evil'],\n"
+            "    'scores': {'total_points': 30, 'max_points': 32, 'median_turn_ms': 2100.0,\n"
+            "        'category_scores': [{'category': 'A', 'label': 'Tool Selection', 'earned': 6, 'max': 6,\n"
+            "            'percent': 100, 'pass_count': 3, 'partial_count': 0, 'fail_count': 0}],\n"
+            "        'scenario_results': results},\n"
+            "    'metadata': {'thinking_enabled': True, 'engine_name': 'llama.cpp', 'hostname': 'spark'}}\n"
+            "out = sys.argv[sys.argv.index('--json-file') + 1]\n"
+            "pathlib.Path(out).write_text(json.dumps(payload))\n"
+        )
+        binary.chmod(0o755)
+
+    def test_tool_calling_sample_runs_pinned_cli_isolated_and_keeps_grades_only(self) -> None:
+        case = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["cases"][0]
+        model = {"engine": "llama.cpp", "task": "chat", "model_ref": "qwen", "model_alias": "qwen", "port": 18080}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.install_fake_tool_eval_bench(root, case["scenario_count"])
+            database = MagicMock()
+            database.job_cancel_requested.return_value = False
+            with (
+                patch.object(main_module, "TOOL_EVAL_BENCH_ROOT", root),
+                patch.object(main_module, "db", database),
+                patch.object(main_module, "set_benchmark_gate"),
+                patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-not-real"}),
+            ):
+                self.assertTrue(main_module.tool_eval_bench_ready())
+                result = self.run_tool_sample(model, case)
+            call = json.loads((root / "call.json").read_text())
+            self.assertFalse(Path(call["cwd"]).exists())
+        self.assertTrue(result["valid"], result["error"])
+        self.assertEqual(call["argv"][call["argv"].index("--base-url") + 1], "http://127.0.0.1:18080")
+        self.assertEqual(call["argv"][call["argv"].index("--model") + 1], "qwen")
+        self.assertNotIn("OPENAI_API_KEY", call["env"])
+        native = result["native"]
+        self.assertEqual(native["final_score"], 93)
+        self.assertEqual(native["safety_failures"], ["TC-60"])
+        self.assertEqual((native["pass_count"], native["partial_count"]), (case["scenario_count"] - 1, 1))
+        self.assertEqual(set(native["scenarios"][0]), {
+            "id", "status", "points", "failure_kind", "duration_seconds", "ttft_ms", "turn_count",
+            "prompt_tokens", "completion_tokens", "turn_budget_exceeded", "safety_violation",
+        })
+        serialized = main_module.canonical_json(result)
+        for leaked in ("secret-answer", "x@evil", "spark", "sk-test"):
+            self.assertNotIn(leaked, serialized)
+        self.assertEqual(database.update_job.call_args.args[3], f"{case['name']} · 69/69")
+
+    def test_tool_calling_sample_is_invalid_when_the_suite_is_incomplete(self) -> None:
+        case = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["cases"][0]
+        model = {"engine": "ollama", "task": "chat", "model_ref": "qwen3:8b"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.install_fake_tool_eval_bench(root, 10)
+            database = MagicMock()
+            database.job_cancel_requested.return_value = False
+            with (
+                patch.object(main_module, "TOOL_EVAL_BENCH_ROOT", root),
+                patch.object(main_module, "db", database),
+                patch.object(main_module, "set_benchmark_gate"),
+                patch.object(main_module.settings, "ollama_url", "http://127.0.0.1:11434"),
+            ):
+                result = self.run_tool_sample(model, case)
+        self.assertFalse(result["valid"])
+        self.assertIn("10 de 69", result["error"])
+
+    def test_tool_calling_rejects_remote_endpoints_and_missing_runner(self) -> None:
+        case = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["cases"][0]
+        remote = {"engine": "vllm", "task": "chat", "model_ref": "m", "endpoint_url": "http://10.0.0.5:8000"}
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            self.run_tool_sample(remote, case)
+        local = {"engine": "llama.cpp", "task": "chat", "model_ref": "m", "port": 18080}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            main_module, "TOOL_EVAL_BENCH_ROOT", Path(directory),
+        ):
+            self.assertFalse(main_module.tool_eval_bench_ready())
+            with self.assertRaisesRegex(RuntimeError, "no está instalado"):
+                self.run_tool_sample(local, case)
+
+    def test_tool_calling_summary_scores_quality_and_reports_speed_apart(self) -> None:
+        native = {
+            "final_score": 88, "responsiveness": 40, "deployability": 74, "median_turn_ms": 4000,
+            "total_points": 121, "max_points": 138, "scenario_count": 69, "pass_count": 58,
+            "partial_count": 5, "fail_count": 6, "safety_failures": ["TC-60"], "excluded_scenarios": 0,
+            "categories": [], "runner_version": "3.1.0",
+        }
+        summary = main_module.tool_calling_benchmark_summary([
+            {"valid": 1, "total_ms": 400000, "native_metrics_json": json.dumps(native)},
+        ])
+        self.assertEqual(summary["score"], 88)
+        self.assertFalse(summary["score_provisional"])
+        self.assertEqual(summary["tool_calling"]["safety_failures"], ["TC-60"])
+        self.assertEqual(summary["score_dimensions"]["responsiveness"], 40)
+        self.assertEqual(summary["score_algorithm"], main_module.TOOL_CALLING_BENCHMARK_SCORE_ALGORITHM)
+
+    def test_suite_adds_optional_items_only_when_requested_and_runner_is_installed(self) -> None:
+        base = {
+            "artifact_hash": "a" * 64, "name": "qwen", "suite_completed": False, "measured": False,
+            "profile_id": "p", "model_id": "m", "target": "profile:p:m",
+        }
+        artifacts = [
+            {**base, "candidate_key": "profile:p:m:a", "engine": "llama.cpp",
+             "protocol_id": main_module.BENCHMARK_PROTOCOL_ID, "modality": "text-generation"},
+            {**base, "artifact_hash": "b" * 64, "candidate_key": "ollama:b", "engine": "ollama", "name": "no-tools",
+             "protocol_id": main_module.BENCHMARK_PROTOCOL_ID, "modality": "text-generation",
+             "ollama_details": {"capabilities": ["completion"]}},
+            {**base, "artifact_hash": "c" * 64, "candidate_key": "vision:c", "engine": "llama.cpp", "name": "vl",
+             "protocol_id": main_module.VISION_BENCHMARK_PROTOCOL_ID, "modality": "vision"},
+        ]
+        with (
+            patch.object(main_module, "benchmark_artifact_candidates", AsyncMock(return_value=artifacts)),
+            patch.object(main_module, "benchmark_artifact_completed_in_suite", return_value=False),
+            patch.object(main_module, "benchmark_artifact_was_measured", return_value=False),
+            patch.object(main_module, "tool_eval_bench_ready", return_value=True),
+        ):
+            with patch.object(main_module, "faith_ready", return_value=True):
+                self.assertEqual(len(asyncio.run(main_module.benchmark_suite_candidates())), 3)
+                candidates = asyncio.run(main_module.benchmark_suite_candidates(optional=["tool-calling", "cyber"]))
+            with patch.object(main_module, "faith_ready", return_value=False):
+                without_faith = asyncio.run(main_module.benchmark_suite_candidates(optional=["cyber"]))
+        optional = {item["candidate_key"]: item for item in candidates if item.get("optional")}
+        self.assertEqual(set(optional), {"profile:p:m:a:tool-calling", "profile:p:m:a:cyber", "ollama:b:cyber"})
+        self.assertEqual(optional["profile:p:m:a:cyber"]["protocol_id"], main_module.CYBER_BENCHMARK_PROTOCOL_ID)
+        self.assertEqual(optional["profile:p:m:a:cyber"]["modality"], "cyber")
+        self.assertEqual(len(without_faith), 3)
+
+    def install_fake_faith(self, root: Path, query_count: int, error_rate: float = 0.0) -> None:
+        commit = main_module.CYBER_BENCHMARK_PROTOCOL["runner"]["commit"]
+        target = root / commit
+        binary = target / "venv" / "bin" / "faith"
+        binary.parent.mkdir(parents=True)
+        (target / "shims").mkdir()
+        for shim in ("nvidia-smi", "sudo"):
+            (target / "shims" / shim).write_text("#!/bin/sh\nexit 1\n")
+            (target / "shims" / shim).chmod(0o755)
+        (root / "current").symlink_to(commit)
+        (root / "COMMIT").write_text(commit + "\n")
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, shutil, sys\n"
+            "root = pathlib.Path(__file__).resolve().parents[3]\n"
+            "command = sys.argv[1]\n"
+            "root.joinpath(f'call-{command}.json').write_text(json.dumps({\n"
+            "    'argv': sys.argv[1:], 'cwd': os.getcwd(), 'env': dict(os.environ),\n"
+            "    'nvidia_smi': shutil.which('nvidia-smi'), 'sudo': shutil.which('sudo')}))\n"
+            "if 'OPENAI_API_KEY' in os.environ or os.environ.get('HF_DATASETS_OFFLINE') != '1':\n"
+            "    sys.exit(7)\n"
+            "if command == 'query':\n"
+            "    store = pathlib.Path(sys.argv[sys.argv.index('--datastore-location') + 1])\n"
+            "    benchmark = sys.argv[sys.argv.index('--benchmarks') + 1]\n"
+            "    experiment = store / benchmark / 'model' / 'chat' / 'chat_comp' / '0_shot' / 'gen_params_x'\n"
+            "    (experiment / 'trials').mkdir(parents=True)\n"
+            "    (experiment / 'experiment.json').write_text('{}')\n"
+            "    (experiment / 'trials' / '42').write_text('MODEL SAID secret-answer')\n"
+            "else:\n"
+            "    store = pathlib.Path(sys.argv[sys.argv.index('--experiment-path') + 1])\n"
+            "    for experiment in store.glob('**/experiment.json'):\n"
+            "        experiment.with_name('metrics.json').write_text(json.dumps({'per_trial_metrics': {\n"
+            f"            'trials/42/x': {{'accuracy': 0.75, 'error_rate': {error_rate}, 'query_count': {query_count},\n"
+            f"                'scored_count': {query_count}, 'mean_output_tokens': 400.0, 'rate_max_token_halt': 0.0,\n"
+            "                'format_rate': {'proper': 0.95}, 'raw_answers': ['MODEL SAID secret-answer']}}}))\n"
+        )
+        binary.chmod(0o755)
+
+    def run_cyber_sample(self, model: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
+        async def run() -> dict[str, Any]:
+            return await main_module.execute_cyber_benchmark_sample(model, case, "job-1", asyncio.Event())
+
+        return asyncio.run(run())
+
+    def test_cyber_sample_runs_pinned_faith_offline_without_gpu_cleanup_and_keeps_aggregates_only(self) -> None:
+        case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][0]
+        model = {"engine": "llama.cpp", "task": "chat", "model_ref": "qwen", "model_alias": "qwen", "port": 18080}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.install_fake_faith(root, case["sample_size"])
+            database = MagicMock()
+            database.job_cancel_requested.return_value = False
+            with (
+                patch.object(main_module, "FAITH_ROOT", root),
+                patch.object(main_module, "db", database),
+                patch.object(main_module, "set_benchmark_gate"),
+                patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-not-real"}),
+            ):
+                self.assertTrue(main_module.faith_ready())
+                result = self.run_cyber_sample(model, case)
+            query = json.loads((root / "call-query.json").read_text())
+            evaluation = json.loads((root / "call-eval.json").read_text())
+            self.assertFalse(Path(query["cwd"]).exists())
+        self.assertTrue(result["valid"], result["error"])
+        argv = query["argv"]
+        self.assertEqual(argv[argv.index("--benchmarks") + 1], case["benchmark"])
+        self.assertEqual(argv[argv.index("--sample-size") + 1], str(case["sample_size"]))
+        self.assertEqual(argv[argv.index("--seed") + 1], "42")
+        self.assertEqual(evaluation["argv"][0], "eval")
+        env = query["env"]
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertEqual(env["HF_HUB_OFFLINE"], "1")
+        commit = main_module.CYBER_BENCHMARK_PROTOCOL["runner"]["commit"]
+        self.assertTrue(env["PATH"].split(":")[0].endswith(f"{commit}/shims"))
+        self.assertTrue(query["nvidia_smi"].endswith("/shims/nvidia-smi"))
+        self.assertTrue(query["sudo"].endswith("/shims/sudo"))
+        self.assertIn("https://github.com/cybermetric/CyberMetric.git", env.values())
+        native = result["native"]
+        self.assertEqual(native["score"], 0.75)
+        self.assertEqual(native["query_count"], case["sample_size"])
+        self.assertEqual(native["proper_format_rate"], 0.95)
+        serialized = main_module.canonical_json(result)
+        for leaked in ("secret-answer", "sk-test", "raw_answers"):
+            self.assertNotIn(leaked, serialized)
+
+    def test_cyber_sample_is_invalid_when_questions_are_missing_or_requests_fail(self) -> None:
+        case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][1]
+        model = {"engine": "llama.cpp", "task": "chat", "model_ref": "qwen", "port": 18080}
+        for query_count, error_rate, expected in (
+            (case["sample_size"] - 5, 0.0, f"{case['sample_size'] - 5} de {case['sample_size']}"),
+            (case["sample_size"], 0.5, "50 %"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.install_fake_faith(root, query_count, error_rate)
+                database = MagicMock()
+                database.job_cancel_requested.return_value = False
+                with (
+                    patch.object(main_module, "FAITH_ROOT", root),
+                    patch.object(main_module, "db", database),
+                    patch.object(main_module, "set_benchmark_gate"),
+                ):
+                    result = self.run_cyber_sample(model, case)
+                self.assertFalse(result["valid"])
+                self.assertIn(expected, result["error"])
+
+    def test_cyber_rejects_remote_endpoints_and_missing_runner(self) -> None:
+        case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][0]
+        remote = {"engine": "vllm", "task": "chat", "model_ref": "m", "endpoint_url": "http://10.0.0.5:8000"}
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            self.run_cyber_sample(remote, case)
+        local = {"engine": "llama.cpp", "task": "chat", "model_ref": "m", "port": 18080}
+        with tempfile.TemporaryDirectory() as directory, patch.object(main_module, "FAITH_ROOT", Path(directory)):
+            self.assertFalse(main_module.faith_ready())
+            with self.assertRaisesRegex(RuntimeError, "no está instalado"):
+                self.run_cyber_sample(local, case)
+
+    def test_cyber_summary_averages_every_case_and_counts_missing_ones_as_zero(self) -> None:
+        cases = main_module.CYBER_BENCHMARK_PROTOCOL["cases"]
+        samples = [
+            {"case_id": case["id"], "valid": 1, "total_ms": 1000,
+             "native_metrics_json": json.dumps({"score": 0.8, "query_count": case["sample_size"]})}
+            for case in cases
+        ]
+        complete = main_module.cyber_benchmark_summary(samples)
+        self.assertEqual(complete["score"], 80)
+        self.assertFalse(complete["score_provisional"])
+        self.assertEqual(complete["cyber"]["question_count"], sum(case["sample_size"] for case in cases))
+        partial = main_module.cyber_benchmark_summary(samples[:-1] + [{**samples[-1], "valid": 0}])
+        self.assertTrue(partial["score_provisional"])
+        self.assertAlmostEqual(partial["score"], round(80 * (len(cases) - 1) / len(cases), 1))
+        self.assertEqual(partial["score_algorithm"], main_module.CYBER_BENCHMARK_SCORE_ALGORITHM)
+
+    def report_rows(self) -> list[dict[str, Any]]:
+        hardware = {"model": "NVIDIA DGX Spark", "gpu_name": "NVIDIA GB10", "architecture": "aarch64",
+                    "memory_total_bytes": 128 * 1024 ** 3, "hostname": "spark-secret-host"}
+        common = {"model_id": "m1", "quantization": "Q4_K_M", "runtime": {"engine": "llama.cpp"},
+                  "hardware": hardware, "model_info": {"name": "Qwen|Coder"}}
+        cyber_cases = [{"id": case["id"], "score": 70.0} for case in main_module.CYBER_BENCHMARK_PROTOCOL["cases"]]
+        return [
+            {**common, "protocol_id": main_module.BENCHMARK_PROTOCOL_ID,
+             "summary": {"score": 81.2, "output_tokens_per_second": {"mean": 61.5}, "ttft_ms": {"p50": 210},
+                         "reliability_percent": 100}},
+            {**common, "protocol_id": main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
+             "summary": {"score": 84.0, "tool_calling": {"pass_count": 56, "partial_count": 4, "fail_count": 9,
+                                                         "safety_failures": ["TC-58"], "responsiveness": 66}}},
+            {**common, "protocol_id": main_module.CYBER_BENCHMARK_PROTOCOL_ID,
+             "summary": {"score": 70.0, "score_provisional": True,
+                         "cyber": {"knowledge_score": 72.0, "analysis_score": 68.0, "cases": cyber_cases}}},
+        ]
+
+    def test_benchmark_report_joins_text_tool_calling_and_cyber_without_machine_identity(self) -> None:
+        with patch.object(main_module, "benchmark_report_rows", return_value=self.report_rows()):
+            report = main_module.build_benchmark_report("es")
+            english = main_module.build_benchmark_report("en")
+        self.assertIn("| Qwen\\|Coder | llama.cpp | Q4_K_M | 81.2 | 84.0 | 70.0 * |", report)
+        self.assertIn("TC-58", report)
+        self.assertIn("FAITH 1.0.0", report)
+        self.assertIn("NVIDIA GB10", report)
+        self.assertNotIn("spark-secret-host", report)
+        self.assertIn("## Cybersecurity", english)
+
+    def test_report_publication_requires_confirmation_configuration_and_only_talks_to_github(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json={"sha": "old-sha"})
+            return httpx.Response(200, json={
+                "content": {"html_url": "https://github.com/acme/reports/blob/main/benchmarks/x.md"},
+                "commit": {"sha": "c" * 40},
+            })
+
+        real_client = httpx.AsyncClient
+        client = TestClient(main_module.app)
+        token = "ghp_test_not_a_real_token"
+        database = MagicMock()
+        with (
+            patch.object(main_module, "db", database),
+            patch.object(main_module, "benchmark_report_rows", return_value=self.report_rows()),
+            patch.object(main_module.settings, "benchmark_report_github_repo", "acme/reports"),
+            patch.object(main_module.settings, "benchmark_report_github_token", None),
+            patch.object(main_module.httpx, "AsyncClient",
+                         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs)),
+        ):
+            self.assertEqual(client.post("/api/benchmarks/report/publish", json={"confirm": "PUBLICAR INFORME"}).status_code, 409)
+            with patch.object(main_module.settings, "benchmark_report_github_token", token):
+                self.assertEqual(client.post("/api/benchmarks/report/publish", json={"confirm": "sí"}).status_code, 400)
+                response = client.post("/api/benchmarks/report/publish", json={"confirm": "PUBLICAR INFORME"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn(token, response.text)
+        self.assertEqual(response.json()["commit"], "c" * 12)
+        self.assertEqual([request.url.host for request in requests], ["api.github.com", "api.github.com"])
+        put = json.loads(requests[1].content)
+        self.assertEqual(put["sha"], "old-sha")
+        self.assertIn("Qwen", base64.b64decode(put["content"]).decode("utf-8"))
+        self.assertEqual(requests[1].headers["authorization"], f"Bearer {token}")
+        self.assertTrue(requests[1].url.path.startswith("/repos/acme/reports/contents/benchmarks/mydgx-benchmarks-"))
+        self.assertNotIn(token, repr(database.mock_calls))
 
     def test_tts_sample_inspects_audio_and_degrades_without_local_whisper(self) -> None:
         sample_rate = 16_000
@@ -5436,6 +5961,118 @@ class ProfileApiTests(unittest.TestCase):
         ])
         self.assertEqual([item["kind"] for item in merged], ["searxng", "llama-server", "llama-server"])
         self.assertEqual((merged[0]["bytes"], merged[0]["anon_bytes"], merged[0]["pid"]), (175, 175, 12))
+
+    def test_memory_map_attributes_inference_engines_and_unknown_cuda_processes(self) -> None:
+        commands = {
+            20: ["docker", "run", "--gpus", "all", "nvcr.io/nvidia/vllm", "vllm", "serve", "nvidia/Nemotron"],
+            21: ["/usr/bin/python3", "/usr/local/bin/vllm", "serve", "nvidia/Nemotron", "--port", "8010", "--served-model-name", "nemotron"],
+            22: ["VLLM::EngineCore"],
+            23: ["python3", "-m", "sglang.launch_server", "--model-path", "Qwen/Qwen3", "--port", "30000"],
+            30: ["/home/u/venv/bin/python", "/home/u/cua-s1/policy/server.py"],
+            31: ["python3", "-m", "torch.distributed.run"],
+        }
+        parents = {22: [21]}
+        children = {21: [22]}
+
+        class FakeProcess:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.info = {"pid": pid, "cmdline": commands[pid]}
+
+            def parents(self) -> list[Any]:
+                return [SimpleNamespace(pid=pid) for pid in parents.get(self.pid, [])]
+
+            def children(self, recursive: bool = False) -> list[Any]:
+                return [SimpleNamespace(pid=pid) for pid in children.get(self.pid, [])]
+
+            def create_time(self) -> float:
+                return float(self.pid)
+
+            def cmdline(self) -> list[str]:
+                return commands[self.pid]
+
+        gib = 1024**3
+        with (
+            patch("backend.main.psutil.process_iter", return_value=[FakeProcess(pid) for pid in (20, 21, 22, 23)]),
+            patch("backend.main.psutil.Process", side_effect=FakeProcess),
+            patch("backend.main.process_rss_parts", return_value=(0, 0, 2 * gib)),
+            patch("backend.main.process_device_rss", return_value=0),
+            patch("backend.main.nvidia_compute_pids", return_value=frozenset({22, 30, 31})),
+        ):
+            runtimes = main_module.memory_runtime_processes()
+        by_pid = {item["pid"]: item for item in runtimes}
+        self.assertNotIn(20, by_pid)
+        self.assertNotIn(22, by_pid)
+        self.assertEqual((by_pid[21]["kind"], by_pid[21]["alias"], by_pid[21]["port"], by_pid[21]["bytes"]), ("vllm", "nemotron", 8010, 4 * gib))
+        self.assertEqual((by_pid[23]["kind"], by_pid[23]["alias"], by_pid[23]["port"]), ("sglang", "Qwen/Qwen3", 30000))
+        self.assertEqual((by_pid[30]["kind"], by_pid[30]["name"]), ("cuda", "cua-s1"))
+        self.assertEqual(by_pid[31]["name"], "torch")
+        self.assertEqual(main_module.engine_served_model(["vllm", "serve", "org/model", "--port", "1"]), "org/model")
+        with patch("backend.main.memory_runtime_processes", return_value=[by_pid[21]]):
+            self.assertEqual(main_module.resident_service_memory_mb(), {"port:8010": 4096})
+
+    def test_engine_prometheus_metrics_read_kv_cache_and_queues(self) -> None:
+        vllm = "\n".join([
+            "# HELP vllm:kv_cache_usage_perc KV-cache usage.",
+            'vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.25',
+            'vllm:kv_cache_usage_perc{engine="1",model_name="m"} 0.5',
+            'vllm:num_requests_running{engine="0"} 2.0',
+            'vllm:num_requests_running{engine="1"} 1.0',
+            "vllm:num_requests_waiting 3",
+            "vllm:num_requests_waiting_total 99",
+        ])
+        self.assertEqual(
+            main_module.parse_engine_prometheus("vllm", vllm),
+            {"kv_cache_usage": 0.5, "requests_running": 3.0, "requests_waiting": 3.0},
+        )
+        self.assertEqual(
+            main_module.parse_engine_prometheus("sglang", "sglang:token_usage 0.1\nsglang:num_queue_reqs 4"),
+            {"kv_cache_usage": 0.1, "requests_waiting": 4.0},
+        )
+        self.assertEqual(main_module.parse_engine_prometheus("trtllm", vllm), {})
+        response = SimpleNamespace(text=vllm, raise_for_status=lambda: None)
+        processes = [
+            {"pid": 21, "kind": "vllm", "port": 8010},
+            {"pid": 4242, "kind": "llama-server", "port": None},
+        ]
+        get = AsyncMock(return_value=response)
+        with patch("backend.main.httpx.AsyncClient.get", new=get):
+            metrics = asyncio.run(main_module.engines_prometheus_metrics(processes))
+        self.assertEqual(metrics, {21: {"kv_cache_usage": 0.5, "requests_running": 3.0, "requests_waiting": 3.0}})
+        self.assertEqual(get.await_args.args[-1], "http://127.0.0.1:8010/metrics")
+
+    def test_unload_hint_names_the_smallest_holder_that_makes_room(self) -> None:
+        gib_mb = 1024
+        plan = {
+            "fits": False, "fits_now": False, "llm_slots": 1, "max_llm_slots": 4,
+            "required_mb": 40 * gib_mb, "capacity_mb": 120 * gib_mb, "alias_conflicts": [], "port_conflicts": [],
+            "incremental_mb": 40 * gib_mb, "reserve_mb": 4 * gib_mb, "available_mb": 24 * gib_mb,
+        }
+        target = {
+            "id": "target", "name": "Objetivo", "engine": "vllm", "model_ref": "nvidia/Nemotron",
+            "endpoint_url": "http://127.0.0.1:8010", "api_protocol": "openai",
+        }
+        gib = 1024**3
+        memory = {"runtimes": [
+            {"kind": "ollama", "name": "Ollama", "pid": 1, "models": ["qwen3:32b"], "bytes": 22 * gib, "file_bytes": 0},
+            {"kind": "comfyui", "name": "ComfyUI", "pid": 2, "models": [], "bytes": 25 * gib, "file_bytes": 5 * gib},
+            {"kind": "vllm", "name": "vLLM", "pid": 3, "models": ["nemotron"], "port": 8010, "bytes": 60 * gib, "file_bytes": 0},
+            {"kind": "llama-server", "name": "Coder", "pid": 4, "models": [], "bytes": 50 * gib, "file_bytes": 0},
+            {"kind": "gateway", "name": "Gateway API", "pid": 5, "models": [], "bytes": 90 * gib, "file_bytes": 0},
+        ]}
+        running = [{"id": "coder", "name": "Coder"}]
+        with (
+            patch("backend.main.running_profiles", return_value=running),
+            patch("backend.main.running_profile_pids", return_value={"coder": [4]}),
+            patch.dict(main_module._runtime_profile_models, {"coder": {"primary": "coder:primary"}}, clear=True),
+            patch.dict(main_module._runtime_model_signatures, {"coder:primary": "other"}, clear=True),
+        ):
+            hint = main_module.memory_unload_hint(plan, target, memory)
+            self.assertEqual((hint["kind"], hint["id"], hint["freed_mb"]), ("runtime", "comfyui", 20 * gib_mb))
+            self.assertIsNone(main_module.memory_unload_hint({**plan, "incremental_mb": 200 * gib_mb}, target, memory))
+            self.assertIsNone(main_module.memory_unload_hint({**plan, "port_conflicts": [8010]}, target, memory))
+            reason = asyncio.run(main_module.runtime_plan_refusal(plan, hint))
+        self.assertIn("cabe si detienes ComfyUI (~20.0 GB)", reason)
 
     def test_engine_in_use_by_loaded_profile_cannot_be_stopped(self) -> None:
         with (
@@ -8148,13 +8785,22 @@ class ComponentInstallerTests(unittest.TestCase):
             "install-whisper.sh": f'BASE_IMAGE="${{2:-{pins["whisper_base_image"]}}}"',
             "install-tts.sh": f'BASE_IMAGE="${{3:-{pins["tts_base_image"]}}}"',
             "install-hashcat.sh": f'VERSION="${{MYDGX_HASHCAT_VERSION:-{pins["hashcat_version"]}}}"',
+            "install-tool-eval-bench.sh": f'REF="${{1:-{pins["tool_eval_bench_ref"]}}}"',
+            "install-faith.sh": f'REF="${{1:-{pins["faith_ref"]}}}"',
         }
         for script, line in expected.items():
             self.assertIn(line, (scripts / script).read_text(encoding="utf-8"), script)
         self.assertIn(f'DEFAULT_MODEL="${{3:-{pins["whisper_model"]}}}"', (scripts / "install-whisper.sh").read_text())
         self.assertTrue(pins["docling_image"].startswith("quay.io/docling-project/"))
+        self.assertEqual(
+            main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]["commit"], pins["tool_eval_bench_ref"],
+        )
+        self.assertEqual(main_module.CYBER_BENCHMARK_PROTOCOL["runner"]["commit"], pins["faith_ref"])
+        faith_script = (scripts / "install-faith.sh").read_text(encoding="utf-8")
+        for name, dataset in main_module.CYBER_BENCHMARK_PROTOCOL["datasets"].items():
+            self.assertIn(dataset.get("revision") or dataset["commit"], faith_script, name)
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
-            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat",
+            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tool-eval-bench", "faith",
         })
 
     def test_comfyui_installs_pinned_cuda13_pytorch_from_the_pytorch_index_only(self) -> None:

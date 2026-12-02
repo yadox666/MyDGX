@@ -37,12 +37,63 @@ or `ACTIVAR SERVICIOS`, is audited, and posts a notification.
 ### GB10 clock cap
 
 On a detected GB10, Settings shows a **GB10 clock cap** switch. After a
-confirmation it limits the GPU to 2200 MHz and the CPU to 2808 MHz immediately,
-and a boot service applies the same limits again on the next boot. Turning it
-off, also after a confirmation, restores factory clocks and removes that
-service. It does not reboot and does not change the kernel. The program is
-copied when the systemd services are installed; until that install has been
-run, the switch does nothing.
+confirmation it puts a ceiling on the GPU and limits the performance cores
+(Cortex-X925) to 3000 MHz immediately, and a boot service applies the same
+limits again on the next boot. The efficiency cores (Cortex-A725, 2808 MHz at
+most) are left alone: below that frequency the scheduler moves busy threads onto
+them and speed drops. Turning it off, also after a confirmation, restores
+factory clocks and removes that service. It does not reboot and does not change
+the kernel. The program is copied when the systemd services are installed;
+until that install has been run, the switch does nothing.
+
+The GPU ceiling has two options:
+
+- **Balanced, 2200 MHz.** The default, and the previous behavior.
+- **Efficient, 1800 MHz.** Token generation is bound by memory bandwidth, not
+  clock. In the measurements on the
+  [NVIDIA forum](https://forums.developer.nvidia.com/t/lets-optimize-dgx-spark/387929),
+  going from 2200 to about 1800 MHz uses roughly 8% less energy per token and
+  generates 2% slower. Prefill does scale with clock, so long prompts notice it.
+
+Changing the option while the limit is on asks for confirmation and applies it
+again right away.
+
+### Display memory reserved by the firmware
+
+The firmware sets aside part of unified memory for the display: 2 GB by default.
+Since firmware OTA2610 it is configurable, and **Auto** reserves only 512 MiB
+when no monitor is connected at boot. Health reads the UEFI variable
+`NvidiaDispFrmStatus`, which the firmware republishes on every boot, and shows
+the reserved size under Memory. If it is larger than 512 MiB, an informational
+finding says how many MiB you would recover and how: choose Auto in UEFI under
+Advanced > Advanced Menu > Display Reserved Memory, or boot without a monitor if
+Auto is already selected. If the variable does not exist, the firmware is
+probably older than OTA2610. MyDGX only reads the variable; it never writes
+firmware settings.
+
+### SoC hot spot and CPU affinity
+
+`nvidia-smi` only reports the GPU temperature. On some DGX Spark units the SoC
+`acpitz` zones reach 95-97 °C and the machine powers off without logs while the
+GPU reads 60-70 °C. MyDGX reads the maximum of `/sys/class/thermal` on every
+sample and shows it as **SoC hot spot** on the dashboard, in Telemetry and in
+Health. Health warns from 88 °C and turns critical from 93 °C.
+
+If it climbs, improve ventilation and apply the GB10 clock cap first: it brings
+the Cortex-X925 cores down to 3000 MHz and is usually enough. If it is not,
+the profile editor offers the experimental **Engine CPU affinity** option, which
+pins llama.cpp and Privacy Filter to the Cortex-A725 cores. MyDGX detects those
+cores on each machine, from each CPU's `midr_el1` or, when that is missing, from
+its maximum frequency. It does not affect vLLM, Ollama or external endpoints,
+because MyDGX does not launch those processes. It applies when each model
+starts.
+
+The cost is real: the whole engine runs on slower cores. On the NVIDIA forum,
+vLLM was 43% slower with the whole process pinned; pinning only its
+`EngineCore` thread had no cost, but MyDGX does not pin individual threads.
+Measure with a benchmark before and after. It is a stopgap: if a unit heats up
+much faster than an identical one under the same load, the likely cause is the
+thermal paste or heatsink contact, and it is worth asking for a check or an RMA.
 
 ## Server and access
 
@@ -203,6 +254,10 @@ Internal logs (*Logs* and `logs/`) are always stored in Spanish.
 | `BENCHMARK_QUEUE_POLL_SECONDS` | `20` | How often the queue is checked. |
 | `BENCHMARK_QUEUE_MAX_AGE_HOURS` | `24` | Maximum age of a queue entry. |
 | `BENCHMARK_RELEASE_IDLE_OLLAMA` | `true` | Unloads idle Ollama models before measuring. |
+| `BENCHMARK_REPORT_GITHUB_REPO` | empty | `owner/name` repository where **Publish to GitHub** uploads the benchmark report. Empty disables publishing. |
+| `BENCHMARK_REPORT_GITHUB_BRANCH` | `main` | Branch the report is written to. |
+| `BENCHMARK_REPORT_GITHUB_PATH` | `benchmarks` | Repository folder for the reports (`mydgx-benchmarks-YYYY-MM-DD.md`). |
+| `BENCHMARK_REPORT_GITHUB_TOKEN` | empty | Fine-grained token with **Contents: read and write** on that repository only. It goes in the DGX's `.env` only; it is never returned or logged. |
 
 ## Deployment variables
 

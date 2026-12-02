@@ -27,7 +27,14 @@ combinations that do not fit.
 - Real-time telemetry: GPU, CPU, unified memory, temperature, power draw,
   network, and disk, with configurable history.
 - **Memory map**: what is using memory (profiles, Ollama, services,
-  system, and page cache) and how much is truly free.
+  system, and page cache) and how much is truly free. It also shows vLLM,
+  SGLang and TensorRT-LLM servers started outside MyDGX, with the model they
+  serve, and any other process with a CUDA context that `nvidia-smi` lists.
+  For vLLM and SGLang, the detail adds KV cache usage and running and queued
+  requests, read from their `/metrics`.
+- When a profile does not fit only because free memory is short, its card says
+  what to stop so it fits: the smallest profile or service that frees enough
+  on its own.
 - Inference consumption per model over the last hour.
 - Recent activity of jobs and downloads.
 

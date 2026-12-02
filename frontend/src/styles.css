@@ -1001,6 +1001,11 @@ input { height: 36px; padding: 0 11px; }
 .capacity-editor strong, .additional-models-heading strong { font-size: calc(14px * var(--font-scale)); }
 .capacity-editor small, .additional-models-heading small { color: var(--text-muted); font-size: calc(13px * var(--font-scale)); }
 .capacity-editor > .checkbox { grid-column: 1 / -1; }
+.cpu-affinity-editor .cpu-affinity-notes { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); }
+.cpu-affinity-notes p { margin: 0; line-height: 1.45; }
+.cpu-affinity-warning { align-items: flex-start; border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border)); }
+.cpu-affinity-warning > div { display: flex; flex-direction: column; gap: 6px; }
+.badge.cpu-affinity { color: #a8660b; background: color-mix(in srgb, var(--amber) 16%, transparent); }
 .additional-models-editor { display: flex; flex-direction: column; gap: 10px; }
 .additional-models-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .additional-models-heading > div { display: flex; flex-direction: column; gap: 4px; }
@@ -1746,6 +1751,11 @@ select { height: 34px; min-width: 170px; padding: 0 30px 0 10px; }
 .benchmark-summary-grid small { color: var(--text-muted); font-size: calc(13px * var(--font-scale)); text-transform: uppercase; letter-spacing: .06em; }
 .benchmark-summary-grid strong { overflow-wrap: anywhere; font-size: calc(20px * var(--font-scale)); }
 .benchmark-summary-grid span { color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); }
+.benchmark-summary-grid > .benchmark-tool-categories { grid-column: span 2; }
+.benchmark-tool-categories dl { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 14px; }
+.benchmark-tool-categories dl span { display: flex; justify-content: space-between; gap: 8px; }
+.benchmark-tool-categories dt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.benchmark-tool-categories dd { margin: 0; font-variant-numeric: tabular-nums; color: var(--text); }
 .benchmark-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .benchmark-chart { min-width: 0; padding: 16px 12px 6px; box-shadow: none; }
 .benchmark-chart > div:first-child { padding: 0 4px 10px; display: flex; flex-direction: column; gap: 3px; }

@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Apply or remove the GB10 clock cap. Fixed limits only: GPU 2200 MHz, CPU 2808 MHz.
-# The dashboard may call "apply" and "clear". systemd calls "boot" and "restore".
+# Apply or remove the GB10 clock cap. Fixed limits only: GPU 2200 MHz (balanced) or
+# 1800 MHz (efficient), and 3000 MHz on the Cortex-X925 cores.
+# The dashboard may call "apply", "apply-efficient" and "clear".
+# systemd calls "boot", "boot-efficient" and "restore".
 # No reboot, no kernel change, no package install.
 set -euo pipefail
 
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 unset LD_LIBRARY_PATH LD_PRELOAD
 
-# Ceiling, not a pinned clock: the GPU may idle below 2200 MHz.
-GPU_LOCK_RANGE="0,2200"
-CPU_CAP_KHZ="2808000"
+# Ceilings, not pinned clocks: the GPU may idle below them.
+GPU_BALANCED_RANGE="0,2200"
+GPU_EFFICIENT_RANGE="0,1800"
+# Only policies whose hardware maximum is above this are capped. The Cortex-A725
+# cores top out at 2808 MHz; below that the scheduler moves busy threads onto them.
+CPU_CAP_KHZ="3000000"
 UNIT_NAME="mydgx-gb10-clock-cap.service"
 UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
 SELF="/usr/local/libexec/mydgx-gb10-clock-cap"
@@ -22,12 +27,20 @@ fail() {
 }
 
 if [[ "$#" -ne 1 ]]; then
-  echo "Uso: mydgx-gb10-clock-cap apply|boot|restore|clear" >&2
+  echo "Uso: mydgx-gb10-clock-cap apply|apply-efficient|boot|boot-efficient|restore|clear" >&2
   exit 2
 fi
 ACTION="$1"
 case "$ACTION" in
-  apply|boot|restore|clear) ;;
+  apply|boot)
+    GPU_LOCK_RANGE="$GPU_BALANCED_RANGE"
+    BOOT_ACTION="boot"
+    ;;
+  apply-efficient|boot-efficient)
+    GPU_LOCK_RANGE="$GPU_EFFICIENT_RANGE"
+    BOOT_ACTION="boot-efficient"
+    ;;
+  restore|clear) ;;
   *)
     echo "Acción no permitida" >&2
     exit 2
@@ -72,14 +85,11 @@ each_policy() {
   max="$(tr -cd '0-9' <"$policy/cpuinfo_max_freq")"
   [[ "$max" =~ ^[0-9]+$ ]] || return 1
   if [[ "$mode" == "cap" ]]; then
-    target="$CPU_CAP_KHZ"
-    if (( target > max )); then
-      target="$max"
-    fi
+    (( max > CPU_CAP_KHZ )) || return 2
     if [[ -f "$policy/auto_select" ]]; then
       printf '0\n' >"$policy/auto_select" || return 1
     fi
-    printf '%s\n' "$target" >"$policy/scaling_max_freq"
+    printf '%s\n' "$CPU_CAP_KHZ" >"$policy/scaling_max_freq"
   else
     printf '%s\n' "$max" >"$policy/scaling_max_freq" || return 1
     if [[ -f "$policy/auto_select" ]]; then
@@ -89,15 +99,20 @@ each_policy() {
 }
 
 cap_cpu() {
-  local policy found=0
+  local policy capped=0 status
   shopt -s nullglob
   for policy in "$CPU_BASE"/policy[0-9]*; do
     [[ "$policy" =~ ^/sys/devices/system/cpu/cpufreq/policy[0-9]+$ ]] || continue
-    each_policy "$policy" cap || return 1
-    found=1
+    status=0
+    each_policy "$policy" cap || status=$?
+    case "$status" in
+      0) capped=1 ;;
+      2) ;;
+      *) return 1 ;;
+    esac
   done
   shopt -u nullglob
-  [[ "$found" -eq 1 ]]
+  [[ "$capped" -eq 1 ]]
 }
 
 restore_cpu() {
@@ -143,9 +158,9 @@ trap cleanup EXIT
 
 write_unit() {
   tmp="$(mktemp "${UNIT_PATH}.XXXXXX")"
-  cat >"$tmp" <<'EOF'
+  cat >"$tmp" <<EOF
 [Unit]
-Description=MyDGX GB10 clock cap (GPU max 2200 MHz, CPU 2808 MHz)
+Description=MyDGX GB10 clock cap (GPU max ${GPU_LOCK_RANGE#0,} MHz, Cortex-X925 max $((CPU_CAP_KHZ / 1000)) MHz)
 After=nvidia-persistenced.service
 Wants=nvidia-persistenced.service
 Before=mydgx.service
@@ -155,7 +170,7 @@ StartLimitBurst=10
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/libexec/mydgx-gb10-clock-cap boot
+ExecStart=/usr/local/libexec/mydgx-gb10-clock-cap ${BOOT_ACTION}
 ExecStop=/usr/local/libexec/mydgx-gb10-clock-cap restore
 Restart=on-failure
 RestartSec=5
@@ -169,7 +184,7 @@ EOF
 }
 
 case "$ACTION" in
-  boot)
+  boot|boot-efficient)
     hold_lock
     apply_clocks
     ;;
@@ -177,7 +192,7 @@ case "$ACTION" in
     hold_lock
     restore_clocks
     ;;
-  apply)
+  apply|apply-efficient)
     hold_lock
     write_unit
     systemctl daemon-reload
@@ -187,7 +202,8 @@ case "$ACTION" in
       fail "No se pudo guardar el límite para el próximo arranque"
     fi
     release_lock
-    if ! systemctl start "$UNIT_NAME"; then
+    # restart, not start: an active RemainAfterExit unit ignores start, so a new preset would not apply.
+    if ! systemctl restart "$UNIT_NAME"; then
       systemctl disable "$UNIT_NAME" || true
       systemctl stop "$UNIT_NAME" || true
       hold_lock

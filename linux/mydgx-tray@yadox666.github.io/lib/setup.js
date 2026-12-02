@@ -4,6 +4,7 @@ import Gio from 'gi://Gio';
 import * as Config from './config.js';
 import {_, fmt} from './i18n.js';
 import {execute, findProgram, shellQuote} from './process.js';
+import {identityArguments} from './ssh.js';
 
 // Non-UI steps of the Spark setup assistant, ported from SparkSetup.swift in MyDGXTray.
 
@@ -526,7 +527,7 @@ function runRemote(profile, command, {input = null, timeoutSeconds = 20} = {}) {
         throw Errors.missingKeyPair();
     return execute([
         program('ssh'), ...sshOptions(profile),
-        '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-i', identity,
+        '-o', 'BatchMode=yes', ...identityArguments(identity),
         `${profile.ssh.user}@${profile.ssh.host}`, command,
     ], {input, timeoutSeconds});
 }

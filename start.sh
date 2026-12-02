@@ -921,9 +921,14 @@ autodiscover_health_config() {
       [[ -f "$pub" ]] || continue
       private="${pub%.pub}"
       [[ -f "$private" && ! -L "$private" ]] || continue
+      agent_option=()
+      if ssh-keygen -y -P '' -f "$private" >/dev/null 2>&1; then
+        agent_option=(-o IdentityAgent=none)
+      fi
       if ssh \
         -F /dev/null \
         -o BatchMode=yes \
+        ${agent_option[@]+"${agent_option[@]}"} \
         -o IdentitiesOnly=yes \
         -o ConnectTimeout=3 \
         -o StrictHostKeyChecking=yes \

@@ -1,7 +1,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import {RUN_DIR, expandHome, knownHostsFor} from './config.js';
+import {RUN_DIR, expandHome, knownHostsFor, readTextFile} from './config.js';
 import {_} from './i18n.js';
 import {findProgram, runCommand, shellQuote} from './process.js';
 
@@ -58,6 +58,42 @@ export async function selectEndpoint(connection) {
     return null;
 }
 
+/** True unless the file is a readable private key without passphrase; unknown formats count as encrypted. */
+export function privateKeyIsEncrypted(path) {
+    const text = readTextFile(expandHome(path)) ?? '';
+    if (!text.includes('PRIVATE KEY-----') || text.includes('ENCRYPTED'))
+        return true;
+    const body = text.match(/-----BEGIN OPENSSH PRIVATE KEY-----([\s\S]*?)-----END OPENSSH PRIVATE KEY-----/);
+    if (!body)
+        return false;
+    try {
+        const bytes = GLib.base64_decode(body[1].replace(/\s+/g, ''));
+        const magic = 'openssh-key-v1\0';
+        if (new TextDecoder().decode(bytes.slice(0, magic.length)) !== magic)
+            return true;
+        const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(magic.length);
+        const start = magic.length + 4;
+        return new TextDecoder().decode(bytes.slice(start, start + length)) !== 'none';
+    } catch {
+        return true;
+    }
+}
+
+/**
+ * -i for the profile's key. A key without passphrase skips the session agent: GNOME's
+ * gcr-ssh-agent loads the same key from ~/.ssh at login and may refuse to sign with it
+ * ("agent refused operation"), and ssh never falls back to the file. Encrypted keys need
+ * the agent the assistant unlocked them in.
+ */
+export function identityArguments(path) {
+    const expanded = expandHome(path);
+    const args = ['-o', 'IdentitiesOnly=yes'];
+    if (!privateKeyIsEncrypted(expanded))
+        args.push('-o', 'IdentityAgent=none');
+    args.push('-i', expanded);
+    return args;
+}
+
 export function baseArguments(connection, endpoint) {
     const args = [
         '-o', 'BatchMode=yes',
@@ -67,7 +103,7 @@ export function baseArguments(connection, endpoint) {
         '-p', String(endpoint?.port ?? connection.ssh.port),
     ];
     if (connection.ssh.identityFile)
-        args.push('-o', 'IdentitiesOnly=yes', '-i', expandHome(connection.ssh.identityFile));
+        args.push(...identityArguments(connection.ssh.identityFile));
     return args;
 }
 

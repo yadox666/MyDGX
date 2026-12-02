@@ -420,6 +420,16 @@ if [[ -n "$identity" ]]; then
 elif [[ "$INTERACTIVE" != "1" ]]; then
   die "Se necesita una identidad SSH o --interactive." "An SSH identity or --interactive is required."
 fi
+# A key without passphrase skips the session agent: it may hold the same key and refuse to
+# sign with it ("agent refused operation"), and ssh does not fall back to the file.
+identity_args=()
+if [[ -n "$identity" ]]; then
+  identity_args=(-o IdentitiesOnly=yes)
+  if ssh-keygen -y -P '' -f "$identity" >/dev/null 2>&1; then
+    identity_args+=(-o IdentityAgent=none)
+  fi
+  identity_args+=(-i "$identity")
+fi
 
 selected_port=""
 seen_ports=""
@@ -543,13 +553,12 @@ for candidate in "${port_candidates[@]}"; do
     break
   elif ssh \
       -o BatchMode=yes \
-      -o IdentitiesOnly=yes \
+      "${identity_args[@]}" \
       -o ConnectTimeout=5 \
       -o ConnectionAttempts=1 \
       -o StrictHostKeyChecking=yes \
       -o "UserKnownHostsFile=$deploy_known_hosts" \
       -o GlobalKnownHostsFile=/dev/null \
-      -i "$identity" \
       -p "$candidate" \
       "$ssh_user@$host" true 2>/dev/null; then
     selected_port="$candidate"
@@ -586,7 +595,7 @@ ssh_args=(
   -p "$ssh_port"
 )
 if [[ -n "$identity" ]]; then
-  ssh_args+=(-o IdentitiesOnly=yes -i "$identity")
+  ssh_args+=("${identity_args[@]}")
 fi
 if [[ "$INTERACTIVE" == "1" ]]; then
   [[ -t 0 && -t 1 ]] || die "--interactive requiere una terminal." "--interactive requires a terminal."

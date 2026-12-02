@@ -423,10 +423,7 @@ enum SparkSetup {
         }
         return try await run(
             "/usr/bin/ssh",
-            sshOptions(profile) + [
-                "-o", "BatchMode=yes",
-                "-o", "IdentitiesOnly=yes",
-                "-i", identity,
+            sshOptions(profile) + ["-o", "BatchMode=yes"] + SSHBootstrap.identityArguments(identity) + [
                 "\(profile.ssh.user)@\(profile.ssh.host)",
                 command,
             ],

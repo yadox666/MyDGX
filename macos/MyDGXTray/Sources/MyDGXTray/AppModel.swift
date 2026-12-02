@@ -3044,10 +3044,7 @@ final class AppModel: ObservableObject {
             "-p", String(endpoint?.port ?? profile.ssh.port),
         ]
         if !profile.ssh.identityFile.isEmpty {
-            arguments += [
-                "-o", "IdentitiesOnly=yes",
-                "-i", NSString(string: profile.ssh.identityFile).expandingTildeInPath,
-            ]
+            arguments += SSHBootstrap.identityArguments(profile.ssh.identityFile)
         }
         return arguments
     }

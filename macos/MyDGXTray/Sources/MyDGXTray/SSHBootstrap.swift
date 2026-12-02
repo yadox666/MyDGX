@@ -11,6 +11,41 @@ enum SSHBootstrap {
         string: "https://docs.nvidia.com/dgx/dgx-spark/first-boot.html"
     )!
 
+    /// True unless the file is a readable private key without passphrase; unknown formats count as encrypted.
+    static func privateKeyIsEncrypted(at path: String) -> Bool {
+        let expanded = NSString(string: path).expandingTildeInPath
+        guard let text = try? String(contentsOfFile: expanded, encoding: .utf8),
+              text.contains("PRIVATE KEY-----"), !text.contains("ENCRYPTED") else {
+            return true
+        }
+        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
+        let end = "-----END OPENSSH PRIVATE KEY-----"
+        guard let start = text.range(of: begin), let stop = text.range(of: end, range: start.upperBound..<text.endIndex) else {
+            return false
+        }
+        let body = text[start.upperBound..<stop.lowerBound].filter { !$0.isWhitespace }
+        guard let data = Data(base64Encoded: String(body)) else { return true }
+        let bytes = [UInt8](data)
+        let magic = Array("openssh-key-v1\0".utf8)
+        guard bytes.count > magic.count + 4, Array(bytes[0..<magic.count]) == magic else { return true }
+        let length = bytes[magic.count..<magic.count + 4].reduce(0) { $0 << 8 | Int($1) }
+        let cipherStart = magic.count + 4
+        guard length > 0, cipherStart + length <= bytes.count else { return true }
+        return String(decoding: bytes[cipherStart..<cipherStart + length], as: UTF8.self) != "none"
+    }
+
+    /// -i for the profile's key. A key without passphrase skips the session agent, which may hold
+    /// the same key and refuse to sign with it ("agent refused operation"); ssh never falls back to
+    /// the file. Encrypted keys need the agent the assistant unlocked them in.
+    static func identityArguments(_ path: String) -> [String] {
+        let expanded = NSString(string: path).expandingTildeInPath
+        var arguments = ["-o", "IdentitiesOnly=yes"]
+        if !privateKeyIsEncrypted(at: expanded) {
+            arguments += ["-o", "IdentityAgent=none"]
+        }
+        return arguments + ["-i", expanded]
+    }
+
     static func generateKeyPair(profileID: String, alias: String) throws -> String {
         try SupportLayout.install()
         let privateKey = SupportLayout.keys.appendingPathComponent(profileID)
@@ -96,13 +131,11 @@ enum SSHBootstrap {
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = [
+        process.arguments = identityArguments(privateKey) + [
             "-o", "BatchMode=yes",
-            "-o", "IdentitiesOnly=yes",
             "-o", "ConnectTimeout=10",
             "-o", "UserKnownHostsFile=\(SupportLayout.knownHosts.path)",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-i", privateKey,
             "-p", String(profile.ssh.port),
             "\(profile.ssh.user)@\(profile.ssh.host)",
             "true",
@@ -134,13 +167,11 @@ enum SSHBootstrap {
         let output = Pipe()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = [
+        process.arguments = identityArguments(privateKey) + [
             "-o", "BatchMode=yes",
-            "-o", "IdentitiesOnly=yes",
             "-o", "ConnectTimeout=10",
             "-o", "UserKnownHostsFile=\(SupportLayout.knownHosts.path)",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-i", privateKey,
             "-p", String(profile.ssh.port),
             "\(profile.ssh.user)@\(profile.ssh.host)",
             "cat /sys/devices/virtual/dmi/id/sys_vendor 2>/dev/null || true; "
@@ -239,13 +270,11 @@ enum SSHBootstrap {
                 break
         PY
         """
-        process.arguments = [
+        process.arguments = identityArguments(privateKey) + [
             "-o", "BatchMode=yes",
-            "-o", "IdentitiesOnly=yes",
             "-o", "ConnectTimeout=10",
             "-o", "UserKnownHostsFile=\(SupportLayout.knownHosts.path)",
             "-o", "StrictHostKeyChecking=yes",
-            "-i", privateKey,
             "-p", String(profile.ssh.port),
             "\(profile.ssh.user)@\(profile.ssh.host)",
             remoteCommand,

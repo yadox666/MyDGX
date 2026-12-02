@@ -727,6 +727,9 @@ build_ssh_opts() {
   fi
   if [ -n "$IDENTITY" ]; then
     SSH_OPTS+=(-o IdentitiesOnly=yes -o "IdentityFile=${IDENTITY}")
+    if ssh-keygen -y -P '' -f "$IDENTITY" >/dev/null 2>&1; then
+      SSH_OPTS+=(-o IdentityAgent=none)
+    fi
   fi
 }
 

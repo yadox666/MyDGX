@@ -633,6 +633,16 @@ async function testDoctor() {
     const mode = Gio.File.new_for_path(key).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
         .get_attribute_uint32('unix::mode') & 0o777;
     check('own loose key tightened to 600', tightened && mode === 0o600, mode.toString(8));
+
+    const plain = GLib.build_filenamev([GLib.get_home_dir(), 'plain-key']);
+    const locked = GLib.build_filenamev([GLib.get_home_dir(), 'locked-key']);
+    GLib.spawn_command_line_sync(`ssh-keygen -q -t ed25519 -N '' -f ${plain}`);
+    GLib.spawn_command_line_sync(`ssh-keygen -q -t ed25519 -N secret-phrase -f ${locked}`);
+    check('key without passphrase skips the agent', !Ssh.privateKeyIsEncrypted(plain) &&
+        Ssh.identityArguments(plain).includes('IdentityAgent=none'));
+    check('encrypted key keeps the agent', Ssh.privateKeyIsEncrypted(locked) &&
+        !Ssh.identityArguments(locked).includes('IdentityAgent=none'));
+    check('unreadable key keeps the agent', Ssh.privateKeyIsEncrypted(`${plain}-missing`));
 }
 
 const loop = new GLib.MainLoop(null, false);

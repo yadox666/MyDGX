@@ -142,9 +142,10 @@ function errorMessage(error) {
 }
 
 export class TrayModel {
-    constructor({notify, launchURI, clipboard, version = '0', applyLanguage = null}) {
+    constructor({notify, launchURI, clipboard, version = '0', extensionDir = null, applyLanguage = null}) {
         this._notifyFn = notify;
         this._version = version;
+        this._extensionDir = extensionDir;
         this._applyLanguage = applyLanguage;
         this.job = null;
         this.updateRelease = null;
@@ -446,7 +447,7 @@ export class TrayModel {
     }
 
     get canUseCodingAgents() {
-        return this.canUseAPI && Config.isDeploySource(this.connection.deployment.sourcePath);
+        return this.canUseAPI && Jobs.canDeploy(this.connection, this._extensionDir);
     }
 
     get panelLabel() {
@@ -1682,9 +1683,7 @@ export class TrayModel {
             return;
         }
         try {
-            const source = Config.expandHome(this.connection.deployment.sourcePath);
-            if (!Config.isDeploySource(source))
-                throw new Error(_('Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh.'));
+            const source = await Jobs.deploymentSource(this.connection, this._extensionDir);
             const mode = active ? ' --active' : '';
             this._launchScript(`${agent.id}.sh`,
                 `export COLORTERM=truecolor\ncd ${shellQuote(source)} && exec ./start.sh ${agent.id}${mode}`);

@@ -499,6 +499,7 @@ export default class MyDGXExtension extends Extension {
         this._source = null;
         this._model = new TrayModel({
             version: this.metadata['version-name'] ?? '0',
+            extensionDir: this.path,
             applyLanguage: language => setLanguage(language, this.path),
             notify: (title, body) => this._notify(title, body),
             launchURI: uri => Gio.AppInfo.launch_default_for_uri(uri, global.create_app_launch_context(0, -1)),

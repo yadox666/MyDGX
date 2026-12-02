@@ -28,7 +28,9 @@ version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["vers
 # Copied folders and zip downloads have no usable git: pack the tree, skipping what .gitignore skips.
 if ! command -v git >/dev/null 2>&1 || ! git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   count="$(python3 "$HERE/scripts/pack-tree.py" "$REPO" "$archive")"
-  printf '%s (copia local)\n' "$version" > "$EXT/source/VERSION"
+  # The extension unpacks the code again only when VERSION changes, so it carries a content hash.
+  digest="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()[:10])' "$archive")"
+  printf '%s (copia local %s)\n' "$version" "$digest" > "$EXT/source/VERSION"
   echo "Sin repositorio git: código de MyDGX empaquetado desde $REPO ($count ficheros)."
   exit 0
 fi

@@ -2343,5 +2343,10 @@
   "Prompt y semilla fijos del protocolo · ábrelos a pantalla completa": "The protocol's fixed prompt and seed · open them full screen",
   "Este run no archivó sus resultados. Los benchmarks de imagen y vídeo nuevos los guardan para compararlos.": "This run did not archive its outputs. New image and video benchmarks keep them for comparison.",
   "Prompt": "Prompt",
-  "Texto que debe aparecer: {text}": "Text that must appear: {text}"
+  "Texto que debe aparecer: {text}": "Text that must appear: {text}",
+  "Según el DGX: {language}": "Following the DGX: {language}",
+  "Idioma del DGX": "DGX language",
+  "Idioma del DGX guardado. Open WebUI lo usará por defecto al reiniciarse.": "DGX language saved. Open WebUI will use it by default after it restarts.",
+  "Idioma del DGX guardado y aplicado.": "DGX language saved and applied.",
+  "Por defecto en el panel, las bandejas, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro.": "Default for the dashboard, the trays, Open WebUI, document OCR and read-aloud. Each user can still choose another."
 }

@@ -78,7 +78,7 @@ import DgxOfflineNotice from "./DgxOfflineNotice";
 import DialogHost from "./DialogHost";
 import { confirmDialog, promptDialog } from "./dialogs";
 import { DgxOfflineError, fetchDgx, useDgxConnection } from "./connection";
-import { language, languageHeader, locale, setLanguagePreference, storedLanguagePreference, t, translateServerText, type LanguagePreference } from "./i18n";
+import { language, languageHeader, locale, rememberSparkLanguage, setLanguagePreference, sparkLanguage, storedLanguagePreference, t, translateServerText, type Language, type LanguagePreference } from "./i18n";
 import {
   Area,
   AreaChart,
@@ -238,6 +238,16 @@ type Config = {
   assistant_model: string;
   benchmark_enabled: boolean;
   benchmark_auto_new_models: boolean;
+  language?: Language;
+};
+
+type SparkLanguageSettings = {
+  language: Language;
+  source: "settings" | "install";
+  openwebui_locale: string;
+  ocr_languages: string[];
+  openwebui_restart_required?: boolean;
+  openwebui_restarted?: boolean;
 };
 
 type GatewayConfig = {
@@ -11204,6 +11214,33 @@ function GroundingSettingsCard({ notify }: { notify: (message: string, error?: b
   </Card>;
 }
 
+function SparkLanguageRow({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [current, setCurrent] = useState<SparkLanguageSettings | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api<SparkLanguageSettings>("/api/settings/language").then(setCurrent).catch((error) => notify(error.message, true));
+  }, [notify]);
+
+  async function choose(next: Language) {
+    if (!current || busy || next === current.language) return;
+    setBusy(true);
+    try {
+      const saved = await api<SparkLanguageSettings>("/api/settings/language", { method: "PUT", body: JSON.stringify({ language: next }) });
+      setCurrent(saved);
+      notify(saved.openwebui_restart_required
+        ? t("Idioma del DGX guardado. Open WebUI lo usará por defecto al reiniciarse.")
+        : t("Idioma del DGX guardado y aplicado."));
+      rememberSparkLanguage(saved.language);
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="settings-row"><div><Server /><span><strong>{t("Idioma del DGX")}</strong><small>{t("Por defecto en el panel, las bandejas, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro.")}</small></span></div><div className="segmented theme-preference"><button disabled={!current || busy} className={current?.language === "es" ? "active" : ""} onClick={() => choose("es")}>{t("Español")}</button><button disabled={!current || busy} className={current?.language === "en" ? "active" : ""} onClick={() => choose("en")}>{t("English")}</button></div></div>;
+}
+
 function SettingsView({ config, themePreference, setThemePreference, notify }: { config: Config | null; themePreference: ThemePreference; setThemePreference: (preference: ThemePreference) => void; notify: (message: string, error?: boolean) => void }) {
   const [languagePreference, setLanguageChoice] = useState<LanguagePreference>(storedLanguagePreference);
   const chooseLanguage = (preference: LanguagePreference) => {
@@ -11250,7 +11287,8 @@ function SettingsView({ config, themePreference, setThemePreference, notify }: {
       <SectionHeading eyebrow={t("PREFERENCIAS")} title={t("Configuración")} />
       <Card>
         <div className="settings-row"><div><Sun /><span><strong>{t("Apariencia")}</strong><small>{t("Sigue el modo del sistema o fija día o noche")}</small></span></div><div className="segmented theme-preference"><button className={themePreference === "system" ? "active" : ""} onClick={() => setThemePreference("system")}>{t("Automático")}</button><button className={themePreference === "light" ? "active" : ""} onClick={() => setThemePreference("light")}>{t("Día")}</button><button className={themePreference === "dark" ? "active" : ""} onClick={() => setThemePreference("dark")}>{t("Noche")}</button></div></div>
-        <div className="settings-row"><div><Languages /><span><strong>{t("Idioma")}</strong><small>{languagePreference === "system" ? t("Según el navegador: {language}", { language: language === "es" ? "Español" : "English" }) : t("Idioma fijo para este navegador")}</small></span></div><div className="segmented theme-preference"><button className={languagePreference === "system" ? "active" : ""} onClick={() => chooseLanguage("system")}>{t("Automático")}</button><button className={languagePreference === "es" ? "active" : ""} onClick={() => chooseLanguage("es")}>{t("Español")}</button><button className={languagePreference === "en" ? "active" : ""} onClick={() => chooseLanguage("en")}>{t("English")}</button></div></div>
+        <div className="settings-row"><div><Languages /><span><strong>{t("Idioma")}</strong><small>{languagePreference !== "system" ? t("Idioma fijo para este navegador") : sparkLanguage() ? t("Según el DGX: {language}", { language: language === "es" ? "Español" : "English" }) : t("Según el navegador: {language}", { language: language === "es" ? "Español" : "English" })}</small></span></div><div className="segmented theme-preference"><button className={languagePreference === "system" ? "active" : ""} onClick={() => chooseLanguage("system")}>{t("Automático")}</button><button className={languagePreference === "es" ? "active" : ""} onClick={() => chooseLanguage("es")}>{t("Español")}</button><button className={languagePreference === "en" ? "active" : ""} onClick={() => chooseLanguage("en")}>{t("English")}</button></div></div>
+        <SparkLanguageRow notify={notify} />
         <div className="settings-row"><div><ShieldCheck /><span><strong>{t("Clave de acceso MyDGX")}</strong><small>{t("Se guarda únicamente en sessionStorage")}</small></span></div><div className="inline-form"><input type="password" value={key} onChange={(event) => setKey(event.target.value)} placeholder={config?.api_key_required ? t("Clave requerida") : t("No configurada")} autoComplete="off" /><button className="button secondary" onClick={saveKey}>{t("Guardar")}</button></div></div>
       </Card>
       <Card className="server-settings">
@@ -11490,6 +11528,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
       ]);
       setModelMetrics(modelMetricsData);
       setConfig(configData);
+      rememberSparkLanguage(configData.language);
       reportError("core", "");
     } catch (requestError) {
       reportError("core", (requestError as Error).message);

@@ -156,6 +156,7 @@ final class SparkSetupWizard: ObservableObject {
     @Published var dashboardPasswordRepeat = ""
     @Published var apiKey = ""
     @Published var apiKeyRepeat = ""
+    @Published var sparkLanguage = AppLanguage.active
     @Published private(set) var components = Set(OptionalComponent.allCases)
 
     let profileID = UUID().uuidString
@@ -232,6 +233,7 @@ final class SparkSetupWizard: ObservableObject {
     /// deploy.sh keeps whatever the Spark already has; these are only asked on the first install.
     var needsDashboardPassword: Bool { facts?.dashboardPasswordSet == false }
     var needsAPIKey: Bool { facts?.apiKeySet == false }
+    var needsSparkLanguage: Bool { facts?.languageSet == false }
 
     nonisolated static func isValidDashboardPassword(_ value: String) -> Bool {
         (12...128).contains(value.count)
@@ -673,6 +675,7 @@ final class SparkSetupWizard: ObservableObject {
         var environment = ProcessInfo.processInfo.environment
         environment["MYDGX_KNOWN_HOSTS"] = SupportLayout.knownHosts.path
         environment["MYDGX_LANGUAGE"] = AppLanguage.active.rawValue
+        if needsSparkLanguage { environment["MYDGX_SPARK_LANGUAGE"] = sparkLanguage.rawValue }
         environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         if offersComponentChoice {
             for component in OptionalComponent.allCases {

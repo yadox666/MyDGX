@@ -1489,5 +1489,6 @@
   "Salida de benchmark no encontrada": "Benchmark output not found",
   "Identificador de benchmark inválido": "Invalid benchmark identifier",
   "No se pudo archivar la salida del benchmark": "Could not archive the benchmark output",
-  "Este protocolo de imagen solo se conserva para el historial; usa mydgx-image-generation-v2": "This image protocol is kept only for history; use mydgx-image-generation-v2"
+  "Este protocolo de imagen solo se conserva para el historial; usa mydgx-image-generation-v2": "This image protocol is kept only for history; use mydgx-image-generation-v2",
+  "Se guardó el idioma, pero no se pudo aplicar a Open WebUI": "The language was saved, but it could not be applied to Open WebUI"
 }

@@ -8,6 +8,7 @@ let translate = text => text;
 let english = null;
 let catalogPath = null;
 let choice = 'system';
+let spark = null;
 
 /** Fallback used only when locale/en.json is missing (gettext of the shell or of prefs). */
 export function setGettext(fn) {
@@ -27,11 +28,21 @@ function loadCatalog() {
     return english;
 }
 
-/** extensionDir: folder that contains locale/en.json; language: 'system', 'es' or 'en'. */
-export function setLanguage(language, extensionDir = null) {
+/**
+ * extensionDir: folder that contains locale/en.json; language: 'system', 'es' or 'en'.
+ * sparkLanguage: the connected Spark's language ('es', 'en' or null), which 'system' follows;
+ * undefined keeps the one already set.
+ */
+export function setLanguage(language, extensionDir = null, sparkLanguage = undefined) {
     if (extensionDir)
         catalogPath = GLib.build_filenamev([extensionDir, 'locale', 'en.json']);
     choice = LANGUAGES.includes(language) ? language : 'system';
+    if (sparkLanguage !== undefined)
+        spark = ['es', 'en'].includes(sparkLanguage) ? sparkLanguage : null;
+}
+
+export function sparkLanguage() {
+    return spark;
 }
 
 export function systemLanguage() {
@@ -41,7 +52,7 @@ export function systemLanguage() {
 
 /** Language the texts are shown in right now: 'es' or 'en'. Also passed to deploy.sh. */
 export function activeLanguage() {
-    return choice === 'system' ? systemLanguage() : choice;
+    return choice === 'system' ? spark ?? systemLanguage() : choice;
 }
 
 export function _(text) {

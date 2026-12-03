@@ -447,6 +447,7 @@ async function setup(request) {
                 env: {
                     MYDGX_KNOWN_HOSTS: Config.knownHostsFor(profile),
                     MYDGX_LANGUAGE: activeLanguage(),
+                    ...(['es', 'en'].includes(request.sparkLanguage) ? {MYDGX_SPARK_LANGUAGE: request.sparkLanguage} : {}),
                     ...(Array.isArray(request.components) ? Setup.componentEnvironment(request.components) : {}),
                 },
                 logStream: log,
@@ -496,7 +497,7 @@ function onTerminate() {
 
 async function main() {
     const request = readRequest();
-    setLanguage(request.language ?? 'system', request.extensionDir);
+    setLanguage(request.language ?? 'system', request.extensionDir, Config.loadSettings().sparkLanguage ?? null);
     const profile = Config.normalizeConnection(request.profile);
     request.profile = profile;
     update({kind: request.kind, profileID: profile.id, alias: profile.alias, pid: ownPid(request)}, true);

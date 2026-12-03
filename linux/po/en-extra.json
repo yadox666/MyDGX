@@ -165,5 +165,8 @@
   "Repite la contraseña del panel": "Repeat the dashboard password",
   "Repite la clave API": "Repeat the API key",
   "El panel pedirá esta contraseña al entrar: entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `.": "The dashboard will ask for this password at sign-in: 12 to 128 characters, without spaces, quotes, \\, $ or `.",
-  "La clave API protege la API del panel; déjala vacía para generar una segura o escribe la tuya (32 a 256 letras, números, - o _).": "The API key protects the dashboard API; leave it empty to generate a strong one or type your own (32 to 256 letters, digits, - or _)."
+  "La clave API protege la API del panel; déjala vacía para generar una segura o escribe la tuya (32 a 256 letras, números, - o _).": "The API key protects the dashboard API; leave it empty to generate a strong one or type your own (32 to 256 letters, digits, - or _).",
+  "Automático (idioma del DGX: %s)": "Automatic (DGX language: %s)",
+  "Idioma del Spark": "Spark language",
+  "Idioma por defecto del panel, esta extensión, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel.": "Default language of the dashboard, this extension, Open WebUI, document OCR and read-aloud. Each user can still choose another; change it in the dashboard Settings."
 }

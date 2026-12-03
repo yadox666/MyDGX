@@ -207,9 +207,31 @@ se traduce la salida de los modelos.
 
 ## Idioma
 
+El Spark tiene un idioma, `es` o `en`. Es el idioma **por defecto**, no
+obligatorio: cada usuario puede elegir otro en el panel, en las bandejas o en
+Open WebUI.
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `MYDGX_LANGUAGE` | el de la instalación | Idioma del Spark. La primera instalación lo pregunta (`deploy.sh`, MyDGXTray y la extensión de GNOME; `MYDGX_SPARK_LANGUAGE` lo indica sin preguntar) y después se cambia en **Configuración → Idioma del DGX**. Un despliegue posterior no lo cambia. Sin valor, se usa el de `/etc/mydgx/components.env` y, si no, inglés. |
+
+Qué sigue al idioma del Spark:
+
+| Componente | Efecto |
+|---|---|
+| Panel web | En *Automático*, se muestra en el idioma del Spark. |
+| MyDGXTray y la extensión de GNOME | En *Automático*, usan el idioma del último Spark conectado. MyDGXTray lo aplica al volver a abrirse; la extensión, al momento. |
+| Open WebUI | Idioma por defecto de la interfaz (`DEFAULT_LOCALE`, se aplica al reiniciar Open WebUI) y de la lectura en voz alta. |
+| OCR de Docling | `es`: EasyOCR en español e inglés; `en`: solo inglés. |
+| Voz (TTS) | Idioma de la lectura cuando la petición no indica otro. |
+| Dictado (Whisper) | Sin cambios: detecta el idioma en cada grabación, para no obligar a todos a dictar en el mismo. |
+
+Si un administrador puso en Open WebUI otro idioma de interfaz, de lectura o de
+OCR, MyDGX lo respeta.
+
 | Dónde | Cómo se elige |
 |---|---|
-| Interfaz web | Idioma del navegador; se cambia con el botón ES/EN de la cabecera o en *Configuración*. |
+| Interfaz web | Idioma del Spark (*Automático*) o el del navegador si aún no lo conoce; se fija para ese navegador con el botón ES/EN de la cabecera o en *Configuración*. |
 | API del dashboard (`/api/`) | Cabecera `X-MyDGX-Language` o `Accept-Language`; por defecto, español. |
 | Gateway (`/v1/`) | Igual, pero por defecto inglés. |
 | `start.sh`, `deploy.sh`, `serverize` | `MYDGX_LANGUAGE=es` o `en`; si no está, `LC_ALL`, `LC_MESSAGES`, `LANG` o `LANGUAGE`; con `C`/`POSIX`, el idioma de macOS; si no, inglés. `deploy.sh` lo pasa al DGX. |

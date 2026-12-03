@@ -6138,7 +6138,7 @@ class ProfileApiTests(unittest.TestCase):
         gib = 1024**3
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch.object(main_module, "DOCLING_ROOT", root):
+            with patch.object(main_module, "DOCLING_ROOT", root), patch.object(settings, "mydgx_language", "es"):
                 self.assertIsNone(asyncio.run(main_module.docling_service_model()))
                 (root / "enabled").touch()
                 (root / "image").write_text("quay.io/docling-project/docling-serve-cu130@sha256:abc\n")
@@ -7556,6 +7556,124 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertIsNone(main_module.huggingface_token())
                 self.assertIn("HF_TOKEN=\n", env_file.read_text(encoding="utf-8"))
         db.path = original_path
+
+    @staticmethod
+    def openwebui_fixture(root: Path, locale: str = "", ocr: Optional[list] = None, tts: str = "en") -> None:
+        (root / "data").mkdir(parents=True)
+        with closing(sqlite3.connect(root / "data" / "webui.db")) as connection:
+            connection.execute("CREATE TABLE config (key TEXT PRIMARY KEY, value JSON NOT NULL, updated_at BIGINT)")
+            for key, value in {
+                "ui.default_locale": locale,
+                "audio.tts.openai.params": {"language": tts},
+                "rag.docling_params": {"ocr_engine": "easyocr", "ocr_lang": ocr or ["es", "en"]},
+            }.items():
+                connection.execute("INSERT INTO config(key, value) VALUES(?, ?)", (key, json.dumps(value)))
+            connection.commit()
+        (root / "open-webui.env").write_text(
+            "HOST=127.0.0.1\nWEBUI_SECRET_KEY=placeholder\n"
+            f"AUDIO_TTS_OPENAI_PARAMS='{{\"language\":\"{tts}\"}}'\n"
+            "DOCLING_PARAMS='{\"ocr_engine\":\"easyocr\",\"ocr_lang\":[\"es\",\"en\"]}'\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def openwebui_config(root: Path) -> dict:
+        with closing(sqlite3.connect(root / "data" / "webui.db")) as connection:
+            return {key: json.loads(value) for key, value in connection.execute("SELECT key, value FROM config")}
+
+    def test_spark_language_is_saved_and_becomes_the_open_webui_default(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "language.db"
+            env_file = Path(directory) / ".env"
+            env_file.write_text("PORT=8088\n", encoding="utf-8")
+            openwebui = Path(directory) / "open-webui"
+            self.openwebui_fixture(openwebui)
+            with (
+                patch.object(main_module, "ENV_FILE", env_file),
+                patch.object(main_module, "OPENWEBUI_ROOT", openwebui),
+                patch.object(main_module, "COMPONENT_HELPER_CONFIG", Path(directory) / "components.env"),
+                patch.object(settings, "mydgx_language", ""),
+                patch.object(settings, "enable_service_control", False),
+                TestClient(app) as client,
+            ):
+                (Path(directory) / "components.env").write_text("MYDGX_LANGUAGE=en\n", encoding="utf-8")
+                self.assertEqual(client.get("/api/settings/language").json()["source"], "install")
+                self.assertEqual(client.get("/api/config").json()["language"], "en")
+                self.assertEqual(client.put("/api/settings/language", json={"language": "fr"}).status_code, 422)
+
+                saved = client.put("/api/settings/language", json={"language": "es"})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                body = saved.json()
+                self.assertEqual((body["language"], body["source"], body["openwebui_locale"]), ("es", "settings", "es-ES"))
+                self.assertTrue(body["openwebui_restart_required"])
+                self.assertFalse(body["openwebui_restarted"])
+                self.assertIn("MYDGX_LANGUAGE=es", env_file.read_text(encoding="utf-8"))
+                self.assertEqual(client.get("/api/config").json()["language"], "es")
+                self.assertEqual(main_module.managed_tts_payload({"input": "hola"}, "tts")["language"], "es")
+
+                config = self.openwebui_config(openwebui)
+                self.assertEqual(config["ui.default_locale"], "es-ES")
+                self.assertEqual(config["audio.tts.openai.params"], {"language": "es"})
+                self.assertEqual(config["rag.docling_params"]["ocr_lang"], ["es", "en"])
+                env = (openwebui / "open-webui.env").read_text(encoding="utf-8")
+                self.assertIn("DEFAULT_LOCALE=es-ES", env)
+                self.assertIn("AUDIO_TTS_OPENAI_PARAMS='{\"language\":\"es\"}'", env)
+                self.assertIn("WEBUI_SECRET_KEY=placeholder", env)
+                self.assertEqual((openwebui / "open-webui.env").stat().st_mode & 0o777, 0o600)
+
+                english = client.put("/api/settings/language", json={"language": "en"}).json()
+                self.assertTrue(english["openwebui_restart_required"])
+                self.assertEqual(self.openwebui_config(openwebui)["rag.docling_params"]["ocr_lang"], ["en"])
+                again = client.put("/api/settings/language", json={"language": "en"}).json()
+                self.assertFalse(again["openwebui_restart_required"])
+        db.path = original_path
+
+    def test_spark_language_keeps_what_an_open_webui_admin_chose(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.openwebui_fixture(root, locale="fr-FR", ocr=["fr"], tts="de")
+            main_module.apply_openwebui_language("es", root)
+            config = self.openwebui_config(root)
+            self.assertEqual(config["ui.default_locale"], "fr-FR")
+            self.assertEqual(config["rag.docling_params"]["ocr_lang"], ["fr"])
+            self.assertEqual(config["audio.tts.openai.params"], {"language": "de"})
+
+    def test_open_webui_installer_follows_the_spark_language_over_the_deployer(self) -> None:
+        script = (main_module.ROOT / "scripts" / "install-openwebui.sh").read_text(encoding="utf-8")
+        configurator = script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "open-webui"
+            self.openwebui_fixture(root)
+            app_env = Path(directory) / "app.env"
+            app_env.write_text("MYDGX_LANGUAGE=es\n", encoding="utf-8")
+            key_file = Path(directory) / "docling.key"
+            key_file.write_text("placeholder-key\n", encoding="utf-8")
+            arguments = [
+                str(root / "open-webui.env"), str(root / "data"), "4000", "", "", "", "", "8088",
+                "http://127.0.0.1:5001", str(key_file), "1", "1",
+            ]
+
+            def configure(**environment: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-", *arguments], input=configurator, text=True, capture_output=True,
+                    env={"PATH": os.environ.get("PATH", ""), **environment}, timeout=60, check=False,
+                )
+
+            done = configure(MYDGX_APP_ENV=str(app_env), MYDGX_LANGUAGE="en")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            config = self.openwebui_config(root)
+            self.assertEqual(config["ui.default_locale"], "es-ES")
+            self.assertEqual(config["rag.docling_params"]["ocr_lang"], ["es", "en"])
+            env = (root / "open-webui.env").read_text(encoding="utf-8")
+            self.assertIn("DEFAULT_LOCALE=es-ES", env)
+            self.assertIn("AUDIO_TTS_OPENAI_PARAMS='{\"language\":\"es\"}'", env)
+
+            app_env.write_text("PORT=8088\n", encoding="utf-8")
+            done = configure(MYDGX_APP_ENV=str(app_env), MYDGX_LANGUAGE="en")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.openwebui_config(root)["ui.default_locale"], "en-US")
+            self.assertEqual(self.openwebui_config(root)["rag.docling_params"]["ocr_lang"], ["en"])
 
     def test_privileged_switches_need_confirmation_only_to_turn_on(self) -> None:
         original_path = db.path
@@ -12738,6 +12856,31 @@ class DeployScriptFirstRunTests(unittest.TestCase):
         result, env_text = self.write_remote_env("dashboard_api_key_status", "MYDGX_API_KEY=\n", "")
         self.assertEqual(result.stdout.strip(), "generated")
         self.assertRegex(env_text, r"MYDGX_API_KEY=[A-Za-z0-9_-]{60,}\n")
+
+    def test_spark_language_is_validated_and_only_given_to_a_spark_without_one(self) -> None:
+        result = self.run_deploy("nvidia@spark-1a2b.local", stdin="")
+        self.assertNotIn("MYDGX_SPARK_LANGUAGE", result.stderr)
+        with tempfile.TemporaryDirectory() as home:
+            rejected = subprocess.run(
+                ["bash", str(self.ROOT / "deploy.sh"), "nvidia@spark-1a2b.local"], cwd=self.ROOT,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "MYDGX_LANGUAGE": "en",
+                     "MYDGX_SPARK_LANGUAGE": "fr", "ARTIFEX_ROOT": str(Path(home) / "none")},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90,
+            )
+        self.assertIn("MYDGX_SPARK_LANGUAGE must be es or en", rejected.stderr)
+        script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")
+        writer = re.search(r'"\$spark_language" <<\'PY\'\n(.*?)\nPY\n', script, re.S).group(1)
+        for before, language, expected in (
+            ("PORT=8088\n", "es", "MYDGX_LANGUAGE=es\n"),
+            ("MYDGX_LANGUAGE=en\n", "es", "MYDGX_LANGUAGE=en\n"),
+            ("MYDGX_LANGUAGE=\n", "en", "MYDGX_LANGUAGE=en\n"),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                env_file = Path(directory) / ".env"
+                env_file.write_text(before, encoding="utf-8")
+                subprocess.run([sys.executable, "-", str(env_file), language], input=writer, text=True, check=True, timeout=30)
+                self.assertIn(expected, env_file.read_text(encoding="utf-8"))
+                self.assertEqual(env_file.read_text(encoding="utf-8").count("MYDGX_LANGUAGE="), 1)
 
     def test_setup_secrets_never_travel_as_arguments(self) -> None:
         script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")

@@ -7,7 +7,7 @@ import * as Config from './lib/config.js';
 import * as Jobs from './lib/jobs.js';
 import * as LocalCopies from './lib/localcopies.js';
 import * as Setup from './lib/setup.js';
-import {_, fmt} from './lib/i18n.js';
+import {_, activeLanguage, fmt} from './lib/i18n.js';
 import {deviceImage} from './lib/widgets.js';
 
 // Spark setup assistant and network import for Preferences, ported from SparkSetupWizard and
@@ -660,6 +660,19 @@ export class SetupWizard {
             this._accessGroup.add(row);
         page.add(this._accessGroup);
 
+        this._sparkLanguageGroup = new Adw.PreferencesGroup({
+            title: _('Idioma del Spark'),
+            description: _('Idioma por defecto del panel, esta extensión, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel.'),
+            visible: false,
+        });
+        this._sparkLanguage = new Adw.ComboRow({
+            title: _('Idioma'),
+            model: Gtk.StringList.new(['Español', 'English']),
+            selected: activeLanguage() === 'es' ? 0 : 1,
+        });
+        this._sparkLanguageGroup.add(this._sparkLanguage);
+        page.add(this._sparkLanguageGroup);
+
         this._actionGroup = new Adw.PreferencesGroup();
         this._sudo = new Adw.PasswordEntryRow({
             title: _('Contraseña de administrador (sudo)'),
@@ -724,6 +737,7 @@ export class SetupWizard {
         this._componentsGroup.visible = !facts.mydgxInstalled;
         this._sudo.visible = !facts.sudoWithoutPassword && !this._password.text;
         this._syncAccessGroup();
+        this._sparkLanguageGroup.visible = !facts.languageSet && !ready;
         this._progressGroup.visible = false;
         this._actionGroup.visible = true;
     }
@@ -781,7 +795,8 @@ export class SetupWizard {
         try {
             Config.validateConnection(profile);
             const components = facts.mydgxInstalled ? {} : {components: [...this._components]};
-            Jobs.startJob(this._extensionDir, {kind: 'setup', profile, linkOnly, language: this._language(), ...components},
+            const sparkLanguage = linkOnly || facts.languageSet ? {} : {sparkLanguage: this._sparkLanguage.selected === 0 ? 'es' : 'en'};
+            Jobs.startJob(this._extensionDir, {kind: 'setup', profile, linkOnly, language: this._language(), ...components, ...sparkLanguage},
                 needsSecret ? secret : '', access?.password || access?.apiKey ? access : null);
         } catch (error) {
             this._error(error.message);

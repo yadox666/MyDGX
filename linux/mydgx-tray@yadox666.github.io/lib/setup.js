@@ -560,6 +560,7 @@ export async function inspect(profile) {
         `configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/${directory}/.env 2>/dev/null; }`,
         'configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0',
         'configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0',
+        `grep -Eq "^MYDGX_LANGUAGE=['\\"]?(es|en)['\\"]?$" "$HOME"/${directory}/.env 2>/dev/null && echo language=1 || echo language=0`,
     ].join('\n');
     const result = await runRemote(profile, script, {timeoutSeconds: 25});
     if (result.status !== 0)
@@ -571,7 +572,7 @@ export function parseFacts(text) {
     const facts = {
         vendor: '', product: '', operatingSystem: '', dgxRelease: '', hostname: '', architecture: '', gpu: '',
         sudoWithoutPassword: false, mydgxInstalled: false, mydgxRunning: false,
-        dashboardPasswordSet: false, apiKeySet: false,
+        dashboardPasswordSet: false, apiKeySet: false, languageSet: false,
     };
     const names = {vendor: 'vendor', product: 'product', os: 'operatingSystem', dgx: 'dgxRelease',
         hostname: 'hostname', arch: 'architecture', gpu: 'gpu'};
@@ -593,6 +594,8 @@ export function parseFacts(text) {
             facts.dashboardPasswordSet = value === '1';
         else if (key === 'api_key')
             facts.apiKeySet = value === '1';
+        else if (key === 'language')
+            facts.languageSet = value === '1';
     }
     return facts;
 }

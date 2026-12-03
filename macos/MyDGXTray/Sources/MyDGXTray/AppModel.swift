@@ -591,6 +591,7 @@ final class AppModel: ObservableObject {
             await waitWhileMenuIsOpen()
             apiReachable = true
             overview = newOverview
+            AppLanguage.rememberSparkLanguage(newOverview.language)
             cacheDetectedDevice(newOverview.host)
             profiles = profileResponse.profiles
             runtime = profileResponse.runtime

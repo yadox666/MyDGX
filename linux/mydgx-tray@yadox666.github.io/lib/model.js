@@ -236,7 +236,7 @@ export class TrayModel {
             this.lastError = errorMessage(error);
         }
         this.settings = Config.loadSettings();
-        this._applyLanguage?.(this.settings.language);
+        this._applyLanguage?.(this.settings.language, this.settings.sparkLanguage ?? null);
         for (const connection of this.config.connections)
             Config.forgetSessionHostKeys(connection);
         this._watchFiles();
@@ -583,7 +583,7 @@ export class TrayModel {
     async _reloadFromDisk() {
         const previousRevision = this.settings.credentialsRevision;
         this.settings = Config.loadSettings();
-        this._applyLanguage?.(this.settings.language);
+        this._applyLanguage?.(this.settings.language, this.settings.sparkLanguage ?? null);
         if (this.settings.credentialsRevision !== previousRevision)
             this._apiKeys.clear();
         const text = Config.readTextFile(Config.CONFIG_PATH);
@@ -653,6 +653,19 @@ export class TrayModel {
         } catch {
             // Only a hint for rediscovery.
         }
+    }
+
+    /** 'Automático' follows the Spark language; a language chosen in Preferences stays. */
+    _rememberSparkLanguage(language) {
+        if (!['es', 'en'].includes(language) || language === this.settings.sparkLanguage)
+            return;
+        this.settings = {...Config.loadSettings(), sparkLanguage: language};
+        try {
+            Config.saveSettings(this.settings);
+        } catch (error) {
+            this.lastError = errorMessage(error);
+        }
+        this._applyLanguage?.(this.settings.language, language);
     }
 
     _cacheDetectedDevice(host) {
@@ -733,6 +746,7 @@ export class TrayModel {
             this.poweredOff = false;
             this.undeployed = false;
             this.overview = overview;
+            this._rememberSparkLanguage(overview.language);
             this._cacheDetectedDevice(overview.host);
             this.profiles = profileResponse.profiles ?? [];
             this.runtime = normalizeRuntime(profileResponse.runtime);

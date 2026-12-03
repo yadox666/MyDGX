@@ -1395,6 +1395,9 @@ msgstr "Show GPU and RAM next to the icon"
 msgid "Idioma"
 msgstr "Language"
 
+msgid "Automático (idioma del DGX: %s)"
+msgstr "Automatic (DGX language: %s)"
+
 msgid "Idioma del sistema (%s)"
 msgstr "System language (%s)"
 
@@ -1601,6 +1604,12 @@ msgstr "API key (optional)"
 
 msgid "Repite la clave API"
 msgstr "Repeat the API key"
+
+msgid "Idioma del Spark"
+msgstr "Spark language"
+
+msgid "Idioma por defecto del panel, esta extensión, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel."
+msgstr "Default language of the dashboard, this extension, Open WebUI, document OCR and read-aloud. Each user can still choose another; change it in the dashboard Settings."
 
 msgid "Contraseña de administrador (sudo)"
 msgstr "Administrator password (sudo)"

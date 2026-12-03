@@ -98,7 +98,7 @@ fi
   fail "La instalación no creó el ejecutable open-webui." "The installation did not create the open-webui executable."
 "$VENV/bin/python" -c 'import open_webui'
 
-"$ROOT/.venv/bin/python" - \
+MYDGX_APP_ENV="$ROOT/.env" "$ROOT/.venv/bin/python" - \
   "$ENV_FILE" \
   "$DATA_DIR" \
   "$GATEWAY_PORT" \
@@ -321,10 +321,55 @@ def apply_video_defaults(database: pathlib.Path, gateway_url: str) -> None:
         connection.commit()
 
 
+def env_values(path: pathlib.Path) -> dict:
+    values: dict[str, str] = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                parsed = shlex.split(line, comments=True, posix=True)
+            except ValueError:
+                continue
+            if len(parsed) == 1 and "=" in parsed[0]:
+                key, value = parsed[0].split("=", 1)
+                values[key.strip()] = value
+    return values
+
+
+# The Spark language chosen in Settings (MYDGX_LANGUAGE in MyDGX's .env) wins over the language of
+# whoever deploys; it is only the default, users still pick their own in Open WebUI.
+SPARK_LANGUAGE = env_values(pathlib.Path(os.environ.get("MYDGX_APP_ENV", ""))).get("MYDGX_LANGUAGE", "")
+if SPARK_LANGUAGE not in {"es", "en"}:
+    SPARK_LANGUAGE = "es" if os.environ.get("MYDGX_LANGUAGE") == "es" else "en"
+# Same values as OPENWEBUI_LOCALES and DOCLING_OCR_LANGUAGES in backend/main.py.
+OPENWEBUI_LOCALE = {"es": "es-ES", "en": "en-US"}[SPARK_LANGUAGE]
+OUR_LOCALES = {"", "es-ES", "en-US"}
 LEGACY_DOCLING_URL = "http://docling:5001"
 LOCAL_DOCLING_URLS = {"http://127.0.0.1:5001", "http://localhost:5001"}
 # Docling's default RapidOCR misreads Spanish digits; forcing OCR would also re-read digital PDFs.
-DOCLING_PARAMS = {"ocr_engine": "easyocr", "ocr_lang": ["es", "en"]}
+DOCLING_PARAMS = {"ocr_engine": "easyocr", "ocr_lang": {"es": ["es", "en"], "en": ["en"]}[SPARK_LANGUAGE]}
+
+
+def ours_docling_params(params: object) -> bool:
+    languages = params.get("ocr_lang") if isinstance(params, dict) else None
+    return (
+        isinstance(params, dict) and params.get("ocr_engine") == "easyocr"
+        and isinstance(languages, list) and set(languages) <= {"es", "en"}
+    )
+
+
+def apply_locale_default(database: pathlib.Path) -> None:
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "config" not in tables:
+            return
+        row = connection.execute("SELECT value FROM config WHERE key='ui.default_locale'").fetchone()
+        try:
+            current = json.loads(row[0]) if row else None
+        except (TypeError, ValueError):
+            return
+        if row is not None and current in OUR_LOCALES:
+            connection.execute("UPDATE config SET value=? WHERE key='ui.default_locale'", (json.dumps(OPENWEBUI_LOCALE),))
+            connection.commit()
 
 
 def apply_document_defaults(database: pathlib.Path, docling_url: str, docling_key: str, switch_engine: bool) -> None:
@@ -351,8 +396,11 @@ def apply_document_defaults(database: pathlib.Path, docling_url: str, docling_ke
             if ours:
                 write("rag.docling_server_url", docling_url)
                 write("rag.docling_api_key", docling_key)
-                if not read("rag.docling_params"):
+                params = read("rag.docling_params")
+                if not params:
                     write("rag.docling_params", DOCLING_PARAMS)
+                elif ours_docling_params(params) and params.get("ocr_lang") != DOCLING_PARAMS["ocr_lang"]:
+                    write("rag.docling_params", {**params, "ocr_lang": DOCLING_PARAMS["ocr_lang"]})
                 if switch_engine and engine == "":
                     write("rag.content_extraction_engine", "docling")
         elif engine == "docling" and current_url in LOCAL_DOCLING_URLS:
@@ -395,7 +443,7 @@ def apply_audio_defaults(
                 if not read("audio.tts.openai.params"):
                     write("audio.tts.openai.params", tts_params)
         elif enabled and ours and kind == "tts":
-            # Read-aloud follows the installation language; a language other than the two we set is the admin's.
+            # Read-aloud follows the Spark language; a language other than the two we set is the admin's.
             params = read("audio.tts.openai.params")
             params = params if isinstance(params, dict) else {}
             if params.get("language", "en") in {"es", "en"} and params.get("language") != tts_params["language"]:
@@ -418,16 +466,7 @@ docling_url = sys.argv[9]
 docling_key = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8").strip() if docling_url else ""
 speech_to_text = sys.argv[11] == "1"
 text_to_speech = sys.argv[12] == "1"
-existing: dict[str, str] = {}
-if env_path.is_file():
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        try:
-            parsed = shlex.split(line, comments=True, posix=True)
-        except ValueError:
-            continue
-        if len(parsed) == 1 and "=" in parsed[0]:
-            key, value = parsed[0].split("=", 1)
-            existing[key.strip()] = value
+existing = env_values(env_path)
 secret = existing.get("WEBUI_SECRET_KEY", "").strip()
 if not secret:
     secret = secrets.token_urlsafe(48)
@@ -445,6 +484,10 @@ values = {**existing, **{
     "SCARF_NO_ANALYTICS": "True",
     "WEBUI_SECRET_KEY": secret,
 }}
+if existing.get("DEFAULT_LOCALE", "") in OUR_LOCALES:
+    values["DEFAULT_LOCALE"] = OPENWEBUI_LOCALE
+if (data_dir / "webui.db").is_file():
+    apply_locale_default(data_dir / "webui.db")
 search_keys = {
     "ENABLE_WEB_SEARCH",
     "WEB_SEARCH_ENGINE",
@@ -581,8 +624,8 @@ if existing.get("MYDGX_CHAT_DEFAULTS") != CHAT_DEFAULTS_VERSION and database.is_
     apply_chat_defaults(database, bool(searxng_query_url))
 values["MYDGX_CHAT_DEFAULTS"] = CHAT_DEFAULTS_VERSION
 gateway_url = f"http://127.0.0.1:{gateway_port}/v1"
-# The TTS service speaks English unless told otherwise; MYDGX_LANGUAGE is es or en.
-tts_params = {"language": "es" if os.environ.get("MYDGX_LANGUAGE") == "es" else "en"}
+# The TTS service speaks English unless told otherwise.
+tts_params = {"language": SPARK_LANGUAGE}
 audio = (
     ("stt", "MYDGX_STT_DEFAULTS", STT_MODEL, speech_to_text),
     ("tts", "MYDGX_TTS_DEFAULTS", TTS_MODEL, text_to_speech),

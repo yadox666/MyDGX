@@ -42,6 +42,7 @@ enum SparkSetup {
         var mydgxRunning = false
         var dashboardPasswordSet = false
         var apiKeySet = false
+        var languageSet = false
 
         var isDGXOS: Bool { !dgxRelease.isEmpty }
 
@@ -365,6 +366,7 @@ enum SparkSetup {
         configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/\(directory)/.env 2>/dev/null; }
         configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0
         configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0
+        grep -Eq "^MYDGX_LANGUAGE=['\\"]?(es|en)['\\"]?$" "$HOME"/\(directory)/.env 2>/dev/null && echo language=1 || echo language=0
         """
         let result = try await runRemote(profile, script, timeout: 25)
         guard result.status == 0 else { throw classify(result.errorOutput, passwordLogin: false) }
@@ -386,6 +388,7 @@ enum SparkSetup {
             case "service": facts.mydgxRunning = value == "1"
             case "password": facts.dashboardPasswordSet = value == "1"
             case "api_key": facts.apiKeySet = value == "1"
+            case "language": facts.languageSet = value == "1"
             default: break
             }
         }

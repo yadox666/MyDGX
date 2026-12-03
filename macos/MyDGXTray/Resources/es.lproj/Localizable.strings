@@ -98,6 +98,7 @@
 "Autenticación requerida" = "Autenticación requerida";
 "Autenticación y certificados" = "Autenticación y certificados";
 "auto" = "auto";
+"Automático (idioma del DGX: %@)" = "Automático (idioma del DGX: %@)";
 "Autorizando la clave de este Mac…" = "Autorizando la clave de este Mac…";
 "Autorizar" = "Autorizar";
 "Autorizar este Mac en el Spark" = "Autorizar este Mac en el Spark";
@@ -317,6 +318,8 @@
 "Identificador de credencial" = "Identificador de credencial";
 "Idioma" = "Idioma";
 "Idioma del sistema (%@)" = "Idioma del sistema (%@)";
+"Idioma del Spark" = "Idioma del Spark";
+"Idioma por defecto del panel, esta app, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel." = "Idioma por defecto del panel, esta app, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel.";
 "Imagen y vídeo con FLUX.1 y Wan 2.1" = "Imagen y vídeo con FLUX.1 y Wan 2.1";
 "Indica en Proyecto local un clon git de MyDGX" = "Indica en Proyecto local un clon git de MyDGX";
 "Inicia sesión en el Spark" = "Inicia sesión en el Spark";

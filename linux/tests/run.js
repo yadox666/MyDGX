@@ -426,6 +426,12 @@ function testLanguage() {
     check('spanish source text', I18n._('Conectar') === 'Conectar');
     I18n.setLanguage('system');
     check('system language resolves', ['es', 'en'].includes(I18n.activeLanguage()));
+    I18n.setLanguage('system', null, 'es');
+    check('automatic follows the spark language', I18n.activeLanguage() === 'es' && I18n.sparkLanguage() === 'es');
+    I18n.setLanguage('en');
+    check('a chosen language wins over the spark', I18n.activeLanguage() === 'en' && I18n.sparkLanguage() === 'es');
+    I18n.setLanguage('system', null, null);
+    check('without a spark language automatic uses the system', I18n.activeLanguage() === I18n.systemLanguage());
     I18n.setLanguage('es');
 }
 
@@ -458,6 +464,7 @@ function testSetup() {
     check('access unknown means missing', !facts.dashboardPasswordSet && !facts.apiKeySet);
     const configured = Setup.parseFacts('password=1\napi_key=1\n');
     check('access facts', configured.dashboardPasswordSet && configured.apiKeySet);
+    check('spark language unknown means missing', !facts.languageSet && Setup.parseFacts('language=1\n').languageSet);
     const fresh = {dashboardPasswordSet: false, apiKeySet: false};
     const typed = (password, passwordRepeat = password, apiKey = '', apiKeyRepeat = apiKey) => ({password, passwordRepeat, apiKey, apiKeyRepeat});
     check('password required on first install', Setup.dashboardAccessProblem(fresh, typed('')) !== null);

@@ -32,6 +32,7 @@ WHISPER_BASE_IMAGE="${MYDGX_WHISPER_BASE_IMAGE:-$MYDGX_PIN_WHISPER_BASE_IMAGE}"
 WHISPER_MODEL="${MYDGX_WHISPER_MODEL:-$MYDGX_PIN_WHISPER_MODEL}"
 OPENWEBUI_PUBLIC_URL="${MYDGX_OPENWEBUI_PUBLIC_URL:-}"
 COMFYUI_PUBLIC_URL="${MYDGX_COMFYUI_PUBLIC_URL:-}"
+SPARK_LANGUAGE="${MYDGX_SPARK_LANGUAGE:-}"
 DEFAULT_PROFILE_ID=""
 DATABASE_RESTORE=""
 CLI_SSH_HOST=""
@@ -180,6 +181,8 @@ while (($#)); do
       say "Uso: ./start.sh deploy [USUARIO@HOST [-p PUERTO] [-i RUTA_CLAVE] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database RUTA] [--duckdns] [--frontend|--full|--repair] [--github [RAMA|TAG]]" "Usage: ./start.sh deploy [USER@HOST [-p PORT] [-i KEY_PATH] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database PATH] [--duckdns] [--frontend|--full|--repair] [--github [BRANCH|TAG]]"
       say "La primera instalación pide dos veces la contraseña del panel y, si el Spark no tiene, la clave API (Intro la genera). --setup-secrets-stdin las lee por la entrada estándar: una línea cada una, tras la de sudo si se usa --sudo-password-stdin; una línea vacía conserva o genera el valor." \
         "The first install asks twice for the dashboard password and, if the Spark has none, the API key (Enter generates one). --setup-secrets-stdin reads them from stdin: one line each, after the sudo line when --sudo-password-stdin is used; an empty line keeps or generates the value."
+      say "También pregunta el idioma del Spark (es o en; MYDGX_SPARK_LANGUAGE lo indica sin preguntar): el idioma por defecto del panel, las bandejas, Open WebUI, el OCR y la lectura en voz alta. Después se cambia en Configuración." \
+        "It also asks for the Spark language (es or en; MYDGX_SPARK_LANGUAGE sets it without asking): the default language of the dashboard, the trays, Open WebUI, OCR and read-aloud. Change it later in Settings."
       exit 0
       ;;
     *@*)
@@ -200,6 +203,8 @@ done
 if [[ "$DEPLOY_MODE" == "frontend" && -n "$DATABASE_RESTORE" ]]; then
   die "--frontend no se puede combinar con --database." "--frontend cannot be combined with --database."
 fi
+[[ -z "$SPARK_LANGUAGE" || "$SPARK_LANGUAGE" == "es" || "$SPARK_LANGUAGE" == "en" ]] ||
+  die "MYDGX_SPARK_LANGUAGE debe valer es o en." "MYDGX_SPARK_LANGUAGE must be es or en."
 
 valid_dashboard_password() {
   local LC_ALL=C value="$1"
@@ -784,12 +789,32 @@ env_file="$HOME/$1/.env"
 configured() { [[ -f "$env_file" ]] && grep -Eq "^$1=['\"]?[^'\"[:space:]]" "$env_file"; }
 if configured MYDGX_DASHBOARD_PASSWORD; then echo password=1; else echo password=0; fi
 if configured MYDGX_API_KEY; then echo api_key=1; else echo api_key=0; fi
+if grep -Eq "^MYDGX_LANGUAGE=['\"]?(es|en)['\"]?$" "$env_file" 2>/dev/null; then echo language=1; else echo language=0; fi
 ACCESS
 )" || die "No se pudo comprobar el acceso al panel en el Spark." "Could not check the dashboard access on the Spark."
 remote_has_password=0
 remote_has_api_key=0
 [[ "$remote_access" == *password=1* ]] && remote_has_password=1
 [[ "$remote_access" == *api_key=1* ]] && remote_has_api_key=1
+# A Spark that already has a language keeps it; Settings is where it changes.
+if [[ "$remote_access" == *language=1* ]]; then
+  SPARK_LANGUAGE=""
+elif [[ -z "$SPARK_LANGUAGE" && -t 0 && -t 1 ]]; then
+  printf '\n'
+  say "==> Idioma del Spark" "==> Spark language"
+  say "Es el idioma por defecto del panel, las bandejas, Open WebUI, el OCR de documentos y la lectura en voz alta; cada usuario puede elegir otro." \
+    "It is the default language of the dashboard, the trays, Open WebUI, document OCR and read-aloud; each user can still choose another."
+  for attempt in 1 2 3; do
+    pick "Idioma [es/en] (Intro: $MYDGX_LANGUAGE): " "Language [es/en] (Enter: $MYDGX_LANGUAGE): " >/dev/tty
+    IFS= read -r SPARK_LANGUAGE </dev/tty || SPARK_LANGUAGE=""
+    SPARK_LANGUAGE="$(printf '%s' "${SPARK_LANGUAGE:-$MYDGX_LANGUAGE}" | tr '[:upper:]' '[:lower:]')"
+    [[ "$SPARK_LANGUAGE" == "es" || "$SPARK_LANGUAGE" == "en" ]] && break
+    say "Escribe es o en." "Type es or en." >/dev/tty
+    SPARK_LANGUAGE=""
+  done
+  [[ -n "$SPARK_LANGUAGE" ]] || die "Demasiados intentos; no se ha instalado nada." "Too many attempts; nothing was installed."
+fi
+[[ "$remote_access" == *language=1* || -n "$SPARK_LANGUAGE" ]] || SPARK_LANGUAGE="$MYDGX_LANGUAGE"
 [[ "$remote_has_password" == "0" ]] || setup_dashboard_password=""
 [[ "$remote_has_api_key" == "0" ]] || setup_api_key=""
 
@@ -941,6 +966,10 @@ docling_autostart="${29:-__MYDGX_EMPTY__}"
 [[ "$docling_autostart" == "__MYDGX_EMPTY__" ]] && docling_autostart=""
 install_tts="${30:-1}"
 [[ "$install_tts" =~ ^[01]$ ]] || { say "Estado de TTS no válido." "TTS state is not valid." >&2; exit 1; }
+spark_language="${31:-__MYDGX_EMPTY__}"
+[[ "$spark_language" == "__MYDGX_EMPTY__" ]] && spark_language=""
+[[ -z "$spark_language" || "$spark_language" == "es" || "$spark_language" == "en" ]] ||
+  { say "Idioma del Spark no válido." "Spark language is not valid." >&2; exit 1; }
 setup_secrets_file="$HOME/${remote_dir}.setup-secrets"
 chosen_dashboard_password=""
 chosen_api_key=""
@@ -1631,6 +1660,26 @@ elif [[ "$dashboard_password_status" == "chosen" ]]; then
   log "Contraseña del panel elegida en la instalación activada" "Dashboard password chosen during setup activated"
 else
   log "Contraseña del dashboard ya configurada; se conserva" "Dashboard password already configured; keeping it"
+fi
+
+if [[ -n "$spark_language" ]]; then
+  # Only a Spark without a language receives one; Settings changes it afterwards.
+  ./.venv/bin/python - "$app_root/.env" "$spark_language" <<'PY'
+import pathlib
+import re
+import sys
+
+path, language = pathlib.Path(sys.argv[1]), sys.argv[2]
+lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+if not any(re.fullmatch(r"MYDGX_LANGUAGE=['\"]?(es|en)['\"]?", line) for line in lines):
+    output = [line for line in lines if not line.startswith("MYDGX_LANGUAGE=")]
+    output.append(f"MYDGX_LANGUAGE={language}")
+    temporary = path.with_suffix(".new")
+    temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+PY
+  log "Idioma del Spark: $spark_language" "Spark language: $spark_language"
 fi
 
 if [[ -n "$default_profile_id" ]]; then
@@ -2384,6 +2433,7 @@ remote_args=(
   "$DOCLING_IMAGE"
   "${DOCLING_AUTOSTART:-__MYDGX_EMPTY__}"
   "$INSTALL_TTS"
+  "${SPARK_LANGUAGE:-__MYDGX_EMPTY__}"
 )
 # The remote runtime reads this 0600 file outside the staging area first and deletes it.
 if [[ -n "$setup_dashboard_password$setup_api_key" ]]; then

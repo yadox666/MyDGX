@@ -537,6 +537,9 @@ private struct InstallStepView: View {
                 if wizard.needsDashboardPassword || wizard.needsAPIKey {
                     DashboardAccessCard(wizard: wizard)
                 }
+                if wizard.needsSparkLanguage {
+                    SparkLanguageCard(wizard: wizard)
+                }
                 if wizard.needsSudoPassword {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Contraseña de administrador del Spark")
@@ -694,6 +697,30 @@ private struct DashboardAccessCard: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct SparkLanguageCard: View {
+    @ObservedObject var wizard: SparkSetupWizard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Idioma del Spark")
+                .font(.headline)
+            Picker("Idioma del Spark", selection: $wizard.sparkLanguage) {
+                Text(AppLanguage.spanish.label).tag(AppLanguage.spanish)
+                Text(AppLanguage.english.label).tag(AppLanguage.english)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 240)
+            Text("Idioma por defecto del panel, esta app, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

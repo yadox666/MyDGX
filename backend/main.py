@@ -33,7 +33,7 @@ import unicodedata
 import uuid
 import wave
 import zlib
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from html.parser import HTMLParser
@@ -87,6 +87,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
     app_name: str = "MyDGX"
+    mydgx_language: str = ""
     host: str = "127.0.0.1"
     port: int = 8088
     trusted_hosts: str = ""
@@ -1839,6 +1840,103 @@ def sync_openwebui_gateway_port(port: int) -> None:
     temporary.write_text("\n".join(updated) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o600)
     temporary.replace(env_path)
+
+
+SPARK_LANGUAGES = ("es", "en")
+OPENWEBUI_ROOT = Path.home() / ".local" / "share" / "mydgx" / "open-webui"
+# Same values as scripts/install-openwebui.sh.
+OPENWEBUI_LOCALES = {"es": "es-ES", "en": "en-US"}
+DOCLING_OCR_LANGUAGES = {"es": ["es", "en"], "en": ["en"]}
+
+
+def spark_language() -> str:
+    """Language of this Spark: Settings, else the one deploy.sh installed with, else English."""
+    if settings.mydgx_language in SPARK_LANGUAGES:
+        return settings.mydgx_language
+    with suppress(OSError):
+        for line in COMPONENT_HELPER_CONFIG.read_text(encoding="utf-8").splitlines():
+            key, _, raw = line.partition("=")
+            if key.strip() == "MYDGX_LANGUAGE" and raw.strip().strip("'\"") in SPARK_LANGUAGES:
+                return raw.strip().strip("'\"")
+    return "en"
+
+
+def openwebui_language_values(language: str, current: dict[str, Any]) -> dict[str, Any]:
+    """Open WebUI settings that follow the Spark language; a value the admin set to something else stays."""
+    values: dict[str, Any] = {}
+    if current.get("locale") in {None, "", *OPENWEBUI_LOCALES.values()}:
+        values["locale"] = OPENWEBUI_LOCALES[language]
+    tts = current.get("tts")
+    if isinstance(tts, dict) and tts.get("language", "en") in SPARK_LANGUAGES:
+        values["tts"] = {**tts, "language": language}
+    docling = current.get("docling")
+    ocr_languages = docling.get("ocr_lang") if isinstance(docling, dict) else None
+    if (
+        isinstance(docling, dict) and docling.get("ocr_engine") == "easyocr"
+        and isinstance(ocr_languages, list) and set(ocr_languages) <= set(SPARK_LANGUAGES)
+    ):
+        values["docling"] = {**docling, "ocr_lang": DOCLING_OCR_LANGUAGES[language]}
+    return values
+
+
+def apply_openwebui_language(language: str, root: Path | None = None) -> dict[str, bool]:
+    """Write the language into Open WebUI's database (read live) and open-webui.env (read at start)."""
+    root = root or OPENWEBUI_ROOT
+    keys = {"locale": "ui.default_locale", "tts": "audio.tts.openai.params", "docling": "rag.docling_params"}
+    env_keys = {"locale": "DEFAULT_LOCALE", "tts": "AUDIO_TTS_OPENAI_PARAMS", "docling": "DOCLING_PARAMS"}
+    database = root / "data" / "webui.db"
+    if database.is_file() and not database.is_symlink():
+        with closing(sqlite3.connect(database, timeout=30)) as connection:
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='config'").fetchone():
+                current: dict[str, Any] = {}
+                for name, key in keys.items():
+                    row = connection.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+                    with suppress(TypeError, ValueError):
+                        current[name] = json.loads(row[0]) if row else None
+                for name, value in openwebui_language_values(language, current).items():
+                    connection.execute("UPDATE config SET value=? WHERE key=?", (json.dumps(value), keys[name]))
+                connection.commit()
+    env_path = root / "open-webui.env"
+    if not env_path.is_file() or env_path.is_symlink():
+        return {"configured": database.is_file(), "restart_required": False}
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    current = {}
+    for line in lines:
+        name, _, raw = line.partition("=")
+        with suppress(ValueError):
+            parsed = shlex.split(raw)[0] if raw.strip() else ""
+            for item, env_key in env_keys.items():
+                if name == env_key:
+                    current[item] = parsed if item == "locale" else json.loads(parsed)
+    values = openwebui_language_values(language, current)
+    rendered = {
+        env_keys[item]: value if item == "locale" else json.dumps(value, separators=(",", ":"))
+        for item, value in values.items()
+        if item == "locale" or item in current
+    }
+    updated, written = [], set()
+    for line in lines:
+        name = line.partition("=")[0]
+        if name in rendered:
+            updated.append(f"{name}={shlex.quote(rendered[name])}")
+            written.add(name)
+        else:
+            updated.append(line)
+    updated.extend(f"{name}={shlex.quote(value)}" for name, value in rendered.items() if name not in written)
+    if updated == lines:
+        return {"configured": True, "restart_required": False}
+    # The database already serves the other values; only the interface default is read at start.
+    locale_changed = current.get("locale") != values.get("locale", current.get("locale"))
+    temporary = env_path.with_name(f".open-webui.env.{uuid.uuid4().hex}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(updated) + "\n")
+        os.replace(temporary, env_path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return {"configured": True, "restart_required": locale_changed}
 
 
 DASHBOARD_SESSION_COOKIE = "mydgx_session"
@@ -6921,6 +7019,7 @@ async def public_config() -> dict[str, Any]:
         "assistant_model": settings.assistant_model,
         "benchmark_enabled": settings.benchmark_enabled,
         "benchmark_auto_new_models": settings.benchmark_auto_new_models,
+        "language": spark_language(),
     }
 
 
@@ -7148,6 +7247,57 @@ async def verify_configured_hf_token() -> dict[str, Any]:
     return {"configured": True, "valid": True, "user": user}
 
 
+class SparkLanguagePayload(BaseModel):
+    language: Literal["es", "en"]
+
+
+def spark_language_snapshot() -> dict[str, Any]:
+    language = spark_language()
+    return {
+        "language": language,
+        "source": "settings" if settings.mydgx_language in SPARK_LANGUAGES else "install",
+        "openwebui_locale": OPENWEBUI_LOCALES[language],
+        "ocr_languages": DOCLING_OCR_LANGUAGES[language],
+    }
+
+
+@app.get("/api/settings/language", dependencies=secure)
+async def get_spark_language() -> dict[str, Any]:
+    return spark_language_snapshot()
+
+
+@app.put("/api/settings/language", dependencies=secure)
+async def set_spark_language(payload: SparkLanguagePayload) -> dict[str, Any]:
+    """Default language of the dashboard, the trays, Open WebUI, read-aloud and OCR; each user can still choose another."""
+    async with _env_write_lock:
+        try:
+            await asyncio.to_thread(write_env_values, {"MYDGX_LANGUAGE": payload.language})
+        except OSError as exc:
+            db.audit("settings.language", payload.language, False, type(exc).__name__)
+            raise HTTPException(status_code=500, detail="No se pudo escribir .env; revisa los permisos del archivo") from exc
+    settings.mydgx_language = payload.language
+    try:
+        openwebui = await asyncio.to_thread(apply_openwebui_language, payload.language)
+    except (OSError, sqlite3.Error) as exc:
+        db.audit("settings.language", payload.language, False, f"open-webui: {type(exc).__name__}")
+        raise HTTPException(status_code=500, detail="Se guardó el idioma, pero no se pudo aplicar a Open WebUI") from exc
+    restarted = False
+    if (
+        openwebui["restart_required"] and settings.enable_service_control and "open-webui" in settings.service_names
+        and (await asyncio.to_thread(run_command, ["systemctl", "is-active", "--quiet", "open-webui"], 10)).returncode == 0
+    ):
+        result = await asyncio.to_thread(run_command, ["sudo", "-n", "systemctl", "restart", "open-webui"], 60)
+        restarted = result.returncode == 0
+        db.audit("service.restart", "open-webui", restarted, result.stderr[:300])
+    db.audit("settings.language", payload.language, True)
+    return {
+        **spark_language_snapshot(),
+        "openwebui_configured": openwebui["configured"],
+        "openwebui_restart_required": openwebui["restart_required"] and not restarted,
+        "openwebui_restarted": restarted,
+    }
+
+
 class GatewayConfigPayload(BaseModel):
     enabled: bool = True
     host: Literal["127.0.0.1", "0.0.0.0", "::1", "::"] = "127.0.0.1"
@@ -7334,6 +7484,7 @@ async def overview() -> dict[str, Any]:
         ],
         "web_apps": await profile_web_apps(),
         "dashboard_password_claimed": DASHBOARD_PASSWORD_CLAIMED.exists(),
+        "language": spark_language(),
     }
 
 
@@ -8910,8 +9061,7 @@ DOCLING_URL = "http://127.0.0.1:5001"
 DOCLING_ROOT = Path.home() / ".local/share/mydgx/docling"
 DOCLING_CONTAINER = "mydgx-docling"
 DOCLING_MEMORY_LIMIT = 24 * 1024**3
-# Same values as DOCLING_PARAMS in scripts/install-openwebui.sh.
-DOCLING_OCR = {"engine": "EasyOCR", "languages": ["es", "en"]}
+DOCLING_OCR_ENGINE = "EasyOCR"
 DOCLING_IMPACT = "Open WebUI deja de leer PDF escaneados, imágenes y documentos de Office hasta que vuelvas a arrancarlo."
 
 
@@ -8989,8 +9139,8 @@ async def docling_service_model() -> dict[str, Any] | None:
         "size": measured or DOCLING_MEMORY_LIMIT,
         "estimated": not measured,
         "memory_limit": DOCLING_MEMORY_LIMIT,
-        "ocr_engine": DOCLING_OCR["engine"],
-        "languages": DOCLING_OCR["languages"],
+        "ocr_engine": DOCLING_OCR_ENGINE,
+        "languages": DOCLING_OCR_LANGUAGES[spark_language()],
         "endpoint": DOCLING_URL,
         "image": image,
         "impact": DOCLING_IMPACT,
@@ -18153,17 +18303,6 @@ TTS_VOICE_MAX_SECONDS = 30.0
 TTS_SPEECH_MAX_CHARS = 2000
 
 
-def install_language() -> str:
-    value = os.environ.get("MYDGX_LANGUAGE", "")
-    if not value:
-        with suppress(OSError):
-            for line in COMPONENT_HELPER_CONFIG.read_text(encoding="utf-8").splitlines():
-                key, _, raw = line.partition("=")
-                if key.strip() == "MYDGX_LANGUAGE":
-                    value = raw.strip().strip("'\"")
-    return "es" if value == "es" else "en"
-
-
 def tts_voice_dir() -> Path:
     return Path(settings.database_path).expanduser().resolve().parent / "tts-voices"
 
@@ -18195,7 +18334,7 @@ def managed_tts_payload(payload: dict[str, Any], model_ref: str) -> dict[str, An
     voice = tts_voice(voice_id)
     language = payload.get("language")
     if not (isinstance(language, str) and re.fullmatch(r"[a-z]{2}", language)):
-        language = str(voice["language"]) if voice else install_language()
+        language = str(voice["language"]) if voice else spark_language()
     body: dict[str, Any] = {
         "model": model_ref,
         "input": payload.get("input"),
@@ -18252,7 +18391,7 @@ class TtsVoiceCreateRequest(BaseModel):
 
 @app.get("/api/tts/voices", dependencies=secure)
 async def list_tts_voices() -> dict[str, Any]:
-    return {"voices": tts_voices(), "language": install_language()}
+    return {"voices": tts_voices(), "language": spark_language()}
 
 
 @app.post("/api/tts/voices", dependencies=secure)
@@ -18320,7 +18459,7 @@ def encode_speech_mp3(wav: bytes) -> tuple[bytes, str]:
 
 
 def speech_player_html(audio: bytes, mime: str, voice_name: str, language: str, text: str) -> str:
-    spanish = install_language() == "es"
+    spanish = spark_language() == "es"
     source = f"data:{mime};base64,{base64.b64encode(audio).decode()}"
     extension = "mp3" if mime == "audio/mpeg" else "wav"
     excerpt = text if len(text) <= 140 else f"{text[:139]}…"

@@ -4,6 +4,7 @@ export type Language = "es" | "en";
 export type LanguagePreference = Language | "system";
 
 const STORAGE_KEY = "mydgx-language";
+const SPARK_STORAGE_KEY = "mydgx-spark-language";
 const catalogs: Record<Language, Record<string, string>> = { es: {}, en };
 
 export function storedLanguagePreference(): LanguagePreference {
@@ -19,12 +20,25 @@ function systemLanguage(): Language {
   return "en";
 }
 
+/** The Spark language from /api/config, remembered so the page can start in it before the API answers. */
+export function sparkLanguage(): Language | null {
+  const value = localStorage.getItem(SPARK_STORAGE_KEY);
+  return value === "es" || value === "en" ? value : null;
+}
+
 function resolveLanguage(preference: LanguagePreference): Language {
-  return preference === "system" ? systemLanguage() : preference;
+  return preference === "system" ? sparkLanguage() ?? systemLanguage() : preference;
 }
 
 export const language: Language = resolveLanguage(storedLanguagePreference());
 document.documentElement.lang = language;
+
+/** Automatic follows the Spark language; a language chosen in this browser stays. */
+export function rememberSparkLanguage(value: unknown) {
+  if ((value !== "es" && value !== "en") || value === sparkLanguage()) return;
+  localStorage.setItem(SPARK_STORAGE_KEY, value);
+  if (storedLanguagePreference() === "system" && value !== language) window.location.reload();
+}
 
 /** Changing the language reloads the page so every module-level text is rebuilt. */
 export function setLanguagePreference(preference: LanguagePreference) {

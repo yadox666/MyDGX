@@ -10,7 +10,7 @@ import {deleteApiKey, hasApiKey, writeApiKey} from './lib/credentials.js';
 import * as DevicePhoto from './lib/devicephoto.js';
 import * as Jobs from './lib/jobs.js';
 import * as LocalCopies from './lib/localcopies.js';
-import {_, activeLanguage, fmt, setGettext, setLanguage, systemLanguage} from './lib/i18n.js';
+import {_, activeLanguage, fmt, setGettext, setLanguage, sparkLanguage, systemLanguage} from './lib/i18n.js';
 import {shellQuote} from './lib/process.js';
 import * as Ssh from './lib/ssh.js';
 import {launchScript} from './lib/terminal.js';
@@ -57,7 +57,7 @@ export default class MyDGXPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         setGettext(text => this.gettext(text));
         this._settings = Config.loadSettings();
-        setLanguage(this._settings.language, this.path);
+        setLanguage(this._settings.language, this.path, this._settings.sparkLanguage ?? null);
         this._shownLanguage = activeLanguage();
         window.set_default_size(760, 820);
         window.search_enabled = false;
@@ -848,7 +848,9 @@ export default class MyDGXPreferences extends ExtensionPreferences {
         const language = new Adw.ComboRow({
             title: _('Idioma'),
             model: Gtk.StringList.new([
-                fmt(_('Idioma del sistema (%s)'), languageNames[systemLanguage()]),
+                sparkLanguage()
+                    ? fmt(_('Automático (idioma del DGX: %s)'), languageNames[sparkLanguage()])
+                    : fmt(_('Idioma del sistema (%s)'), languageNames[systemLanguage()]),
                 languageNames.es,
                 languageNames.en,
             ]),

@@ -8211,17 +8211,63 @@ function compareKey(run: BenchmarkRun) {
   return `${run.artifact_hash}|${run.protocol_id}`;
 }
 
-type BenchmarkOutput = { runId: string; file: string; kind: "image" | "video"; title: string; label: string; phase: string };
+type BenchmarkOutput = {
+  runId: string;
+  file: string;
+  kind: "image" | "video";
+  title: string;
+  label: string;
+  phase: string;
+  caseId: string;
+  caseName: string;
+  prompt: string;
+  expectedText: string[];
+};
 
-function benchmarkOutputs(runId: string, samples: BenchmarkDetail["samples"], title: string): BenchmarkOutput[] {
+type BenchmarkCaseInfo = { id: string; name: string; prompt: string; expectedText: string[] };
+
+function benchmarkCases(definition: Record<string, unknown> | undefined): Map<string, BenchmarkCaseInfo> {
+  const cases = Array.isArray(definition?.cases) ? definition.cases as Array<Record<string, unknown>> : [];
+  return new Map(cases.map((item) => {
+    const id = String(item.id ?? "");
+    const expectedText = Array.isArray(item.expected_text) ? item.expected_text.map(String) : [];
+    return [id, { id, name: String(item.name ?? id), prompt: String(item.prompt ?? ""), expectedText }];
+  }));
+}
+
+function benchmarkOutputs(runId: string, samples: BenchmarkDetail["samples"], title: string, definition?: Record<string, unknown>): BenchmarkOutput[] {
+  const cases = benchmarkCases(definition);
   const seen = new Set<string>();
   return samples.flatMap((sample) => {
     const file = sample.native_metrics?.output_file;
     if (typeof file !== "string" || seen.has(file)) return [];
     seen.add(file);
     const label = sample.phase === "warmup" ? t("Calentamiento") : t("Repetición {count}", { count: sample.repetition });
-    return [{ runId, file, kind: file.endsWith(".png") ? "image" : "video", title, label, phase: sample.phase }];
+    const info = cases.get(sample.case_id);
+    return [{
+      runId, file, kind: file.endsWith(".png") ? "image" : "video", title, label, phase: sample.phase,
+      caseId: sample.case_id, caseName: info?.name ?? sample.case_id, prompt: info?.prompt ?? "", expectedText: info?.expectedText ?? [],
+    }];
   });
+}
+
+function groupBenchmarkOutputs(outputs: BenchmarkOutput[]): Array<{ caseId: string; caseName: string; prompt: string; expectedText: string[]; outputs: BenchmarkOutput[] }> {
+  const groups = new Map<string, { caseId: string; caseName: string; prompt: string; expectedText: string[]; outputs: BenchmarkOutput[] }>();
+  for (const output of outputs) {
+    const group = groups.get(output.caseId) ?? { caseId: output.caseId, caseName: output.caseName, prompt: output.prompt, expectedText: output.expectedText, outputs: [] };
+    group.outputs.push(output);
+    groups.set(output.caseId, group);
+  }
+  return [...groups.values()];
+}
+
+function BenchmarkPrompt({ prompt, expectedText }: { prompt: string; expectedText: string[] }) {
+  if (!prompt) return null;
+  return <p className="benchmark-output-prompt">
+    <span>{t("Prompt")}</span>
+    {prompt}
+    {expectedText.length > 0 && <em>{t("Texto que debe aparecer: {text}", { text: expectedText.map((value) => `«${value}»`).join(", ") })}</em>}
+  </p>;
 }
 
 function useBenchmarkOutputUrl(runId: string, file: string): string | null {
@@ -8277,7 +8323,7 @@ function BenchmarkOutputLightbox({ items, index, onIndex, onClose }: { items: Be
   return createPortal(<div className="model-help-overlay benchmark-output-overlay" role="dialog" aria-modal="true" aria-label={t("Resultado generado por {name}", { name: item.title })} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <div className="benchmark-output-viewer">
       <header>
-        <span><strong>{item.title}</strong><small>{item.label}{items.length > 1 ? ` · ${index + 1}/${items.length}` : ""}</small></span>
+        <span><strong>{item.title}</strong><small>{[item.caseName, item.label].filter(Boolean).join(" · ")}{items.length > 1 ? ` · ${index + 1}/${items.length}` : ""}</small></span>
         <button type="button" className="icon-button" aria-label={t("Cerrar")} onClick={onClose}><X size={16} /></button>
       </header>
       <div className="benchmark-output-stage">
@@ -8285,35 +8331,53 @@ function BenchmarkOutputLightbox({ items, index, onIndex, onClose }: { items: Be
         <BenchmarkOutputMedia key={`${item.runId}/${item.file}`} output={item} large />
         {items.length > 1 && <button type="button" className="benchmark-output-nav next" aria-label={t("Siguiente")} onClick={() => onIndex((index + 1) % items.length)}><ChevronRight size={22} /></button>}
       </div>
+      <BenchmarkPrompt prompt={item.prompt} expectedText={item.expectedText} />
     </div>
   </div>, document.body);
 }
 
-function BenchmarkOutputGallery({ outputs, missing = [] }: { outputs: BenchmarkOutput[]; missing?: string[] }) {
+function BenchmarkOutputGallery({ outputs, missing = [], caption = "label" }: { outputs: BenchmarkOutput[]; missing?: string[]; caption?: "label" | "title" }) {
   const [openIndex, setOpenIndex] = useState<number | null>(null);
+  const groups = groupBenchmarkOutputs(outputs);
+  const ordered = groups.flatMap((group) => group.outputs);
+  const starts = groups.map((_, position) => groups.slice(0, position).reduce((sum, group) => sum + group.outputs.length, 0));
   return <>
-    <div className="benchmark-output-grid">
-      {outputs.map((output, index) => <button type="button" className="benchmark-output-tile" key={`${output.runId}/${output.file}`} onClick={() => setOpenIndex(index)} title={t("Abrir a pantalla completa")}>
-        <span className="benchmark-output-frame"><BenchmarkOutputMedia output={output} /><Maximize2 size={14} /></span>
-        <span className="benchmark-output-caption"><strong>{output.title}</strong><small>{output.label}</small></span>
-      </button>)}
+    {groups.map((group, position) => {
+      const start = starts[position];
+      return <section className="benchmark-output-case" key={group.caseId}>
+        {(groups.length > 1 || group.prompt) && <header><strong>{group.caseName}</strong></header>}
+        <BenchmarkPrompt prompt={group.prompt} expectedText={group.expectedText} />
+        <div className="benchmark-output-grid">
+          {group.outputs.map((output, index) => <button type="button" className="benchmark-output-tile" key={`${output.runId}/${output.file}`} onClick={() => setOpenIndex(start + index)} title={t("Abrir a pantalla completa")}>
+            <span className="benchmark-output-frame"><BenchmarkOutputMedia output={output} /><Maximize2 size={14} /></span>
+            <span className="benchmark-output-caption">
+              <strong>{caption === "title" ? output.title : output.label}</strong>
+              <small>{caption === "title" ? output.label : output.title}</small>
+            </span>
+          </button>)}
+        </div>
+      </section>;
+    })}
+    {missing.length > 0 && <div className="benchmark-output-grid">
       {missing.map((name) => <div className="benchmark-output-tile is-missing" key={name}>
         <span className="benchmark-output-frame"><small>{t("Sin resultado archivado")}</small></span>
         <span className="benchmark-output-caption"><strong>{name}</strong><small>{t("Repite el benchmark para guardarlo")}</small></span>
       </div>)}
-    </div>
-    {openIndex != null && <BenchmarkOutputLightbox items={outputs} index={openIndex} onIndex={setOpenIndex} onClose={() => setOpenIndex(null)} />}
+    </div>}
+    {openIndex != null && <BenchmarkOutputLightbox items={ordered} index={openIndex} onIndex={setOpenIndex} onClose={() => setOpenIndex(null)} />}
   </>;
 }
 
 function BenchmarkCompareOutputs({ items }: { items: Array<{ run: BenchmarkRun; modality: string }> }) {
   const ids = items.map((item) => item.run.id).join(",");
-  const [samples, setSamples] = useState<Record<string, BenchmarkDetail["samples"]>>({});
+  const [details, setDetails] = useState<Record<string, Pick<BenchmarkDetail, "samples" | "definition">>>({});
   useEffect(() => {
     let cancelled = false;
     for (const id of ids.split(",").filter(Boolean)) {
       api<BenchmarkDetail>(`/api/benchmarks/runs/${encodeURIComponent(id)}`)
-        .then((detail) => { if (!cancelled) setSamples((current) => (current[id] ? current : { ...current, [id]: detail.samples })); })
+        .then((detail) => {
+          if (!cancelled) setDetails((current) => (current[id] ? current : { ...current, [id]: { samples: detail.samples, definition: detail.definition } }));
+        })
         .catch(() => undefined);
     }
     return () => { cancelled = true; };
@@ -8321,18 +8385,21 @@ function BenchmarkCompareOutputs({ items }: { items: Array<{ run: BenchmarkRun; 
   const outputs: BenchmarkOutput[] = [];
   const missing: string[] = [];
   for (const item of items) {
-    const runSamples = samples[item.run.id];
-    if (!runSamples) continue;
-    const list = benchmarkOutputs(item.run.id, runSamples, shortModelName(item.run));
-    const chosen = list.find((output) => output.phase === "measured") ?? list[0];
-    if (chosen) outputs.push(chosen);
+    const detail = details[item.run.id];
+    if (!detail) continue;
+    const list = benchmarkOutputs(item.run.id, detail.samples, shortModelName(item.run), detail.definition);
+    const perCase = groupBenchmarkOutputs(list).flatMap((group) => {
+      const chosen = group.outputs.find((output) => output.phase === "measured") ?? group.outputs[0];
+      return chosen ? [chosen] : [];
+    });
+    if (perCase.length) outputs.push(...perCase);
     else missing.push(shortModelName(item.run));
   }
   if (!outputs.length && !missing.length) return null;
   return <div className="benchmark-compare-outputs">
     <strong>{t("Resultados con el mismo prompt y semilla")}</strong>
     <small>{t("Abre uno para verlo a pantalla completa y pasa de un modelo a otro con las flechas.")}</small>
-    <BenchmarkOutputGallery outputs={outputs} missing={missing} />
+    <BenchmarkOutputGallery outputs={outputs} missing={missing} caption="title" />
   </div>;
 }
 
@@ -9419,7 +9486,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
               <Card><small>{t("Fiabilidad")}</small><strong>{detail.summary.reliability_percent ?? 0}%</strong><span>{t("{valid}/{total} muestras", { valid: detail.summary.valid_sample_count ?? 0, total: detail.summary.sample_count ?? 0 })}</span></Card>
             </div>
             {(detailModality === "image-generation" || detailModality === "video-generation") && (() => {
-              const outputs = benchmarkOutputs(detail.id, detail.samples, shortModelName(detail));
+              const outputs = benchmarkOutputs(detail.id, detail.samples, shortModelName(detail), detail.definition);
               return <Card className="benchmark-output-card">
                 <div><strong>{t("Resultados generados")}</strong><small>{outputs.length ? t("Prompt y semilla fijos del protocolo · ábrelos a pantalla completa") : t("Este run no archivó sus resultados. Los benchmarks de imagen y vídeo nuevos los guardan para compararlos.")}</small></div>
                 {outputs.length > 0 && <BenchmarkOutputGallery outputs={outputs} />}

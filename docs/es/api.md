@@ -167,6 +167,10 @@ ver [Guía de uso](guia-de-uso.md#app-del-perfil)).
 | POST | `/api/multimodal/run` | Ejecuta una tarea. Cuerpo: `model`, `task`, `prompt`, `data_url` (archivo en base64), `documents`, `voice`, `response_format`. |
 | POST | `/api/multimodal/video/jobs` | Lanza una generación de vídeo en segundo plano. Devuelve `job_id`. |
 | GET | `/api/artifacts/{artifact_id}` | Descarga un resultado (imagen, audio, vídeo) generado. |
+| GET | `/api/tts/voices` | Voces clonadas disponibles para TTS e idioma de la instalación. |
+| POST | `/api/tts/voices` | Añade una voz para clonar. Cuerpo: `name`, `language`, `reference_text`, `data_url` (audio), `consent: true`. |
+| DELETE | `/api/tts/voices/{voice_id}` | Borra una voz clonada y su audio de referencia. |
+| POST | `/api/openwebui/tools/speech` | Lee un texto en voz alta desde un chat de Open WebUI. Cuerpo: `text`, `voice`, `language`. Devuelve un reproductor incrustado. |
 | GET | `/api/openwebui/tools/openapi.json` | Especificación OpenAPI que Open WebUI importa como servidor de herramientas. |
 | GET | `/api/openwebui/tools/capabilities` | Capacidades expuestas a Open WebUI. |
 | POST | `/api/openwebui/tools/run` | Ejecuta una tarea multimodal desde Open WebUI. |
@@ -187,6 +191,7 @@ Detalle de tareas y formatos en [Laboratorio IA](laboratorio-ia.md).
 | POST | `/api/benchmarks/suite/{suite_id}/stop` | Detiene la suite y restaura el estado previo. |
 | POST | `/api/benchmarks/queue/{entry_id}/skip` | Quita un modelo de la cola automática. |
 | GET | `/api/benchmarks/runs/{run_id}` | Detalle de una ejecución. |
+| GET | `/api/benchmarks/runs/{run_id}/outputs/{filename}` | Imagen o vídeo archivado por una ejecución de imagen o vídeo (`<sha256>.png`, `.mp4` o `.webm`). |
 | GET | `/api/benchmarks/runs/{run_id}/export` | Exporta la ejecución como paquete verificable. |
 | POST | `/api/benchmarks/import` | Importa un paquete exportado. Cuerpo: `bundle`. |
 | GET | `/api/benchmarks/report` | Informe Markdown con el último run válido de cada modelo en texto, herramientas y ciberseguridad, en el idioma de la petición. Sin hostname, IP ni respuestas del modelo. Devuelve `filename`, `content`, `sha256` y `github_enabled`. |

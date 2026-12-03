@@ -4595,6 +4595,43 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(summary["score_dimensions"]["pixel_reproducibility"], 50)
         self.assertEqual(summary["score_algorithm"], main_module.IMAGE_BENCHMARK_SCORE_ALGORITHM)
 
+    def test_image_protocol_v2_adds_a_titled_prompt_and_compares_repetitions_per_prompt(self) -> None:
+        protocol = main_module.IMAGE_BENCHMARK_PROTOCOL
+        self.assertEqual(protocol["id"], "mydgx-image-generation-v2")
+        titled = next(case for case in protocol["cases"] if case["id"] == "titled-poster")
+        for text in titled["expected_text"]:
+            self.assertIn(f'"{text}"', titled["prompt"])
+        self.assertIn(main_module.IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID, main_module.BENCHMARK_PROTOCOLS)
+        self.assertEqual(main_module.IMAGE_BENCHMARK_LEGACY_PROTOCOL["cases"], [protocol["cases"][0]])
+
+        def sample(case_id: str, digest: str) -> dict:
+            return {
+                "case_id": case_id,
+                "valid": 1,
+                "total_ms": 1000,
+                "native_metrics_json": main_module.canonical_json({
+                    "png_integrity": True, "resolution_matches": True, "pixel_sha256": digest,
+                }),
+            }
+
+        summary = main_module.image_benchmark_summary([
+            sample("flux-still-life", "a" * 64), sample("flux-still-life", "a" * 64),
+            sample("titled-poster", "b" * 64), sample("titled-poster", "b" * 64),
+        ])
+        self.assertEqual(summary["image_validation"]["pixel_reproducibility_percent"], 100)
+        legacy = main_module.image_benchmark_summary(
+            [sample("flux-still-life", "a" * 64)], main_module.IMAGE_BENCHMARK_LEGACY_SCORE_ALGORITHM,
+        )
+        self.assertEqual(legacy["score_algorithm"], "flux-image-reproducibility-v1")
+
+    def test_legacy_image_protocol_only_serves_history(self) -> None:
+        with patch.object(main_module.settings, "benchmark_enabled", True), TestClient(app) as client:
+            response = client.post(
+                "/api/benchmarks/runs",
+                json={"target": "comfyui:flux1-schnell-fp8", "protocol_id": main_module.IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID},
+            )
+        self.assertEqual(response.status_code, 409)
+
     def test_managed_wan_requires_all_real_components_and_composite_identity(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

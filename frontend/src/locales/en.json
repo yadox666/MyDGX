@@ -2341,5 +2341,7 @@
   "Abre uno para verlo a pantalla completa y pasa de un modelo a otro con las flechas.": "Open one to view it full screen and move between models with the arrows.",
   "Resultados generados": "Generated outputs",
   "Prompt y semilla fijos del protocolo · ábrelos a pantalla completa": "The protocol's fixed prompt and seed · open them full screen",
-  "Este run no archivó sus resultados. Los benchmarks de imagen y vídeo nuevos los guardan para compararlos.": "This run did not archive its outputs. New image and video benchmarks keep them for comparison."
+  "Este run no archivó sus resultados. Los benchmarks de imagen y vídeo nuevos los guardan para compararlos.": "This run did not archive its outputs. New image and video benchmarks keep them for comparison.",
+  "Prompt": "Prompt",
+  "Texto que debe aparecer: {text}": "Text that must appear: {text}"
 }

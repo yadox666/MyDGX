@@ -167,6 +167,10 @@ see [Usage guide](guia-de-uso.md#profile-app)).
 | POST | `/api/multimodal/run` | Runs a task. Body: `model`, `task`, `prompt`, `data_url` (base64 file), `documents`, `voice`, `response_format`. |
 | POST | `/api/multimodal/video/jobs` | Launches a video generation in the background. Returns `job_id`. |
 | GET | `/api/artifacts/{artifact_id}` | Downloads a generated result (image, audio, video). |
+| GET | `/api/tts/voices` | Cloned voices available for TTS and the install language. |
+| POST | `/api/tts/voices` | Adds a voice to clone. Body: `name`, `language`, `reference_text`, `data_url` (audio), `consent: true`. |
+| DELETE | `/api/tts/voices/{voice_id}` | Deletes a cloned voice and its reference audio. |
+| POST | `/api/openwebui/tools/speech` | Reads text aloud from an Open WebUI chat. Body: `text`, `voice`, `language`. Returns an embedded player. |
 | GET | `/api/openwebui/tools/openapi.json` | OpenAPI specification that Open WebUI imports as a tool server. |
 | GET | `/api/openwebui/tools/capabilities` | Capabilities exposed to Open WebUI. |
 | POST | `/api/openwebui/tools/run` | Runs a multimodal task from Open WebUI. |
@@ -187,6 +191,7 @@ Task and format details in [AI Lab](laboratorio-ia.md).
 | POST | `/api/benchmarks/suite/{suite_id}/stop` | Stops the suite and restores the previous state. |
 | POST | `/api/benchmarks/queue/{entry_id}/skip` | Removes a model from the automatic queue. |
 | GET | `/api/benchmarks/runs/{run_id}` | Details of a run. |
+| GET | `/api/benchmarks/runs/{run_id}/outputs/{filename}` | Image or video archived by an image or video run (`<sha256>.png`, `.mp4` or `.webm`). |
 | GET | `/api/benchmarks/runs/{run_id}/export` | Exports the run as a verifiable bundle. |
 | POST | `/api/benchmarks/import` | Imports an exported bundle. Body: `bundle`. |
 | GET | `/api/benchmarks/report` | Markdown report with each model's latest valid run for text, tool calling and cybersecurity, in the request's language. No hostname, IP or model answers. Returns `filename`, `content`, `sha256` and `github_enabled`. |

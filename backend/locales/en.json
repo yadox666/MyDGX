@@ -1488,5 +1488,6 @@
   "El benchmark de vídeo solo admite ComfyUI en loopback": "The video benchmark only supports ComfyUI on loopback",
   "Salida de benchmark no encontrada": "Benchmark output not found",
   "Identificador de benchmark inválido": "Invalid benchmark identifier",
-  "No se pudo archivar la salida del benchmark": "Could not archive the benchmark output"
+  "No se pudo archivar la salida del benchmark": "Could not archive the benchmark output",
+  "Este protocolo de imagen solo se conserva para el historial; usa mydgx-image-generation-v2": "This image protocol is kept only for history; use mydgx-image-generation-v2"
 }

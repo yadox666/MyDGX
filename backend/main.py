@@ -410,10 +410,10 @@ ASR_BENCHMARK_PROTOCOL: dict[str, Any] = {
         },
     ],
 }
-IMAGE_BENCHMARK_PROTOCOL_ID = "mydgx-image-generation-v1"
-IMAGE_BENCHMARK_SCORE_ALGORITHM = "flux-image-reproducibility-v1"
-IMAGE_BENCHMARK_PROTOCOL: dict[str, Any] = {
-    "id": IMAGE_BENCHMARK_PROTOCOL_ID,
+IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID = "mydgx-image-generation-v1"
+IMAGE_BENCHMARK_LEGACY_SCORE_ALGORITHM = "flux-image-reproducibility-v1"
+IMAGE_BENCHMARK_LEGACY_PROTOCOL: dict[str, Any] = {
+    "id": IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID,
     "version": 1,
     "name": "MyDGX Image Generation v1",
     "modality": "image-generation",
@@ -437,6 +437,37 @@ IMAGE_BENCHMARK_PROTOCOL: dict[str, Any] = {
             ),
             "seed": 424242,
             "width": 512,
+            "height": 512,
+            "steps": 4,
+        },
+    ],
+}
+# Published protocols are immutable: v2 adds a case whose image must carry exact titles,
+# so the archived outputs show how each model renders text.
+IMAGE_BENCHMARK_PROTOCOL_ID = "mydgx-image-generation-v2"
+IMAGE_BENCHMARK_SCORE_ALGORITHM = "comfyui-image-reproducibility-v2"
+IMAGE_BENCHMARK_PROTOCOL: dict[str, Any] = {
+    "id": IMAGE_BENCHMARK_PROTOCOL_ID,
+    "version": 2,
+    "name": "MyDGX Image Generation v2",
+    "modality": "image-generation",
+    "warmups": 1,
+    "defaults": IMAGE_BENCHMARK_LEGACY_PROTOCOL["defaults"],
+    "cases": [
+        IMAGE_BENCHMARK_LEGACY_PROTOCOL["cases"][0],
+        {
+            "id": "titled-poster",
+            "name": "Poster with titles",
+            "prompt": (
+                "A clean flat-design travel poster. At the top, the large bold title "
+                "\"DGX SPARK\" in white capital letters. Below it, the subtitle "
+                "\"LOCAL AI LAB\" in smaller yellow letters. Under the text, a stylized "
+                "mountain range at sunset with an orange sky, simple shapes, sharp "
+                "legible typography, no other text"
+            ),
+            "expected_text": ["DGX SPARK", "LOCAL AI LAB"],
+            "seed": 424242,
+            "width": 768,
             "height": 512,
             "steps": 4,
         },
@@ -709,6 +740,7 @@ OPTIONAL_BENCHMARK_BASE_PROTOCOLS = frozenset({BENCHMARK_PROTOCOL_ID, VISION_BEN
 BENCHMARK_PROTOCOLS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_PROTOCOL,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_PROTOCOL,
+    IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID: IMAGE_BENCHMARK_LEGACY_PROTOCOL,
     IMAGE_BENCHMARK_PROTOCOL_ID: IMAGE_BENCHMARK_PROTOCOL,
     VIDEO_BENCHMARK_PROTOCOL_ID: VIDEO_BENCHMARK_PROTOCOL,
     EMBEDDINGS_BENCHMARK_PROTOCOL_ID: EMBEDDINGS_BENCHMARK_PROTOCOL,
@@ -721,6 +753,7 @@ BENCHMARK_PROTOCOLS = {
 BENCHMARK_SCORE_ALGORITHMS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_SCORE_ALGORITHM,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_SCORE_ALGORITHM,
+    IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID: IMAGE_BENCHMARK_LEGACY_SCORE_ALGORITHM,
     IMAGE_BENCHMARK_PROTOCOL_ID: IMAGE_BENCHMARK_SCORE_ALGORITHM,
     VIDEO_BENCHMARK_PROTOCOL_ID: VIDEO_BENCHMARK_SCORE_ALGORITHM,
     EMBEDDINGS_BENCHMARK_PROTOCOL_ID: EMBEDDINGS_BENCHMARK_SCORE_ALGORITHM,
@@ -18991,17 +19024,24 @@ def asr_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def image_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
+def image_benchmark_summary(
+    samples: list[dict[str, Any]],
+    score_algorithm: str = IMAGE_BENCHMARK_SCORE_ALGORITHM,
+) -> dict[str, Any]:
     valid = [sample for sample in samples if sample["valid"]]
     metrics = [json.loads(sample.get("native_metrics_json") or "{}") for sample in valid]
     total_values = [float(sample["total_ms"]) for sample in valid]
     integrity = sum(item.get("png_integrity") is True for item in metrics) / max(1, len(samples)) * 100
     resolution = sum(item.get("resolution_matches") is True for item in metrics) / max(1, len(samples)) * 100
-    hashes = [str(item.get("pixel_sha256") or "") for item in metrics]
-    reproducibility = (
+    # Each prompt draws a different image: repetitions are only comparable within a case.
+    hashes_by_case: dict[str, list[str]] = {}
+    for sample, item in zip(valid, metrics):
+        hashes_by_case.setdefault(str(sample.get("case_id") or ""), []).append(str(item.get("pixel_sha256") or ""))
+    case_reproducibility = [
         max(hashes.count(value) for value in set(hashes)) / len(hashes) * 100
-        if hashes else 0.0
-    )
+        for hashes in hashes_by_case.values()
+    ]
+    reproducibility = (benchmark_mean(case_reproducibility) or 0.0) if case_reproducibility else 0.0
     mean_seconds = (benchmark_mean(total_values) or 0) / 1000
     performance = 100 * math.exp(-mean_seconds / 60) if total_values else 0.0
     reliability = len(valid) / max(1, len(samples)) * 100
@@ -19039,7 +19079,7 @@ def image_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "score_dimensions": {
             key: round(value, 1) for key, value in dimensions.items()
         },
-        "score_algorithm": IMAGE_BENCHMARK_SCORE_ALGORITHM,
+        "score_algorithm": score_algorithm,
     }
 
 
@@ -19516,6 +19556,8 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
             return asr_benchmark_summary(samples)
         if protocol_rows[0]["protocol_id"] == IMAGE_BENCHMARK_PROTOCOL_ID:
             return image_benchmark_summary(samples)
+        if protocol_rows[0]["protocol_id"] == IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID:
+            return image_benchmark_summary(samples, IMAGE_BENCHMARK_LEGACY_SCORE_ALGORITHM)
         if protocol_rows[0]["protocol_id"] == VIDEO_BENCHMARK_PROTOCOL_ID:
             return video_benchmark_summary(samples)
         if protocol_rows[0]["protocol_id"] == VISION_BENCHMARK_PROTOCOL_ID:
@@ -24566,6 +24608,11 @@ async def start_benchmark(
         raise HTTPException(status_code=403, detail="Los benchmarks están desactivados")
     if payload.protocol_id not in BENCHMARK_PROTOCOLS:
         raise HTTPException(status_code=404, detail="Protocolo de benchmark no encontrado")
+    if payload.protocol_id == IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID:
+        raise HTTPException(
+            status_code=409,
+            detail="Este protocolo de imagen solo se conserva para el historial; usa mydgx-image-generation-v2",
+        )
     pending = db.rows(
         """
         SELECT id FROM jobs

@@ -21,12 +21,16 @@ sin red; MyDGX exige coincidencia exacta de tamaño y SHA-256. El origen HTTPS
 fijado en el manifiesto solo actúa como recuperación, con límite de tamaño.
 Una copia ausente o alterada invalida la muestra: no se sustituye por silencio.
 
-`mydgx-image-generation-v1` mide el FLUX gestionado por MyDGX mediante un
+`mydgx-image-generation-v2` mide el FLUX gestionado por MyDGX mediante un
 workflow ComfyUI reproducible. Solo aparece cuando el checkpoint real existe en
-disco y su identidad se calcula con tamaño y SHA-256. Registra tiempo de
-generación, integridad PNG, resolución esperada y reproducibilidad de píxeles
-con prompt, semilla, dimensiones y pasos versionados. Las imágenes temporales
-se eliminan al terminar; SQLite conserva únicamente hashes y métricas.
+disco y su identidad se calcula con tamaño y SHA-256. Usa dos prompts con
+semilla fija: un bodegón (512×512) y un póster (768×512) que debe rotular
+«DGX SPARK» y «LOCAL AI LAB», para ver cómo cada modelo escribe texto. Registra
+tiempo de generación, integridad PNG, resolución esperada y reproducibilidad de
+píxeles, comparando las repeticiones de cada prompt entre sí. El detalle del run
+muestra las imágenes agrupadas por prompt, con el texto del prompt, y las abre a
+pantalla completa. `mydgx-image-generation-v1` (solo el bodegón) se conserva
+para el historial y ya no admite runs nuevos.
 
 `mydgx-video-generation-v1` mide exclusivamente el Wan 2.1 T2V gestionado por
 MyDGX en ComfyUI local. El candidato solo existe si están presentes los tres

@@ -4573,6 +4573,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(execute.await_args.kwargs["seed"], 42)
         self.assertEqual(execute.await_args.kwargs["steps"], 4)
         self.assertFalse(execute.await_args.kwargs["persist_output"])
+        self.assertTrue(execute.await_args.kwargs["fresh_execution"])
 
     def test_image_summary_scores_reproducibility_not_merely_success(self) -> None:
         samples = [
@@ -4686,6 +4687,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(execute.await_args.kwargs["seed"], 42)
         self.assertEqual(execute.await_args.kwargs["frames"], 33)
         self.assertFalse(execute.await_args.kwargs["persist_output"])
+        self.assertTrue(execute.await_args.kwargs["fresh_execution"])
 
     def test_video_summary_uses_exact_and_perceptual_reproducibility(self) -> None:
         samples = [
@@ -4793,9 +4795,30 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsNone(kwargs["width"])
         self.assertIsNone(kwargs["steps"])
         self.assertEqual(kwargs["spec"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+        self.assertTrue(kwargs["fresh_execution"])
         self.assertTrue(result["valid"])
         self.assertEqual(result["native"]["expected_frames"], 121)
         self.assertEqual(result["native"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+
+    def test_benchmark_workflows_bypass_the_comfyui_output_cache_without_changing_the_prompt(self) -> None:
+        spec = {"workflow": "ltx-2.5-distilled-t2v-api.json"}
+        cached = main_module.comfyui_workflow("video-generation", "windmill", seed=7, spec=spec)
+        first = main_module.comfyui_workflow("video-generation", "windmill", seed=7, spec=spec, fresh_execution=True)
+        second = main_module.comfyui_workflow("video-generation", "windmill", seed=7, spec=spec, fresh_execution=True)
+        legacy = main_module.comfyui_workflow("image-generation", "a cat", seed=7, fresh_execution=True)
+        self.assertEqual(cached["6"]["inputs"]["text"], "windmill")
+        for workflow, prompt_node, text in ((first, "6", "windmill"), (legacy, "6", "a cat")):
+            link = workflow[prompt_node]["inputs"]["text"]
+            replace = workflow[link[0]]
+            self.assertEqual(replace["class_type"], "StringReplace")
+            self.assertEqual(replace["inputs"]["string"], text)
+            self.assertNotIn(replace["inputs"]["find"], text)
+            self.assertEqual(replace["inputs"]["string"].replace(replace["inputs"]["find"], ""), text)
+        self.assertNotEqual(first["6"]["inputs"]["text"][0], second["6"]["inputs"]["text"][0])
+        self.assertEqual(
+            {key: value for key, value in first.items() if key != "6" and not key.startswith("mydgx-fresh-")},
+            {key: value for key, value in cached.items() if key != "6"},
+        )
 
     def test_benchmark_job_persists_warmups_samples_and_score(self) -> None:
         original_path = db.path

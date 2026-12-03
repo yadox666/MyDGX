@@ -17397,17 +17397,19 @@ def comfyui_workflow(
     frames: int | None = None,
     persist_output: bool = True,
     spec: dict[str, Any] | None = None,
+    fresh_execution: bool = False,
 ) -> dict[str, Any]:
     if spec and spec.get("workflow"):
         try:
             workflow = load_comfyui_spec_workflow(str(spec["workflow"]))
         except ValueError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        return apply_comfyui_spec_inputs(
+        workflow = apply_comfyui_spec_inputs(
             workflow, task, prompt,
             seed=seed, width=width, height=height, steps=steps, frames=frames,
             persist_output=persist_output,
         )
+        return bypass_comfyui_output_cache(workflow) if fresh_execution else workflow
     filename = (
         "image-workflow-api.json"
         if task == "image-generation"
@@ -17446,6 +17448,26 @@ def comfyui_workflow(
             workflow["40"]["inputs"]["length"] = int(frames)
         if steps is not None:
             workflow["3"]["inputs"]["steps"] = int(steps)
+    return bypass_comfyui_output_cache(workflow, workflow["6"]) if fresh_execution else workflow
+
+
+def bypass_comfyui_output_cache(
+    workflow: dict[str, Any], prompt_node: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """ComfyUI answers an identical graph from its output cache without generating anything.
+
+    A StringReplace that never matches keeps the prompt identical but gives it a new signature, so the
+    encoder and sampler run again while the loaded weights stay cached.
+    """
+    node = prompt_node or comfyui_titled_nodes(workflow, "prompt")[0]
+    key = "text" if "text" in node["inputs"] else "prompt"
+    node_id = f"mydgx-fresh-{uuid.uuid4().hex}"
+    workflow[node_id] = {
+        "inputs": {"string": node["inputs"][key], "find": f"\x00{node_id}\x00", "replace": ""},
+        "class_type": "StringReplace",
+        "_meta": {"title": "MyDGX Fresh Execution"},
+    }
+    node["inputs"][key] = [node_id, 0]
     return workflow
 
 
@@ -17514,6 +17536,7 @@ async def execute_managed_comfyui(
     frames: int | None = None,
     persist_output: bool = True,
     spec: dict[str, Any] | None = None,
+    fresh_execution: bool = False,
 ) -> dict[str, Any]:
     workflow = comfyui_workflow(
         task,
@@ -17525,6 +17548,7 @@ async def execute_managed_comfyui(
         frames=frames,
         persist_output=persist_output,
         spec=spec,
+        fresh_execution=fresh_execution,
     )
     client_id = str(uuid.uuid4())
     base_url = base_url.rstrip("/")
@@ -21273,6 +21297,7 @@ def benchmark_runtime_config(model: dict[str, Any]) -> tuple[dict[str, Any], str
         runtime["comfyui"] = {
             "endpoint": model_endpoint(model),
             "checkpoint_sha256": model.get("_benchmark_artifact_digest"),
+            "fresh_execution": True,
         }
         if spec := model.get("comfyui"):
             runtime["effective"].update({"steps": None, "sampler": None, "scheduler": None})
@@ -21311,6 +21336,7 @@ def benchmark_runtime_config(model: dict[str, Any]) -> tuple[dict[str, Any], str
             "endpoint": model_endpoint(model),
             "artifacts_sha256": model.get("_benchmark_artifact_digest"),
             "workflow_sha256": model.get("_benchmark_workflow_sha256"),
+            "fresh_execution": True,
         }
         if spec:
             runtime["comfyui"]["workflow"] = spec.get("workflow")
@@ -21653,6 +21679,7 @@ async def execute_image_benchmark_sample(
         steps=steps,
         persist_output=False,
         spec=spec,
+        fresh_execution=True,
     )
     encoded = result.get("data_base64")
     if not isinstance(encoded, str):
@@ -21841,6 +21868,7 @@ async def execute_video_benchmark_sample(
         frames=None if spec else int(case["frames"]),
         persist_output=False,
         spec=spec,
+        fresh_execution=True,
     )
     encoded = result.get("data_base64")
     if not isinstance(encoded, str):

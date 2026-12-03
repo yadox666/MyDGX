@@ -21700,6 +21700,8 @@ async def execute_image_benchmark_sample(
         "chars_per_second": None,
         "output_chars": 0,
         "output_hash": native["png_sha256"],
+        "output_bytes": content,
+        "output_suffix": ".png",
         "native": {
             **native,
             "seed": int(case["seed"]),
@@ -21897,6 +21899,8 @@ async def execute_video_benchmark_sample(
         "chars_per_second": None,
         "output_chars": 0,
         "output_hash": native["video_sha256"],
+        "output_bytes": content,
+        "output_suffix": {"mp4": ".mp4", "webm": ".webm"}.get(native["container"], ""),
         "native": {
             **native,
             "seed": int(case["seed"]),
@@ -23055,6 +23059,44 @@ async def execute_cyber_benchmark_sample(
     }
 
 
+BENCHMARK_RUN_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+BENCHMARK_OUTPUT_TYPES = {".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png"}
+BENCHMARK_OUTPUT_FILE_RE = re.compile(r"[0-9a-f]{64}\.(?:mp4|webm|png)")
+
+
+def benchmark_output_dir(run_id: str) -> Path:
+    if not BENCHMARK_RUN_ID_RE.fullmatch(run_id):
+        raise ValueError("Identificador de benchmark inválido")
+    return Path(settings.database_path).expanduser().resolve().parent / "benchmark-outputs" / run_id
+
+
+def archive_benchmark_output(run_id: str, result: dict[str, Any]) -> None:
+    """Keeps generated images and videos, named by content hash, so runs can be compared by eye."""
+    content = result.pop("output_bytes", None)
+    suffix = str(result.pop("output_suffix", "") or "")
+    if not isinstance(content, bytes) or not content or suffix not in BENCHMARK_OUTPUT_TYPES:
+        return
+    name = f"{hashlib.sha256(content).hexdigest()}{suffix}"
+    directory = benchmark_output_dir(run_id)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(directory, 0o700)
+    path = directory / name
+    if not path.is_file():
+        temporary = directory / f".{name}.{uuid.uuid4().hex}.tmp"
+        try:
+            temporary.write_bytes(content)
+            os.chmod(temporary, 0o600)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    result.setdefault("native", {})["output_file"] = name
+
+
+def discard_benchmark_outputs(run_id: str) -> None:
+    with suppress(ValueError):
+        shutil.rmtree(benchmark_output_dir(run_id), ignore_errors=True)
+
+
 def persist_benchmark_sample(
     run_id: str,
     case_id: str,
@@ -23063,6 +23105,14 @@ def persist_benchmark_sample(
     started_at: str,
     result: dict[str, Any],
 ) -> None:
+    try:
+        archive_benchmark_output(run_id, result)
+    except (OSError, ValueError) as exc:
+        db.log(
+            "warning", "benchmark", "benchmark.output_archive_failed",
+            "No se pudo archivar la salida del benchmark", entity_type="benchmark_run", entity_id=run_id,
+            detail={"error": redact_log_text(str(exc), 300)},
+        )
     db.execute(
         """
         INSERT INTO benchmark_samples(
@@ -23365,6 +23415,7 @@ async def run_benchmark_job(
                 for table in ("benchmark_samples", "benchmark_telemetry"):
                     db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
                 db.execute("DELETE FROM benchmark_runs WHERE id=?", (run_id,))
+                await asyncio.to_thread(discard_benchmark_outputs, run_id)
                 marked = ""
                 if downloaded_gguf and "Contaminación" not in invalid_reason:
                     marked = await asyncio.to_thread(mark_model_health_from_benchmark, model, invalid_reason, job_id)
@@ -24749,6 +24800,20 @@ async def benchmark_run(run_id: str) -> dict[str, Any]:
         (run_id,),
     )
     return result
+
+
+@app.get("/api/benchmarks/runs/{run_id}/outputs/{filename}", dependencies=secure)
+async def benchmark_run_output(run_id: str, filename: str) -> FileResponse:
+    if not BENCHMARK_RUN_ID_RE.fullmatch(run_id) or not BENCHMARK_OUTPUT_FILE_RE.fullmatch(filename):
+        raise HTTPException(status_code=404, detail="Salida de benchmark no encontrada")
+    path = benchmark_output_dir(run_id) / filename
+    if not path.is_file() or path.is_symlink():
+        raise HTTPException(status_code=404, detail="Salida de benchmark no encontrada")
+    return FileResponse(
+        path,
+        media_type=BENCHMARK_OUTPUT_TYPES[path.suffix],
+        headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/api/benchmarks/runs/{run_id}/export", dependencies=secure)

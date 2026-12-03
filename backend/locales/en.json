@@ -1485,5 +1485,8 @@
   "La síntesis de voz falló": "Speech synthesis failed",
   "El protocolo de vídeo solo admite modelos de vídeo gestionados por ComfyUI": "Video protocol only supports ComfyUI-managed video models",
   "Ese modelo de vídeo no está instalado completo": "That video model is not completely installed",
-  "El benchmark de vídeo solo admite ComfyUI en loopback": "The video benchmark only supports ComfyUI on loopback"
+  "El benchmark de vídeo solo admite ComfyUI en loopback": "The video benchmark only supports ComfyUI on loopback",
+  "Salida de benchmark no encontrada": "Benchmark output not found",
+  "Identificador de benchmark inválido": "Invalid benchmark identifier",
+  "No se pudo archivar la salida del benchmark": "Could not archive the benchmark output"
 }

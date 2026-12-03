@@ -345,6 +345,12 @@ usa además la resolución, duración y pasos del protocolo; los modelos del
 catálogo conservan los de su workflow, porque son los que tienen ajustados, y
 se validan contra la salida que declara el catálogo (`output`).
 
+Cada imagen y vídeo generado por un benchmark se archiva en
+`data/benchmark-outputs/<run>/` con su hash SHA-256 como nombre (carpeta `0700`,
+archivos `0600`) y se sirve solo con sesión o clave de MyDGX. El detalle del run
+y la comparación modelo contra modelo los muestran y permiten abrirlos a pantalla
+completa para juzgar la calidad. Si el run no es válido, se borran con él.
+
 El score de vídeo usa el algoritmo independiente `comfyui-video-v2`. Combina
 rendimiento, integridad del contenedor, dimensiones y extensión temporal
 esperadas, reproducibilidad exacta, reproducibilidad perceptual y fiabilidad.

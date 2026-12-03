@@ -1777,6 +1777,32 @@ select { height: 34px; min-width: 170px; padding: 0 30px 0 10px; }
 .benchmark-compare-bars span { overflow: hidden; color: var(--text-secondary); font-size: calc(12px * var(--font-scale)); text-overflow: ellipsis; white-space: nowrap; }
 .benchmark-compare-bars b { --compare: var(--accent); height: 8px; border-radius: 999px; background: var(--compare); }
 .benchmark-compare-bars em { color: var(--text-secondary); font-size: calc(12px * var(--font-scale)); font-style: normal; font-weight: 750; text-align: right; }
+.benchmark-compare-outputs { margin-top: 14px; display: flex; flex-direction: column; gap: 4px; }
+.benchmark-compare-outputs > small, .benchmark-output-card > div small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); }
+.benchmark-output-card > div:first-child { margin-bottom: 10px; display: flex; flex-direction: column; gap: 3px; }
+.benchmark-output-grid { margin-top: 6px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.benchmark-output-tile { padding: 0; overflow: hidden; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-soft); color: var(--text); text-align: left; cursor: zoom-in; transition: border-color .15s, transform .15s; }
+.benchmark-output-tile:hover, .benchmark-output-tile:focus-visible { border-color: var(--accent); transform: translateY(-1px); }
+.benchmark-output-tile.is-missing { cursor: default; opacity: .75; }
+.benchmark-output-tile.is-missing:hover { border-color: var(--border); transform: none; }
+.benchmark-output-frame { position: relative; aspect-ratio: 16 / 9; display: grid; place-items: center; background: #050706; color: var(--text-muted); }
+.benchmark-output-frame img, .benchmark-output-frame video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.benchmark-output-frame > svg { position: absolute; top: 8px; right: 8px; padding: 4px; box-sizing: content-box; border-radius: 6px; background: color-mix(in srgb, #000 55%, transparent); color: #fff; opacity: 0; transition: opacity .15s; }
+.benchmark-output-tile:hover .benchmark-output-frame > svg { opacity: 1; }
+.benchmark-output-caption { padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.benchmark-output-caption strong { overflow: hidden; font-size: calc(13px * var(--font-scale)); text-overflow: ellipsis; white-space: nowrap; }
+.benchmark-output-caption small { color: var(--text-muted); font-size: calc(11px * var(--font-scale)); }
+.benchmark-output-loading { color: var(--text-muted); }
+.benchmark-output-overlay { padding: 16px; }
+.benchmark-output-viewer { width: min(1400px, 100%); max-height: calc(100vh - 32px); display: flex; flex-direction: column; gap: 10px; }
+.benchmark-output-viewer header { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #fff; }
+.benchmark-output-viewer header span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.benchmark-output-viewer header small { color: color-mix(in srgb, #fff 70%, transparent); }
+.benchmark-output-stage { position: relative; min-height: 0; display: grid; place-items: center; }
+.benchmark-output-stage img, .benchmark-output-stage video { max-width: 100%; max-height: calc(100vh - 110px); border-radius: 10px; background: #000; box-shadow: 0 28px 90px color-mix(in srgb, #000 55%, transparent); }
+.benchmark-output-nav { position: absolute; top: 50%; left: 8px; z-index: 1; width: 42px; height: 42px; display: grid; place-items: center; border: 0; border-radius: 999px; background: color-mix(in srgb, #000 55%, transparent); color: #fff; transform: translateY(-50%); cursor: pointer; }
+.benchmark-output-nav.next { right: 8px; left: auto; }
+.benchmark-output-nav:hover { background: color-mix(in srgb, #000 75%, transparent); }
 .benchmark-explainer { padding: 0; overflow: hidden; box-shadow: none; }
 .bx-hero { padding: 22px; display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: start; gap: 16px; background: radial-gradient(circle at 0 0, color-mix(in srgb, var(--accent) 20%, transparent), transparent 55%), radial-gradient(circle at 100% 100%, color-mix(in srgb, var(--blue) 14%, transparent), transparent 50%); }
 .bx-hero-icon { width: 52px; height: 52px; display: grid; place-items: center; border-radius: 15px; background: linear-gradient(135deg, var(--accent), var(--accent-strong)); color: #fff; box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 40%, transparent); }

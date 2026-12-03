@@ -26,6 +26,7 @@ import {
   Info,
   Layers,
   LogOut,
+  Maximize2,
   Menu,
   MessageSquare,
   Mic,
@@ -8210,6 +8211,131 @@ function compareKey(run: BenchmarkRun) {
   return `${run.artifact_hash}|${run.protocol_id}`;
 }
 
+type BenchmarkOutput = { runId: string; file: string; kind: "image" | "video"; title: string; label: string; phase: string };
+
+function benchmarkOutputs(runId: string, samples: BenchmarkDetail["samples"], title: string): BenchmarkOutput[] {
+  const seen = new Set<string>();
+  return samples.flatMap((sample) => {
+    const file = sample.native_metrics?.output_file;
+    if (typeof file !== "string" || seen.has(file)) return [];
+    seen.add(file);
+    const label = sample.phase === "warmup" ? t("Calentamiento") : t("Repetición {count}", { count: sample.repetition });
+    return [{ runId, file, kind: file.endsWith(".png") ? "image" : "video", title, label, phase: sample.phase }];
+  });
+}
+
+function useBenchmarkOutputUrl(runId: string, file: string): string | null {
+  const key = `${runId}/${file}`;
+  const [loaded, setLoaded] = useState<{ key: string; url: string } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    let url = "";
+    apiBlob(`/api/benchmarks/runs/${encodeURIComponent(runId)}/outputs/${encodeURIComponent(file)}`)
+      .then((blob) => {
+        if (cancelled) return;
+        url = URL.createObjectURL(blob);
+        setLoaded({ key, url });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [key, runId, file]);
+  return loaded?.key === key ? loaded.url : null;
+}
+
+function BenchmarkOutputMedia({ output, large = false }: { output: BenchmarkOutput; large?: boolean }) {
+  const url = useBenchmarkOutputUrl(output.runId, output.file);
+  if (!url) return <span className="benchmark-output-loading"><RefreshCw size={16} className="spin" /></span>;
+  if (output.kind === "image") return <img src={url} alt={`${output.title} · ${output.label}`} />;
+  return large
+    ? <video src={url} controls autoPlay loop playsInline />
+    : <video
+      src={url}
+      muted
+      loop
+      playsInline
+      preload="metadata"
+      onMouseEnter={(event) => { void event.currentTarget.play().catch(() => undefined); }}
+      onMouseLeave={(event) => { event.currentTarget.pause(); }}
+    />;
+}
+
+function BenchmarkOutputLightbox({ items, index, onIndex, onClose }: { items: BenchmarkOutput[]; index: number; onIndex: (index: number) => void; onClose: () => void }) {
+  const item = items[index];
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+      else if (event.key === "ArrowRight" && items.length > 1) onIndex((index + 1) % items.length);
+      else if (event.key === "ArrowLeft" && items.length > 1) onIndex((index - 1 + items.length) % items.length);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [index, items.length, onClose, onIndex]);
+  if (!item) return null;
+  return createPortal(<div className="model-help-overlay benchmark-output-overlay" role="dialog" aria-modal="true" aria-label={t("Resultado generado por {name}", { name: item.title })} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="benchmark-output-viewer">
+      <header>
+        <span><strong>{item.title}</strong><small>{item.label}{items.length > 1 ? ` · ${index + 1}/${items.length}` : ""}</small></span>
+        <button type="button" className="icon-button" aria-label={t("Cerrar")} onClick={onClose}><X size={16} /></button>
+      </header>
+      <div className="benchmark-output-stage">
+        {items.length > 1 && <button type="button" className="benchmark-output-nav" aria-label={t("Anterior")} onClick={() => onIndex((index - 1 + items.length) % items.length)}><ChevronLeft size={22} /></button>}
+        <BenchmarkOutputMedia key={`${item.runId}/${item.file}`} output={item} large />
+        {items.length > 1 && <button type="button" className="benchmark-output-nav next" aria-label={t("Siguiente")} onClick={() => onIndex((index + 1) % items.length)}><ChevronRight size={22} /></button>}
+      </div>
+    </div>
+  </div>, document.body);
+}
+
+function BenchmarkOutputGallery({ outputs, missing = [] }: { outputs: BenchmarkOutput[]; missing?: string[] }) {
+  const [openIndex, setOpenIndex] = useState<number | null>(null);
+  return <>
+    <div className="benchmark-output-grid">
+      {outputs.map((output, index) => <button type="button" className="benchmark-output-tile" key={`${output.runId}/${output.file}`} onClick={() => setOpenIndex(index)} title={t("Abrir a pantalla completa")}>
+        <span className="benchmark-output-frame"><BenchmarkOutputMedia output={output} /><Maximize2 size={14} /></span>
+        <span className="benchmark-output-caption"><strong>{output.title}</strong><small>{output.label}</small></span>
+      </button>)}
+      {missing.map((name) => <div className="benchmark-output-tile is-missing" key={name}>
+        <span className="benchmark-output-frame"><small>{t("Sin resultado archivado")}</small></span>
+        <span className="benchmark-output-caption"><strong>{name}</strong><small>{t("Repite el benchmark para guardarlo")}</small></span>
+      </div>)}
+    </div>
+    {openIndex != null && <BenchmarkOutputLightbox items={outputs} index={openIndex} onIndex={setOpenIndex} onClose={() => setOpenIndex(null)} />}
+  </>;
+}
+
+function BenchmarkCompareOutputs({ items }: { items: Array<{ run: BenchmarkRun; modality: string }> }) {
+  const ids = items.map((item) => item.run.id).join(",");
+  const [samples, setSamples] = useState<Record<string, BenchmarkDetail["samples"]>>({});
+  useEffect(() => {
+    let cancelled = false;
+    for (const id of ids.split(",").filter(Boolean)) {
+      api<BenchmarkDetail>(`/api/benchmarks/runs/${encodeURIComponent(id)}`)
+        .then((detail) => { if (!cancelled) setSamples((current) => (current[id] ? current : { ...current, [id]: detail.samples })); })
+        .catch(() => undefined);
+    }
+    return () => { cancelled = true; };
+  }, [ids]);
+  const outputs: BenchmarkOutput[] = [];
+  const missing: string[] = [];
+  for (const item of items) {
+    const runSamples = samples[item.run.id];
+    if (!runSamples) continue;
+    const list = benchmarkOutputs(item.run.id, runSamples, shortModelName(item.run));
+    const chosen = list.find((output) => output.phase === "measured") ?? list[0];
+    if (chosen) outputs.push(chosen);
+    else missing.push(shortModelName(item.run));
+  }
+  if (!outputs.length && !missing.length) return null;
+  return <div className="benchmark-compare-outputs">
+    <strong>{t("Resultados con el mismo prompt y semilla")}</strong>
+    <small>{t("Abre uno para verlo a pantalla completa y pasa de un modelo a otro con las flechas.")}</small>
+    <BenchmarkOutputGallery outputs={outputs} missing={missing} />
+  </div>;
+}
+
 function BenchmarkModelCompare({ models }: { models: Array<{ run: BenchmarkRun; modality: string }> }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -8391,6 +8517,7 @@ function BenchmarkModelCompare({ models }: { models: Array<{ run: BenchmarkRun; 
             </div>;
           })}
         </div>}
+        {(modality === "image-generation" || modality === "video-generation") && <BenchmarkCompareOutputs items={items} />}
       </section>;
     })}
   </Card>;
@@ -9291,6 +9418,13 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
               </>}
               <Card><small>{t("Fiabilidad")}</small><strong>{detail.summary.reliability_percent ?? 0}%</strong><span>{t("{valid}/{total} muestras", { valid: detail.summary.valid_sample_count ?? 0, total: detail.summary.sample_count ?? 0 })}</span></Card>
             </div>
+            {(detailModality === "image-generation" || detailModality === "video-generation") && (() => {
+              const outputs = benchmarkOutputs(detail.id, detail.samples, shortModelName(detail));
+              return <Card className="benchmark-output-card">
+                <div><strong>{t("Resultados generados")}</strong><small>{outputs.length ? t("Prompt y semilla fijos del protocolo · ábrelos a pantalla completa") : t("Este run no archivó sus resultados. Los benchmarks de imagen y vídeo nuevos los guardan para compararlos.")}</small></div>
+                {outputs.length > 0 && <BenchmarkOutputGallery outputs={outputs} />}
+              </Card>;
+            })()}
             {detail.telemetry.length > 1 && <Card className="benchmark-chart">
               <div><strong>{t("Telemetría durante el run")}</strong><small>{t("Utilización GPU y potencia observadas")}</small></div>
               <ResponsiveContainer width="100%" height={220}>

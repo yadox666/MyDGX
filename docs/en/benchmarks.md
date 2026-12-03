@@ -344,6 +344,12 @@ protocol's resolution, length, and steps; catalog models keep the ones in their
 workflow, because those are what they are tuned for, and are validated against
 the output the catalog declares (`output`).
 
+Every image and video a benchmark generates is archived in
+`data/benchmark-outputs/<run>/`, named by its SHA-256 hash (folder `0700`, files
+`0600`), and is served only with a MyDGX session or key. The run detail and the
+model-versus-model comparison show them and open them full screen to judge
+quality. If the run is not valid, they are deleted with it.
+
 The video score uses the independent algorithm `comfyui-video-v2`. It combines
 performance, container integrity, expected dimensions and temporal length,
 exact reproducibility, perceptual reproducibility, and reliability. Because

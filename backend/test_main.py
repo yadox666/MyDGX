@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import hashlib
+import uuid
 import os
 import struct
 import subprocess
@@ -4796,9 +4797,50 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsNone(kwargs["steps"])
         self.assertEqual(kwargs["spec"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
         self.assertTrue(kwargs["fresh_execution"])
+        self.assertEqual((result["output_bytes"], result["output_suffix"]), (content, ".webm"))
         self.assertTrue(result["valid"])
         self.assertEqual(result["native"]["expected_frames"], 121)
         self.assertEqual(result["native"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+
+    def test_generated_benchmark_outputs_are_archived_by_hash_and_served_privately(self) -> None:
+        original_path = db.path
+        original_database = settings.database_path
+        run_id = str(uuid.uuid4())
+        content = b"\x00\x00\x00\x18ftypmp42" + b"video"
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "outputs.db"
+            settings.database_path = str(db.path)
+            db.initialize()
+            try:
+                result = {"valid": True, "native": {}, "output_bytes": content, "output_suffix": ".mp4"}
+                main_module.archive_benchmark_output(run_id, result)
+                repeat = {"valid": True, "native": {}, "output_bytes": content, "output_suffix": ".mp4"}
+                main_module.archive_benchmark_output(run_id, repeat)
+                name = f"{hashlib.sha256(content).hexdigest()}.mp4"
+                folder = main_module.benchmark_output_dir(run_id)
+                with TestClient(app) as client:
+                    served = client.get(f"/api/benchmarks/runs/{run_id}/outputs/{name}")
+                    escape = client.get(f"/api/benchmarks/runs/{run_id}/outputs/..%2F..%2Foutputs.db")
+                    other = client.get(f"/api/benchmarks/runs/{uuid.uuid4()}/outputs/{name}")
+                files = sorted(path.name for path in folder.iterdir())
+                mode = folder.stat().st_mode & 0o777
+                file_mode = (folder / name).stat().st_mode & 0o777
+                main_module.discard_benchmark_outputs(run_id)
+                discarded = not folder.exists()
+            finally:
+                db.path = original_path
+                settings.database_path = original_database
+        self.assertEqual(files, [name])
+        self.assertEqual((mode, file_mode), (0o700, 0o600))
+        self.assertEqual([result["native"]["output_file"], repeat["native"]["output_file"]], [name, name])
+        self.assertNotIn("output_bytes", result)
+        self.assertEqual(served.status_code, 200)
+        self.assertEqual(served.content, content)
+        self.assertEqual(served.headers["content-type"], "video/mp4")
+        self.assertEqual(served.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(escape.status_code, 404)
+        self.assertEqual(other.status_code, 404)
+        self.assertTrue(discarded)
 
     def test_benchmark_workflows_bypass_the_comfyui_output_cache_without_changing_the_prompt(self) -> None:
         spec = {"workflow": "ltx-2.5-distilled-t2v-api.json"}

@@ -8715,8 +8715,10 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
       (total, item) => total + Number(item.artifact_size || 0),
       0,
     );
+    const optionalCount = (kind: BenchmarkOptionalProtocol) => selectedCandidates.filter((item) => item.optional === kind).length;
     const confirmed = await confirmDialog(
       t("La suite medirá {length} modelo(s) ({totalSize} en disco). ", { length: selectedCandidates.length, totalSize: bytes(totalSize) })
+      + t("Incluye {tools} prueba(s) de uso de herramientas y {cyber} de ciberseguridad. ", { tools: optionalCount("tool-calling"), cyber: optionalCount("cyber") })
       + t("Puede tardar muchas horas. Durante todo el proceso el chat, el gateway y los perfiles ")
       + t("no estarán disponibles. MyDGX descargará todos los modelos de memoria, medirá uno por ")
       + t("uno y restaurará el estado actual al terminar o al detener la suite. ¿Continuar?"),
@@ -8953,6 +8955,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const suiteJob = activeSuite
     ? jobs.find((job) => job.id === activeSuite.job_id)
     : undefined;
+  const runnableCandidates = data.suite_candidates.filter((item) => item.runnable !== false);
   const suiteCandidates = data.suite_candidates.filter(includesCandidate);
   const selectableCandidates = suiteCandidates.filter((item) => item.runnable !== false);
   const selectedSuiteCandidates = selectableCandidates.filter(
@@ -9126,12 +9129,12 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                 <button type="button" onClick={() => {
                   selectionTouched.current = true;
                   setSelectedCandidateKeys(new Set(
-                    selectableCandidates.filter((item) => !item.suite_completed).map((item) => item.candidate_key),
+                    runnableCandidates.filter((item) => !item.suite_completed).map((item) => item.candidate_key),
                   ));
                 }}>{t("Pendientes")}</button>
                 <button type="button" onClick={() => {
                   selectionTouched.current = true;
-                  setSelectedCandidateKeys(new Set(selectableCandidates.map((item) => item.candidate_key)));
+                  setSelectedCandidateKeys(new Set(runnableCandidates.map((item) => item.candidate_key)));
                 }}>{t("Seleccionar todo")}</button>
                 <button type="button" onClick={() => {
                   selectionTouched.current = true;
@@ -9272,12 +9275,21 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                 disabled={!ready}
                 title={ready ? option.hint : t("Instálalo desde Componentes para poder incluirlo")}
                 onClick={() => {
+                  const enabling = !optionalProtocols.has(option.id);
                   setOptionalProtocols((current) => {
                     const next = new Set(current);
-                    if (next.has(option.id)) next.delete(option.id);
-                    else next.add(option.id);
+                    if (enabling) next.add(option.id);
+                    else next.delete(option.id);
                     return next;
                   });
+                  if (enabling) {
+                    setSelectedCandidateKeys((current) => new Set([
+                      ...current,
+                      ...runnableCandidates
+                        .filter((item) => item.optional === option.id && !item.suite_completed)
+                        .map((item) => item.candidate_key),
+                    ]));
+                  }
                 }}
               >{option.id === "cyber" ? <ShieldCheck size={14} /> : <Wrench size={14} />}{option.label}</button>;
             })}

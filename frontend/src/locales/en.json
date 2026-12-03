@@ -787,6 +787,7 @@
   "La selección supera la memoria total del sistema": "Selection exceeds total system memory",
   "La subida falló (HTTP {status})": "Upload failed (HTTP {status})",
   "La suite medirá {length} modelo(s) ({totalSize} en disco). ": "The suite will benchmark {length} model(s) ({totalSize} on disk). ",
+  "Incluye {tools} prueba(s) de uso de herramientas y {cyber} de ciberseguridad. ": "It includes {tools} tool-calling run(s) and {cyber} cybersecurity run(s). ",
   "La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.": "You can track the maintenance task under Models → Recent activity.",
   "La unidad se detecta por sysfs; SMART requiere acceso al dispositivo NVMe.": "Drive is detected via sysfs; SMART requires access to the NVMe device.",
   "La verificación falló": "Verification failed",

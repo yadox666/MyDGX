@@ -2273,6 +2273,8 @@
   "FAITH de Cisco: mide el conocimiento de ciberseguridad de los modelos de chat locales con CyberMetric, CTIBench, SecBench y SecEval, sin conexión.": "Cisco's FAITH: measures the cybersecurity knowledge of local chat models with CyberMetric, CTIBench, SecBench and SecEval, offline.",
   "Generando…": "Generating…",
   "Incluir ciberseguridad": "Include cybersecurity",
+  "Buscar modelo, motor, tipo…": "Search model, engine, type…",
+  "Buscar en la selección de la suite": "Search the suite selection",
   "Incluir uso de herramientas": "Include tool calling",
   "Informe Markdown con texto, herramientas y ciberseguridad por modelo": "Markdown report with text, tool calling and cybersecurity per model",
   "Informe descargado": "Report downloaded",

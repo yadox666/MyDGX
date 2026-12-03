@@ -8613,6 +8613,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const [benchCategory, setBenchCategory] = useState<BenchmarkCategoryId>("all");
   const [benchSort, setBenchSort] = useState<"score" | "recent" | "name">("score");
   const [benchSearch, setBenchSearch] = useState("");
+  const [suiteSearch, setSuiteSearch] = useState("");
   const [selectedCandidateKeys, setSelectedCandidateKeys] = useState<Set<string>>(new Set());
   const knownCandidateKeys = useRef<Set<string>>(new Set());
   const knownCandidateCompletion = useRef<Map<string, boolean>>(new Map());
@@ -8964,6 +8965,28 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const pendingSuiteCount = selectableCandidates.filter((item) => !item.suite_completed).length;
   const blockedSuiteCount = suiteCandidates.length - selectableCandidates.length;
   const suiteInventory = activeSuite?.items ?? suiteCandidates;
+  const suiteSearchTerms = activeSuite ? [] : suiteSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const suiteSearchMatches = suiteCandidates.filter((item) => {
+    const haystack = [item.name, item.variant, item.engine, item.modality, item.protocol_id, item.artifact_hash]
+      .join(" ").toLowerCase();
+    return suiteSearchTerms.every((term) => haystack.includes(term));
+  });
+  const visibleSuiteInventory = suiteSearchTerms.length ? suiteSearchMatches : suiteInventory;
+  const visibleSelectable = suiteSearchTerms.length
+    ? suiteSearchMatches.filter((item) => item.runnable !== false)
+    : runnableCandidates;
+  const replaceVisibleSelection = (keys: string[]) => {
+    selectionTouched.current = true;
+    if (!suiteSearchTerms.length) {
+      setSelectedCandidateKeys(new Set(keys));
+      return;
+    }
+    const visibleKeys = new Set(visibleSelectable.map((item) => item.candidate_key));
+    setSelectedCandidateKeys((current) => new Set([
+      ...[...current].filter((key) => !visibleKeys.has(key)),
+      ...keys,
+    ]));
+  };
   const optionalSuiteOptions: Array<{ id: BenchmarkOptionalProtocol; label: string; hint: string }> = [
     { id: "tool-calling", label: t("Incluir uso de herramientas"), hint: t("Añade tool-eval-bench a cada modelo de chat (unos 12 min por modelo)") },
     { id: "cyber", label: t("Incluir ciberseguridad"), hint: t("Añade FAITH a cada modelo de chat (más de una hora por modelo)") },
@@ -9125,24 +9148,29 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                 {selectedSuiteCandidates.length}{" "}{t("seleccionados ·")}{" "}{t("{count} pendientes", { count: pendingSuiteCount })}
                 {blockedSuiteCount ? t(" · {blockedSuiteCount} sin runtime activo", { blockedSuiteCount: blockedSuiteCount }) : ""}
               </span>
+              <label className={`benchmark-search${searchStateClass(suiteSearch, suiteSearchMatches.length)}`} data-count={searchCountLabel(suiteSearch, suiteSearchMatches.length)}>
+                <Search size={14} />
+                <input
+                  type="search"
+                  value={suiteSearch}
+                  onChange={(event) => setSuiteSearch(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === "Escape") setSuiteSearch(""); }}
+                  placeholder={t("Buscar modelo, motor, tipo…")}
+                  aria-label={t("Buscar en la selección de la suite")}
+                />
+                {suiteSearch && <button type="button" onClick={() => setSuiteSearch("")} aria-label={t("Limpiar búsqueda")}><X size={13} /></button>}
+              </label>
               <div>
-                <button type="button" onClick={() => {
-                  selectionTouched.current = true;
-                  setSelectedCandidateKeys(new Set(
-                    runnableCandidates.filter((item) => !item.suite_completed).map((item) => item.candidate_key),
-                  ));
-                }}>{t("Pendientes")}</button>
-                <button type="button" onClick={() => {
-                  selectionTouched.current = true;
-                  setSelectedCandidateKeys(new Set(runnableCandidates.map((item) => item.candidate_key)));
-                }}>{t("Seleccionar todo")}</button>
-                <button type="button" onClick={() => {
-                  selectionTouched.current = true;
-                  setSelectedCandidateKeys(new Set());
-                }}>{t("Ninguno")}</button>
+                <button type="button" onClick={() => replaceVisibleSelection(
+                  visibleSelectable.filter((item) => !item.suite_completed).map((item) => item.candidate_key),
+                )}>{t("Pendientes")}</button>
+                <button type="button" onClick={() => replaceVisibleSelection(
+                  visibleSelectable.map((item) => item.candidate_key),
+                )}>{t("Seleccionar todo")}</button>
+                <button type="button" onClick={() => replaceVisibleSelection([])}>{t("Ninguno")}</button>
               </div>
             </div>}
-            {suiteInventory.length ? suiteInventory.map((item) => {
+            {visibleSuiteInventory.length ? visibleSuiteInventory.map((item) => {
               const status = "status" in item ? item.status : "pending";
               const blocked = "runnable" in item && item.runnable === false;
               const completedBefore = "suite_completed" in item && Boolean(item.suite_completed);
@@ -9204,7 +9232,9 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                                   : t("Pendiente")}
                 </em>
               </div>;
-            }) : <div className="benchmark-pipeline-empty"><CheckCircle2 size={18} />{" "}{t("Todos los modelos locales elegibles ya completaron la suite.")}</div>}
+            }) : suiteSearchTerms.length
+              ? <div className="benchmark-pipeline-empty"><Search size={18} />{" "}{t("Nada coincide con «{trim}»", { trim: suiteSearch.trim() })}</div>
+              : <div className="benchmark-pipeline-empty"><CheckCircle2 size={18} />{" "}{t("Todos los modelos locales elegibles ya completaron la suite.")}</div>}
           </div>
         </details>
 

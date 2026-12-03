@@ -65,6 +65,7 @@ import {
   Zap,
   ChefHat,
   MemoryStick,
+  Minus,
   Lock,
   LockOpen,
   Wrench,
@@ -8199,6 +8200,198 @@ function BenchmarkModelCard({
   </Card>;
 }
 
+const COMPARE_COLORS = ["#68b929", "#3e8fdc", "#d64561", "#e09a2b", "#c05bd6", "#2fb3a3", "#d4703a", "#6f7cff"];
+
+function compareKey(run: BenchmarkRun) {
+  return `${run.artifact_hash}|${run.protocol_id}`;
+}
+
+function BenchmarkModelCompare({ models }: { models: Array<{ run: BenchmarkRun; modality: string }> }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!boxRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+
+  const byKey = new Map(models.map((item) => [compareKey(item.run), item]));
+  const selected = selectedKeys.flatMap((key) => {
+    const item = byKey.get(key);
+    return item ? [item] : [];
+  });
+  const colorOf = (item: { run: BenchmarkRun }) =>
+    COMPARE_COLORS[Math.max(0, selected.findIndex((entry) => compareKey(entry.run) === compareKey(item.run))) % COMPARE_COLORS.length];
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const options = models.filter((item) => {
+    if (selectedKeys.includes(compareKey(item.run))) return false;
+    if (!terms.length) return true;
+    const haystack = [
+      shortModelName(item.run), item.run.quantization, item.run.source_id, item.run.filename,
+      MODALITY_LABELS[item.modality], parameterLabel(item.run.model_info), item.run.model_info?.author,
+    ].filter(Boolean).join(" ").toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  }).slice(0, 30);
+  const highlighted = options.length ? Math.min(Math.max(activeIndex, 0), options.length - 1) : 0;
+
+  function addModel(key: string) {
+    setSelectedKeys((current) => current.includes(key) ? current : [...current, key]);
+    setQuery("");
+    setActiveIndex(0);
+    setOpen(true);
+  }
+
+  const groups = Array.from(selected.reduce((map, item) => {
+    const items = map.get(item.modality) ?? [];
+    items.push(item);
+    map.set(item.modality, items);
+    return map;
+  }, new Map<string, Array<{ run: BenchmarkRun; modality: string }>>()).entries());
+
+  return <Card className="benchmark-compare">
+    <div className="benchmark-compare-head">
+      <span className="benchmark-compare-icon"><Trophy size={20} /></span>
+      <div>
+        <span className="card-kicker">{t("COMPARACIÓN DIRECTA")}</span>
+        <h3>{t("Modelo contra modelo")}</h3>
+        <p>{t("Elige dos o más modelos ya medidos. La tabla marca el mejor valor de cada métrica en esta máquina.")}</p>
+      </div>
+      <b>{t("{count} elegidos", { count: selected.length })}</b>
+    </div>
+    <div className="benchmark-compare-picker">
+      {selected.length > 0 && <div className="benchmark-compare-chips">
+        {selected.map((item, index) => {
+          const name = shortModelName(item.run);
+          return <span key={compareKey(item.run)} style={{ "--compare": COMPARE_COLORS[index % COMPARE_COLORS.length] } as CSSProperties}>
+            <i />
+            <strong>{name}</strong>
+            <small>{item.run.quantization || MODALITY_LABELS[item.modality]}</small>
+            <button type="button" aria-label={t("Quitar {name}", { name })} onClick={() => setSelectedKeys((current) => current.filter((key) => key !== compareKey(item.run)))}><X size={12} /></button>
+          </span>;
+        })}
+        <button type="button" className="benchmark-compare-clear" onClick={() => setSelectedKeys([])}>{t("Limpiar selección")}</button>
+      </div>}
+      <div className="benchmark-compare-field" ref={boxRef}>
+      <div className={`benchmark-compare-search${open ? " is-open" : ""}`}>
+        <Search size={15} />
+        <input
+          role="combobox"
+          aria-expanded={open}
+          aria-controls="benchmark-compare-options"
+          aria-autocomplete="list"
+          value={query}
+          placeholder={models.length ? t("Buscar y añadir un modelo") : t("Todavía no hay modelos medidos en esta categoría")}
+          disabled={!models.length}
+          onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); setOpen(true); }}
+          onFocus={() => setOpen(true)}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setOpen(true);
+              setActiveIndex((current) => Math.min(options.length - 1, current + 1));
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setActiveIndex((current) => Math.max(0, current - 1));
+            } else if (event.key === "Enter" && open && options[highlighted]) {
+              event.preventDefault();
+              addModel(compareKey(options[highlighted].run));
+            } else if (event.key === "Escape") {
+              setOpen(false);
+            }
+          }}
+        />
+      </div>
+      {open && models.length > 0 && <ul id="benchmark-compare-options" role="listbox" className="benchmark-compare-options">
+        {options.length ? options.map((item, index) => {
+          const name = shortModelName(item.run);
+          const detail = [item.run.quantization, parameterLabel(item.run.model_info), MODALITY_LABELS[item.modality]].filter(Boolean).join(" · ");
+          return <li key={compareKey(item.run)} role="option" aria-selected={index === highlighted}>
+            <button
+              type="button"
+              className={index === highlighted ? "is-active" : ""}
+              onMouseEnter={() => setActiveIndex(index)}
+              onClick={() => addModel(compareKey(item.run))}
+            >
+              <strong>{name}</strong>
+              <small>{detail}</small>
+            </button>
+          </li>;
+        }) : <li className="benchmark-compare-empty">{t("Ningún modelo medido coincide")}</li>}
+      </ul>}
+      </div>
+    </div>
+    {selected.length === 1 && <p className="benchmark-compare-hint">{t("Añade otro modelo para ver la comparación")}</p>}
+    {groups.map(([modality, items]) => {
+      const metrics = benchmarkMetrics(modality);
+      const columns = [
+        { key: "score", label: t("Score"), hint: t("Score MyDGX /100 · mayor es mejor"), better: "higher" as const, value: (run: BenchmarkRun) => finite(run.score ?? run.summary.score), format: (value: number) => `${Math.round(value)}` },
+        ...metrics.map((metric) => ({ ...metric, value: (run: BenchmarkRun) => metric.value(run.summary) })),
+      ];
+      const color = benchmarkCategory(modality).color;
+      const maxScore = Math.max(...items.map((item) => Number(item.run.score ?? item.run.summary.score ?? 0)), 1);
+      return <section className="benchmark-compare-group" key={modality} style={{ "--category": color } as CSSProperties}>
+        <header>
+          <span className="benchmark-modality-icon"><ModalityIcon modality={modality} size={15} /></span>
+          <strong>{MODALITY_LABELS[modality] ?? modality}</strong>
+          <small>{items.length < 2 ? t("Añade otro modelo de esta tarea para comparar") : t("{count} modelos con el mismo protocolo", { count: items.length })}</small>
+        </header>
+        <div className="benchmark-compare-table-wrap">
+          <table className="benchmark-compare-table">
+            <thead>
+              <tr>
+                <th>{t("Modelo")}</th>
+                {columns.map((column) => <th key={column.key} title={column.hint}>{column.label}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item, index) => {
+                const name = shortModelName(item.run);
+                return <tr key={compareKey(item.run)}>
+                  <th scope="row">
+                    <i style={{ background: colorOf(item) }} />
+                    <span>
+                      <strong>{name}</strong>
+                      <small>{[item.run.quantization, parameterLabel(item.run.model_info), bytes(item.run.artifact_size)].filter(Boolean).join(" · ")}</small>
+                    </span>
+                  </th>
+                  {columns.map((column) => {
+                    const values = items.map((peer) => column.value(peer.run));
+                    const value = values[index];
+                    const numeric = values.filter((entry): entry is number => entry != null);
+                    const best = numeric.length > 1 && value != null && (column.better === "higher" ? value >= Math.max(...numeric) : value <= Math.min(...numeric));
+                    const tied = best && numeric.filter((entry) => entry === value).length > 1;
+                    return <td key={column.key} className={best && !tied ? "is-best" : ""}>
+                      {value == null ? <em title={t("Sin medida en esta métrica")}>—</em> : column.format(value)}
+                      {best && !tied && <small>{t("Mejor")}</small>}
+                    </td>;
+                  })}
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        </div>
+        {items.length > 1 && <div className="benchmark-compare-bars" aria-hidden="true">
+          {items.map((item) => {
+            const score = Number(item.run.score ?? item.run.summary.score ?? 0);
+            return <div key={compareKey(item.run)}>
+              <span>{shortModelName(item.run)}</span>
+              <b style={{ "--compare": colorOf(item), width: `${Math.max(4, (score / maxScore) * 100)}%` } as CSSProperties} />
+              <em>{Math.round(score)}</em>
+            </div>;
+          })}
+        </div>}
+      </section>;
+    })}
+  </Card>;
+}
+
 function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: string, error?: boolean) => void }) {
   const [data, setData] = useState<BenchmarksResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -8840,34 +9033,45 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         </details>}
 
         <div className="benchmark-pipeline-actions">
-          <span>
+          <p>
             <ShieldCheck size={14} />
             {t("El estado actual se captura antes de empezar y se restaura al finalizar.")}
-          </span>
-          {!activeSuite && <div className="benchmark-pipeline-options">
-            <label title={t("Repeticiones medidas por caso; con 2 o más se calcula la estabilidad")}>{t("Repeticiones")}
-              <input type="number" min={1} max={10} value={repetitions} onChange={(event) => setRepetitions(Math.max(1, Math.min(10, Number(event.target.value))))} />
-            </label>
-            <label className="checkbox" title={t("Detiene el tráfico del resto de servicios durante cada medición")}><input type="checkbox" checked={strictIsolation} onChange={(event) => setStrictIsolation(event.target.checked)} /><span>{t("Aislamiento estricto")}</span></label>
+          </p>
+          {!activeSuite && <div className="benchmark-pipeline-controls" role="group" aria-label={t("Opciones de medición")}>
+            <div className="benchmark-stepper" title={t("Repeticiones medidas por caso; con 2 o más se calcula la estabilidad")}>
+              <span>{t("Repeticiones")}</span>
+              <div>
+                <button type="button" aria-label={t("Menos repeticiones")} disabled={repetitions <= 1} onClick={() => setRepetitions((current) => Math.max(1, current - 1))}><Minus size={14} /></button>
+                <input type="number" min={1} max={10} value={repetitions} aria-label={t("Repeticiones")} onChange={(event) => setRepetitions(Math.max(1, Math.min(10, Number(event.target.value) || 1)))} />
+                <button type="button" aria-label={t("Más repeticiones")} disabled={repetitions >= 10} onClick={() => setRepetitions((current) => Math.min(10, current + 1))}><Plus size={14} /></button>
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`benchmark-toggle${strictIsolation ? " is-on" : ""}`}
+              aria-pressed={strictIsolation}
+              title={t("Detiene el tráfico del resto de servicios durante cada medición")}
+              onClick={() => setStrictIsolation((current) => !current)}
+            ><ShieldCheck size={14} />{t("Aislamiento estricto")}</button>
             {optionalSuiteOptions.map((option) => {
               const ready = Boolean(data.optional_runners?.[option.id]);
-              return <label key={option.id} className="checkbox" title={ready ? option.hint : t("Instálalo desde Componentes para poder incluirlo")}>
-                <input
-                  type="checkbox"
-                  disabled={!ready}
-                  checked={ready && optionalProtocols.has(option.id)}
-                  onChange={(event) => {
-                    const checked = event.target.checked;
-                    setOptionalProtocols((current) => {
-                      const next = new Set(current);
-                      if (checked) next.add(option.id);
-                      else next.delete(option.id);
-                      return next;
-                    });
-                  }}
-                />
-                <span>{option.label}</span>
-              </label>;
+              const enabled = ready && optionalProtocols.has(option.id);
+              return <button
+                key={option.id}
+                type="button"
+                className={`benchmark-toggle${enabled ? " is-on" : ""}`}
+                aria-pressed={enabled}
+                disabled={!ready}
+                title={ready ? option.hint : t("Instálalo desde Componentes para poder incluirlo")}
+                onClick={() => {
+                  setOptionalProtocols((current) => {
+                    const next = new Set(current);
+                    if (next.has(option.id)) next.delete(option.id);
+                    else next.add(option.id);
+                    return next;
+                  });
+                }}
+              >{option.id === "cyber" ? <ShieldCheck size={14} /> : <Wrench size={14} />}{option.label}</button>;
             })}
           </div>}
           {activeSuite
@@ -8921,6 +9125,8 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
           ><Icon size={15} /><span>{category.label}</span><b>{count}</b></button>;
         })}
       </div>
+
+      <BenchmarkModelCompare models={artifactGroups.filter((group) => group.run.status === "completed" && group.run.valid && inCategory(group.modality))} />
 
       {chartModalities.length > 0 && <>
         <SectionHeading
@@ -10485,6 +10691,95 @@ type ClockCapStatus = {
 
 type ClockCapPreset = "balanced" | "efficient";
 
+type TtsVoice = { id: string; name: string; language: string; reference_text: string; duration_seconds: number; created_at: string };
+
+const TTS_VOICE_LANGUAGES: Array<[string, string]> = [
+  ["es", "Español"], ["en", "English"], ["fr", "Français"], ["de", "Deutsch"], ["it", "Italiano"],
+  ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"], ["ja", "日本語"], ["ko", "한국어"],
+];
+
+function VoiceLibraryCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [voices, setVoices] = useState<TtsVoice[] | null>(null);
+  const [name, setName] = useState("");
+  const [voiceLanguage, setVoiceLanguage] = useState("");
+  const [transcript, setTranscript] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [consent, setConsent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [fileKey, setFileKey] = useState(0);
+  const load = useCallback(() => {
+    api<{ voices: TtsVoice[]; language: string }>("/api/tts/voices")
+      .then((response) => {
+        setVoices(response.voices);
+        setVoiceLanguage((current) => current || response.language);
+      })
+      .catch((error) => notify((error as Error).message, true));
+  }, [notify]);
+  useEffect(() => { load(); }, [load]);
+
+  async function add(event: FormEvent) {
+    event.preventDefault();
+    if (!file || busy) return;
+    setBusy(true);
+    try {
+      const dataUrl = (await fileDataUrl(file)).replace(/^data:audio\/x-m4a;/, "data:audio/mp4;");
+      await api<TtsVoice>("/api/tts/voices", {
+        method: "POST",
+        body: JSON.stringify({ name, language: voiceLanguage, reference_text: transcript, data_url: dataUrl, consent }),
+      });
+      setName("");
+      setTranscript("");
+      setFile(null);
+      setConsent(false);
+      setFileKey((current) => current + 1);
+      notify(t("Voz añadida. Ya puedes elegirla en Open WebUI."));
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(voice: TtsVoice) {
+    if (!await confirmDialog(t("Se borrará la voz «{name}» y su grabación. Los audios ya creados no cambian.", { name: voice.name }), {
+      tone: "danger",
+      confirmLabel: t("Borrar voz"),
+      title: t("Voces para clonar"),
+    })) return;
+    try {
+      await api(`/api/tts/voices/${encodeURIComponent(voice.id)}`, { method: "DELETE" });
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
+
+  return <Card className="server-settings voice-library">
+    <div className="card-kicker"><Mic size={16} />{" "}{t("Voces para clonar")}</div>
+    <p className="server-settings-intro">{t("Sube una grabación corta de una voz y MyDGX TTS hablará con ella. La voz aparece en la lectura en voz alta de Open WebUI y el modelo puede usarla para crear audios desde el chat.")}</p>
+    <div className="integration-list">
+      {voices === null
+        ? <div><RefreshCw size={16} className="spin" /><span><strong>{t("Cargando…")}</strong></span></div>
+        : voices.length === 0
+          ? <div><Mic size={16} /><span><strong>{t("Todavía no hay voces")}</strong><small>{t("Sin voces propias se usa la voz de referencia del servicio.")}</small></span></div>
+          : voices.map((voice) => <div key={voice.id}>
+            <Mic size={16} />
+            <span><strong>{voice.name}</strong><small>{[voice.language, `${voice.duration_seconds.toFixed(1)} s`, voice.id].join(" · ")}</small></span>
+            <button type="button" className="icon-button" aria-label={t("Borrar {name}", { name: voice.name })} onClick={() => void remove(voice)}><Trash2 size={15} /></button>
+          </div>)}
+    </div>
+    <form className="voice-library-form" onSubmit={add}>
+      <label>{t("Nombre")}<input value={name} maxLength={60} required onChange={(event) => setName(event.target.value)} placeholder={t("Por ejemplo, Narradora")} /></label>
+      <label>{t("Idioma de la grabación")}<select value={voiceLanguage} onChange={(event) => setVoiceLanguage(event.target.value)}>{TTS_VOICE_LANGUAGES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}</select></label>
+      <label className="wide">{t("Grabación (3 a 30 s, una sola persona, sin música)")}<input key={fileKey} type="file" required accept="audio/wav,audio/x-wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/ogg,audio/webm" onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label>
+      <label className="wide">{t("Transcripción exacta de la grabación")}<textarea value={transcript} minLength={3} maxLength={1000} required rows={2} onChange={(event) => setTranscript(event.target.value)} placeholder={t("Escribe palabra por palabra lo que se oye; si no coincide, la voz clonada suena peor.")} /></label>
+      <label className="checkbox wide"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /><span>{t("Tengo permiso de la persona de esta voz para clonarla.")}</span></label>
+      <button className="button" type="submit" disabled={busy || !consent || !file}>{busy ? <RefreshCw size={15} className="spin" /> : <Upload size={15} />}{" "}{t("Añadir voz")}</button>
+    </form>
+  </Card>;
+}
+
 function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [status, setStatus] = useState<ClockCapStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -10542,52 +10837,59 @@ function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) =
       : !status.installed
         ? t("El programa de límite aún no está instalado. Vuelve a instalar los servicios de MyDGX. Hasta entonces este interruptor no cambia nada.")
         : status.enabled && status.active
-          ? t("Activo ahora. El próximo arranque lo vuelve a aplicar.")
+          ? t("Encendido: el límite está aplicado ahora y se vuelve a aplicar en cada arranque.")
           : status.enabled
-            ? t("Guardado para el próximo arranque. Vuelve a activarlo si el reloj de ahora no coincide.")
-            : t("Relojes de fábrica. Un arranque no volverá a limitar.");
+            ? t("Guardado, pero ahora mismo no está aplicado. Apágalo y vuelve a encenderlo para aplicarlo.")
+            : t("Apagado: la GPU y la CPU van a su velocidad de fábrica, también después de reiniciar.");
+  const explainer = [
+    { title: t("Qué hace"), text: t("Pone una velocidad máxima a la GPU y a los núcleos rápidos de la CPU (Cortex-X925, {cpu} MHz). Funciona como un limitador: el equipo trabaja igual, pero no llega a los picos de consumo más altos.", { cpu: cpuMhz }) },
+    { title: t("Para qué sirve"), text: t("Algunos GB10 se apagan de golpe cuando la GPU pide cerca de 88 W, sin dejar nada en los logs. Con el límite la GPU no llega a ese pico. Además baja la temperatura y el ruido del ventilador.") },
+    { title: t("Quién debería activarlo"), text: t("Quien haya tenido algún apagón sin explicación, quien vea en Salud el punto caliente del SoC por encima de 88 °C o quien deje el equipo trabajando horas sin vigilancia. Si nunca has tenido apagones ni calor y quieres la máxima velocidad, puedes dejarlo apagado.") },
+    { title: t("Qué notarás"), text: t("Generar texto va prácticamente igual. Lo que más se nota es leer prompts largos, que tarda un poco más. Se aplica al momento, sin reiniciar ni parar los modelos cargados, y se quita con el mismo interruptor.") },
+  ];
 
-  return <Card className="clock-cap-card">
+  return <Card className="server-settings clock-cap-card">
     <div className="card-kicker"><Gauge size={16} />{" "}{t("Límite de reloj del GB10")}</div>
-    <div className="clock-cap-warning">
-      <TriangleAlert size={16} />
-      <p>{t("No cambia el kernel, no reinicia y no detiene modelos ni servicios. La GPU queda con un techo y puede bajar en reposo; los núcleos de rendimiento (Cortex-X925) quedan a {cpu} MHz y los de eficiencia no cambian. Sirve para alejarse del corte de alimentación que algunos GB10 sufren cerca de 88 W en la GPU y baja la temperatura sin perder velocidad de generación. Quitar el límite devuelve los relojes de fábrica y ese riesgo vuelve.", { cpu: cpuMhz })}</p>
+    <dl className="clock-cap-explainer">
+      {explainer.map((item) => <div key={item.title}><dt>{item.title}</dt><dd>{item.text}</dd></div>)}
+    </dl>
+    <div className="clock-cap-controls">
+      <label className="server-setting">
+        <span>
+          <strong>{t("Cuánto limitar la GPU")}</strong>
+          <small>{choice === "efficient"
+            ? t("Eficiente ({mhz} MHz): para cuando Equilibrado no basta, porque el equipo se sigue calentando o apagando, o trabaja muchas horas seguidas. Gasta un 8 % menos de energía por token y genera un 2 % más lento; los prompts largos tardan más en empezar.", { mhz: gpuMhz("efficient") })
+            : t("Equilibrado ({mhz} MHz): el recomendado para casi todos. Evita el pico que provoca los apagones; la generación va a la misma velocidad y leer el prompt, casi igual.", { mhz: gpuMhz("balanced") })}</small>
+        </span>
+        <select
+          value={choice}
+          disabled={!status?.ready || busy}
+          onChange={(event) => {
+            const preset = event.target.value as ClockCapPreset;
+            setChoice(preset);
+            if (status?.enabled) void apply(true, preset);
+          }}
+          aria-label={t("Techo de la GPU")}
+        >
+          <option value="balanced">{t("Equilibrado · {mhz} MHz", { mhz: gpuMhz("balanced") })}</option>
+          <option value="efficient">{t("Eficiente · {mhz} MHz", { mhz: gpuMhz("efficient") })}</option>
+        </select>
+      </label>
+      <label className="server-setting is-toggle">
+        <span>
+          <strong>{t("Aplicar el límite")}</strong>
+          <small>{state}</small>
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={Boolean(status?.enabled)}
+          disabled={!status?.ready || busy}
+          onChange={(event) => { void apply(event.target.checked, choice); }}
+          aria-label={t("Mantener el límite de reloj del GB10")}
+        />
+      </label>
     </div>
-    <label className="settings-row clock-cap-switch">
-      <span>
-        <strong>{t("Techo de la GPU")}</strong>
-        <small>{choice === "efficient"
-          ? t("Eficiente: en las medidas del foro de NVIDIA gasta un 8 % menos energía por token que 2200 MHz y genera un 2 % más lento; la prefill sí baja.")
-          : t("Equilibrado: prefill casi completa y bastante menos consumo que sin límite.")}</small>
-      </span>
-      <select
-        value={choice}
-        disabled={!status?.ready || busy}
-        onChange={(event) => {
-          const preset = event.target.value as ClockCapPreset;
-          setChoice(preset);
-          if (status?.enabled) void apply(true, preset);
-        }}
-        aria-label={t("Techo de la GPU")}
-      >
-        <option value="balanced">{t("Equilibrado · {mhz} MHz", { mhz: gpuMhz("balanced") })}</option>
-        <option value="efficient">{t("Eficiente · {mhz} MHz", { mhz: gpuMhz("efficient") })}</option>
-      </select>
-    </label>
-    <label className="settings-row clock-cap-switch">
-      <span>
-        <strong>{t("Mantener el límite")}</strong>
-        <small>{state}</small>
-      </span>
-      <input
-        type="checkbox"
-        role="switch"
-        checked={Boolean(status?.enabled)}
-        disabled={!status?.ready || busy}
-        onChange={(event) => { void apply(event.target.checked, choice); }}
-        aria-label={t("Mantener el límite de reloj del GB10")}
-      />
-    </label>
   </Card>;
 }
 
@@ -10745,15 +11047,17 @@ function SettingsView({ config, themePreference, setThemePreference, notify }: {
         <div className="settings-row"><div><Languages /><span><strong>{t("Idioma")}</strong><small>{languagePreference === "system" ? t("Según el navegador: {language}", { language: language === "es" ? "Español" : "English" }) : t("Idioma fijo para este navegador")}</small></span></div><div className="segmented theme-preference"><button className={languagePreference === "system" ? "active" : ""} onClick={() => chooseLanguage("system")}>{t("Automático")}</button><button className={languagePreference === "es" ? "active" : ""} onClick={() => chooseLanguage("es")}>{t("Español")}</button><button className={languagePreference === "en" ? "active" : ""} onClick={() => chooseLanguage("en")}>{t("English")}</button></div></div>
         <div className="settings-row"><div><ShieldCheck /><span><strong>{t("Clave de acceso MyDGX")}</strong><small>{t("Se guarda únicamente en sessionStorage")}</small></span></div><div className="inline-form"><input type="password" value={key} onChange={(event) => setKey(event.target.value)} placeholder={config?.api_key_required ? t("Clave requerida") : t("No configurada")} autoComplete="off" /><button className="button secondary" onClick={saveKey}>{t("Guardar")}</button></div></div>
       </Card>
-      <Card>
+      <Card className="server-settings">
         <div className="card-kicker"><Activity size={16} />{" "}{t("Integraciones")}</div>
+        <p className="server-settings-intro">{t("Estado de las operaciones privilegiadas. Se cambian en Servidor · .env, con confirmación.")}</p>
         <div className="integration-list">
-          <div><span><strong>{t("Actualizaciones")}</strong><small>{t("Operación privilegiada controlada")}</small></span><span className={`badge ${config?.system_updates_enabled ? "live" : ""}`}>{config?.system_updates_enabled ? t("Activadas") : t("Bloqueadas")}</span></div>
-          <div><span><strong>{t("Firmware")}</strong><small>{t("fwupd con orden permitida")}</small></span><span className={`badge ${config?.firmware_updates_enabled ? "live" : ""}`}>{config?.firmware_updates_enabled ? t("Activado") : t("Bloqueado")}</span></div>
-          <div><span><strong>{t("Servicios")}</strong><small>{t("systemd con lista permitida")}</small></span><span className={`badge ${config?.service_control_enabled ? "live" : ""}`}>{config?.service_control_enabled ? t("Activado") : t("Solo lectura")}</span></div>
+          <div><RefreshCw size={16} /><span><strong>{t("Actualizaciones")}</strong><small>{t("Operación privilegiada controlada")}</small></span><span className={`badge ${config?.system_updates_enabled ? "live" : ""}`}>{config?.system_updates_enabled ? t("Activadas") : t("Bloqueadas")}</span></div>
+          <div><Cpu size={16} /><span><strong>{t("Firmware")}</strong><small>{t("fwupd con orden permitida")}</small></span><span className={`badge ${config?.firmware_updates_enabled ? "live" : ""}`}>{config?.firmware_updates_enabled ? t("Activado") : t("Bloqueado")}</span></div>
+          <div><Server size={16} /><span><strong>{t("Servicios")}</strong><small>{t("systemd con lista permitida")}</small></span><span className={`badge ${config?.service_control_enabled ? "live" : ""}`}>{config?.service_control_enabled ? t("Activado") : t("Solo lectura")}</span></div>
         </div>
       </Card>
       <ClockCapCard notify={notify} />
+      <VoiceLibraryCard notify={notify} />
       <ServerSettingsCard notify={notify} />
       <Card className="gateway-settings">
         <div className="gateway-settings-head">

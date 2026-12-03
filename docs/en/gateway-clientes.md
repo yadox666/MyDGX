@@ -91,11 +91,17 @@ The installation also connects Open WebUI's image generation to the gateway as
 installation, the deployment disables the old direct ComfyUI connection once,
 without deleting it, and marks `MYDGX_IMAGE_DEFAULTS`; image connections you
 added yourself are kept.
-For video, Open WebUI receives the **MyDGX Laboratorio IA** OpenAPI connection:
-enable it from the tool selector and the agent will be able to start a
-Wan 2.1 job, check its progress and retrieve its result. The connection uses an
-independent credential generated during deployment; it neither reuses nor exposes
-the general MyDGX key.
+The installer also enables Open WebUI's native video button and connects it to
+`comfyui-video` through the local gateway. **LTX-2.5 Distilled** is selected by
+default; the model chosen in **Engines → Video model** remains authoritative. Video
+jobs can take several minutes, so Open WebUI waits for up to 30 minutes. Existing
+video connections created by an administrator are preserved, and all standard local
+users receive permission to use this local connection. No external API key is needed.
+
+The **MyDGX Laboratorio IA** OpenAPI connection remains available as an optional
+agent tool for starting a job, checking its progress and retrieving its result. It
+uses its own deployment-generated credential and never reuses or exposes the general
+MyDGX key.
 
 With Whisper installed, chat dictation goes through the gateway as `mydgx-stt`;
 with the TTS component installed, read-aloud uses `mydgx-tts`. Open WebUI's call

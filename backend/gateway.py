@@ -54,6 +54,7 @@ from backend.main import (
     grounding_prompt_text,
     managed_comfyui_enabled,
     managed_comfyui_models,
+    managed_tts_payload,
     SEARXNG_URL,
     mark_gateway_inference,
     model_reasoning_capability,
@@ -63,6 +64,7 @@ from backend.main import (
     running_profiles,
     runtime_state,
     settings,
+    tts_voices,
     use_published_runtime,
 )
 
@@ -1832,6 +1834,8 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
             "format": output_format,
             "source": "export",
         }
+    elif endpoint == "/v1/audio/speech" and model.get("_profile_id") == "managed-tts":
+        payload = managed_tts_payload(payload, upstream_model_id(model))
     else:
         payload["model"] = upstream_model_id(model)
     if endpoint != "/v1/chat/completions":
@@ -2441,6 +2445,36 @@ async def response_input_tokens(request: Request) -> Response:
     )
 
 
+def managed_video_job_response(job_id: str, content_suffix: str | None, method: str) -> Response:
+    video = managed_video_payload(job_id)
+    if not video:
+        return openai_error("Vídeo no encontrado", 404, "video_not_found")
+    if method == "DELETE":
+        task = _managed_video_tasks.get(job_id)
+        if task and not task.done():
+            task.cancel()
+        if video["status"] not in {"completed", "failed", "cancelled"}:
+            db.update_job(job_id, "cancelled", 0, "Generación cancelada")
+        artifact_id = video.get("artifact_id")
+        if isinstance(artifact_id, str):
+            artifact_dir = Path(settings.database_path).expanduser().resolve().parent / "artifacts"
+            for extension in (".webm", ".mp4"):
+                path = artifact_dir / f"{artifact_id}{extension}"
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+        return JSONResponse({"id": job_id, "object": "video.deleted", "deleted": True})
+    if content_suffix:
+        if video["status"] != "completed" or not video.get("artifact_id"):
+            return openai_error("El vídeo aún no está disponible", 409, "video_not_ready")
+        artifact_dir = Path(settings.database_path).expanduser().resolve().parent / "artifacts"
+        for extension, media_type in ((".webm", "video/webm"), (".mp4", "video/mp4")):
+            path = artifact_dir / f"{video['artifact_id']}{extension}"
+            if path.is_file() and not path.is_symlink():
+                return FileResponse(path, media_type=media_type, filename=path.name)
+        return openai_error("Artefacto de vídeo no encontrado", 404, "artifact_not_found")
+    return JSONResponse(video)
+
+
 async def proxy_video_job_request(
     request: Request,
     suffix: str = "",
@@ -2448,6 +2482,11 @@ async def proxy_video_job_request(
 ) -> Response:
     if method == "POST" and (paused := benchmark_pause_response()):
         return paused
+    if method != "POST":
+        # A busy ComfyUI can fail its health probe mid-render; polling a managed job must not depend on it.
+        match = re.fullmatch(r"/([A-Za-z0-9._-]+)(/content)?", suffix)
+        if match and managed_video_payload(match.group(1)):
+            return managed_video_job_response(match.group(1), match.group(2), method)
     try:
         _, routes = await loaded_routes()
     except HTTPException as exc:
@@ -2468,45 +2507,38 @@ async def proxy_video_job_request(
     note_model(request, str(model.get("model_alias") or model["model_ref"]), model)
     if str(model.get("api_protocol")) == "comfyui":
         if method == "POST":
-            try:
-                payload = json.loads(await request.body())
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                return openai_error("El cuerpo debe ser JSON válido", 400, "invalid_json")
-            if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str):
+            maximum = int(gateway_runtime_config()["max_request_mb"]) * 1024 * 1024
+            body = await request.body()
+            if len(body) > maximum:
+                return openai_error("Solicitud demasiado grande", 413, "request_too_large")
+            content_type = request.headers.get("content-type", "").lower()
+            if content_type.startswith("multipart/form-data"):
+                try:
+                    form = await request.form()
+                except Exception:
+                    return openai_error("El formulario multipart no es válido", 400, "invalid_multipart")
+                if any(isinstance(value, UploadFile) for _, value in form.multi_items()):
+                    return openai_error(
+                        "La generación de vídeo administrada solo admite texto",
+                        400,
+                        "video_input_not_supported",
+                    )
+                prompt = form.get("prompt")
+            else:
+                try:
+                    payload = json.loads(body)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return openai_error("El cuerpo debe ser JSON válido", 400, "invalid_json")
+                prompt = payload.get("prompt") if isinstance(payload, dict) else None
+            if not isinstance(prompt, str) or not prompt.strip():
                 return openai_error("El campo prompt es obligatorio", 400, "prompt_required")
-            job_id = start_managed_video(model, payload["prompt"])
+            job_id = start_managed_video(model, prompt.strip())
             return JSONResponse(status_code=202, content=managed_video_payload(job_id))
         match = re.fullmatch(r"/([A-Za-z0-9._-]+)(/content)?", suffix)
         if not match:
             return openai_error("Identificador de vídeo inválido", 400, "invalid_video_id")
         job_id, content_suffix = match.groups()
-        video = managed_video_payload(job_id)
-        if not video:
-            return openai_error("Vídeo no encontrado", 404, "video_not_found")
-        if method == "DELETE":
-            task = _managed_video_tasks.get(job_id)
-            if task and not task.done():
-                task.cancel()
-            if video["status"] not in {"completed", "failed", "cancelled"}:
-                db.update_job(job_id, "cancelled", 0, "Generación cancelada")
-            artifact_id = video.get("artifact_id")
-            if isinstance(artifact_id, str):
-                artifact_dir = Path(settings.database_path).expanduser().resolve().parent / "artifacts"
-                for extension in (".webm", ".mp4"):
-                    path = artifact_dir / f"{artifact_id}{extension}"
-                    if path.is_file() and not path.is_symlink():
-                        path.unlink()
-            return JSONResponse({"id": job_id, "object": "video.deleted", "deleted": True})
-        if content_suffix:
-            if video["status"] != "completed" or not video.get("artifact_id"):
-                return openai_error("El vídeo aún no está disponible", 409, "video_not_ready")
-            artifact_dir = Path(settings.database_path).expanduser().resolve().parent / "artifacts"
-            for extension, media_type in ((".webm", "video/webm"), (".mp4", "video/mp4")):
-                path = artifact_dir / f"{video['artifact_id']}{extension}"
-                if path.is_file() and not path.is_symlink():
-                    return FileResponse(path, media_type=media_type, filename=path.name)
-            return openai_error("Artefacto de vídeo no encontrado", 404, "artifact_not_found")
-        return JSONResponse(video)
+        return managed_video_job_response(job_id, content_suffix, method)
     body = await request.body()
     if method == "POST":
         try:
@@ -3243,9 +3275,12 @@ async def audio_voices(request: Request) -> Response:
     requested, route = resolved
     request.state.model_alias = requested
     if route.get("_profile_id") == "managed-tts":
-        # The resident TTS service speaks with its reference voice and has no voice list.
+        # The service's own reference voice plus the base voices uploaded for cloning.
         name = str(route.get("_reference_voice") or "MyDGX")
-        return JSONResponse({"voices": [{"id": "default", "name": name}]})
+        return JSONResponse({"voices": [
+            {"id": "default", "name": name},
+            *({"id": voice["id"], "name": voice["name"]} for voice in tts_voices()),
+        ]})
     try:
         upstream = await upstream_client().get(
             upstream_url(route, "/v1/audio/voices"),

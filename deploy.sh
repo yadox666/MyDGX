@@ -2029,6 +2029,25 @@ PY
   fi
 fi
 
+# Open WebUI creates its config table on first start. Run the idempotent wiring once more
+# so a fresh installation receives native image/video connections immediately.
+if [[ "$install_openwebui" == "1" && -f "$HOME/.local/share/mydgx/open-webui/data/webui.db" ]]; then
+  MYDGX_FORCE_INSTALL=0 ./scripts/install-openwebui.sh \
+    "$app_root" \
+    "$gateway_port" \
+    "$openwebui_version" \
+    "$searxng_query_url" \
+    "$comfyui_workflow" \
+    "$comfyui_nodes" \
+    "$tool_api_key" \
+    "$mydgx_port" \
+    "$docling_url" \
+    "$([[ -n "$docling_url" ]] && printf '%s' "$docling_root/.api-key")" \
+    "$([[ -f /etc/systemd/system/mydgx-whisper.service ]] && printf 1 || printf 0)" \
+    "$([[ -f /etc/systemd/system/mydgx-tts.service ]] && printf 1 || printf 0)" ||
+    optional_failed "Open WebUI"
+fi
+
 if [[ "$install_ollama" == "1" ]]; then
   IFS=$'\t' read -r assistant_enabled assistant_model < <(
     ./.venv/bin/python - <<'PY'

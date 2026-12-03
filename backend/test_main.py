@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import wave
 import zipfile
 import zlib
 from collections import namedtuple
@@ -3781,6 +3782,7 @@ class BenchmarkTests(unittest.TestCase):
         ):
             protocols = {item["protocol_id"] for item in main_module.benchmark_eligible_targets()}
         self.assertEqual(protocols, {
+            main_module.BENCHMARK_PROTOCOL_ID,
             main_module.VISION_BENCHMARK_PROTOCOL_ID,
             main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
             main_module.CYBER_BENCHMARK_PROTOCOL_ID,
@@ -5009,6 +5011,40 @@ class BenchmarkTests(unittest.TestCase):
         native = {"engine": "llama.cpp", "model_ref": "x.gguf", "model_alias": "x", "_runtime_model_alias": "x-2"}
         self.assertEqual(main_module.benchmark_model_name(external), "nemotron-3.5-super-vl")
         self.assertEqual(main_module.benchmark_model_name(native), "x-2")
+
+    def test_automatic_queue_measures_vision_chat_models_on_text_and_vision(self) -> None:
+        original_path = db.path
+        original_auto = main_module.settings.benchmark_auto_new_models
+        main_module.settings.benchmark_auto_new_models = True
+        measured: set[str] = set()
+
+        async def duplicate(_model: dict[str, object], protocol_id: str) -> object:
+            return "run" if protocol_id in measured else None
+
+        async def runner(_job_id: str, _run_id: str, request: object, **_kwargs: object) -> str:
+            measured.add(request.protocol_id)
+            return "completed"
+
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "queue-vision.db"
+                db.initialize()
+                self.assertTrue(main_module.enqueue_automatic_benchmark("profile:p:vl", "test"))
+                with (
+                    patch("backend.main.benchmark_preflight_reason", new=AsyncMock(return_value="")),
+                    patch("backend.main.resolve_benchmark_target", new=AsyncMock(return_value={"task": "vision"})),
+                    patch("backend.main.automatic_benchmark_duplicate", new=duplicate),
+                    patch("backend.main.run_benchmark_job", new=runner),
+                ):
+                    asyncio.run(main_module.process_benchmark_queue_once())
+                    first = db.rows("SELECT status FROM benchmark_queue")[0]["status"]
+                    asyncio.run(main_module.process_benchmark_queue_once())
+                    second = db.rows("SELECT status FROM benchmark_queue")[0]["status"]
+        finally:
+            main_module.settings.benchmark_auto_new_models = original_auto
+            db.path = original_path
+        self.assertEqual((first, second), ("pending", "done"))
+        self.assertEqual(measured, {main_module.BENCHMARK_PROTOCOL_ID, main_module.VISION_BENCHMARK_PROTOCOL_ID})
 
     def test_profile_benchmarks_skip_app_protocols(self) -> None:
         models = [
@@ -6338,9 +6374,71 @@ class ProfileApiTests(unittest.TestCase):
             self.assertEqual(allowed.status_code, 200)
             paths = allowed.json()["paths"]
             self.assertIn("/api/openwebui/tools/video/jobs", paths)
+            self.assertIn("/api/openwebui/tools/speech", paths)
             self.assertNotIn("/api/system/update", paths)
         finally:
             settings.openwebui_tool_api_key = original
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg no está instalado")
+    def test_voice_library_feeds_the_openwebui_speech_tool(self) -> None:
+        original = settings.openwebui_tool_api_key
+        settings.openwebui_tool_api_key = "test-only-openwebui-tool-placeholder"
+        tool = {"Authorization": "Bearer test-only-openwebui-tool-placeholder"}
+        recording = io.BytesIO()
+        with wave.open(recording, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(16000)
+            writer.writeframes(b"\x00\x10" * 16000 * 4)
+        data_url = "data:audio/wav;base64," + base64.b64encode(recording.getvalue()).decode()
+        sent: list[dict[str, Any]] = []
+
+        async def fake_get(_client: Any, url: str, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json={"status": "ok", "loaded": "Qwen/Qwen3-TTS-12Hz-1.7B-Base"}, request=httpx.Request("GET", url))
+
+        async def fake_post(_client: Any, url: str, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+            sent.append(json)
+            return httpx.Response(200, content=recording.getvalue(), request=httpx.Request("POST", url))
+
+        try:
+            with tempfile.TemporaryDirectory() as directory, TestClient(app) as client:
+                with patch("backend.main.tts_voice_dir", return_value=Path(directory)):
+                    without_consent = client.post("/api/tts/voices", json={
+                        "name": "Narradora", "language": "es", "reference_text": "Hola mundo", "data_url": data_url,
+                        "consent": False,
+                    })
+                    created = client.post("/api/tts/voices", json={
+                        "name": "Narradora Ñ", "language": "es", "reference_text": "Hola mundo", "data_url": data_url,
+                        "consent": True,
+                    })
+                    voice_id = created.json()["id"]
+                    spec = client.get("/api/openwebui/tools/openapi.json", headers=tool).json()
+                    with (
+                        patch("httpx.AsyncClient.get", new=fake_get),
+                        patch("httpx.AsyncClient.post", new=fake_post),
+                    ):
+                        unknown = client.post("/api/openwebui/tools/speech", headers=tool, json={"text": "Hola", "voice": "nadie"})
+                        spoken = client.post("/api/openwebui/tools/speech", headers=tool, json={"text": "Buenos días", "voice": voice_id})
+                    deleted = client.delete(f"/api/tts/voices/{voice_id}")
+                    remaining = client.get("/api/tts/voices").json()["voices"]
+        finally:
+            settings.openwebui_tool_api_key = original
+        self.assertEqual(without_consent.status_code, 422)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertTrue(voice_id.startswith("narradora-n-"))
+        self.assertAlmostEqual(created.json()["duration_seconds"], 4.0, delta=0.1)
+        voice_schema = spec["paths"]["/api/openwebui/tools/speech"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        self.assertEqual(voice_schema["properties"]["voice"]["enum"], ["default", voice_id])
+        self.assertEqual(unknown.status_code, 400)
+        self.assertEqual(spoken.status_code, 200, spoken.text)
+        self.assertEqual(spoken.headers["content-disposition"], "inline")
+        self.assertIn("<audio controls", spoken.text)
+        self.assertIn("Narradora Ñ", spoken.text)
+        self.assertEqual(sent[0]["language"], "es")
+        self.assertEqual(sent[0]["reference_text"], "Hola mundo")
+        self.assertTrue(sent[0]["reference_audio"])
+        self.assertEqual(deleted.json(), {"deleted": True})
+        self.assertEqual(remaining, [])
 
     def test_assistant_searches_only_documented_sources(self) -> None:
         result = main_module.search_assistant_documents("gateway OpenAI perfiles")

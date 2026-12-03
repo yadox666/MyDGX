@@ -95,11 +95,18 @@ modelo elegido en **Motores → Modelo de imagen** (Z-Image-Turbo por defecto). 
 una instalación existente, el deployment desactiva una sola vez la antigua
 conexión directa a ComfyUI, sin borrarla, y marca `MYDGX_IMAGE_DEFAULTS`; las
 conexiones de imagen que hayas añadido tú se conservan.
-Para vídeo, Open WebUI recibe la conexión OpenAPI **MyDGX Laboratorio IA**:
-actívala desde el selector de herramientas y el agente podrá iniciar un trabajo
-Wan 2.1, consultar su progreso y recuperar su resultado. La conexión usa una
-credencial independiente generada durante el deployment; no reutiliza ni expone
-la clave general de MyDGX.
+El instalador también activa el botón nativo de vídeo de Open WebUI y lo conecta
+a `comfyui-video` mediante el gateway local. **LTX-2.5 Distilled** queda seleccionado
+por defecto; el modelo elegido en **Motores → Modelo de vídeo** sigue siendo el que
+se utiliza. Como estos trabajos pueden tardar varios minutos, Open WebUI espera hasta
+30 minutos. Se conservan las conexiones de vídeo creadas por un administrador y todos
+los usuarios locales estándar reciben permiso para usar esta conexión local. No hace
+falta ninguna clave de API externa.
+
+La conexión OpenAPI **MyDGX Laboratorio IA** sigue disponible como herramienta
+opcional para que un agente inicie un trabajo, consulte su progreso y recupere el
+resultado. Usa una credencial propia generada durante el deployment y nunca reutiliza
+ni expone la clave general de MyDGX.
 
 Con Whisper instalado, el dictado del chat usa el gateway con el alias
 `mydgx-stt`; con el componente TTS instalado, la lectura en voz alta usa

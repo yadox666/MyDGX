@@ -124,6 +124,8 @@ from contextlib import closing
 CHAT_DEFAULTS_VERSION = "1"
 # Bump when the image defaults below change.
 IMAGE_DEFAULTS_VERSION = "1"
+# Bump when the native video defaults below change.
+VIDEO_DEFAULTS_VERSION = "1"
 # Bump when the document defaults below change.
 DOCUMENT_DEFAULTS_VERSION = "1"
 # Bump when the audio defaults below change.
@@ -136,6 +138,8 @@ TTS_VOICE = "default"
 IMAGE_CONNECTION_ID = "mydgx-gateway"
 IMAGE_MODEL = "comfyui-image"
 LEGACY_IMAGE_MODEL = "flux1-schnell-fp8.safetensors"
+VIDEO_CONNECTION_ID = "mydgx-gateway"
+VIDEO_MODEL = "comfyui-video"
 
 
 def json_object(raw: object) -> dict:
@@ -248,6 +252,75 @@ def apply_image_defaults(database: pathlib.Path, gateway_url: str) -> None:
         connection.commit()
 
 
+def gateway_video_connection(gateway_url: str) -> dict:
+    return {
+        "id": VIDEO_CONNECTION_ID,
+        "name": "MyDGX",
+        "type": "openai",
+        "url": gateway_url,
+        "key": "",
+        "config": {
+            "enable": True,
+            "model_ids": [VIDEO_MODEL],
+            "access_grants": [{"principal_type": "user", "principal_id": "*", "permission": "read"}],
+            "provider": "",
+            "auth_type": "none",
+            "headers": {},
+            "size": "",
+            "seconds": None,
+            "api_version": "",
+            "params": {},
+        },
+    }
+
+
+def apply_video_defaults(database: pathlib.Path, gateway_url: str) -> None:
+    """Add MyDGX's native video connection without replacing administrator-created connections."""
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "config" not in tables:
+            return
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(config)")}
+        if not {"key", "value"} <= columns:
+            return
+
+        def read(key: str):
+            row = connection.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+            try:
+                return json.loads(row[0]) if row else None
+            except (TypeError, ValueError):
+                return None
+
+        def write(key: str, value) -> None:
+            encoded = json.dumps(value)
+            if "updated_at" in columns:
+                connection.execute(
+                    "INSERT INTO config(key, value, updated_at) VALUES(?, ?, CAST(strftime('%s', 'now') AS INTEGER)) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (key, encoded),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO config(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, encoded),
+                )
+
+        connections = read("videos.connections")
+        connections = connections if isinstance(connections, list) else []
+        connections = [
+            item for item in connections
+            if not (isinstance(item, dict) and item.get("id") == VIDEO_CONNECTION_ID)
+        ]
+        connections.append(gateway_video_connection(gateway_url))
+        write("videos.connections", connections)
+        write("video_generation.enable", True)
+        default = str(read("video_generation.default_model") or "")
+        if not default or default.split(":", 1)[0] == VIDEO_CONNECTION_ID:
+            write("video_generation.default_model", f"{VIDEO_CONNECTION_ID}:{VIDEO_MODEL}")
+        connection.commit()
+
+
 LEGACY_DOCLING_URL = "http://docling:5001"
 LOCAL_DOCLING_URLS = {"http://127.0.0.1:5001", "http://localhost:5001"}
 # Docling's default RapidOCR misreads Spanish digits; forcing OCR would also re-read digital PDFs.
@@ -321,6 +394,12 @@ def apply_audio_defaults(
                 write("audio.tts.voice", TTS_VOICE)
                 if not read("audio.tts.openai.params"):
                     write("audio.tts.openai.params", tts_params)
+        elif enabled and ours and kind == "tts":
+            # Read-aloud follows the installation language; a language other than the two we set is the admin's.
+            params = read("audio.tts.openai.params")
+            params = params if isinstance(params, dict) else {}
+            if params.get("language", "en") in {"es", "en"} and params.get("language") != tts_params["language"]:
+                write("audio.tts.openai.params", {**params, "language": tts_params["language"]})
         elif not enabled and ours:
             # Without the service every request would fail; fall back to Open WebUI's own default.
             write(f"audio.{kind}.engine", "")
@@ -428,6 +507,30 @@ if comfyui_workflow_file and comfyui_nodes_file:
     values["MYDGX_IMAGE_DEFAULTS"] = IMAGE_DEFAULTS_VERSION
 else:
     for key in image_keys:
+        values.pop(key, None)
+video_keys = {
+    "ENABLE_VIDEO_GENERATION",
+    "USER_PERMISSIONS_FEATURES_VIDEO_GENERATION",
+    "VIDEO_GENERATION_TIMEOUT",
+    "MYDGX_VIDEO_DEFAULTS",
+}
+if comfyui_workflow_file and comfyui_nodes_file:
+    values.update({
+        "ENABLE_VIDEO_GENERATION": "True",
+        "USER_PERMISSIONS_FEATURES_VIDEO_GENERATION": "True",
+        "VIDEO_GENERATION_TIMEOUT": "1800",
+    })
+    database = data_dir / "webui.db"
+    if existing.get("MYDGX_VIDEO_DEFAULTS") != VIDEO_DEFAULTS_VERSION and database.is_file():
+        apply_video_defaults(database, f"http://127.0.0.1:{gateway_port}/v1")
+        values["MYDGX_VIDEO_DEFAULTS"] = VIDEO_DEFAULTS_VERSION
+    elif database.is_file():
+        values["MYDGX_VIDEO_DEFAULTS"] = VIDEO_DEFAULTS_VERSION
+    else:
+        # Open WebUI creates the schema on first start; a post-start installer pass applies the connection.
+        values.pop("MYDGX_VIDEO_DEFAULTS", None)
+else:
+    for key in video_keys:
         values.pop(key, None)
 if tool_api_key:
     connections = [{

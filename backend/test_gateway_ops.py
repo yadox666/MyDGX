@@ -190,6 +190,82 @@ class EndpointTests(IsolatedDatabase):
         self.assertEqual(missing.json()["error"]["code"], "model_not_found")
 
 
+VIDEO_MODEL = {
+    "id": "video", "engine": "comfyui", "model_ref": "ltx", "model_alias": "comfyui-video",
+    "task": "video-generation", "api_protocol": "comfyui",
+}
+
+
+class NativeVideoTests(IsolatedDatabase):
+    def routes(self) -> AsyncMock:
+        return AsyncMock(return_value=({"id": "p"}, {"comfyui-video": VIDEO_MODEL}))
+
+    def test_native_multipart_request_starts_a_managed_video_job(self) -> None:
+        result = {"id": "job-1", "object": "video", "status": "queued"}
+        with (
+            patch("backend.gateway.loaded_routes", new=self.routes()),
+            patch("backend.gateway.start_managed_video", return_value="job-1") as start,
+            patch("backend.gateway.managed_video_payload", return_value=result),
+            TestClient(gateway_app) as gateway,
+        ):
+            response = gateway.post(
+                "/v1/videos",
+                headers=AUTH,
+                files={"prompt": (None, "  A cinematic sunrise  "), "model": (None, "comfyui-video")},
+            )
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json(), result)
+        start.assert_called_once_with(VIDEO_MODEL, "A cinematic sunrise")
+
+    def test_native_multipart_request_requires_a_prompt(self) -> None:
+        start = unittest.mock.Mock()
+        with (
+            patch("backend.gateway.loaded_routes", new=self.routes()),
+            patch("backend.gateway.start_managed_video", new=start),
+            TestClient(gateway_app) as gateway,
+        ):
+            response = gateway.post(
+                "/v1/videos", headers=AUTH, files={"model": (None, "comfyui-video")}
+            )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["error"]["code"], "prompt_required")
+        start.assert_not_called()
+
+    def test_json_video_request_remains_supported(self) -> None:
+        result = {"id": "job-2", "object": "video", "status": "queued"}
+        with (
+            patch("backend.gateway.loaded_routes", new=self.routes()),
+            patch("backend.gateway.start_managed_video", return_value="job-2") as start,
+            patch("backend.gateway.managed_video_payload", return_value=result),
+            TestClient(gateway_app) as gateway,
+        ):
+            response = gateway.post(
+                "/v1/videos", headers=AUTH, json={"model": "comfyui-video", "prompt": "Ocean waves"}
+            )
+        self.assertEqual(response.status_code, 202, response.text)
+        start.assert_called_once_with(VIDEO_MODEL, "Ocean waves")
+
+    def test_polling_a_managed_video_does_not_depend_on_engine_health(self) -> None:
+        result = {"id": "job-3", "object": "video", "status": "running", "progress": 10.0}
+        without_engine = AsyncMock(return_value=({"id": "p"}, {}))
+        with (
+            patch("backend.gateway.loaded_routes", new=without_engine),
+            patch("backend.gateway.managed_video_payload", return_value=result),
+            TestClient(gateway_app) as gateway,
+        ):
+            polled = gateway.get("/v1/videos/job-3", headers=AUTH)
+        self.assertEqual(polled.status_code, 200, polled.text)
+        self.assertEqual(polled.json(), result)
+        without_engine.assert_not_awaited()
+        with (
+            patch("backend.gateway.loaded_routes", new=without_engine),
+            patch("backend.gateway.managed_video_payload", return_value=None),
+            TestClient(gateway_app) as gateway,
+        ):
+            unknown = gateway.get("/v1/videos/other", headers=AUTH)
+        self.assertEqual(unknown.json()["error"]["code"], "video_route_ambiguous")
+
+
 EMBEDDINGS_MODEL = {
     "id": "embed", "engine": "llama.cpp", "model_ref": "bge", "model_alias": "embedder",
     "port": 18081, "task": "embeddings", "api_protocol": "openai",
@@ -429,8 +505,39 @@ class ManagedAudioTests(IsolatedDatabase):
         self.assertEqual(str(speech.url), f"{settings.tts_url.rstrip('/')}/v1/audio/speech")
         self.assertEqual(
             json.loads(speech.read()),
-            {"model": "k2-fsa/OmniVoice", "input": "hola", "voice": "default", "language": "es"},
+            {"model": "k2-fsa/OmniVoice", "input": "hola", "language": "es", "response_format": "wav"},
         )
+
+    def test_library_voice_adds_its_reference_recording_and_language(self) -> None:
+        voices = Path(self.directory.name) / "tts-voices"
+        voices.mkdir()
+        (voices / "narradora-abc123.wav").write_bytes(b"RIFF-reference")
+        (voices / "narradora-abc123.json").write_text(json.dumps({
+            "id": "narradora-abc123", "name": "Narradora", "language": "es",
+            "reference_text": "Hola, esta es mi voz.", "duration_seconds": 4.0,
+        }), encoding="utf-8")
+        health = service_health(None, {"loaded": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "reference": "librispeech"})
+        send = AsyncMock(return_value=streamed(b"RIFF-audio", "audio/wav"))
+        with (
+            patch("backend.main.tts_voice_dir", return_value=voices),
+            patch("backend.gateway.active_routes", return_value=({"id": "p"}, {})),
+            patch("backend.gateway.audio_service_health", new=health),
+            patch("httpx.AsyncClient.send", new=send),
+            TestClient(gateway_app) as gateway,
+        ):
+            listed = gateway.get("/v1/audio/voices", headers=AUTH).json()
+            gateway.post("/v1/audio/speech", headers=AUTH, json={
+                "model": "mydgx-tts", "input": "Buenos días", "voice": "narradora-abc123",
+            })
+        self.assertEqual(listed["voices"], [
+            {"id": "default", "name": "librispeech"},
+            {"id": "narradora-abc123", "name": "Narradora"},
+        ])
+        body = json.loads(send.await_args.args[0].read())
+        self.assertEqual(body["language"], "es")
+        self.assertEqual(body["reference_text"], "Hola, esta es mi voz.")
+        self.assertEqual(body["reference_audio"], "UklGRi1yZWZlcmVuY2U=")
+        self.assertNotIn("voice", body)
 
 
 class ObservabilityTests(IsolatedDatabase):

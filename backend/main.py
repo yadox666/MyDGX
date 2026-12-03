@@ -31,6 +31,7 @@ import threading
 import time
 import unicodedata
 import uuid
+import wave
 import zlib
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -49,7 +50,7 @@ import httpx
 import psutil
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from huggingface_hub import HfApi, get_hf_file_metadata, hf_hub_download, hf_hub_url, snapshot_download
 from huggingface_hub.utils import (
@@ -18025,12 +18026,246 @@ async def artifact(artifact_id: str) -> FileResponse:
     raise HTTPException(status_code=404, detail="Artefacto no encontrado")
 
 
+TTS_VOICE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+TTS_VOICE_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+TTS_VOICE_MIN_SECONDS = 3.0
+TTS_VOICE_MAX_SECONDS = 30.0
+# The managed TTS service rejects longer inputs.
+TTS_SPEECH_MAX_CHARS = 2000
+
+
+def install_language() -> str:
+    value = os.environ.get("MYDGX_LANGUAGE", "")
+    if not value:
+        with suppress(OSError):
+            for line in COMPONENT_HELPER_CONFIG.read_text(encoding="utf-8").splitlines():
+                key, _, raw = line.partition("=")
+                if key.strip() == "MYDGX_LANGUAGE":
+                    value = raw.strip().strip("'\"")
+    return "es" if value == "es" else "en"
+
+
+def tts_voice_dir() -> Path:
+    return Path(settings.database_path).expanduser().resolve().parent / "tts-voices"
+
+
+def tts_voice(voice_id: str) -> dict[str, Any] | None:
+    if not TTS_VOICE_ID_RE.fullmatch(voice_id or ""):
+        return None
+    meta, audio = tts_voice_dir() / f"{voice_id}.json", tts_voice_dir() / f"{voice_id}.wav"
+    if not (meta.is_file() and audio.is_file()) or meta.is_symlink() or audio.is_symlink():
+        return None
+    try:
+        voice = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return voice if isinstance(voice, dict) and voice.get("id") == voice_id else None
+
+
+def tts_voices() -> list[dict[str, Any]]:
+    folder = tts_voice_dir()
+    if not folder.is_dir():
+        return []
+    voices = [voice for path in folder.glob("*.json") if (voice := tts_voice(path.stem))]
+    return sorted(voices, key=lambda voice: str(voice.get("name") or "").casefold())
+
+
+def managed_tts_payload(payload: dict[str, Any], model_ref: str) -> dict[str, Any]:
+    """OpenAI speech request for the managed TTS service; a library voice adds its reference recording."""
+    voice_id = str(payload.get("voice") or "")
+    voice = tts_voice(voice_id)
+    language = payload.get("language")
+    if not (isinstance(language, str) and re.fullmatch(r"[a-z]{2}", language)):
+        language = str(voice["language"]) if voice else install_language()
+    body: dict[str, Any] = {
+        "model": model_ref,
+        "input": payload.get("input"),
+        "language": language,
+        "response_format": "wav",
+    }
+    if voice:
+        body["reference_audio"] = base64.b64encode((tts_voice_dir() / f"{voice_id}.wav").read_bytes()).decode()
+        body["reference_text"] = str(voice["reference_text"])
+    return body
+
+
+def normalize_tts_voice_audio(content: bytes) -> tuple[bytes, float]:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(status_code=503, detail="ffmpeg no está instalado en el equipo")
+    try:
+        wav = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", "24000", "-sample_fmt", "s16", "-f", "wav", "pipe:1"],
+            input=content,
+            capture_output=True,
+            check=True,
+            timeout=120,
+        ).stdout
+        # ffmpeg cannot seek back into a pipe, so its header sizes are placeholders; rewrite a clean WAV.
+        with wave.open(io.BytesIO(wav)) as reader:
+            rate, width = reader.getframerate(), reader.getsampwidth()
+            samples = reader.readframes(reader.getnframes())
+        output = io.BytesIO()
+        with wave.open(output, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(width)
+            writer.setframerate(rate)
+            writer.writeframes(samples)
+        wav = output.getvalue()
+        seconds = len(samples) / (width * rate)
+    except (subprocess.SubprocessError, wave.Error, EOFError, OSError, ZeroDivisionError) as exc:
+        raise HTTPException(status_code=400, detail="El archivo no es un audio legible") from exc
+    if seconds < TTS_VOICE_MIN_SECONDS or seconds > TTS_VOICE_MAX_SECONDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"La grabación dura {seconds:.1f} s; debe durar entre {TTS_VOICE_MIN_SECONDS:.0f} y {TTS_VOICE_MAX_SECONDS:.0f} s",
+        )
+    return wav, round(seconds, 2)
+
+
+class TtsVoiceCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    language: str = Field(pattern=r"^[a-z]{2}$")
+    reference_text: str = Field(min_length=3, max_length=1000)
+    data_url: str = Field(min_length=1, max_length=30_000_000)
+    consent: Literal[True]
+
+
+@app.get("/api/tts/voices", dependencies=secure)
+async def list_tts_voices() -> dict[str, Any]:
+    return {"voices": tts_voices(), "language": install_language()}
+
+
+@app.post("/api/tts/voices", dependencies=secure)
+async def create_tts_voice(payload: TtsVoiceCreateRequest) -> dict[str, Any]:
+    mime, content = decode_media_data_url(payload.data_url, TTS_VOICE_MAX_UPLOAD_BYTES)
+    if not mime.startswith("audio/"):
+        raise HTTPException(status_code=415, detail="La voz base debe ser un archivo de audio")
+    wav, seconds = await asyncio.to_thread(normalize_tts_voice_audio, content)
+    name = " ".join(payload.name.split())
+    slug = re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()).strip("-")
+    voice_id = f"{slug[:36] or 'voz'}-{uuid.uuid4().hex[:6]}"
+    voice = {
+        "id": voice_id,
+        "name": name,
+        "language": payload.language,
+        "reference_text": " ".join(payload.reference_text.split()),
+        "duration_seconds": seconds,
+        "sha256": hashlib.sha256(wav).hexdigest(),
+        "consent": True,
+        "created_at": utc_now(),
+    }
+    folder = tts_voice_dir()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for suffix, data in ((".wav", wav), (".json", json.dumps(voice, ensure_ascii=False, indent=2).encode())):
+        temporary = folder / f"{voice_id}{suffix}.part"
+        temporary.write_bytes(data)
+        temporary.chmod(0o600)
+        temporary.replace(folder / f"{voice_id}{suffix}")
+    db.audit("tts.voice.create", voice_id, True, f"{name} · {payload.language} · {seconds} s")
+    return voice
+
+
+@app.delete("/api/tts/voices/{voice_id}", dependencies=secure)
+async def delete_tts_voice(voice_id: str) -> dict[str, bool]:
+    voice = tts_voice(voice_id)
+    if not voice:
+        raise HTTPException(status_code=404, detail="Voz no encontrada")
+    for suffix in (".json", ".wav"):
+        (tts_voice_dir() / f"{voice_id}{suffix}").unlink(missing_ok=True)
+    db.audit("tts.voice.delete", voice_id, True, str(voice.get("name") or ""))
+    return {"deleted": True}
+
+
+class OpenWebUISpeechToolRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=TTS_SPEECH_MAX_CHARS)
+    voice: str = Field(default="default", max_length=48)
+    language: str = Field(default="", pattern=r"^([a-z]{2})?$")
+
+
+def encode_speech_mp3(wav: bytes) -> tuple[bytes, str]:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return wav, "audio/wav"
+    try:
+        mp3 = subprocess.run(
+            [ffmpeg, "-v", "error", "-i", "pipe:0", "-ac", "1", "-b:a", "64k", "-f", "mp3", "pipe:1"],
+            input=wav,
+            capture_output=True,
+            check=True,
+            timeout=120,
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return wav, "audio/wav"
+    return (mp3, "audio/mpeg") if mp3 else (wav, "audio/wav")
+
+
+def speech_player_html(audio: bytes, mime: str, voice_name: str, language: str, text: str) -> str:
+    spanish = install_language() == "es"
+    source = f"data:{mime};base64,{base64.b64encode(audio).decode()}"
+    extension = "mp3" if mime == "audio/mpeg" else "wav"
+    excerpt = text if len(text) <= 140 else f"{text[:139]}…"
+    caption = f"{'Voz' if spanish else 'Voice'}: {voice_name} · {language}"
+    download = "Descargar" if spanish else "Download"
+    return f"""<!doctype html><html><head><meta charset="utf-8"><style>
+body{{margin:0;font:13px/1.45 system-ui,sans-serif;color:#1f2420;background:transparent}}
+.player{{display:grid;gap:6px;padding:10px 12px;border:1px solid #d9ded8;border-radius:10px}}
+audio{{width:100%}} p{{margin:0;color:#5e665e}} small{{color:#8c948c}} a{{color:#3e8fdc}}
+@media (prefers-color-scheme:dark){{body{{color:#f2f5f0}}.player{{border-color:#2e352f}}p{{color:#a7afa5}}}}
+</style></head><body><div class="player">
+<audio controls preload="metadata" src="{source}"></audio>
+<p>{html.escape(excerpt)}</p>
+<small>{html.escape(caption)} · <a href="{source}" download="mydgx-speech.{extension}">{download}</a></small>
+</div></body></html>"""
+
+
+@app.post("/api/openwebui/tools/speech", dependencies=openwebui_tool_secure)
+async def openwebui_tool_speech(payload: OpenWebUISpeechToolRequest) -> HTMLResponse:
+    voice = None
+    if payload.voice not in {"", "default"}:
+        voice = tts_voice(payload.voice)
+        if not voice:
+            available = ", ".join(["default", *(item["id"] for item in tts_voices())])
+            raise HTTPException(status_code=400, detail=f"Voz no encontrada. Voces disponibles: {available}")
+    endpoint = settings.tts_url.rstrip("/")
+    if not local_benchmark_endpoint(endpoint):
+        raise HTTPException(status_code=503, detail="El servicio de voz de MyDGX no es local")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(900.0, connect=5.0)) as client:
+        try:
+            health = (await client.get(f"{endpoint}/health")).json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="El servicio de voz de MyDGX no responde") from exc
+        loaded = health.get("loaded") if isinstance(health, dict) else None
+        if not isinstance(loaded, str) or not loaded:
+            raise HTTPException(status_code=409, detail="No hay ningún modelo de voz cargado en MyDGX TTS")
+        body = managed_tts_payload(
+            {"input": payload.text, "voice": payload.voice, "language": payload.language or None}, loaded
+        )
+        try:
+            response = await client.post(f"{endpoint}/v1/audio/speech", json=body)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail="El servicio de voz no terminó la síntesis") from exc
+    if response.status_code != 200:
+        try:
+            detail = str(response.json().get("detail") or "")[:300]
+        except ValueError:
+            detail = response.text[:300]
+        raise HTTPException(status_code=502, detail=detail or "La síntesis de voz falló")
+    audio, mime = await asyncio.to_thread(encode_speech_mp3, response.content)
+    voice_name = str(voice["name"]) if voice else str(health.get("reference") or "default")
+    return HTMLResponse(
+        speech_player_html(audio, mime, voice_name, str(body["language"]), payload.text),
+        headers={"Content-Disposition": "inline", "Cache-Control": "no-store"},
+    )
+
+
 @app.get(
     "/api/openwebui/tools/openapi.json",
     dependencies=openwebui_tool_secure,
     include_in_schema=False,
 )
 async def openwebui_tools_openapi() -> dict[str, Any]:
+    voices = tts_voices()
     task_schema = {
         "type": "string",
         "enum": ["chat", "embeddings", "reranking"],
@@ -18079,6 +18314,50 @@ async def openwebui_tools_openapi() -> dict[str, Any]:
                         "content": {"application/json": {"schema": run_schema}},
                     },
                     "responses": {"200": {"description": "Resultado de la tarea"}},
+                }
+            },
+            "/api/openwebui/tools/speech": {
+                "post": {
+                    "operationId": "create_mydgx_speech",
+                    "summary": "Crea un audio hablado y lo muestra en el chat con un reproductor",
+                    "description": (
+                        "Convierte texto en voz con MyDGX TTS. Úsalo cuando el usuario pida un audio, "
+                        "una locución o leer un texto con una voz concreta. El reproductor ya es visible "
+                        "para el usuario: no repitas el audio ni inventes enlaces."
+                    ),
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["text"],
+                                    "properties": {
+                                        "text": {
+                                            "type": "string",
+                                            "maxLength": TTS_SPEECH_MAX_CHARS,
+                                            "description": "Texto exacto que se leerá",
+                                        },
+                                        "voice": {
+                                            "type": "string",
+                                            "enum": ["default", *(voice["id"] for voice in voices)],
+                                            "default": "default",
+                                            "description": "Voz base para clonar. " + "; ".join(
+                                                ["default: voz de referencia del servicio"]
+                                                + [f"{voice['id']}: {voice['name']} ({voice['language']})" for voice in voices]
+                                            ),
+                                        },
+                                        "language": {
+                                            "type": "string",
+                                            "pattern": "^[a-z]{2}$",
+                                            "description": "Idioma del texto en ISO 639-1 (es, en…). Si falta, se usa el de la voz o el de la instalación.",
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "Reproductor de audio incrustado en el chat"}},
                 }
             },
             "/api/openwebui/tools/video/jobs": {
@@ -18140,7 +18419,10 @@ async def openwebui_tool_run(payload: MultimodalRunRequest) -> dict[str, Any]:
     if payload.task in {"vision", "asr", "image-generation", "tts", "video-generation"}:
         raise HTTPException(
             status_code=400,
-            detail="Usa la función nativa de imagen o el trabajo de vídeo para esas tareas",
+            detail=(
+                "Usa create_mydgx_speech para crear audio, start_mydgx_video_generation para vídeo "
+                "y la función nativa de Open WebUI para imágenes"
+            ),
         )
     return await run_multimodal(payload)
 
@@ -18387,16 +18669,17 @@ async def benchmark_preflight_reason(target: str) -> str:
     return ""
 
 
-def automatic_benchmark_protocol(model: dict[str, Any] | None) -> str:
+def automatic_benchmark_protocols(model: dict[str, Any] | None) -> tuple[str, ...]:
+    # A "vision" model is a chat model with a projector: it is measured on both protocols.
     return {
-        "asr": ASR_BENCHMARK_PROTOCOL_ID,
-        "vision": VISION_BENCHMARK_PROTOCOL_ID,
-        "tts": TTS_BENCHMARK_PROTOCOL_ID,
-        "image-generation": IMAGE_BENCHMARK_PROTOCOL_ID,
-        "video-generation": VIDEO_BENCHMARK_PROTOCOL_ID,
-        "embeddings": EMBEDDINGS_BENCHMARK_PROTOCOL_ID,
-        "reranking": RERANKING_BENCHMARK_PROTOCOL_ID,
-    }.get(str((model or {}).get("task") or ""), BENCHMARK_PROTOCOL_ID)
+        "asr": (ASR_BENCHMARK_PROTOCOL_ID,),
+        "vision": (BENCHMARK_PROTOCOL_ID, VISION_BENCHMARK_PROTOCOL_ID),
+        "tts": (TTS_BENCHMARK_PROTOCOL_ID,),
+        "image-generation": (IMAGE_BENCHMARK_PROTOCOL_ID,),
+        "video-generation": (VIDEO_BENCHMARK_PROTOCOL_ID,),
+        "embeddings": (EMBEDDINGS_BENCHMARK_PROTOCOL_ID,),
+        "reranking": (RERANKING_BENCHMARK_PROTOCOL_ID,),
+    }.get(str((model or {}).get("task") or ""), (BENCHMARK_PROTOCOL_ID,))
 
 
 async def automatic_benchmark_duplicate(model: dict[str, Any], protocol_id: str) -> str | None:
@@ -18449,14 +18732,20 @@ async def process_benchmark_queue_once() -> str | None:
             (reason[:300], utc_now(), entry["id"]),
         )
         return None
-    protocol_id = automatic_benchmark_protocol(resolved_model)
-    if resolved_model is not None and await automatic_benchmark_duplicate(resolved_model, protocol_id):
+    pending_protocols = list(automatic_benchmark_protocols(resolved_model))
+    if resolved_model is not None:
+        pending_protocols = [
+            protocol for protocol in pending_protocols
+            if not await automatic_benchmark_duplicate(resolved_model, protocol)
+        ]
+    if not pending_protocols:
         # Reloading a profile re-queues its models; an already measured one needs no job or isolation.
         db.execute(
             "UPDATE benchmark_queue SET status='done',last_reason='duplicate',updated_at=? WHERE id=?",
             (utc_now(), entry["id"]),
         )
         return None
+    protocol_id = pending_protocols[0]
     job_id = db.create_job("benchmark.run", entry["target"])
     db.execute(
         """
@@ -18474,6 +18763,12 @@ async def process_benchmark_queue_once() -> str | None:
     )
     outcome = await run_benchmark_job(job_id, str(uuid.uuid4()), request, automatic=True)
     attempts = int(entry["attempts"] or 0) + 1
+    if outcome in {"completed", "duplicate"} and len(pending_protocols) > 1:
+        db.execute(
+            "UPDATE benchmark_queue SET status='pending',attempts=0,last_reason=?,updated_at=? WHERE id=?",
+            (outcome, utc_now(), entry["id"]),
+        )
+        return job_id
     if outcome in {"completed", "duplicate"}:
         status = "done"
     elif outcome == "retry" and attempts < BENCHMARK_QUEUE_MAX_ATTEMPTS:
@@ -22747,7 +23042,7 @@ async def run_benchmark_job(
             if request.protocol_id in OPTIONAL_BENCHMARK_PROTOCOLS.values():
                 if task not in OPTIONAL_BENCHMARK_TASKS:
                     raise RuntimeError("Este protocolo solo admite modelos de chat")
-            elif expected_task == "text" and task != "chat":
+            elif expected_task == "text" and task not in {"chat", "vision"}:
                 raise RuntimeError("El protocolo de texto solo admite modelos de texto")
             if request.protocol_id == TOOL_CALLING_BENCHMARK_PROTOCOL_ID:
                 if not tool_eval_bench_ready():
@@ -23781,12 +24076,15 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                     "engine": "ollama",
                     "source": "ollama",
                     "loaded": False,
-                    "protocol_id": (
-                        VISION_BENCHMARK_PROTOCOL_ID
-                        if is_vision else BENCHMARK_PROTOCOL_ID
-                    ),
-                    "modality": "vision" if is_vision else "text-generation",
+                    "protocol_id": BENCHMARK_PROTOCOL_ID,
+                    "modality": "text-generation",
                 })
+                if is_vision:
+                    values.append({
+                        **values[-1],
+                        "protocol_id": VISION_BENCHMARK_PROTOCOL_ID,
+                        "modality": "vision",
+                    })
     except (httpx.HTTPError, ValueError):
         pass
     if managed_comfyui_enabled() and managed_flux_benchmark_model():
@@ -23837,6 +24135,8 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                 "protocol_id": protocol_id,
                 "modality": BENCHMARK_PROTOCOLS[protocol_id]["modality"],
             })
+            if task == "vision":
+                values.append({**values[-1], "protocol_id": BENCHMARK_PROTOCOL_ID, "modality": "text-generation"})
             if task in OPTIONAL_BENCHMARK_TASKS and local_benchmark_endpoint(model_endpoint(model)):
                 base = values[-1]
                 values.append({**base, "protocol_id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID, "modality": "tool-calling"})

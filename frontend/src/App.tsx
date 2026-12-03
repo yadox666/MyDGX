@@ -1736,6 +1736,8 @@ type BenchmarkSummary = {
     mrr_mean?: number | null;
   };
   output_size_bytes?: { mean?: number | null };
+  video_seconds?: { mean?: number | null };
+  seconds_per_video_second?: { mean?: number | null; p50?: number | null };
   video_validation?: {
     container_integrity_percent?: number | null;
     expected_dimensions_percent?: number | null;
@@ -7865,7 +7867,9 @@ const MODALITY_METRICS: Record<string, BenchmarkMetric[]> = {
     { key: "resolution", label: t("Resolución"), hint: t("Resolución esperada"), better: "higher", value: (s) => finite(s.image_validation?.expected_resolution_percent), format: fmtPct },
   ],
   "video-generation": [
+    { key: "cost", label: t("Coste por segundo"), hint: t("Segundos de cálculo por segundo de vídeo · menor es mejor"), better: "lower", value: (s) => finite(s.seconds_per_video_second?.p50 ?? s.seconds_per_video_second?.mean), format: (v) => `${v.toFixed(1)} s/s` },
     { key: "seconds", label: t("Generación"), hint: t("Tiempo total p50 · menor es mejor"), better: "lower", value: (s) => finite(s.total_ms?.p50 ?? s.total_ms?.mean), format: fmtMs },
+    { key: "clip", label: t("Duración del clip"), hint: t("Segundos de vídeo generados"), better: "higher", value: (s) => finite(s.video_seconds?.mean), format: (v) => `${v.toFixed(1)} s` },
     { key: "repro", label: t("Reproducible"), hint: t("Firma perceptual o exacta con semilla fija"), better: "higher", value: (s) => finite(s.video_validation?.perceptual_reproducibility_percent ?? s.video_validation?.exact_reproducibility_percent), format: fmtPct },
     { key: "container", label: t("Contenedor"), hint: t("Vídeo decodificable"), better: "higher", value: (s) => finite(s.video_validation?.container_integrity_percent), format: fmtPct },
     { key: "size", label: t("Tamaño medio"), hint: t("Tamaño del vídeo generado"), better: "lower", value: (s) => finite(s.output_size_bytes?.mean), format: (v) => bytes(v) },
@@ -9265,7 +9269,8 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                 <Card><small>{t("Generación p50")}</small><strong>{detail.summary.total_ms?.p50 == null ? "—" : `${(Number(detail.summary.total_ms.p50) / 1000).toFixed(1)} s`}</strong><span>{t("Workflow y semilla fijos")}</span></Card>
                 <Card><small>{t("Reproducibilidad")}</small><strong>{detail.summary.image_validation?.pixel_reproducibility_percent == null ? "—" : `${Number(detail.summary.image_validation.pixel_reproducibility_percent).toFixed(0)}%`}</strong><span>{t("Validación de píxeles")}</span></Card>
               </> : detailModality === "video-generation" ? <>
-                <Card><small>{t("Generación p50")}</small><strong>{detail.summary.total_ms?.p50 == null ? "—" : `${(Number(detail.summary.total_ms.p50) / 1000).toFixed(1)} s`}</strong><span>{t("Workflow Wan reproducible")}</span></Card>
+                <Card><small>{t("Generación p50")}</small><strong>{detail.summary.total_ms?.p50 == null ? "—" : `${(Number(detail.summary.total_ms.p50) / 1000).toFixed(1)} s`}</strong><span>{t("Mismo prompt y semilla para todos los modelos")}</span></Card>
+                <Card><small>{t("Coste por segundo")}</small><strong>{detail.summary.seconds_per_video_second?.mean == null ? "—" : `${Number(detail.summary.seconds_per_video_second.mean).toFixed(1)} s/s`}</strong><span>{detail.summary.video_seconds?.mean == null ? t("Segundos de cálculo por segundo de vídeo") : t("Clips de {seconds} s", { seconds: Number(detail.summary.video_seconds.mean).toFixed(1) })}</span></Card>
                 <Card><small>{t("Reproducibilidad")}</small><strong>{detail.summary.video_validation?.perceptual_reproducibility_percent == null && detail.summary.video_validation?.exact_reproducibility_percent == null ? "—" : `${Number(detail.summary.video_validation.perceptual_reproducibility_percent ?? detail.summary.video_validation.exact_reproducibility_percent).toFixed(0)}%`}</strong><span>{detail.summary.video_validation?.quality_claim || t("Validación objetiva del contenedor")}</span></Card>
               </> : detailModality === "embeddings" ? <>
                 <Card><small>{t("Elementos/s")}</small><strong>{detail.summary.items_per_second?.mean == null ? "—" : Number(detail.summary.items_per_second.mean).toFixed(1)}</strong><span>{t("Throughput vectorial")}</span></Card>

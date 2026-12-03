@@ -386,7 +386,6 @@
   "El protocolo de reranking solo admite rerankers": "Reranking protocol only supports rerankers",
   "El protocolo de texto solo admite modelos de texto": "Text protocol only supports text models",
   "El protocolo de visión solo admite modelos visuales": "Vision protocol only supports vision models",
-  "El protocolo de vídeo solo admite Wan gestionado": "Video protocol only supports managed Wan",
   "El protocolo publicado {0} no puede modificarse": "Published protocol {0} cannot be modified",
   "El protocolo tts-lab requiere motor openai-compatible y tarea TTS": "tts-lab protocol requires openai-compatible engine and TTS task",
   "El proyector multimodal no está descargado": "Multimodal projector is not downloaded",
@@ -1483,5 +1482,8 @@
   "El servicio de voz de MyDGX no responde": "The MyDGX voice service is not responding",
   "No hay ningún modelo de voz cargado en MyDGX TTS": "No voice model is loaded in MyDGX TTS",
   "El servicio de voz no terminó la síntesis": "The voice service did not finish the synthesis",
-  "La síntesis de voz falló": "Speech synthesis failed"
+  "La síntesis de voz falló": "Speech synthesis failed",
+  "El protocolo de vídeo solo admite modelos de vídeo gestionados por ComfyUI": "Video protocol only supports ComfyUI-managed video models",
+  "Ese modelo de vídeo no está instalado completo": "That video model is not completely installed",
+  "El benchmark de vídeo solo admite ComfyUI en loopback": "The video benchmark only supports ComfyUI on loopback"
 }

@@ -1550,7 +1550,6 @@
   "WER frente al fixture · menor es mejor": "WER vs fixture · lower is better",
   "Warning": "Warning",
   "Warnings": "Warnings",
-  "Workflow Wan reproducible": "Reproducible Wan workflow",
   "Workflow y semilla fijos": "Fixed workflow and seed",
   "Ya contiene este modelo": "Already contains this model",
   "Ya está seleccionada completa. Si está dividida en varios archivos, se descargarán juntos. No necesitas elegir entre S, M o L salvo que quieras ajustar manualmente calidad y tamaño.": "Full selection is already active. If split across multiple files, they download together. You do not need to choose S, M, or L unless you want to manually tune quality and size.",
@@ -2322,5 +2321,12 @@
   "Transcripción exacta de la grabación": "Exact transcript of the recording",
   "Escribe palabra por palabra lo que se oye; si no coincide, la voz clonada suena peor.": "Write word for word what is said; if it does not match, the cloned voice sounds worse.",
   "Tengo permiso de la persona de esta voz para clonarla.": "I have permission from the person whose voice this is to clone it.",
-  "Añadir voz": "Add voice"
+  "Añadir voz": "Add voice",
+  "Coste por segundo": "Cost per second",
+  "Segundos de cálculo por segundo de vídeo · menor es mejor": "Compute seconds per second of video · lower is better",
+  "Duración del clip": "Clip length",
+  "Segundos de vídeo generados": "Seconds of video generated",
+  "Mismo prompt y semilla para todos los modelos": "Same prompt and seed for every model",
+  "Segundos de cálculo por segundo de vídeo": "Compute seconds per second of video",
+  "Clips de {seconds} s": "{seconds} s clips"
 }

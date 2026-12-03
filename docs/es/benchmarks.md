@@ -282,8 +282,9 @@ actuales. El inventario incluye:
 - sintetizadores TTS configurados con endpoint loopback;
 - modelos de embeddings y reranking instalados/configurados en perfiles con
   endpoint exclusivamente loopback;
-- FLUX y Wan gestionados, este último solo con diffusion model, text encoder y
-  VAE completos;
+- FLUX gestionado y cada modelo de vídeo de ComfyUI instalado completo (Wan 2.1
+  y los del catálogo `config/comfyui/video-models.json`, como LTX-2.5 o
+  Wan 2.2);
 - un único candidato por hash de artefacto, aunque aparezca en varios perfiles.
 
 Antes de empezar, MyDGX guarda los IDs de los perfiles cargados y los modelos
@@ -339,12 +340,19 @@ versionado (`spark-text-v2`) y no sustituyen las métricas crudas.
 
 ## Score
 
-El score de vídeo usa el algoritmo independiente
-`wan-video-reproducibility-v1`. Combina rendimiento, integridad del contenedor,
-dimensiones y extensión temporal esperadas, reproducibilidad exacta,
-reproducibilidad perceptual y fiabilidad. Solo pondera dimensiones observadas,
-publica `score_measured_weight` y queda provisional si faltan `ffprobe` o
-`ffmpeg`. No es comparable con scores de otras modalidades.
+Todos los modelos de vídeo reciben el mismo prompt y la misma semilla. Wan 2.1
+usa además la resolución, duración y pasos del protocolo; los modelos del
+catálogo conservan los de su workflow, porque son los que tienen ajustados, y
+se validan contra la salida que declara el catálogo (`output`).
+
+El score de vídeo usa el algoritmo independiente `comfyui-video-v2`. Combina
+rendimiento, integridad del contenedor, dimensiones y extensión temporal
+esperadas, reproducibilidad exacta, reproducibilidad perceptual y fiabilidad.
+Como cada modelo genera clips de distinta duración, el rendimiento se mide en
+segundos de cálculo por segundo de vídeo producido
+(`seconds_per_video_second`). Solo pondera dimensiones observadas, publica
+`score_measured_weight` y queda provisional si faltan `ffprobe` o `ffmpeg`. No
+es comparable con scores de otras modalidades.
 
 Visión usa `vision-concept-recall-v1`; TTS usa
 `tts-roundtrip-intelligibility-v1`. No son comparables con texto. En TTS, la

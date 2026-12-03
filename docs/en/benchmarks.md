@@ -281,8 +281,9 @@ The inventory includes:
 - TTS synthesizers configured with a loopback endpoint;
 - embeddings and reranking models installed/configured in profiles with
   an exclusively loopback endpoint;
-- managed FLUX and Wan, the latter only with a complete diffusion model, text encoder, and
-  VAE;
+- managed FLUX and every completely installed ComfyUI video model (Wan 2.1 and
+  the ones in the `config/comfyui/video-models.json` catalog, such as LTX-2.5 or
+  Wan 2.2);
 - a single candidate per artifact hash, even if it appears in several profiles.
 
 Before starting, MyDGX saves the IDs of the loaded profiles and the models
@@ -338,12 +339,19 @@ algorithm (`spark-text-v2`) and do not replace the raw metrics.
 
 ## Score
 
-The video score uses the independent algorithm
-`wan-video-reproducibility-v1`. It combines performance, container integrity,
-expected dimensions and temporal length, exact reproducibility,
-perceptual reproducibility, and reliability. It only weights observed dimensions,
-publishes `score_measured_weight`, and stays provisional if `ffprobe` or
-`ffmpeg` are missing. It is not comparable with scores from other modalities.
+Every video model gets the same prompt and seed. Wan 2.1 also uses the
+protocol's resolution, length, and steps; catalog models keep the ones in their
+workflow, because those are what they are tuned for, and are validated against
+the output the catalog declares (`output`).
+
+The video score uses the independent algorithm `comfyui-video-v2`. It combines
+performance, container integrity, expected dimensions and temporal length,
+exact reproducibility, perceptual reproducibility, and reliability. Because
+each model renders clips of a different length, performance is measured in
+compute seconds per second of video produced (`seconds_per_video_second`). It
+only weights observed dimensions, publishes `score_measured_weight`, and stays
+provisional if `ffprobe` or `ffmpeg` are missing. It is not comparable with
+scores from other modalities.
 
 Vision uses `vision-concept-recall-v1`; TTS uses
 `tts-roundtrip-intelligibility-v1`. They are not comparable with text. In TTS, the

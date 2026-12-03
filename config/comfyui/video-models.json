@@ -9,6 +9,7 @@
       "gated": true,
       "size_gb": 39.7,
       "seconds": 81,
+      "output": { "width": 1280, "height": 704, "frames": 121, "fps": 24 },
       "description": {
         "es": "Recomendado. Clips de 5 s a 1280×704 y 24 fps con audio sincronizado, unos 81 s por clip en un DGX Spark. Repositorio con acceso restringido: acepta la licencia en Hugging Face y configura HF_TOKEN. Uso comercial gratis solo por debajo de 10 M$ de ingresos.",
         "en": "Recommended. 5 s clips at 1280×704 and 24 fps with synchronized audio, about 81 s per clip on a DGX Spark. Gated repository: accept the license on Hugging Face and set HF_TOKEN. Commercial use is free only under $10M revenue."
@@ -58,6 +59,7 @@
       "license": "Apache-2.0",
       "size_gb": 38.0,
       "seconds": 335,
+      "output": { "width": 1280, "height": 704, "frames": 81, "fps": 16 },
       "description": {
         "es": "Movimiento y física muy cuidados, clips de 5 s a 1280×704 y 16 fps sin audio, unos 5-6 min por clip con el LoRA de 4 pasos. Sin restricciones de uso.",
         "en": "Very careful motion and physics, 5 s clips at 1280×704 and 16 fps without audio, about 5-6 min per clip with the 4-step LoRA. No usage restrictions."
@@ -115,8 +117,8 @@
       "size_gb": 9.6,
       "seconds": 120,
       "description": {
-        "es": "El modelo original de MyDGX: ligero, clips cortos de 832×480 sin audio y calidad modesta. También lo usa el benchmark de vídeo.",
-        "en": "MyDGX's original model: light, short 832×480 clips without audio and modest quality. The video benchmark also uses it."
+        "es": "El modelo original de MyDGX: ligero, clips cortos de 832×480 sin audio y calidad modesta.",
+        "en": "MyDGX's original model: light, short 832×480 clips without audio and modest quality."
       },
       "files": []
     }

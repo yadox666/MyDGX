@@ -4719,6 +4719,84 @@ class BenchmarkTests(unittest.TestCase):
             main_module.VIDEO_BENCHMARK_SCORE_ALGORITHM,
         )
 
+    def test_video_speed_is_compared_per_second_of_video(self) -> None:
+        def sample(total_ms: int, duration: float) -> dict[str, object]:
+            return {
+                "valid": 1,
+                "total_ms": total_ms,
+                "native_metrics_json": main_module.canonical_json({
+                    "container_integrity": True,
+                    "duration_seconds": duration,
+                    "video_sha256": "a" * 64,
+                    "size_bytes": 100,
+                }),
+            }
+
+        long_clip = main_module.video_benchmark_summary([sample(50_000, 5.0)] * 2)
+        short_clip = main_module.video_benchmark_summary([sample(30_000, 1.0)] * 2)
+        self.assertEqual(long_clip["seconds_per_video_second"]["mean"], 10)
+        self.assertEqual(long_clip["video_seconds"]["mean"], 5)
+        self.assertGreater(
+            long_clip["score_dimensions"]["performance"],
+            short_clip["score_dimensions"]["performance"],
+        )
+
+    def test_installed_catalog_video_models_share_the_prompt_and_keep_their_workflow(self) -> None:
+        choice = {
+            "id": "ltx-test",
+            "name": "LTX Test",
+            "workflow": "ltx-2.5-distilled-t2v-api.json",
+            "output": {"width": 1280, "height": 704, "frames": 121, "fps": 24},
+            "files": [
+                {"folder": "diffusion_models", "filename": "repo/ltx.safetensors", "sha256": "1" * 64},
+                {"folder": "vae", "filename": "repo/ltx-vae.safetensors", "sha256": "2" * 64},
+            ],
+        }
+        missing = {**choice, "id": "missing", "files": [{"folder": "vae", "filename": "absent.safetensors"}]}
+        catalog = {"default": "ltx-test", "models": [choice, missing]}
+        content = b"\x1aE\xdf\xa3" + b"webm-test-payload"
+        execute = AsyncMock(return_value={
+            "content_type": "video/webm",
+            "data_base64": base64.b64encode(content).decode("ascii"),
+        })
+        case = dict(main_module.VIDEO_BENCHMARK_PROTOCOL["cases"][0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder, name in (("diffusion_models", "ltx.safetensors"), ("vae", "ltx-vae.safetensors")):
+                (root / "source" / "models" / folder).mkdir(parents=True, exist_ok=True)
+                (root / "source" / "models" / folder / name).write_bytes(name.encode())
+            with (
+                patch("backend.main.managed_comfyui_root", return_value=root),
+                patch("backend.main.managed_comfyui_enabled", return_value=True),
+                patch("backend.main.comfyui_model_catalog", return_value=catalog),
+                patch("backend.main.managed_wan_benchmark_model", return_value=None),
+            ):
+                models = main_module.managed_video_benchmark_models()
+                resolved = asyncio.run(main_module.resolve_benchmark_target("comfyui-video:ltx-test"))
+                with self.assertRaises(HTTPException):
+                    asyncio.run(main_module.resolve_benchmark_target("comfyui-video:missing"))
+            with (
+                patch("backend.main.execute_managed_comfyui", new=execute),
+                patch("backend.main.shutil.which", return_value=None),
+            ):
+                result = asyncio.run(main_module.execute_video_benchmark_sample(resolved, case))
+        self.assertEqual([model["_benchmark_target"] for model in models], ["comfyui-video:ltx-test"])
+        self.assertEqual(resolved["_benchmark_artifact_digest"], models[0]["_benchmark_artifact_digest"])
+        self.assertEqual(len(resolved["_benchmark_artifact_components"]), 2)
+        runtime, _ = main_module.benchmark_runtime_config(resolved)
+        self.assertEqual(runtime["effective"]["frames"], 121)
+        self.assertIsNone(runtime["effective"]["steps"])
+        self.assertEqual(runtime["comfyui"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+        kwargs = execute.await_args.kwargs
+        self.assertEqual(execute.await_args.args[1], case["prompt"])
+        self.assertEqual(kwargs["seed"], case["seed"])
+        self.assertIsNone(kwargs["width"])
+        self.assertIsNone(kwargs["steps"])
+        self.assertEqual(kwargs["spec"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["native"]["expected_frames"], 121)
+        self.assertEqual(result["native"]["workflow"], "ltx-2.5-distilled-t2v-api.json")
+
     def test_benchmark_job_persists_warmups_samples_and_score(self) -> None:
         original_path = db.path
         with tempfile.TemporaryDirectory() as directory:

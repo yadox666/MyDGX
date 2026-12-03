@@ -443,7 +443,7 @@ IMAGE_BENCHMARK_PROTOCOL: dict[str, Any] = {
     ],
 }
 VIDEO_BENCHMARK_PROTOCOL_ID = "mydgx-video-generation-v1"
-VIDEO_BENCHMARK_SCORE_ALGORITHM = "wan-video-reproducibility-v1"
+VIDEO_BENCHMARK_SCORE_ALGORITHM = "comfyui-video-v2"
 VIDEO_BENCHMARK_PROTOCOL: dict[str, Any] = {
     "id": VIDEO_BENCHMARK_PROTOCOL_ID,
     "version": 1,
@@ -17247,6 +17247,68 @@ def managed_comfyui_models() -> dict[str, dict[str, Any]]:
     return {alias: managed_comfyui_model(alias) for alias in COMFYUI_MANAGED_MODELS}
 
 
+VIDEO_BENCHMARK_CATALOG_TARGET_PREFIX = "comfyui-video:"
+
+
+def managed_video_catalog_benchmark_model(choice: dict[str, Any]) -> dict[str, Any] | None:
+    """An installed catalog video workflow, identified by its pinned files and workflow bytes."""
+    workflow_name = str(choice.get("workflow") or "")
+    if not workflow_name or Path(workflow_name).name != workflow_name:
+        return None
+    if not comfyui_model_choice_installed("video", choice):
+        return None
+    try:
+        workflow_digest = hashlib.sha256((COMFYUI_WORKFLOW_DIR / workflow_name).read_bytes()).hexdigest()
+        components = []
+        for item in choice.get("files") or []:
+            resolved = comfyui_file_target(item).resolve(strict=True)
+            stat = resolved.stat()
+            components.append({
+                "role": str(item.get("folder") or ""),
+                "filename": resolved.name,
+                "size": stat.st_size,
+                "sha256": str(item.get("sha256") or "")
+                or sha256_file_identity(str(resolved), stat.st_size, stat.st_mtime_ns),
+            })
+    except (OSError, ValueError):
+        return None
+    output = choice.get("output") if isinstance(choice.get("output"), dict) else {}
+    identity = {
+        "workflow": {"filename": f"config/comfyui/{workflow_name}", "sha256": workflow_digest},
+        "components": components,
+    }
+    model = dict(COMFYUI_MANAGED_MODELS["comfyui-video"])
+    model.update({
+        "id": f"comfyui-video-{choice['id']}",
+        "name": f"ComfyUI · {choice.get('name') or choice['id']}",
+        "model_ref": str(choice["id"]),
+        "comfyui": {"workflow": workflow_name, "files": choice.get("files") or []},
+        "model_filename": ", ".join(item["filename"] for item in components),
+        "_benchmark_target": f"{VIDEO_BENCHMARK_CATALOG_TARGET_PREFIX}{choice['id']}",
+        "_benchmark_artifact_digest": content_hash(identity),
+        "_benchmark_artifact_size": sum(int(item["size"]) for item in components),
+        "_benchmark_artifact_components": components,
+        "_benchmark_workflow_sha256": workflow_digest,
+        "_benchmark_video_output": {
+            key: integer_value(output.get(key)) for key in ("width", "height", "frames", "fps")
+        },
+    })
+    return model
+
+
+def managed_video_benchmark_models() -> list[dict[str, Any]]:
+    """Every installed managed video model, so they can all be measured on the same prompt and seed."""
+    if not managed_comfyui_enabled():
+        return []
+    models = [
+        model for choice in comfyui_model_catalog("video")["models"]
+        if (model := managed_video_catalog_benchmark_model(choice))
+    ]
+    if wan := managed_wan_benchmark_model():
+        models.append(wan)
+    return models
+
+
 COMFYUI_SPEC_TITLES = {
     "prompt": "MyDGX Prompt",
     "seed": "MyDGX Seed",
@@ -18987,8 +19049,21 @@ def video_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
         float(item["size_bytes"]) for item in metrics
         if item.get("size_bytes") is not None
     ]
+    video_seconds = [
+        float(item["duration_seconds"]) for item in metrics
+        if isinstance(item.get("duration_seconds"), (int, float)) and item["duration_seconds"] > 0
+    ]
+    # Models render different clip lengths, so speed is compared per second of video produced.
+    cost_values = [
+        float(sample["total_ms"]) / 1000 / float(item["duration_seconds"])
+        for sample, item in zip(valid, metrics)
+        if isinstance(item.get("duration_seconds"), (int, float)) and item["duration_seconds"] > 0
+    ]
     mean_seconds = (benchmark_mean(total_values) or 0) / 1000
-    performance = 100 * math.exp(-mean_seconds / 300) if total_values else 0.0
+    if cost_values:
+        performance = 100 * math.exp(-benchmark_mean(cost_values) / 60)
+    else:
+        performance = 100 * math.exp(-mean_seconds / 300) if total_values else 0.0
     available: dict[str, tuple[float, float]] = {
         "performance": (performance, 0.20),
         "container_integrity": (integrity, 0.25),
@@ -19025,6 +19100,13 @@ def video_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "output_size_bytes": {
             "mean": round(benchmark_mean(size_values), 2) if size_values else None,
+        },
+        "video_seconds": {
+            "mean": round(benchmark_mean(video_seconds), 3) if video_seconds else None,
+        },
+        "seconds_per_video_second": {
+            "mean": round(benchmark_mean(cost_values), 2) if cost_values else None,
+            "p50": round(benchmark_percentile(cost_values, 0.5), 2) if cost_values else None,
         },
         "video_validation": {
             "container_integrity_percent": round(integrity, 2),
@@ -19698,6 +19780,18 @@ async def resolve_benchmark_target(target: str) -> dict[str, Any]:
                 status_code=400,
                 detail="El benchmark Wan solo admite ComfyUI en loopback",
             )
+        return model
+    if target.startswith(VIDEO_BENCHMARK_CATALOG_TARGET_PREFIX):
+        if not managed_comfyui_enabled():
+            raise HTTPException(status_code=409, detail="ComfyUI gestionado no está habilitado")
+        choice = comfyui_model_choice("video", target.removeprefix(VIDEO_BENCHMARK_CATALOG_TARGET_PREFIX))
+        model = (
+            await asyncio.to_thread(managed_video_catalog_benchmark_model, choice) if choice else None
+        )
+        if not model:
+            raise HTTPException(status_code=404, detail="Ese modelo de vídeo no está instalado completo")
+        if not local_benchmark_endpoint(model_endpoint(model)):
+            raise HTTPException(status_code=400, detail="El benchmark de vídeo solo admite ComfyUI en loopback")
         return model
     if target.startswith("whisper:"):
         model_id = target.removeprefix("whisper:")
@@ -20803,15 +20897,14 @@ async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
                 "blocked_reason": "",
                 "variant": str(flux["model_filename"]),
             })
-    wan = await asyncio.to_thread(managed_wan_benchmark_model)
-    if managed_comfyui_enabled() and wan:
-        digest = str(wan["_benchmark_artifact_digest"])
-        size = int(wan["_benchmark_artifact_size"])
+    for video in await asyncio.to_thread(managed_video_benchmark_models):
+        digest = str(video["_benchmark_artifact_digest"])
+        size = int(video["_benchmark_artifact_size"])
         artifact_hash = benchmark_artifact_fingerprint(
             "comfyui",
-            str(wan["model_ref"]),
+            str(video["model_ref"]),
             "",
-            str(wan["model_filename"]),
+            str(video["model_filename"]),
             digest,
             size,
         )
@@ -20826,8 +20919,8 @@ async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
             seen.add(identity)
             candidates.append({
                 "candidate_key": f"comfyui-wan:{artifact_hash}",
-                "target": str(wan["_benchmark_target"]),
-                "name": str(wan["name"]),
+                "target": str(video["_benchmark_target"]),
+                "name": str(video["name"]),
                 "engine": "comfyui",
                 "protocol_id": VIDEO_BENCHMARK_PROTOCOL_ID,
                 "modality": "video-generation",
@@ -20836,7 +20929,7 @@ async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
                 "artifact_size": size,
                 "artifact_size_estimated": False,
                 "profile_id": "",
-                "model_id": str(wan["id"]),
+                "model_id": str(video["id"]),
                 "measured": measured,
                 "suite_completed": suite_completed,
                 "runnable": True,
@@ -21203,11 +21296,24 @@ def benchmark_runtime_config(model: dict[str, Any]) -> tuple[dict[str, Any], str
             "sampler": defaults["sampler"],
             "scheduler": defaults["scheduler"],
         }
+        if spec := model.get("comfyui"):
+            output = model.get("_benchmark_video_output") or {}
+            runtime["effective"].update({
+                "width": output.get("width"),
+                "height": output.get("height"),
+                "frames": output.get("frames"),
+                "fps": output.get("fps"),
+                "steps": None,
+                "sampler": None,
+                "scheduler": None,
+            })
         runtime["comfyui"] = {
             "endpoint": model_endpoint(model),
             "artifacts_sha256": model.get("_benchmark_artifact_digest"),
             "workflow_sha256": model.get("_benchmark_workflow_sha256"),
         }
+        if spec:
+            runtime["comfyui"]["workflow"] = spec.get("workflow")
     elif str(model.get("task") or "") in {"vision", "tts", "embeddings", "reranking"}:
         task = str(model["task"])
         endpoint = urlparse(model_endpoint(model))
@@ -21581,10 +21687,10 @@ async def execute_image_benchmark_sample(
 def inspect_video_output(
     content: bytes,
     content_type: str,
-    expected_width: int,
-    expected_height: int,
-    expected_frames: int,
-    expected_fps: int,
+    expected_width: int | None,
+    expected_height: int | None,
+    expected_frames: int | None,
+    expected_fps: int | None,
 ) -> dict[str, Any]:
     is_webm = content.startswith(b"\x1aE\xdf\xa3")
     is_mp4 = len(content) >= 12 and content[4:8] == b"ftyp"
@@ -21654,15 +21760,16 @@ def inspect_video_output(
                 "frame_count": frame_count,
                 "dimensions_match": (
                     width == expected_width and height == expected_height
-                    if width is not None and height is not None else None
+                    if None not in (width, height, expected_width, expected_height) else None
                 ),
                 "temporal_match": (
-                    frame_count == expected_frames
+                    None if not expected_frames
+                    else frame_count == expected_frames
                     if frame_count is not None
                     else (
                         abs(duration - expected_frames / expected_fps)
                         <= max(1 / expected_fps, 0.05)
-                        if duration is not None else None
+                        if duration is not None and expected_fps else None
                     )
                 ),
             })
@@ -21714,6 +21821,13 @@ async def execute_video_benchmark_sample(
     endpoint = model_endpoint(model)
     if not local_benchmark_endpoint(endpoint):
         raise ValueError("El benchmark Wan exige un endpoint ComfyUI loopback")
+    spec = model.get("comfyui")
+    # Recipe workflows keep the resolution, length and steps their model was tuned for; prompt and seed are shared.
+    expected = (
+        dict(model.get("_benchmark_video_output") or {})
+        if spec
+        else {key: int(case[key]) for key in ("width", "height", "frames", "fps")}
+    )
     start = time.monotonic()
     result = await execute_managed_comfyui(
         "video-generation",
@@ -21721,11 +21835,12 @@ async def execute_video_benchmark_sample(
         float(model.get("timeout_seconds") or 1800),
         endpoint,
         seed=int(case["seed"]),
-        width=int(case["width"]),
-        height=int(case["height"]),
-        steps=int(case["steps"]),
-        frames=int(case["frames"]),
+        width=None if spec else int(case["width"]),
+        height=None if spec else int(case["height"]),
+        steps=None if spec else int(case["steps"]),
+        frames=None if spec else int(case["frames"]),
         persist_output=False,
+        spec=spec,
     )
     encoded = result.get("data_base64")
     if not isinstance(encoded, str):
@@ -21739,10 +21854,10 @@ async def execute_video_benchmark_sample(
         inspect_video_output,
         content,
         str(result.get("content_type") or "application/octet-stream"),
-        int(case["width"]),
-        int(case["height"]),
-        int(case["frames"]),
-        int(case["fps"]),
+        expected.get("width"),
+        expected.get("height"),
+        expected.get("frames"),
+        expected.get("fps"),
     )
     valid = native["container_integrity"] and native["dimensions_match"] is not False
     return {
@@ -21757,11 +21872,12 @@ async def execute_video_benchmark_sample(
         "native": {
             **native,
             "seed": int(case["seed"]),
-            "steps": int(case["steps"]),
-            "expected_width": int(case["width"]),
-            "expected_height": int(case["height"]),
-            "expected_frames": int(case["frames"]),
-            "expected_fps": int(case["fps"]),
+            "steps": None if spec else int(case["steps"]),
+            "workflow": spec.get("workflow") if spec else None,
+            "expected_width": expected.get("width"),
+            "expected_height": expected.get("height"),
+            "expected_frames": expected.get("frames"),
+            "expected_fps": expected.get("fps"),
         },
         "valid": valid,
         "error": "" if valid else "El contenedor de vídeo no supera la validación disponible",
@@ -23034,7 +23150,7 @@ async def run_benchmark_job(
             if expected_task == "image-generation" and task != "image-generation":
                 raise RuntimeError("El protocolo de imagen solo admite FLUX gestionado")
             if expected_task == "video-generation" and task != "video-generation":
-                raise RuntimeError("El protocolo de vídeo solo admite Wan gestionado")
+                raise RuntimeError("El protocolo de vídeo solo admite modelos de vídeo gestionados por ComfyUI")
             if expected_task == "embeddings" and task != "embeddings":
                 raise RuntimeError("El protocolo de embeddings solo admite modelos de embeddings")
             if expected_task == "reranking" and task != "reranking":
@@ -24097,10 +24213,10 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
             "protocol_id": IMAGE_BENCHMARK_PROTOCOL_ID,
             "modality": "image-generation",
         })
-    if managed_comfyui_enabled() and managed_wan_benchmark_model():
+    for video in managed_video_benchmark_models():
         values.append({
-            "target": "comfyui:wan2.1-t2v-1.3b",
-            "name": COMFYUI_MANAGED_MODELS["comfyui-video"]["name"],
+            "target": str(video["_benchmark_target"]),
+            "name": str(video["name"]),
             "engine": "comfyui",
             "source": "managed",
             "loaded": True,

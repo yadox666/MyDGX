@@ -534,6 +534,9 @@ private struct InstallStepView: View {
                 if wizard.offersComponentChoice {
                     ComponentChoiceCard(wizard: wizard)
                 }
+                if wizard.needsDashboardPassword || wizard.needsAPIKey {
+                    DashboardAccessCard(wizard: wizard)
+                }
                 if wizard.needsSudoPassword {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Contraseña de administrador del Spark")
@@ -655,6 +658,49 @@ private struct ComponentChoiceCard: View {
     }
 }
 
+private struct DashboardAccessCard: View {
+    @ObservedObject var wizard: SparkSetupWizard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Acceso al panel MyDGX")
+                .font(.headline)
+            if wizard.needsDashboardPassword {
+                HStack(spacing: 8) {
+                    SecureField("Contraseña del panel", text: $wizard.dashboardPassword)
+                    SecureField("Repítela", text: $wizard.dashboardPasswordRepeat)
+                }
+                .textFieldStyle(.roundedBorder)
+                .textContentType(.password)
+                .frame(maxWidth: 480)
+                Text(String(localized: "El panel la pedirá al entrar. Entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if wizard.needsAPIKey {
+                HStack(spacing: 8) {
+                    SecureField("Clave API (opcional)", text: $wizard.apiKey)
+                    SecureField("Repítela", text: $wizard.apiKeyRepeat)
+                }
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 480)
+                Text("Protege la API del panel; esta app la guarda en el llavero. Déjala vacía para generar una segura, o escribe la tuya: 32 a 256 letras, números, - o _.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let problem = wizard.dashboardAccessProblem,
+               !(wizard.dashboardPassword.isEmpty && wizard.dashboardPasswordRepeat.isEmpty && wizard.apiKey.isEmpty) {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
 private struct InstallFooterButtons: View {
     @ObservedObject var wizard: SparkSetupWizard
 
@@ -677,7 +723,7 @@ private struct InstallFooterButtons: View {
         } else {
             Button("Instalar MyDGX") { wizard.install(reinstall: true) }
                 .keyboardShortcut(.defaultAction)
-                .disabled(wizard.needsSudoPassword && wizard.sudoPassword.isEmpty)
+                .disabled((wizard.needsSudoPassword && wizard.sudoPassword.isEmpty) || wizard.dashboardAccessProblem != nil)
         }
     }
 }

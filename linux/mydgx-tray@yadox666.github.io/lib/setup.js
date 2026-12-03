@@ -557,6 +557,9 @@ export async function inspect(profile) {
         'if sudo -n true 2>/dev/null; then echo sudo=1; else echo sudo=0; fi',
         `[ -x "$HOME"/${directory}/start.sh ] && echo mydgx=1 || echo mydgx=0`,
         'systemctl is-active --quiet mydgx 2>/dev/null && echo service=1 || echo service=0',
+        `configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/${directory}/.env 2>/dev/null; }`,
+        'configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0',
+        'configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0',
     ].join('\n');
     const result = await runRemote(profile, script, {timeoutSeconds: 25});
     if (result.status !== 0)
@@ -568,6 +571,7 @@ export function parseFacts(text) {
     const facts = {
         vendor: '', product: '', operatingSystem: '', dgxRelease: '', hostname: '', architecture: '', gpu: '',
         sudoWithoutPassword: false, mydgxInstalled: false, mydgxRunning: false,
+        dashboardPasswordSet: false, apiKeySet: false,
     };
     const names = {vendor: 'vendor', product: 'product', os: 'operatingSystem', dgx: 'dgxRelease',
         hostname: 'hostname', arch: 'architecture', gpu: 'gpu'};
@@ -585,8 +589,40 @@ export function parseFacts(text) {
             facts.mydgxInstalled = value === '1';
         else if (key === 'service')
             facts.mydgxRunning = value === '1';
+        else if (key === 'password')
+            facts.dashboardPasswordSet = value === '1';
+        else if (key === 'api_key')
+            facts.apiKeySet = value === '1';
     }
     return facts;
+}
+
+export function isValidDashboardPassword(value) {
+    return value.length >= 12 && value.length <= 128 && /^[\x21-\x7e]+$/.test(value) && !/["'\\$`]/.test(value);
+}
+
+export function isValidApiKey(value) {
+    return /^[A-Za-z0-9_-]{32,256}$/.test(value);
+}
+
+/**
+ * deploy.sh keeps whatever the Spark already has, so only missing values are checked.
+ * Returns null when ready, otherwise the message to show.
+ */
+export function dashboardAccessProblem(facts, {password, passwordRepeat, apiKey, apiKeyRepeat}) {
+    if (!facts.dashboardPasswordSet) {
+        if (!isValidDashboardPassword(password))
+            return _('La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `.');
+        if (password !== passwordRepeat)
+            return _('Las contraseñas del panel no coinciden.');
+    }
+    if (!facts.apiKeySet && (apiKey || apiKeyRepeat)) {
+        if (!isValidApiKey(apiKey))
+            return _('La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _. Déjala vacía para generarla.');
+        if (apiKey !== apiKeyRepeat)
+            return _('Las claves API no coinciden.');
+    }
+    return null;
 }
 
 /** Checks the administrator password before a long installation starts. */

@@ -40,6 +40,7 @@ CLI_SSH_USER=""
 CLI_SSH_IDENTITY=""
 INTERACTIVE=0
 SUDO_PASSWORD_STDIN=0
+SETUP_SECRETS_STDIN=0
 INSTALL_DUCKDNS=0
 DEPLOY_MODE="incremental"
 
@@ -167,12 +168,18 @@ while (($#)); do
       SUDO_PASSWORD_STDIN=1
       shift
       ;;
+    --setup-secrets-stdin)
+      SETUP_SECRETS_STDIN=1
+      shift
+      ;;
     --duckdns)
       INSTALL_DUCKDNS=1
       shift
       ;;
     -h|--help)
-      say "Uso: ./start.sh deploy [USUARIO@HOST [-p PUERTO] [-i RUTA_CLAVE] [--interactive|--sudo-password-stdin]] [--database RUTA] [--duckdns] [--frontend|--full|--repair] [--github [RAMA|TAG]]" "Usage: ./start.sh deploy [USER@HOST [-p PORT] [-i KEY_PATH] [--interactive|--sudo-password-stdin]] [--database PATH] [--duckdns] [--frontend|--full|--repair] [--github [BRANCH|TAG]]"
+      say "Uso: ./start.sh deploy [USUARIO@HOST [-p PUERTO] [-i RUTA_CLAVE] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database RUTA] [--duckdns] [--frontend|--full|--repair] [--github [RAMA|TAG]]" "Usage: ./start.sh deploy [USER@HOST [-p PORT] [-i KEY_PATH] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database PATH] [--duckdns] [--frontend|--full|--repair] [--github [BRANCH|TAG]]"
+      say "La primera instalación pide dos veces la contraseña del panel y, si el Spark no tiene, la clave API (Intro la genera). --setup-secrets-stdin las lee por la entrada estándar: una línea cada una, tras la de sudo si se usa --sudo-password-stdin; una línea vacía conserva o genera el valor." \
+        "The first install asks twice for the dashboard password and, if the Spark has none, the API key (Enter generates one). --setup-secrets-stdin reads them from stdin: one line each, after the sudo line when --sudo-password-stdin is used; an empty line keeps or generates the value."
       exit 0
       ;;
     *@*)
@@ -194,13 +201,37 @@ if [[ "$DEPLOY_MODE" == "frontend" && -n "$DATABASE_RESTORE" ]]; then
   die "--frontend no se puede combinar con --database." "--frontend cannot be combined with --database."
 fi
 
+valid_dashboard_password() {
+  local LC_ALL=C value="$1"
+  ((${#value} >= 12 && ${#value} <= 128)) || return 1
+  [[ "$value" =~ ^[[:graph:]]+$ ]] || return 1
+  case "$value" in *[\"\'\\\$\`]*) return 1 ;; esac
+}
+
+valid_dashboard_api_key() {
+  local LC_ALL=C
+  ((${#1} >= 32 && ${#1} <= 256)) && [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]]
+}
+
 sudo_password=""
-if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
+setup_dashboard_password=""
+setup_api_key=""
+if [[ "$SUDO_PASSWORD_STDIN" == "1" || "$SETUP_SECRETS_STDIN" == "1" ]]; then
   [[ "$INTERACTIVE" != "1" ]] ||
-    die "--sudo-password-stdin no se puede combinar con --interactive." "--sudo-password-stdin cannot be combined with --interactive."
-  [[ ! -t 0 ]] || die "--sudo-password-stdin espera la contraseña por una tubería." "--sudo-password-stdin expects the password on stdin."
-  IFS= read -r sudo_password || [[ -n "$sudo_password" ]] ||
-    die "No se recibió la contraseña de sudo." "No sudo password was received."
+    die "--sudo-password-stdin y --setup-secrets-stdin no se pueden combinar con --interactive." "--sudo-password-stdin and --setup-secrets-stdin cannot be combined with --interactive."
+  [[ ! -t 0 ]] || die "--sudo-password-stdin y --setup-secrets-stdin esperan los valores por una tubería." "--sudo-password-stdin and --setup-secrets-stdin expect the values on stdin."
+  if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
+    IFS= read -r sudo_password || [[ -n "$sudo_password" ]] ||
+      die "No se recibió la contraseña de sudo." "No sudo password was received."
+  fi
+  if [[ "$SETUP_SECRETS_STDIN" == "1" ]]; then
+    IFS= read -r setup_dashboard_password || true
+    IFS= read -r setup_api_key || true
+    [[ -z "$setup_dashboard_password" ]] || valid_dashboard_password "$setup_dashboard_password" ||
+      die "La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, \$ ni \`." "The dashboard password must have 12 to 128 visible characters, without spaces, quotes, \\, \$ or \`."
+    [[ -z "$setup_api_key" ]] || valid_dashboard_api_key "$setup_api_key" ||
+      die "La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _." "The API key must have 32 to 256 characters: letters, digits, - or _."
+  fi
   # SSH and rsync below would otherwise consume the rest of stdin.
   exec </dev/null
 fi
@@ -742,6 +773,76 @@ ACTIVATE_FRONTEND
   exit 0
 fi
 
+[[ "$REMOTE_DIR" =~ ^[A-Za-z0-9._/-]+$ && "$REMOTE_DIR" != /* && "$REMOTE_DIR" != *".."* ]] ||
+  die "MYDGX_REMOTE_DIR no es válido: $REMOTE_DIR" "MYDGX_REMOTE_DIR is not valid: $REMOTE_DIR"
+
+# The answer only says whether each value exists; the values never leave the Spark.
+remote_access="$(
+  ssh "${ssh_args[@]}" "$ssh_user@$host" bash -s -- "$REMOTE_DIR" <<'ACCESS'
+set -euo pipefail
+env_file="$HOME/$1/.env"
+configured() { [[ -f "$env_file" ]] && grep -Eq "^$1=['\"]?[^'\"[:space:]]" "$env_file"; }
+if configured MYDGX_DASHBOARD_PASSWORD; then echo password=1; else echo password=0; fi
+if configured MYDGX_API_KEY; then echo api_key=1; else echo api_key=0; fi
+ACCESS
+)" || die "No se pudo comprobar el acceso al panel en el Spark." "Could not check the dashboard access on the Spark."
+remote_has_password=0
+remote_has_api_key=0
+[[ "$remote_access" == *password=1* ]] && remote_has_password=1
+[[ "$remote_access" == *api_key=1* ]] && remote_has_api_key=1
+[[ "$remote_has_password" == "0" ]] || setup_dashboard_password=""
+[[ "$remote_has_api_key" == "0" ]] || setup_api_key=""
+
+# Sets REPLY. An empty answer is only accepted when allow_empty is 1.
+read_secret_twice() {
+  local validator="$1" allow_empty="$2" prompt_es="$3" prompt_en="$4" rule_es="$5" rule_en="$6"
+  local first second attempt
+  for attempt in 1 2 3; do
+    pick "$prompt_es: " "$prompt_en: " >/dev/tty
+    IFS= read -rs first </dev/tty || first=""
+    printf '\n' >/dev/tty
+    if [[ -z "$first" && "$allow_empty" == "1" ]]; then
+      REPLY=""
+      return 0
+    fi
+    if ! "$validator" "$first"; then
+      say "$rule_es" "$rule_en" >/dev/tty
+      continue
+    fi
+    pick "Repítela: " "Repeat it: " >/dev/tty
+    IFS= read -rs second </dev/tty || second=""
+    printf '\n' >/dev/tty
+    if [[ "$first" == "$second" ]]; then
+      REPLY="$first"
+      return 0
+    fi
+    say "No coinciden; vuelve a intentarlo." "They do not match; try again." >/dev/tty
+  done
+  die "Demasiados intentos; no se ha instalado nada." "Too many attempts; nothing was installed."
+}
+
+if [[ "$SETUP_SECRETS_STDIN" != "1" && -t 0 && -t 1 &&
+      ( "$remote_has_password" == "0" || "$remote_has_api_key" == "0" ) ]]; then
+  printf '\n'
+  say "==> Acceso al panel MyDGX" "==> MyDGX dashboard access"
+  if [[ "$remote_has_password" == "0" ]]; then
+    say "El panel pedirá esta contraseña al entrar. Escríbela dos veces (12-128 caracteres, sin espacios, comillas, \\, \$ ni \`)." \
+      "The dashboard will ask for this password at sign-in. Type it twice (12-128 characters, no spaces, quotes, \\, \$ or \`)."
+    read_secret_twice valid_dashboard_password 0 "Contraseña del panel" "Dashboard password" \
+      "No cumple las reglas; prueba otra." "It does not meet the rules; try another one."
+    setup_dashboard_password="$REPLY"
+  fi
+  if [[ "$remote_has_api_key" == "0" ]]; then
+    say "La clave API protege la API y la usan MyDGXTray y los scripts. Pulsa Intro para generar una segura, o escribe la tuya dos veces (32-256 caracteres: letras, números, - o _)." \
+      "The API key protects the API and is used by MyDGXTray and scripts. Press Enter to generate a strong one, or type your own twice (32-256 characters: letters, digits, - or _)."
+    read_secret_twice valid_dashboard_api_key 1 "Clave API (Intro para generarla)" "API key (Enter to generate it)" \
+      "No cumple las reglas; prueba otra o pulsa Intro." "It does not meet the rules; try another one or press Enter."
+    setup_api_key="$REPLY"
+  fi
+fi
+dashboard_password_chosen=0
+[[ -z "$setup_dashboard_password" ]] || dashboard_password_chosen=1
+
 REMOTE_STAGE="${REMOTE_DIR}.deploy-stage"
 say "Sincronizando MyDGX a un área temporal sin secretos ni dependencias locales..." "Syncing MyDGX to a staging area without secrets or local dependencies..."
 ssh "${ssh_args[@]}" "$ssh_user@$host" env MYDGX_LANGUAGE="$MYDGX_LANGUAGE" bash -s -- "$REMOTE_STAGE" <<'PREPARE'
@@ -840,6 +941,19 @@ docling_autostart="${29:-__MYDGX_EMPTY__}"
 [[ "$docling_autostart" == "__MYDGX_EMPTY__" ]] && docling_autostart=""
 install_tts="${30:-1}"
 [[ "$install_tts" =~ ^[01]$ ]] || { say "Estado de TTS no válido." "TTS state is not valid." >&2; exit 1; }
+setup_secrets_file="$HOME/${remote_dir}.setup-secrets"
+chosen_dashboard_password=""
+chosen_api_key=""
+if [[ -f "$setup_secrets_file" ]]; then
+  while IFS= read -r setup_line; do
+    case "$setup_line" in
+      MYDGX_DASHBOARD_PASSWORD=*) chosen_dashboard_password="${setup_line#*=}" ;;
+      MYDGX_API_KEY=*) chosen_api_key="${setup_line#*=}" ;;
+    esac
+  done <"$setup_secrets_file"
+  rm -f -- "$setup_secrets_file"
+  unset setup_line
+fi
 if [[ "$install_duckdns" == "0" &&
       -f /etc/systemd/system/mydgx-duckdns.timer ]]; then
   install_duckdns=1
@@ -1422,8 +1536,10 @@ PY
 fi
 
 dashboard_api_key_status="$(
-  ./.venv/bin/python - "$app_root/.env" <<'PY'
+  MYDGX_CHOSEN_VALUE="$chosen_api_key" ./.venv/bin/python - "$app_root/.env" <<'PY'
+import os
 import pathlib
+import re
 import secrets
 import sys
 
@@ -1438,7 +1554,13 @@ for line in lines:
 if value:
     print("existing")
     raise SystemExit(0)
-value = secrets.token_urlsafe(48)
+value = os.environ.pop("MYDGX_CHOSEN_VALUE", "")
+status = "chosen"
+if not value:
+    value = secrets.token_urlsafe(48)
+    status = "generated"
+elif not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", value):
+    raise SystemExit("invalid chosen API key")
 output = []
 updated = False
 for line in lines:
@@ -1454,18 +1576,23 @@ temporary = path.with_suffix(".new")
 temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
 temporary.chmod(0o600)
 temporary.replace(path)
-print("generated")
+print(status)
 PY
 )"
+chosen_api_key=""
 if [[ "$dashboard_api_key_status" == "generated" ]]; then
   log "Clave API del dashboard generada y guardada de forma privada" "Dashboard API key generated and saved privately"
+elif [[ "$dashboard_api_key_status" == "chosen" ]]; then
+  log "Clave API elegida en la instalación guardada de forma privada" "API key chosen during setup saved privately"
 else
   log "Clave API del dashboard ya configurada; se conserva" "Dashboard API key already configured; keeping it"
 fi
 
 dashboard_password_status="$(
-  ./.venv/bin/python - "$app_root/.env" <<'PY'
+  MYDGX_CHOSEN_VALUE="$chosen_dashboard_password" ./.venv/bin/python - "$app_root/.env" <<'PY'
+import os
 import pathlib
+import re
 import secrets
 import sys
 
@@ -1476,20 +1603,32 @@ for line in lines:
     if line.startswith(f"{key}=") and line.split("=", 1)[1].strip().strip("'\""):
         print("existing")
         raise SystemExit(0)
-value = secrets.token_urlsafe(18)
+value = os.environ.pop("MYDGX_CHOSEN_VALUE", "")
+status = "chosen"
+if not value:
+    value = secrets.token_urlsafe(18)
+    status = "generated"
+elif not (12 <= len(value) <= 128 and re.fullmatch(r"[\x21-\x7e]+", value)) or any(c in value for c in "\"'\\$`"):
+    raise SystemExit("invalid chosen dashboard password")
 output = [line for line in lines if not line.startswith(f"{key}=")]
 output.append(f"{key}={value}")
 temporary = path.with_suffix(".new")
 temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
 temporary.chmod(0o600)
 temporary.replace(path)
-print("generated")
+print(status)
 PY
 )"
+chosen_dashboard_password=""
 if [[ "$dashboard_password_status" == "generated" ]]; then
   rm -f "$app_root/data/.dashboard-password-claimed"
   log "Contraseña del dashboard generada; cópiala desde el menú de MyDGXTray (Copiar contraseña del dashboard) o léela por SSH como se indica al final" \
     "Dashboard password generated; copy it from the MyDGXTray menu (Copy dashboard password) or read it over SSH as shown at the end"
+elif [[ "$dashboard_password_status" == "chosen" ]]; then
+  # The user already knows it: the trays must not offer to copy it.
+  mkdir -p "$app_root/data"
+  (umask 077 && touch "$app_root/data/.dashboard-password-claimed")
+  log "Contraseña del panel elegida en la instalación activada" "Dashboard password chosen during setup activated"
 else
   log "Contraseña del dashboard ya configurada; se conserva" "Dashboard password already configured; keeping it"
 fi
@@ -1832,7 +1971,8 @@ if [[ "$code_changed" == "1" ||
       "$component_changed" == "1" ||
       "$repair_required" == "1" ||
       "$restore_database" == "1" ||
-      "$dashboard_password_status" == "generated" ||
+      "$dashboard_password_status" != "existing" ||
+      "$dashboard_api_key_status" != "existing" ||
       "$deploy_mode" != "incremental" ]]; then
   restart_required=1
 fi
@@ -2245,6 +2385,16 @@ remote_args=(
   "${DOCLING_AUTOSTART:-__MYDGX_EMPTY__}"
   "$INSTALL_TTS"
 )
+# The remote runtime reads this 0600 file outside the staging area first and deletes it.
+if [[ -n "$setup_dashboard_password$setup_api_key" ]]; then
+  {
+    [[ -z "$setup_dashboard_password" ]] || printf 'MYDGX_DASHBOARD_PASSWORD=%s\n' "$setup_dashboard_password"
+    [[ -z "$setup_api_key" ]] || printf 'MYDGX_API_KEY=%s\n' "$setup_api_key"
+  } | ssh "${ssh_args[@]}" "$ssh_user@$host" "umask 077; cat > \"\$HOME/$REMOTE_DIR.setup-secrets\"" ||
+    die "No se pudo enviar el acceso al panel al Spark." "Could not send the dashboard access to the Spark."
+  setup_dashboard_password=""
+  setup_api_key=""
+fi
 if [[ "$SUDO_PASSWORD_STDIN" == "1" ]]; then
   printf '%s\n' "$sudo_password" |
     ssh "${remote_ssh_args[@]}" "$ssh_user@$host" env MYDGX_LANGUAGE="$MYDGX_LANGUAGE" bash "$remote_runtime" "${remote_args[@]}"
@@ -2260,7 +2410,11 @@ if [[ -t 1 ]]; then
   say "1. Deja abierto este túnel SSH en otra terminal:" "1. Keep this SSH tunnel open in another terminal:"
   printf '     ssh -N -L 8088:127.0.0.1:8088 -L 3000:127.0.0.1:3000 %s\n' "$ssh_target"
   say "2. Abre http://127.0.0.1:8088 (dashboard) y http://127.0.0.1:3000 (Open WebUI)." "2. Open http://127.0.0.1:8088 (dashboard) and http://127.0.0.1:3000 (Open WebUI)."
-  say "3. Contraseña del dashboard:" "3. Dashboard password:"
-  printf "     ssh %s \"sed -n 's/^MYDGX_DASHBOARD_PASSWORD=//p' ~/%s/.env\"\n" "$ssh_target" "$REMOTE_DIR"
+  if [[ "$dashboard_password_chosen" == "1" ]]; then
+    say "3. Entra con la contraseña del panel que has elegido." "3. Sign in with the dashboard password you chose."
+  else
+    say "3. Contraseña del dashboard:" "3. Dashboard password:"
+    printf "     ssh %s \"sed -n 's/^MYDGX_DASHBOARD_PASSWORD=//p' ~/%s/.env\"\n" "$ssh_target" "$REMOTE_DIR"
+  fi
   say "MyDGXTray (macOS) y la extensión de GNOME hacen esto solos." "MyDGXTray (macOS) and the GNOME extension do this for you."
 fi

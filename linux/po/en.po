@@ -1017,6 +1017,18 @@ msgstr "GPU password auditing"
 msgid "Escribe una IP (192.168.1.50) o un nombre (spark-1a2b.local)."
 msgstr "Enter an IP (192.168.1.50) or a name (spark-1a2b.local)."
 
+msgid "La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `."
+msgstr "The dashboard password must have 12 to 128 visible characters, without spaces, quotes, \\, $ or `."
+
+msgid "Las contraseñas del panel no coinciden."
+msgstr "The dashboard passwords do not match."
+
+msgid "La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _. Déjala vacía para generarla."
+msgstr "The API key must have 32 to 256 characters: letters, digits, - or _. Leave it empty to generate one."
+
+msgid "Las claves API no coinciden."
+msgstr "The API keys do not match."
+
 msgid "Selecciona un volumen montado, escribible y etiquetado exactamente OEMDATA."
 msgstr "Select a mounted, writable volume labeled exactly OEMDATA."
 
@@ -1575,6 +1587,21 @@ msgstr "Tools to install"
 msgid "SearXNG y Docling necesitan Open WebUI. Lo que no marques puedes instalarlo después desde MyDGX, en Sistema → Componentes."
 msgstr "SearXNG and Docling need Open WebUI. Anything you leave unchecked can be installed later from MyDGX, under System → Components."
 
+msgid "Acceso al panel MyDGX"
+msgstr "MyDGX dashboard access"
+
+msgid "Contraseña del panel"
+msgstr "Dashboard password"
+
+msgid "Repite la contraseña del panel"
+msgstr "Repeat the dashboard password"
+
+msgid "Clave API (opcional)"
+msgstr "API key (optional)"
+
+msgid "Repite la clave API"
+msgstr "Repeat the API key"
+
 msgid "Contraseña de administrador (sudo)"
 msgstr "Administrator password (sudo)"
 
@@ -1595,6 +1622,12 @@ msgstr "Only links this computer to the Spark; nothing is deployed."
 
 msgid "Instala controladores, el motor de IA, Open WebUI, ComfyUI y los servicios. Tarda entre 20 y 45 minutos y sigue aunque cierres Preferencias."
 msgstr "Installs drivers, the AI engine, Open WebUI, ComfyUI and the services. Takes 20 to 45 minutes and keeps going if you close Preferences."
+
+msgid "El panel pedirá esta contraseña al entrar: entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `."
+msgstr "The dashboard will ask for this password at sign-in: 12 to 128 characters, without spaces, quotes, \\, $ or `."
+
+msgid "La clave API protege la API del panel; déjala vacía para generar una segura o escribe la tuya (32 a 256 letras, números, - o _)."
+msgstr "The API key protects the dashboard API; leave it empty to generate a strong one or type your own (32 to 256 letters, digits, - or _)."
 
 msgid "Instalación completada"
 msgstr "Installation completed"

@@ -12645,7 +12645,7 @@ class DeployScriptFirstRunTests(unittest.TestCase):
 
     ROOT = Path(__file__).resolve().parent.parent
 
-    def run_deploy(self, *arguments: str) -> subprocess.CompletedProcess:
+    def run_deploy(self, *arguments: str, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory() as home:
             environment = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -12656,9 +12656,57 @@ class DeployScriptFirstRunTests(unittest.TestCase):
             }
             return subprocess.run(
                 ["bash", str(self.ROOT / "deploy.sh"), *arguments],
-                cwd=self.ROOT, env=environment, stdin=subprocess.DEVNULL,
+                cwd=self.ROOT, env=environment,
+                input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=90,
             )
+
+    def remote_env_writer(self, status_variable: str) -> str:
+        script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")
+        match = re.search(rf'{status_variable}="\$\(\n[^\n]*<<\'PY\'\n(.*?)\nPY\n', script, re.S)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def write_remote_env(self, status_variable: str, env_text: str, chosen: str) -> tuple[subprocess.CompletedProcess, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.write_text(env_text, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-", str(env_file)], input=self.remote_env_writer(status_variable),
+                env={**os.environ, "MYDGX_CHOSEN_VALUE": chosen}, capture_output=True, text=True, timeout=30,
+            )
+            return result, env_file.read_text(encoding="utf-8")
+
+    def test_setup_secrets_are_validated_before_connecting(self) -> None:
+        result = self.run_deploy("--setup-secrets-stdin", stdin="short\n\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The dashboard password must have 12 to 128 visible characters", result.stderr)
+        result = self.run_deploy("--setup-secrets-stdin", stdin="Correct-horse-12\nnot a key\n")
+        self.assertIn("The API key must have 32 to 256 characters", result.stderr)
+        result = self.run_deploy("--setup-secrets-stdin", stdin="Correct-horse-12\n\n")
+        self.assertIn("./start.sh deploy nvidia@spark-1a2b.local --interactive", result.stderr)
+
+    def test_chosen_dashboard_access_is_written_once_and_never_replaced(self) -> None:
+        result, env_text = self.write_remote_env("dashboard_password_status", "MYDGX_DASHBOARD_PASSWORD=\n", "Correct-horse-12")
+        self.assertEqual(result.stdout.strip(), "chosen")
+        self.assertIn("MYDGX_DASHBOARD_PASSWORD=Correct-horse-12\n", env_text)
+        result, env_text = self.write_remote_env("dashboard_password_status", "MYDGX_DASHBOARD_PASSWORD=PLACEHOLDER_KEEP\n", "Correct-horse-12")
+        self.assertEqual(result.stdout.strip(), "existing")
+        self.assertIn("PLACEHOLDER_KEEP", env_text)
+        result, _ = self.write_remote_env("dashboard_password_status", "", "bad$password-1")
+        self.assertNotEqual(result.returncode, 0)
+        result, env_text = self.write_remote_env("dashboard_api_key_status", "MYDGX_API_KEY=\n", "aZ0_-" * 8)
+        self.assertEqual(result.stdout.strip(), "chosen")
+        self.assertIn(f"MYDGX_API_KEY={'aZ0_-' * 8}\n", env_text)
+        result, env_text = self.write_remote_env("dashboard_api_key_status", "MYDGX_API_KEY=\n", "")
+        self.assertEqual(result.stdout.strip(), "generated")
+        self.assertRegex(env_text, r"MYDGX_API_KEY=[A-Za-z0-9_-]{60,}\n")
+
+    def test_setup_secrets_never_travel_as_arguments(self) -> None:
+        script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('rm -f -- "$setup_secrets_file"', script)
+        self.assertIn('"umask 077; cat > \\"\\$HOME/$REMOTE_DIR.setup-secrets\\""', script)
+        self.assertNotRegex(script, r'remote_args\+?=\([^)]*setup_(dashboard_password|api_key)')
 
     def test_script_parses(self) -> None:
         subprocess.run(["bash", "-n", str(self.ROOT / "deploy.sh")], check=True)

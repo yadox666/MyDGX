@@ -59,6 +59,7 @@
 "Abrir MyDGXTray al iniciar sesión" = "Open MyDGXTray at login";
 "Abrir Open WebUI" = "Open Open WebUI";
 "Abrir Terminal SSH" = "Open SSH Terminal";
+"Acceso al panel MyDGX" = "MyDGX dashboard access";
 "Aceptar" = "OK";
 "Actualización abierta en Terminal." = "Update opened in Terminal.";
 "Actualización desde GitHub abierta en Terminal" = "Update from GitHub opened in Terminal";
@@ -131,6 +132,7 @@
 "Certificado no válido" = "Invalid certificate";
 "Chat web para todo el equipo" = "Web chat for the whole team";
 "Clave" = "Key";
+"Clave API (opcional)" = "API key (optional)";
 "Clave API (vacío conserva la actual)" = "API key (leave empty to keep current)";
 "Clave API importada · conectando…" = "API key imported · connecting…";
 "Clave desbloqueada en el agente SSH" = "Key unlocked in the SSH agent";
@@ -169,6 +171,7 @@
 "Contraseña" = "Password";
 "Contraseña de administrador del Spark" = "Spark administrator password";
 "Contraseña del dashboard copiada · se borra en 60 s" = "Dashboard password copied · cleared in 60 s";
+"Contraseña del panel" = "Dashboard password";
 "Contraseña del Spark" = "Spark password";
 "copia" = "backup";
 "Copia de seguridad" = "Backup";
@@ -223,6 +226,7 @@
 "El identificador del perfil no es válido." = "The profile identifier is invalid.";
 "El idioma cambiará al reiniciar MyDGXTray. El túnel SSH y la configuración se conservan." = "The language will change when MyDGXTray restarts. The SSH tunnel and settings are kept.";
 "El nombre viene en la etiqueta del Spark. Si no sabes el puerto, déjalo en «auto»." = "The name is on the Spark’s label. If you don’t know the port, leave it set to “auto.”";
+"El panel la pedirá al entrar. Entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `." = "The dashboard asks for it at sign-in. 12 to 128 characters, without spaces, quotes, \\, $ or `.";
 "El paquete descargado no es una MyDGXTray válida y firmada." = "The downloaded package isn’t a valid, signed MyDGXTray.";
 "El perfil activo no existe." = "The active profile doesn’t exist.";
 "El puerto %@ de este Mac lo usa %@, así que el túnel no puede abrir %@. Cierra %@ o cambia el puerto web de la app en Perfiles." = "Port %@ on this Mac is used by %@, so the tunnel cannot open %@. Quit %@ or change the app's web port in Profiles.";
@@ -337,10 +341,12 @@
 "IP o nombre, por ejemplo 192.168.1.50 o spark-1a2b.local" = "IP or name, for example 192.168.1.50 or spark-1a2b.local";
 "IP sin resolver" = "Unresolved IP";
 "La carga del perfil no terminó en 30 minutos." = "The profile didn’t finish loading within 30 minutes.";
+"La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _. Déjala vacía para generarla." = "The API key must have 32 to 256 characters: letters, digits, - or _. Leave it empty to generate one.";
 "La clave SSH no existe o sus permisos permiten acceso a otros usuarios; usa chmod 600." = "The SSH key doesn’t exist or its permissions allow access by other users; use chmod 600.";
 "La combinación no supera el preflight de memoria y compatibilidad." = "This combination doesn’t pass the memory and compatibility preflight.";
 "La configuración del túnel contiene puertos no válidos." = "The tunnel configuration contains invalid ports.";
 "La configuración SSH contiene valores no válidos." = "The SSH configuration contains invalid values.";
+"La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `." = "The dashboard password must have 12 to 128 visible characters, without spaces, quotes, \\, $ or `.";
 "La contraseña no permite administrar el Spark (sudo). Revisa la contraseña." = "This password can’t administer the Spark (sudo). Check the password.";
 "La copia de seguridad falló (código %d). Revisa ~/.MyDGX/logs." = "The backup failed (code %d). Check ~/.MyDGX/logs.";
 "La copia recibida está incompleta o no contiene mydgx.db." = "The received backup is incomplete or doesn’t contain mydgx.db.";
@@ -365,6 +371,8 @@
 "LAN" = "LAN";
 "LAN disponible · cambiando ruta…" = "LAN available · switching route…";
 "Las API keys se guardan en ~/.MyDGX/credentials con permisos 0600 y no se escriben en config." = "API keys are stored in ~/.MyDGX/credentials with 0600 permissions and aren't written to config.";
+"Las claves API no coinciden." = "The API keys do not match.";
+"Las contraseñas del panel no coinciden." = "The dashboard passwords do not match.";
 "Las versiones se descargan de GitHub (%@) y se verifican con SHA-256 y codesign." = "Versions are downloaded from GitHub (%@) and verified with SHA-256 and codesign.";
 "Listo" = "Done";
 "Local" = "Local";
@@ -482,6 +490,7 @@
 "Primero, permite el acceso a tu red" = "First, allow access to your network";
 "Problema de conexión" = "Connection problem";
 "Progreso" = "Progress";
+"Protege la API del panel; esta app la guarda en el llavero. Déjala vacía para generar una segura, o escribe la tuya: 32 a 256 letras, números, - o _." = "Protects the dashboard API; this app keeps it in the keychain. Leave it empty to generate a strong one, or type your own: 32 to 256 letters, digits, - or _.";
 "Protocolo" = "Protocol";
 "Proyecto local" = "Local project";
 "Proyecto local (vacío: versión %@ incluida)" = "Local project (empty: bundled version %@)";
@@ -522,6 +531,7 @@
 "Reintentar" = "Retry";
 "Remoto" = "Remote";
 "Repetir búsqueda" = "Repeat search";
+"Repítela" = "Repeat it";
 "Restaurando estado anterior" = "Restoring previous state";
 "Restaurando estado · Benchmarks" = "Restoring state · Benchmarks";
 "Revisa Preferencias para ver el diagnóstico de %@." = "Check Settings to see diagnostics for %@.";

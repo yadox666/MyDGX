@@ -40,6 +40,8 @@ enum SparkSetup {
         var sudoWithoutPassword = false
         var mydgxInstalled = false
         var mydgxRunning = false
+        var dashboardPasswordSet = false
+        var apiKeySet = false
 
         var isDGXOS: Bool { !dgxRelease.isEmpty }
 
@@ -360,6 +362,9 @@ enum SparkSetup {
         if sudo -n true 2>/dev/null; then echo sudo=1; else echo sudo=0; fi
         [ -x "$HOME"/\(directory)/start.sh ] && echo mydgx=1 || echo mydgx=0
         systemctl is-active --quiet mydgx 2>/dev/null && echo service=1 || echo service=0
+        configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/\(directory)/.env 2>/dev/null; }
+        configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0
+        configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0
         """
         let result = try await runRemote(profile, script, timeout: 25)
         guard result.status == 0 else { throw classify(result.errorOutput, passwordLogin: false) }
@@ -379,6 +384,8 @@ enum SparkSetup {
             case "sudo": facts.sudoWithoutPassword = value == "1"
             case "mydgx": facts.mydgxInstalled = value == "1"
             case "service": facts.mydgxRunning = value == "1"
+            case "password": facts.dashboardPasswordSet = value == "1"
+            case "api_key": facts.apiKeySet = value == "1"
             default: break
             }
         }

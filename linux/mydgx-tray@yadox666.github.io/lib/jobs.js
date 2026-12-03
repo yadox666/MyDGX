@@ -52,10 +52,11 @@ export function title(kind) {
 }
 
 /**
- * request: {kind, profile, ...}; secret (sudo password) is optional and goes only to stdin.
+ * request: {kind, profile, ...}; secret (sudo password) and access ({password, apiKey} chosen
+ * for the dashboard on a first install) are optional and go only to stdin.
  * extensionDir lets the runner find its modules, locale/en.json and the bundled source.
  */
-export function startJob(extensionDir, request, secret = '') {
+export function startJob(extensionDir, request, secret = '', access = null) {
     if (!KINDS.includes(request.kind))
         throw new Error('unknown job');
     if (isRunning())
@@ -70,7 +71,7 @@ export function startJob(extensionDir, request, secret = '') {
     launcher.set_cwd(GLib.get_home_dir());
     const proc = launcher.spawnv([gjs, '-m', runner]);
     const pid = Number(proc.get_identifier()) || 0;
-    const payload = `${JSON.stringify({...request, extensionDir, secret, pid})}\n`;
+    const payload = `${JSON.stringify({...request, extensionDir, secret, access, pid})}\n`;
     const stdin = proc.get_stdin_pipe();
     stdin.write_all(new TextEncoder().encode(payload), null);
     stdin.close(null);

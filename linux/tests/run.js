@@ -455,6 +455,20 @@ function testSetup() {
     check('facts device', device.brand === 'ASUS' && device.model === 'Ascent GX10', JSON.stringify(device));
     check('facts flags', !facts.sudoWithoutPassword && facts.mydgxInstalled && facts.mydgxRunning);
     check('system description', Setup.systemDescription(facts) === 'DGX OS 7.2 · Ubuntu 24.04');
+    check('access unknown means missing', !facts.dashboardPasswordSet && !facts.apiKeySet);
+    const configured = Setup.parseFacts('password=1\napi_key=1\n');
+    check('access facts', configured.dashboardPasswordSet && configured.apiKeySet);
+    const fresh = {dashboardPasswordSet: false, apiKeySet: false};
+    const typed = (password, passwordRepeat = password, apiKey = '', apiKeyRepeat = apiKey) => ({password, passwordRepeat, apiKey, apiKeyRepeat});
+    check('password required on first install', Setup.dashboardAccessProblem(fresh, typed('')) !== null);
+    check('password repeated', Setup.dashboardAccessProblem(fresh, typed('Correct-horse-1', 'Correct-horse-2')) !== null);
+    check('password rules', ['short-123', 'has space 12345', 'dollar$aaaaaaaa', 'tick`aaaaaaaaaa', 'ñandú-12345678']
+        .every(value => Setup.dashboardAccessProblem(fresh, typed(value)) !== null));
+    check('api key optional', Setup.dashboardAccessProblem(fresh, typed('Correct-horse-1')) === null);
+    check('api key rules', Setup.dashboardAccessProblem(fresh, typed('Correct-horse-1', 'Correct-horse-1', 'short')) !== null);
+    check('api key repeated', Setup.dashboardAccessProblem(fresh, typed('Correct-horse-1', 'Correct-horse-1', 'a'.repeat(40), 'b'.repeat(40))) !== null);
+    check('api key accepted', Setup.dashboardAccessProblem(fresh, typed('Correct-horse-1', 'Correct-horse-1', 'aZ0_-'.repeat(8))) === null);
+    check('existing access not asked', Setup.dashboardAccessProblem(configured, typed('')) === null);
     const all = Setup.optionalComponents().map(item => item.id);
     let chosen = Setup.toggleComponent(new Set(all), 'openwebui', false);
     check('no open webui drops searxng and docling', !chosen.has('searxng') && !chosen.has('docling') && chosen.has('whisper'));

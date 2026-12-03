@@ -161,5 +161,9 @@
   "%s usa el puerto %d de este equipo; el túnel usa ahora el %d.": "%s uses port %d on this computer; the tunnel now uses %d.",
   "Autorizando la clave de este equipo…": "Authorizing this computer's key…",
   "Puertos locales recuperados": "Local ports restored",
-  "El túnel vuelve a usar sus puertos originales: %s.": "The tunnel uses its original ports again: %s."
+  "El túnel vuelve a usar sus puertos originales: %s.": "The tunnel uses its original ports again: %s.",
+  "Repite la contraseña del panel": "Repeat the dashboard password",
+  "Repite la clave API": "Repeat the API key",
+  "El panel pedirá esta contraseña al entrar: entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `.": "The dashboard will ask for this password at sign-in: 12 to 128 characters, without spaces, quotes, \\, $ or `.",
+  "La clave API protege la API del panel; déjala vacía para generar una segura o escribe la tuya (32 a 256 letras, números, - o _).": "The API key protects the dashboard API; leave it empty to generate a strong one or type your own (32 to 256 letters, digits, - or _)."
 }

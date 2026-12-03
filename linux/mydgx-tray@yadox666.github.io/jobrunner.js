@@ -429,13 +429,21 @@ async function setup(request) {
             '/bin/bash', `${source}/start.sh`, 'deploy', `${profile.ssh.user}@${profile.ssh.host}`,
             '-p', String(profile.ssh.port), '-i', Config.expandHome(profile.ssh.identityFile), '--repair',
         ];
-        if (secret)
+        const stdinLines = [];
+        if (secret) {
             argv.push('--sudo-password-stdin');
+            stdinLines.push(secret);
+        }
+        const access = request.access ?? {};
+        if (access.password || access.apiKey) {
+            argv.push('--setup-secrets-stdin');
+            stdinLines.push(access.password ?? '', access.apiKey ?? '');
+        }
         let code;
         try {
             code = await run(inhibited(argv, _('Instalando MyDGX en el Spark')), {
                 cwd: source,
-                input: secret ? `${secret}\n` : null,
+                input: stdinLines.length ? stdinLines.map(line => `${line}\n`).join('') : null,
                 env: {
                     MYDGX_KNOWN_HOSTS: Config.knownHostsFor(profile),
                     MYDGX_LANGUAGE: activeLanguage(),

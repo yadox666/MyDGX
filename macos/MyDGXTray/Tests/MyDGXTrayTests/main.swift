@@ -77,5 +77,13 @@ expect(devices.connections[1].disabled == nil, "re-enabling removes the key")
 let legacy = #"{"id":"a","alias":"Old","kind":"lan","scheme":"http","apiHost":"127.0.0.1","apiPort":8088,"dashboardPath":"/","apiKeyAccount":"a","caCertificatePath":"","refreshIntervalSeconds":5,"ssh":{},"tunnel":{},"deployment":{"sourcePath":"","remoteDirectory":"MyDGX-Dashboard"}}"#
 expect((try? JSONDecoder().decode(ConnectionProfile.self, from: Data(legacy.utf8)))?.isEnabled == true, "profiles saved before the option stay enabled")
 
+expect(SparkSetupWizard.isValidDashboardPassword("Ok!#%&()*+,./:;<=>?@[]^_{|}~-"), "dashboard password accepts visible ASCII")
+for rejected in ["short1234", "has space 12345", "quote\"aaaaaaaaaa", "dollar$aaaaaaaaa", "tick`aaaaaaaaaaa", "back\\aaaaaaaaaaa", "ñandú-12345678"] {
+    expect(!SparkSetupWizard.isValidDashboardPassword(rejected), "dashboard password rejects \(rejected)")
+}
+expect(SparkSetupWizard.isValidAPIKey(String(repeating: "aZ0_-", count: 8)), "API key accepts URL-safe characters")
+expect(!SparkSetupWizard.isValidAPIKey(String(repeating: "a", count: 31)), "API key needs 32 characters")
+expect(!SparkSetupWizard.isValidAPIKey(String(repeating: "ñ", count: 40)), "API key rejects non-ASCII letters")
+
 print(failures == 0 ? "\nall passed" : "\n\(failures) failed")
 exit(failures == 0 ? 0 : 1)

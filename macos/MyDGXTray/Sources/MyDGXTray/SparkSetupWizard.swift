@@ -152,6 +152,10 @@ final class SparkSetupWizard: ObservableObject {
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var logURL: URL?
     @Published var sudoPassword = ""
+    @Published var dashboardPassword = ""
+    @Published var dashboardPasswordRepeat = ""
+    @Published var apiKey = ""
+    @Published var apiKeyRepeat = ""
     @Published private(set) var components = Set(OptionalComponent.allCases)
 
     let profileID = UUID().uuidString
@@ -223,6 +227,48 @@ final class SparkSetupWizard: ObservableObject {
     var needsSudoPassword: Bool {
         guard let facts else { return false }
         return !facts.sudoWithoutPassword && password.isEmpty
+    }
+
+    /// deploy.sh keeps whatever the Spark already has; these are only asked on the first install.
+    var needsDashboardPassword: Bool { facts?.dashboardPasswordSet == false }
+    var needsAPIKey: Bool { facts?.apiKeySet == false }
+
+    nonisolated static func isValidDashboardPassword(_ value: String) -> Bool {
+        (12...128).contains(value.count)
+            && value.unicodeScalars.allSatisfy { (0x21...0x7E).contains($0.value) && !"\"'\\$`".unicodeScalars.contains($0) }
+    }
+
+    nonisolated static func isValidAPIKey(_ value: String) -> Bool {
+        (32...256).contains(value.count)
+            && value.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || $0 == "-" || $0 == "_" }
+    }
+
+    /// nil when the access fields are ready; otherwise the message the install card shows.
+    var dashboardAccessProblem: String? {
+        if needsDashboardPassword {
+            if !Self.isValidDashboardPassword(dashboardPassword) {
+                return String(localized: "La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `.")
+            }
+            if dashboardPassword != dashboardPasswordRepeat {
+                return String(localized: "Las contraseñas del panel no coinciden.")
+            }
+        }
+        if needsAPIKey, !apiKey.isEmpty || !apiKeyRepeat.isEmpty {
+            if !Self.isValidAPIKey(apiKey) {
+                return String(localized: "La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _. Déjala vacía para generarla.")
+            }
+            if apiKey != apiKeyRepeat {
+                return String(localized: "Las claves API no coinciden.")
+            }
+        }
+        return nil
+    }
+
+    private func forgetDashboardAccess() {
+        dashboardPassword = ""
+        dashboardPasswordRepeat = ""
+        apiKey = ""
+        apiKeyRepeat = ""
     }
 
     // MARK: Step 1
@@ -513,6 +559,10 @@ final class SparkSetupWizard: ObservableObject {
         errorMessage = nil
         let deployNeeded = !deploySucceeded
             && (reinstall || facts?.mydgxInstalled != true || facts?.mydgxRunning != true)
+        if deployNeeded, let problem = dashboardAccessProblem {
+            errorMessage = problem
+            return
+        }
         linkOnly = !deployNeeded
         if deployNeeded {
             installTask = Task { await runInstall(profile: profile, sudoSecret: secret) }
@@ -582,6 +632,7 @@ final class SparkSetupWizard: ObservableObject {
             deploySucceeded = true
             password = ""
             sudoPassword = ""
+            forgetDashboardAccess()
             phaseIndex = Self.installPhases.count - 1
             beginPhase()
             await linkMac(profile)
@@ -607,6 +658,13 @@ final class SparkSetupWizard: ObservableObject {
             "--repair",
         ]
         if sudoSecret != nil { arguments.append("--sudo-password-stdin") }
+        let chosenPassword = needsDashboardPassword ? dashboardPassword : ""
+        let chosenAPIKey = needsAPIKey ? apiKey : ""
+        let sendsAccess = !chosenPassword.isEmpty || !chosenAPIKey.isEmpty
+        if sendsAccess { arguments.append("--setup-secrets-stdin") }
+        var stdinLines: [String] = []
+        if let sudoSecret { stdinLines.append(sudoSecret) }
+        if sendsAccess { stdinLines += [chosenPassword, chosenAPIKey] }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -627,7 +685,7 @@ final class SparkSetupWizard: ObservableObject {
         process.standardOutput = output
         process.standardError = output
         let input = Pipe()
-        process.standardInput = sudoSecret == nil ? FileHandle.nullDevice : input
+        process.standardInput = stdinLines.isEmpty ? FileHandle.nullDevice : input
 
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -653,9 +711,9 @@ final class SparkSetupWizard: ObservableObject {
                 continuation.resume(throwing: error)
                 return
             }
-            if let sudoSecret {
+            if !stdinLines.isEmpty {
                 let writer = input.fileHandleForWriting
-                try? writer.write(contentsOf: Data((sudoSecret + "\n").utf8))
+                try? writer.write(contentsOf: Data(stdinLines.map { $0 + "\n" }.joined().utf8))
                 try? writer.close()
             }
         }
@@ -887,6 +945,7 @@ final class SparkSetupWizard: ObservableObject {
         password = ""
         sudoPassword = ""
         keyPassphrase = ""
+        forgetDashboardAccess()
     }
 
     func goBack() {

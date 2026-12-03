@@ -59,6 +59,7 @@
 "Abrir MyDGXTray al iniciar sesión" = "Abrir MyDGXTray al iniciar sesión";
 "Abrir Open WebUI" = "Abrir Open WebUI";
 "Abrir Terminal SSH" = "Abrir Terminal SSH";
+"Acceso al panel MyDGX" = "Acceso al panel MyDGX";
 "Aceptar" = "Aceptar";
 "Actualización abierta en Terminal." = "Actualización abierta en Terminal.";
 "Actualización desde GitHub abierta en Terminal" = "Actualización desde GitHub abierta en Terminal";
@@ -131,6 +132,7 @@
 "Certificado no válido" = "Certificado no válido";
 "Chat web para todo el equipo" = "Chat web para todo el equipo";
 "Clave" = "Clave";
+"Clave API (opcional)" = "Clave API (opcional)";
 "Clave API (vacío conserva la actual)" = "Clave API (vacío conserva la actual)";
 "Clave API importada · conectando…" = "Clave API importada · conectando…";
 "Clave desbloqueada en el agente SSH" = "Clave desbloqueada en el agente SSH";
@@ -169,6 +171,7 @@
 "Contraseña" = "Contraseña";
 "Contraseña de administrador del Spark" = "Contraseña de administrador del Spark";
 "Contraseña del dashboard copiada · se borra en 60 s" = "Contraseña del dashboard copiada · se borra en 60 s";
+"Contraseña del panel" = "Contraseña del panel";
 "Contraseña del Spark" = "Contraseña del Spark";
 "copia" = "copia";
 "Copia de seguridad" = "Copia de seguridad";
@@ -223,6 +226,7 @@
 "El identificador del perfil no es válido." = "El identificador del perfil no es válido.";
 "El idioma cambiará al reiniciar MyDGXTray. El túnel SSH y la configuración se conservan." = "El idioma cambiará al reiniciar MyDGXTray. El túnel SSH y la configuración se conservan.";
 "El nombre viene en la etiqueta del Spark. Si no sabes el puerto, déjalo en «auto»." = "El nombre viene en la etiqueta del Spark. Si no sabes el puerto, déjalo en «auto».";
+"El panel la pedirá al entrar. Entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `." = "El panel la pedirá al entrar. Entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `.";
 "El paquete descargado no es una MyDGXTray válida y firmada." = "El paquete descargado no es una MyDGXTray válida y firmada.";
 "El perfil activo no existe." = "El perfil activo no existe.";
 "El puerto %@ de este Mac lo usa %@, así que el túnel no puede abrir %@. Cierra %@ o cambia el puerto web de la app en Perfiles." = "El puerto %@ de este Mac lo usa %@, así que el túnel no puede abrir %@. Cierra %@ o cambia el puerto web de la app en Perfiles.";
@@ -337,10 +341,12 @@
 "IP o nombre, por ejemplo 192.168.1.50 o spark-1a2b.local" = "IP o nombre, por ejemplo 192.168.1.50 o spark-1a2b.local";
 "IP sin resolver" = "IP sin resolver";
 "La carga del perfil no terminó en 30 minutos." = "La carga del perfil no terminó en 30 minutos.";
+"La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _. Déjala vacía para generarla." = "La clave API debe tener entre 32 y 256 caracteres: letras, números, - o _. Déjala vacía para generarla.";
 "La clave SSH no existe o sus permisos permiten acceso a otros usuarios; usa chmod 600." = "La clave SSH no existe o sus permisos permiten acceso a otros usuarios; usa chmod 600.";
 "La combinación no supera el preflight de memoria y compatibilidad." = "La combinación no supera el preflight de memoria y compatibilidad.";
 "La configuración del túnel contiene puertos no válidos." = "La configuración del túnel contiene puertos no válidos.";
 "La configuración SSH contiene valores no válidos." = "La configuración SSH contiene valores no válidos.";
+"La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `." = "La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `.";
 "La contraseña no permite administrar el Spark (sudo). Revisa la contraseña." = "La contraseña no permite administrar el Spark (sudo). Revisa la contraseña.";
 "La copia de seguridad falló (código %d). Revisa ~/.MyDGX/logs." = "La copia de seguridad falló (código %d). Revisa ~/.MyDGX/logs.";
 "La copia recibida está incompleta o no contiene mydgx.db." = "La copia recibida está incompleta o no contiene mydgx.db.";
@@ -365,6 +371,8 @@
 "LAN" = "LAN";
 "LAN disponible · cambiando ruta…" = "LAN disponible · cambiando ruta…";
 "Las API keys se guardan en ~/.MyDGX/credentials con permisos 0600 y no se escriben en config." = "Las API keys se guardan en ~/.MyDGX/credentials con permisos 0600 y no se escriben en config.";
+"Las claves API no coinciden." = "Las claves API no coinciden.";
+"Las contraseñas del panel no coinciden." = "Las contraseñas del panel no coinciden.";
 "Las versiones se descargan de GitHub (%@) y se verifican con SHA-256 y codesign." = "Las versiones se descargan de GitHub (%@) y se verifican con SHA-256 y codesign.";
 "Listo" = "Listo";
 "Local" = "Local";
@@ -482,6 +490,7 @@
 "Primero, permite el acceso a tu red" = "Primero, permite el acceso a tu red";
 "Problema de conexión" = "Problema de conexión";
 "Progreso" = "Progreso";
+"Protege la API del panel; esta app la guarda en el llavero. Déjala vacía para generar una segura, o escribe la tuya: 32 a 256 letras, números, - o _." = "Protege la API del panel; esta app la guarda en el llavero. Déjala vacía para generar una segura, o escribe la tuya: 32 a 256 letras, números, - o _.";
 "Protocolo" = "Protocolo";
 "Proyecto local" = "Proyecto local";
 "Proyecto local (vacío: versión %@ incluida)" = "Proyecto local (vacío: versión %@ incluida)";
@@ -522,6 +531,7 @@
 "Reintentar" = "Reintentar";
 "Remoto" = "Remoto";
 "Repetir búsqueda" = "Repetir búsqueda";
+"Repítela" = "Repítela";
 "Restaurando estado anterior" = "Restaurando estado anterior";
 "Restaurando estado · Benchmarks" = "Restaurando estado · Benchmarks";
 "Revisa Preferencias para ver el diagnóstico de %@." = "Revisa Preferencias para ver el diagnóstico de %@.";

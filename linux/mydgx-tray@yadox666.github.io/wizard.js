@@ -651,6 +651,15 @@ export class SetupWizard {
         }
         page.add(this._componentsGroup);
 
+        this._accessGroup = new Adw.PreferencesGroup({title: _('Acceso al panel MyDGX'), visible: false});
+        this._dashboardPassword = new Adw.PasswordEntryRow({title: _('Contraseña del panel')});
+        this._dashboardPasswordRepeat = new Adw.PasswordEntryRow({title: _('Repite la contraseña del panel')});
+        this._apiKey = new Adw.PasswordEntryRow({title: _('Clave API (opcional)')});
+        this._apiKeyRepeat = new Adw.PasswordEntryRow({title: _('Repite la clave API')});
+        for (const row of [this._dashboardPassword, this._dashboardPasswordRepeat, this._apiKey, this._apiKeyRepeat])
+            this._accessGroup.add(row);
+        page.add(this._accessGroup);
+
         this._actionGroup = new Adw.PreferencesGroup();
         this._sudo = new Adw.PasswordEntryRow({
             title: _('Contraseña de administrador (sudo)'),
@@ -714,8 +723,29 @@ export class SetupWizard {
         // Only a first install picks components: on a reinstall deploy.sh removes the unchecked ones.
         this._componentsGroup.visible = !facts.mydgxInstalled;
         this._sudo.visible = !facts.sudoWithoutPassword && !this._password.text;
+        this._syncAccessGroup();
         this._progressGroup.visible = false;
         this._actionGroup.visible = true;
+    }
+
+    _syncAccessGroup() {
+        const facts = this._facts;
+        this._dashboardPassword.visible = this._dashboardPasswordRepeat.visible = !facts.dashboardPasswordSet;
+        this._apiKey.visible = this._apiKeyRepeat.visible = !facts.apiKeySet;
+        this._accessGroup.visible = !facts.dashboardPasswordSet || !facts.apiKeySet;
+        this._accessGroup.description = [
+            !facts.dashboardPasswordSet ? _('El panel pedirá esta contraseña al entrar: entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `.') : '',
+            !facts.apiKeySet ? _('La clave API protege la API del panel; déjala vacía para generar una segura o escribe la tuya (32 a 256 letras, números, - o _).') : '',
+        ].filter(Boolean).join(' ');
+    }
+
+    _dashboardAccess() {
+        return {
+            password: this._dashboardPassword.text,
+            passwordRepeat: this._dashboardPasswordRepeat.text,
+            apiKey: this._apiKey.text,
+            apiKeyRepeat: this._apiKeyRepeat.text,
+        };
     }
 
     _syncComponentChecks() {
@@ -737,12 +767,22 @@ export class SetupWizard {
             this._error(Setup.Errors.wrongSudoPassword().message);
             return;
         }
+        const chosen = this._dashboardAccess();
+        const accessProblem = linkOnly ? null : Setup.dashboardAccessProblem(facts, chosen);
+        if (accessProblem) {
+            this._error(accessProblem);
+            return;
+        }
+        const access = linkOnly ? null : {
+            password: facts.dashboardPasswordSet ? '' : chosen.password,
+            apiKey: facts.apiKeySet ? '' : chosen.apiKey,
+        };
         const profile = this._finalProfile();
         try {
             Config.validateConnection(profile);
             const components = facts.mydgxInstalled ? {} : {components: [...this._components]};
             Jobs.startJob(this._extensionDir, {kind: 'setup', profile, linkOnly, language: this._language(), ...components},
-                needsSecret ? secret : '');
+                needsSecret ? secret : '', access?.password || access?.apiKey ? access : null);
         } catch (error) {
             this._error(error.message);
             return;
@@ -756,6 +796,7 @@ export class SetupWizard {
         this._job = initial;
         this._actionGroup.visible = false;
         this._componentsGroup.visible = false;
+        this._accessGroup.visible = false;
         this._progressGroup.visible = true;
         this._renderJob(initial);
         this._stopJobWatch?.();
@@ -806,6 +847,7 @@ export class SetupWizard {
             if (this._facts) {
                 this._actionGroup.visible = true;
                 this._componentsGroup.visible = !this._facts.mydgxInstalled;
+                this._syncAccessGroup();
                 this._installButton.label = _('Reintentar');
             }
         }
@@ -850,7 +892,8 @@ export class SetupWizard {
     }
 
     _forgetSecrets() {
-        for (const row of [this._password, this._sudo, this._passphrase]) {
+        for (const row of [this._password, this._sudo, this._passphrase,
+            this._dashboardPassword, this._dashboardPasswordRepeat, this._apiKey, this._apiKeyRepeat]) {
             if (row)
                 row.text = '';
         }

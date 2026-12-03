@@ -17,7 +17,7 @@ administra.
 
 | Superficie | Mecanismo |
 |---|---|
-| Interfaz del dashboard | Si `MYDGX_DASHBOARD_PASSWORD` está definida, login con cookie firmada `HttpOnly`, `SameSite=Strict` y caducidad absoluta de 60 minutos. Si la genera el despliegue, «Copiar contraseña del dashboard» de la app de barra de menús solo funciona hasta el primer inicio de sesión correcto (marca `data/.dashboard-password-claimed`). |
+| Interfaz del dashboard | Si `MYDGX_DASHBOARD_PASSWORD` está definida, login con cookie firmada `HttpOnly`, `SameSite=Strict` y caducidad absoluta de 60 minutos. En la primera instalación, `start.sh deploy` en una terminal y los asistentes de macOS y Linux piden dos veces la contraseña del panel y, si el Spark no tiene, la clave API (vacía = generada). Viajan por la entrada estándar y SSH en un archivo `0600` que el instalador remoto borra al leerlo, nunca como argumentos; si el Spark ya tiene valores, se conservan. Sin terminal ni asistente, el despliegue genera la contraseña y «Copiar contraseña del dashboard» de la app de barra de menús solo funciona hasta el primer inicio de sesión correcto (marca `data/.dashboard-password-claimed`). |
 | API del dashboard | La cookie web anterior o la cabecera `X-MyDGX-Key: YOUR_API_KEY` para scripts cuando `MYDGX_API_KEY` está definida. |
 | Gateway | `Authorization: Bearer YOUR_GATEWAY_API_KEY` o `x-api-key` para clientes que no estén en loopback. |
 | Herramientas de Open WebUI | Clave propia `OPENWEBUI_TOOL_API_KEY`, generada por el despliegue. |

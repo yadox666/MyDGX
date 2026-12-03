@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
 
     app_name: str = "MyDGX"
-    mydgx_language: str = ""
+    mydgx_spark_language: str = ""
     host: str = "127.0.0.1"
     port: int = 8088
     trusted_hosts: str = ""
@@ -1851,8 +1851,8 @@ DOCLING_OCR_LANGUAGES = {"es": ["es", "en"], "en": ["en"]}
 
 def spark_language() -> str:
     """Language of this Spark: Settings, else the one deploy.sh installed with, else English."""
-    if settings.mydgx_language in SPARK_LANGUAGES:
-        return settings.mydgx_language
+    if settings.mydgx_spark_language in SPARK_LANGUAGES:
+        return settings.mydgx_spark_language
     with suppress(OSError):
         for line in COMPONENT_HELPER_CONFIG.read_text(encoding="utf-8").splitlines():
             key, _, raw = line.partition("=")
@@ -7255,7 +7255,7 @@ def spark_language_snapshot() -> dict[str, Any]:
     language = spark_language()
     return {
         "language": language,
-        "source": "settings" if settings.mydgx_language in SPARK_LANGUAGES else "install",
+        "source": "settings" if settings.mydgx_spark_language in SPARK_LANGUAGES else "install",
         "openwebui_locale": OPENWEBUI_LOCALES[language],
         "ocr_languages": DOCLING_OCR_LANGUAGES[language],
     }
@@ -7271,11 +7271,11 @@ async def set_spark_language(payload: SparkLanguagePayload) -> dict[str, Any]:
     """Default language of the dashboard, the trays, Open WebUI, read-aloud and OCR; each user can still choose another."""
     async with _env_write_lock:
         try:
-            await asyncio.to_thread(write_env_values, {"MYDGX_LANGUAGE": payload.language})
+            await asyncio.to_thread(write_env_values, {"MYDGX_SPARK_LANGUAGE": payload.language})
         except OSError as exc:
             db.audit("settings.language", payload.language, False, type(exc).__name__)
             raise HTTPException(status_code=500, detail="No se pudo escribir .env; revisa los permisos del archivo") from exc
-    settings.mydgx_language = payload.language
+    settings.mydgx_spark_language = payload.language
     try:
         openwebui = await asyncio.to_thread(apply_openwebui_language, payload.language)
     except (OSError, sqlite3.Error) as exc:

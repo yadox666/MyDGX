@@ -560,7 +560,7 @@ export async function inspect(profile) {
         `configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/${directory}/.env 2>/dev/null; }`,
         'configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0',
         'configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0',
-        `grep -Eq "^MYDGX_LANGUAGE=['\\"]?(es|en)['\\"]?$" "$HOME"/${directory}/.env 2>/dev/null && echo language=1 || echo language=0`,
+        `grep -Eq "^MYDGX_SPARK_LANGUAGE=['\\"]?(es|en)['\\"]?$" "$HOME"/${directory}/.env 2>/dev/null && echo language=1 || echo language=0`,
     ].join('\n');
     const result = await runRemote(profile, script, {timeoutSeconds: 25});
     if (result.status !== 0)

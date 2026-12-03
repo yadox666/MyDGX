@@ -213,7 +213,7 @@ Open WebUI.
 
 | Variable | Por defecto | Descripción |
 |---|---|---|
-| `MYDGX_LANGUAGE` | el de la instalación | Idioma del Spark. La primera instalación lo pregunta (`deploy.sh`, MyDGXTray y la extensión de GNOME; `MYDGX_SPARK_LANGUAGE` lo indica sin preguntar) y después se cambia en **Configuración → Idioma del DGX**. Un despliegue posterior no lo cambia. Sin valor, se usa el de `/etc/mydgx/components.env` y, si no, inglés. |
+| `MYDGX_SPARK_LANGUAGE` | el de la instalación | Idioma del Spark. La primera instalación lo pregunta (`deploy.sh`, MyDGXTray y la extensión de GNOME; la misma variable en el entorno de `deploy.sh` lo indica sin preguntar) y después se cambia en **Configuración → Idioma del DGX**. Un despliegue posterior no lo cambia. Sin valor, se usa el `MYDGX_LANGUAGE` de `/etc/mydgx/components.env` y, si no, inglés. Es independiente de `MYDGX_LANGUAGE`, que solo elige el idioma de los mensajes de los scripts. |
 
 Qué sigue al idioma del Spark:
 

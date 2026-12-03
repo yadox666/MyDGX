@@ -211,7 +211,7 @@ user can still choose another in the dashboard, the trays or Open WebUI.
 
 | Variable | Default | Description |
 |---|---|---|
-| `MYDGX_LANGUAGE` | the install's | Spark language. The first install asks for it (`deploy.sh`, MyDGXTray and the GNOME extension; `MYDGX_SPARK_LANGUAGE` sets it without asking) and afterwards it changes in **Settings → DGX language**. Later deploys do not change it. When unset, the one in `/etc/mydgx/components.env` is used, otherwise English. |
+| `MYDGX_SPARK_LANGUAGE` | the install's | Spark language. The first install asks for it (`deploy.sh`, MyDGXTray and the GNOME extension; the same variable in `deploy.sh`'s environment sets it without asking) and afterwards it changes in **Settings → DGX language**. Later deploys do not change it. When unset, `MYDGX_LANGUAGE` from `/etc/mydgx/components.env` is used, otherwise English. It is separate from `MYDGX_LANGUAGE`, which only picks the language of script messages. |
 
 What follows the Spark language:
 

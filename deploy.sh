@@ -789,7 +789,7 @@ env_file="$HOME/$1/.env"
 configured() { [[ -f "$env_file" ]] && grep -Eq "^$1=['\"]?[^'\"[:space:]]" "$env_file"; }
 if configured MYDGX_DASHBOARD_PASSWORD; then echo password=1; else echo password=0; fi
 if configured MYDGX_API_KEY; then echo api_key=1; else echo api_key=0; fi
-if grep -Eq "^MYDGX_LANGUAGE=['\"]?(es|en)['\"]?$" "$env_file" 2>/dev/null; then echo language=1; else echo language=0; fi
+if grep -Eq "^MYDGX_SPARK_LANGUAGE=['\"]?(es|en)['\"]?$" "$env_file" 2>/dev/null; then echo language=1; else echo language=0; fi
 ACCESS
 )" || die "No se pudo comprobar el acceso al panel en el Spark." "Could not check the dashboard access on the Spark."
 remote_has_password=0
@@ -1671,9 +1671,9 @@ import sys
 
 path, language = pathlib.Path(sys.argv[1]), sys.argv[2]
 lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
-if not any(re.fullmatch(r"MYDGX_LANGUAGE=['\"]?(es|en)['\"]?", line) for line in lines):
-    output = [line for line in lines if not line.startswith("MYDGX_LANGUAGE=")]
-    output.append(f"MYDGX_LANGUAGE={language}")
+if not any(re.fullmatch(r"MYDGX_SPARK_LANGUAGE=['\"]?(es|en)['\"]?", line) for line in lines):
+    output = [line for line in lines if not line.startswith("MYDGX_SPARK_LANGUAGE=")]
+    output.append(f"MYDGX_SPARK_LANGUAGE={language}")
     temporary = path.with_suffix(".new")
     temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
     temporary.chmod(0o600)

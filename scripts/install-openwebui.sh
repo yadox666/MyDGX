@@ -335,9 +335,9 @@ def env_values(path: pathlib.Path) -> dict:
     return values
 
 
-# The Spark language chosen in Settings (MYDGX_LANGUAGE in MyDGX's .env) wins over the language of
+# The Spark language chosen in Settings (MYDGX_SPARK_LANGUAGE in MyDGX's .env) wins over the language of
 # whoever deploys; it is only the default, users still pick their own in Open WebUI.
-SPARK_LANGUAGE = env_values(pathlib.Path(os.environ.get("MYDGX_APP_ENV", ""))).get("MYDGX_LANGUAGE", "")
+SPARK_LANGUAGE = env_values(pathlib.Path(os.environ.get("MYDGX_APP_ENV", ""))).get("MYDGX_SPARK_LANGUAGE", "")
 if SPARK_LANGUAGE not in {"es", "en"}:
     SPARK_LANGUAGE = "es" if os.environ.get("MYDGX_LANGUAGE") == "es" else "en"
 # Same values as OPENWEBUI_LOCALES and DOCLING_OCR_LANGUAGES in backend/main.py.

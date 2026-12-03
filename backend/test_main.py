@@ -6138,7 +6138,7 @@ class ProfileApiTests(unittest.TestCase):
         gib = 1024**3
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch.object(main_module, "DOCLING_ROOT", root), patch.object(settings, "mydgx_language", "es"):
+            with patch.object(main_module, "DOCLING_ROOT", root), patch.object(settings, "mydgx_spark_language", "es"):
                 self.assertIsNone(asyncio.run(main_module.docling_service_model()))
                 (root / "enabled").touch()
                 (root / "image").write_text("quay.io/docling-project/docling-serve-cu130@sha256:abc\n")
@@ -7593,7 +7593,7 @@ class ProfileApiTests(unittest.TestCase):
                 patch.object(main_module, "ENV_FILE", env_file),
                 patch.object(main_module, "OPENWEBUI_ROOT", openwebui),
                 patch.object(main_module, "COMPONENT_HELPER_CONFIG", Path(directory) / "components.env"),
-                patch.object(settings, "mydgx_language", ""),
+                patch.object(settings, "mydgx_spark_language", ""),
                 patch.object(settings, "enable_service_control", False),
                 TestClient(app) as client,
             ):
@@ -7608,7 +7608,7 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertEqual((body["language"], body["source"], body["openwebui_locale"]), ("es", "settings", "es-ES"))
                 self.assertTrue(body["openwebui_restart_required"])
                 self.assertFalse(body["openwebui_restarted"])
-                self.assertIn("MYDGX_LANGUAGE=es", env_file.read_text(encoding="utf-8"))
+                self.assertIn("MYDGX_SPARK_LANGUAGE=es", env_file.read_text(encoding="utf-8"))
                 self.assertEqual(client.get("/api/config").json()["language"], "es")
                 self.assertEqual(main_module.managed_tts_payload({"input": "hola"}, "tts")["language"], "es")
 
@@ -7627,6 +7627,10 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertEqual(self.openwebui_config(openwebui)["rag.docling_params"]["ocr_lang"], ["en"])
                 again = client.put("/api/settings/language", json={"language": "en"}).json()
                 self.assertFalse(again["openwebui_restart_required"])
+            # start.sh exports MYDGX_LANGUAGE for its own messages; it must not hide the saved choice.
+            env_file.write_text("MYDGX_SPARK_LANGUAGE=es\n", encoding="utf-8")
+            with patch.dict(os.environ, {"MYDGX_LANGUAGE": "en"}):
+                self.assertEqual(main_module.Settings(_env_file=env_file).mydgx_spark_language, "es")
         db.path = original_path
 
     def test_spark_language_keeps_what_an_open_webui_admin_chose(self) -> None:
@@ -7646,7 +7650,7 @@ class ProfileApiTests(unittest.TestCase):
             root = Path(directory) / "open-webui"
             self.openwebui_fixture(root)
             app_env = Path(directory) / "app.env"
-            app_env.write_text("MYDGX_LANGUAGE=es\n", encoding="utf-8")
+            app_env.write_text("MYDGX_SPARK_LANGUAGE=es\n", encoding="utf-8")
             key_file = Path(directory) / "docling.key"
             key_file.write_text("placeholder-key\n", encoding="utf-8")
             arguments = [
@@ -12871,16 +12875,16 @@ class DeployScriptFirstRunTests(unittest.TestCase):
         script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")
         writer = re.search(r'"\$spark_language" <<\'PY\'\n(.*?)\nPY\n', script, re.S).group(1)
         for before, language, expected in (
-            ("PORT=8088\n", "es", "MYDGX_LANGUAGE=es\n"),
-            ("MYDGX_LANGUAGE=en\n", "es", "MYDGX_LANGUAGE=en\n"),
-            ("MYDGX_LANGUAGE=\n", "en", "MYDGX_LANGUAGE=en\n"),
+            ("PORT=8088\nMYDGX_LANGUAGE=en\n", "es", "MYDGX_SPARK_LANGUAGE=es\n"),
+            ("MYDGX_SPARK_LANGUAGE=en\n", "es", "MYDGX_SPARK_LANGUAGE=en\n"),
+            ("MYDGX_SPARK_LANGUAGE=\n", "en", "MYDGX_SPARK_LANGUAGE=en\n"),
         ):
             with tempfile.TemporaryDirectory() as directory:
                 env_file = Path(directory) / ".env"
                 env_file.write_text(before, encoding="utf-8")
                 subprocess.run([sys.executable, "-", str(env_file), language], input=writer, text=True, check=True, timeout=30)
                 self.assertIn(expected, env_file.read_text(encoding="utf-8"))
-                self.assertEqual(env_file.read_text(encoding="utf-8").count("MYDGX_LANGUAGE="), 1)
+                self.assertEqual(env_file.read_text(encoding="utf-8").count("MYDGX_SPARK_LANGUAGE="), 1)
 
     def test_setup_secrets_never_travel_as_arguments(self) -> None:
         script = (self.ROOT / "deploy.sh").read_text(encoding="utf-8")

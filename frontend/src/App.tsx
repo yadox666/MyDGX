@@ -9034,6 +9034,10 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     (item) => selectedCandidateKeys.has(item.candidate_key),
   );
   const isRunnable = (item: BenchmarkSuiteCandidate | BenchmarkSuiteItem) => !("runnable" in item) || item.runnable !== false;
+  const latestValidScores = new Map<string, number>();
+  for (const run of [...validRuns].sort((a, b) => a.created_at.localeCompare(b.created_at))) {
+    if (run.score != null) latestValidScores.set(`${run.artifact_hash}|${run.protocol_id}`, Math.round(Number(run.score)));
+  }
   const suiteInventory: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem> = activeSuite?.items ?? suiteCandidates;
   const suiteRows = Array.from(suiteInventory.reduce((rows, item) => {
     const name = "model_name" in item ? item.model_name : item.name;
@@ -9095,17 +9099,27 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     const candidates = kindItems.filter((item): item is BenchmarkSuiteCandidate => !("position" in item));
     const runnable = candidates.filter(isRunnable);
     const selected = runnable.filter((item) => selectedCandidateKeys.has(item.candidate_key)).length;
-    const done = candidates.every((item) => item.suite_completed);
+    const scores = candidates.flatMap((item) => {
+      const score = latestValidScores.get(`${item.artifact_hash}|${item.protocol_id}`);
+      return score == null ? [] : [score];
+    });
+    const done = scores.length === candidates.length || candidates.every((item) => item.suite_completed);
+    const scoreLabel = scores.length
+      ? (Math.min(...scores) === Math.max(...scores) ? String(Math.min(...scores)) : `${Math.min(...scores)}–${Math.max(...scores)}`)
+      : "";
     const allSelected = runnable.length > 0 && selected === runnable.length;
+    const measuredHint = done
+      ? t("Ya medido · {score}/100 · márcalo para repetirlo", { score: scoreLabel || "—" })
+      : scores.length ? t("Medido en {done} de {total} variantes", { done: scores.length, total: candidates.length }) : t("Sin medir");
     return <button
       key={kind}
       type="button"
       className={`bpm-chip${allSelected ? " is-on" : selected ? " is-partial" : ""}${done ? " is-done" : ""}`}
       aria-pressed={allSelected}
       disabled={!runnable.length}
-      title={!runnable.length ? candidates[0]?.blocked_reason : `${suiteKindHint(kind)}${done ? ` · ${t("Ya medido")}` : ""}`}
+      title={!runnable.length ? candidates[0]?.blocked_reason : `${suiteKindHint(kind)} · ${measuredHint}`}
       onClick={() => updateSuiteSelection(candidates, allSelected ? [] : runnable)}
-    >{allSelected || selected ? <Check size={12} /> : icon}{label}{done ? <CheckCircle2 className="bpm-chip-done" size={11} /> : null}</button>;
+    >{allSelected || selected ? <Check size={12} /> : done ? <CheckCircle2 size={12} /> : icon}{label}{scoreLabel ? <b className="bpm-chip-score">{scoreLabel}</b> : null}</button>;
   });
   const suiteTotalSize = distinctArtifactSize(activeSuite ? suiteInventory : selectedSuiteCandidates);
   const suiteHasEstimatedSize = !activeSuite && selectedSuiteCandidates.some(

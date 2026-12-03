@@ -1669,6 +1669,7 @@ select { height: 34px; min-width: 170px; padding: 0 30px 0 10px; }
 .benchmark-pipeline-selection > span { color: var(--text-secondary); font-size: calc(11px * var(--font-scale)); font-weight: 700; }
 .benchmark-pipeline-selection > div { display: flex; gap: 6px; }
 .benchmark-pipeline-selection .benchmark-search { min-height: 28px; margin-left: auto; }
+.benchmark-pipeline-selection:has(.search-active) { padding-bottom: 22px; }
 .benchmark-pipeline-selection .benchmark-search button { min-height: 0; padding: 2px; border: 0; border-radius: 50%; background: var(--surface-soft); color: var(--text-muted); }
 .benchmark-pipeline-selection button { min-height: 26px; padding: 0 9px; color: var(--accent-strong); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border)); border-radius: 7px; background: var(--surface); font-size: calc(10px * var(--font-scale)); font-weight: 750; cursor: pointer; }
 .bpm-model { border-bottom: 1px solid var(--border); }
@@ -1692,7 +1693,8 @@ button.bpm-chip:hover:not(:disabled) { border-color: color-mix(in srgb, var(--ac
 button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
 .bpm-chip.is-on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--surface)); color: var(--accent-strong); }
 .bpm-chip.is-partial { border-color: var(--accent); border-style: dashed; color: var(--accent-strong); }
-.bpm-chip-done { color: var(--accent-strong); }
+.bpm-chip.is-done:not(.is-on):not(.is-partial) { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); color: var(--accent-strong); }
+.bpm-chip-score { margin-right: -5px; min-width: 22px; padding: 1px 5px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 22%, var(--surface)); color: var(--accent-strong); font-size: calc(10px * var(--font-scale)); text-align: center; }
 .bpm-chip.status-running, .bpm-chip.status-loading { border-color: var(--accent); color: var(--accent-strong); }
 .bpm-chip.status-completed { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); color: var(--accent-strong); }
 .bpm-chip.status-failed, .bpm-chip.status-cancelled { border-color: color-mix(in srgb, var(--red) 50%, var(--border)); color: var(--red); }

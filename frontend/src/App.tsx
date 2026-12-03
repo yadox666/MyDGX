@@ -8696,12 +8696,13 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
       const previousKeys = knownCandidateKeys.current;
       const previousCompletion = knownCandidateCompletion.current;
       const touched = selectionTouched.current;
-      knownCandidateKeys.current = new Set(completion.keys());
-      knownCandidateCompletion.current = completion;
+      // Cumulative: a model missing from one refresh (slow Ollama, runtime probe) must not come back as new and re-selected.
+      knownCandidateKeys.current = new Set([...previousKeys, ...completion.keys()]);
+      knownCandidateCompletion.current = new Map([...previousCompletion, ...completion]);
       setSelectedCandidateKeys((current) => {
         if (!touched) return new Set(pendingKeys);
         const kept = [...current].filter((key) => (
-          runnable.get(key) === true
+          runnable.get(key) !== false
           && !(completion.get(key) && previousCompletion.get(key) === false)
         ));
         return new Set([...kept, ...pendingKeys.filter((key) => !previousKeys.has(key))]);
@@ -9182,20 +9183,24 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
 
         <div className="bx-modalities">
           {[
-            { category: "text", title: t("Texto"), metrics: t("tok/s · primer token · estabilidad") },
-            { category: "cyber", title: t("Ciberseguridad"), metrics: t("opcional · conocimiento · análisis CTI") },
-            { category: "voice", title: t("Voz"), metrics: t("tiempo real (RTF) · error de palabras · inteligibilidad") },
-            { category: "image", title: t("Imagen y vídeo"), metrics: t("tiempo de generación · integridad · reproducibilidad") },
-            { category: "vision", title: t("Visión"), metrics: t("latencia · conceptos reconocidos") },
-            { category: "retrieval", title: t("Embeddings y rerank"), metrics: t("elementos/s · calidad semántica · NDCG") },
-          ].map((item) => {
-            const category = BENCHMARK_CATEGORIES.find((entry) => entry.id === item.category) ?? BENCHMARK_CATEGORIES[0];
-            const Icon = category.icon;
-            return <div key={item.category} style={{ "--category": category.color } as CSSProperties}>
-              <span className="bx-mod-icon"><Icon size={16} /></span>
-              <span><strong>{item.title}</strong><small>{item.metrics}</small></span>
-            </div>;
-          })}
+            { modality: "text-generation", title: t("Texto"), text: t("Prompts versionados en Ollama y llama.cpp: cuánto tarda en empezar y a qué ritmo escribe."), metrics: t("tok/s · primer token · estabilidad") },
+            { modality: "tool-calling", title: t("Herramientas"), optional: true, text: t("69 escenarios de tool-eval-bench: elige la herramienta, rellena parámetros, encadena pasos y resiste inyecciones. Unos 12 min."), metrics: t("calidad · capacidad de respuesta · fallos de seguridad") },
+            { modality: "cyber", title: t("Ciberseguridad"), optional: true, text: t("FAITH de Cisco con siete casos: CyberMetric, CTIBench, SecBench y SecEval. Más de una hora."), metrics: t("conocimiento · análisis CTI (CWE, CVSS, ATT&CK)") },
+            { modality: "vision", title: t("Visión"), text: t("Una imagen generada en memoria con preguntas fijas: comprueba qué conceptos reconoce."), metrics: t("latencia · conceptos reconocidos") },
+            { modality: "image-generation", title: t("Imagen"), text: t("FLUX en ComfyUI con semilla fija: un bodegón y un póster que debe rotular «DGX SPARK». Las imágenes se guardan para verlas."), metrics: t("tiempo · integridad PNG · reproducibilidad") },
+            { modality: "video-generation", title: t("Vídeo"), text: t("Wan 2.1 y LTX con el mismo prompt y semilla. Los clips se guardan para compararlos a pantalla completa."), metrics: t("s de cálculo por s de vídeo · duración · reproducibilidad") },
+            { modality: "automatic-speech-recognition", title: t("Reconocimiento de voz"), text: t("Whisper transcribe una grabación pública de la NASA y se compara con el texto real."), metrics: t("tiempo real (RTF) · WER · CER") },
+            { modality: "text-to-speech", title: t("Síntesis de voz"), text: t("Lee textos fijos; Whisper vuelve a transcribir el audio para comprobar que se entiende."), metrics: t("latencia · RTF · inteligibilidad") },
+            { modality: "embeddings", title: t("Embeddings"), text: t("Pares de frases parecidas y distintas: comprueba que las separa bien."), metrics: t("elementos/s · margen semántico") },
+            { modality: "reranking", title: t("Reranking"), text: t("Consultas con documentos y orden esperado: mide si pone primero lo relevante."), metrics: t("NDCG · MRR · latencia") },
+          ].map((item) => <div key={item.modality} style={{ "--category": benchmarkCategory(item.modality).color } as CSSProperties}>
+            <span className="bx-mod-icon"><ModalityIcon modality={item.modality} size={16} /></span>
+            <span>
+              <strong>{item.title}{item.optional ? <em className="bx-mod-optional">{t("opcional")}</em> : null}</strong>
+              <p>{item.text}</p>
+              <small>{item.metrics}</small>
+            </span>
+          </div>)}
         </div>
 
         <div className="benchmark-policy bx-policy">

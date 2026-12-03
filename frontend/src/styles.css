@@ -1842,8 +1842,10 @@ button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
 .bx-modalities { padding: 0 22px 16px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .bx-modalities > div { --category: var(--accent); min-width: 0; padding: 10px 12px; display: flex; align-items: flex-start; gap: 9px; border: 1px solid color-mix(in srgb, var(--category) 30%, var(--border)); border-radius: 11px; background: color-mix(in srgb, var(--category) 7%, var(--surface)); }
 .bx-modalities > div > span:last-child { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.bx-modalities strong { font-size: calc(13px * var(--font-scale)); }
-.bx-modalities small { color: var(--text-secondary); font-size: calc(12px * var(--font-scale)); line-height: 1.4; }
+.bx-modalities strong { display: flex; align-items: center; gap: 6px; font-size: calc(13px * var(--font-scale)); }
+.bx-modalities p { margin: 1px 0 3px; color: var(--text-secondary); font-size: calc(11.5px * var(--font-scale)); line-height: 1.4; }
+.bx-modalities small { color: color-mix(in srgb, var(--category) 70%, var(--text)); font-size: calc(10.5px * var(--font-scale)); font-weight: 650; line-height: 1.35; }
+.bx-mod-optional { padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--category) 16%, var(--surface)); color: var(--category); font-size: calc(9.5px * var(--font-scale)); font-style: normal; font-weight: 750; text-transform: uppercase; letter-spacing: .03em; }
 .bx-mod-icon { flex: 0 0 auto; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; background: var(--category); color: #fff; }
 .bx-policy { padding: 12px 22px 18px; border-top: 1px solid var(--border); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }

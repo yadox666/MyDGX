@@ -111,12 +111,13 @@ la red.
 - La muestra no es válida si la suite no evalúa los 69 escenarios. Queda
   provisional si tool-eval-bench excluye escenarios por fallos del servidor.
 
-No entra en la cola automática por su duración. En la suite secuencial es
-opcional: con **Incluir uso de herramientas** marcado, cada modelo de chat de
-llama.cpp u Ollama con herramientas recibe una entrada propia de este protocolo
-además de la de texto o visión, y la ficha de resultados es aparte. Los modelos
-con visión (`mmproj` o capability `vision`) cuentan como modelos de chat: el
-protocolo solo envía texto.
+No entra en la cola automática por su duración. En la suite secuencial cada
+modelo ocupa una sola fila, y los modelos de chat de llama.cpp u Ollama con
+herramientas muestran un chip **Herramientas** junto al estándar (texto o
+visión). Se marca por modelo y nunca viene marcado por defecto. El resultado
+aparece como una pestaña más en la ficha del modelo. Los modelos con visión
+(`mmproj` o capability `vision`) cuentan como modelos de chat: el protocolo solo
+envía texto.
 
 `mydgx-cyber-knowledge-v3` mide el conocimiento de ciberseguridad de los modelos
 de chat con [FAITH](https://github.com/cisco-foundation-ai/faith) (Foundation AI
@@ -168,9 +169,19 @@ aparece. Ejecuta un subconjunto fijo y determinista de siete casos:
   Se publican aparte las medias de conocimiento y de análisis. Un caso sin
   resultado válido cuenta como 0 y deja el score como provisional.
 
-Tampoco entra en la cola automática. En la suite secuencial se añade con
-**Incluir ciberseguridad** a cada modelo de chat de llama.cpp u Ollama, también
-a los que tienen visión.
+Tampoco entra en la cola automática. En la suite secuencial se marca por modelo
+con el chip **Ciber · FAITH**, disponible en los modelos de chat de llama.cpp u
+Ollama, también en los que tienen visión.
+
+### Suite y fichas por modelo
+
+La lista de la suite agrupa por modelo (repositorio de Hugging Face o nombre de
+Ollama): una fila con un chip por benchmark. **Pendientes** y **Seleccionar
+todo** solo marcan el estándar y conservan lo que hayas elegido de herramientas
+y ciber; **Ninguno** lo desmarca todo. Si el modelo está en varios archivos o
+perfiles, la flecha de la fila los despliega para elegir por variante. Los
+resultados siguen la misma regla: una ficha por modelo, con una pestaña por
+benchmark y archivo, y el filtro por categoría abre la pestaña que corresponde.
 
 ### Informe de benchmarks
 

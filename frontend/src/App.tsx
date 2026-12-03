@@ -3,6 +3,7 @@ import {
   Bot,
   Boxes,
   Brain,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -7818,6 +7819,27 @@ const MODALITY_LABELS: Record<string, string> = {
   reranking: t("Reranking"),
 };
 
+type BenchmarkSuiteKind = "standard" | BenchmarkOptionalProtocol;
+
+const BENCHMARK_SUITE_KINDS: BenchmarkSuiteKind[] = ["standard", "tool-calling", "cyber"];
+
+function benchmarkSuiteKind(modality: string): BenchmarkSuiteKind {
+  return modality === "tool-calling" || modality === "cyber" ? modality : "standard";
+}
+
+function benchmarkModelKey(name: string) {
+  return name.trim().toLowerCase();
+}
+
+function distinctArtifactSize(items: Array<{ artifact_hash: string; artifact_size?: number | null }>) {
+  const sizes = new Map(items.map((item) => [item.artifact_hash, Number(item.artifact_size || 0)]));
+  return [...sizes.values()].reduce((total, size) => total + size, 0);
+}
+
+function benchmarkResultKey(run: BenchmarkRun) {
+  return `${run.artifact_hash}|${run.protocol_id}`;
+}
+
 function benchmarkCategory(modality: string) {
   return BENCHMARK_CATEGORIES.find((category) => category.modalities.includes(modality)) ?? BENCHMARK_CATEGORIES[1];
 }
@@ -8111,20 +8133,31 @@ function BenchmarkEfficiencyCharts({ runs }: { runs: BenchmarkRun[] }) {
 }
 
 function BenchmarkModelCard({
-  run, runs, modality, peers, active, rerunning, detailLoading, onRerun, onOpen, onExport, onOpenRun,
+  results, focusKey, peersFor, active, rerunningKey, detailLoading, onRerun: rerun, onOpen: open, onExport: exportResult, onOpenRun,
 }: {
-  run: BenchmarkRun;
-  runs: BenchmarkRun[];
-  modality: string;
-  peers: BenchmarkRun[];
+  results: Array<{ run: BenchmarkRun; runs: BenchmarkRun[]; modality: string }>;
+  focusKey: string;
+  peersFor: (modality: string, run: BenchmarkRun) => BenchmarkRun[];
   active: boolean;
-  rerunning: boolean;
+  rerunningKey: string;
   detailLoading: boolean;
-  onRerun: () => void;
-  onOpen: () => void;
-  onExport: () => void;
+  onRerun: (run: BenchmarkRun) => void;
+  onOpen: (run: BenchmarkRun) => void;
+  onExport: (run: BenchmarkRun) => void;
   onOpenRun: (id: string) => void;
 }) {
+  const [choice, setChoice] = useState({ focus: focusKey, key: "" });
+  const chosenKey = choice.focus === focusKey ? choice.key : "";
+  const current = results.find((result) => benchmarkResultKey(result.run) === chosenKey)
+    ?? results.find((result) => benchmarkResultKey(result.run) === focusKey)
+    ?? results[0];
+  const { run, runs, modality } = current;
+  const currentKey = benchmarkResultKey(run);
+  const peers = peersFor(modality, run);
+  const rerunning = rerunningKey === currentKey;
+  const onRerun = () => rerun(run);
+  const onOpen = () => open(run);
+  const onExport = () => exportResult(run);
   const info = run.model_info;
   const category = benchmarkCategory(modality);
   const score = Number(run.score ?? run.summary.score ?? 0);
@@ -8161,6 +8194,27 @@ function BenchmarkModelCard({
         <strong>{Math.round(score)}</strong><small>/100</small>
       </div>
     </div>
+    {results.length > 1 && <div className="bmc-results" role="tablist" aria-label={t("Resultados del modelo")}>
+      {results.map((result) => {
+        const key = benchmarkResultKey(result.run);
+        const sameKind = results.filter((other) => other.modality === result.modality).length > 1;
+        const variant = sameKind ? result.run.quantization || result.run.artifact_hash.slice(0, 8) : "";
+        return <button
+          key={key}
+          type="button"
+          role="tab"
+          aria-selected={key === currentKey}
+          className={key === currentKey ? "is-active" : ""}
+          style={{ "--category": benchmarkCategory(result.modality).color } as CSSProperties}
+          title={`${result.run.protocol_name} · ${new Date(result.run.created_at).toLocaleString(locale)}`}
+          onClick={() => setChoice({ focus: focusKey, key })}
+        >
+          <ModalityIcon modality={result.modality} size={13} />
+          <span>{MODALITY_LABELS[result.modality] ?? result.modality}{variant ? <i> · {variant}</i> : null}</span>
+          <b>{result.run.valid ? Math.round(Number(result.run.score ?? result.run.summary.score ?? 0)) : "—"}</b>
+        </button>;
+      })}
+    </div>}
     {info?.summary && <p className="bmc-summary">{info.summary}</p>}
     <div className="bmc-metrics">
       {metrics.map((metric) => {
@@ -8619,10 +8673,9 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const knownCandidateCompletion = useRef<Map<string, boolean>>(new Map());
   const selectionTouched = useRef(false);
   const [suiteInventoryOpen, setSuiteInventoryOpen] = useState(true);
-  const [optionalProtocols, setOptionalProtocols] = useState<Set<BenchmarkOptionalProtocol>>(new Set());
+  const [expandedSuiteRows, setExpandedSuiteRows] = useState<Set<string>>(new Set());
   const [reportAction, setReportAction] = useState<"download" | "publish" | "">("");
   const benchmarkJobs = jobs.filter((job) => job.kind === "benchmark.run").slice(0, 8);
-  const includesCandidate = (item: BenchmarkSuiteCandidate) => !item.optional || optionalProtocols.has(item.optional);
 
   const load = useCallback(async () => {
     try {
@@ -8634,8 +8687,11 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
       const completion = new Map(
         response.suite_candidates.map((item) => [item.candidate_key, Boolean(item.suite_completed)]),
       );
+      const optionalKeys = new Set(
+        response.suite_candidates.filter((item) => item.optional).map((item) => item.candidate_key),
+      );
       const pendingKeys = [...completion]
-        .filter(([key, completed]) => !completed && runnable.get(key))
+        .filter(([key, completed]) => !completed && runnable.get(key) && !optionalKeys.has(key))
         .map(([key]) => key);
       const previousKeys = knownCandidateKeys.current;
       const previousCompletion = knownCandidateCompletion.current;
@@ -8709,16 +8765,14 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   async function startSuite() {
     if (!data) return;
     const selectedCandidates = data.suite_candidates.filter(
-      (item) => includesCandidate(item) && item.runnable !== false && selectedCandidateKeys.has(item.candidate_key),
+      (item) => item.runnable !== false && selectedCandidateKeys.has(item.candidate_key),
     );
     if (!selectedCandidates.length) return;
-    const totalSize = selectedCandidates.reduce(
-      (total, item) => total + Number(item.artifact_size || 0),
-      0,
-    );
+    const totalSize = distinctArtifactSize(selectedCandidates);
+    const modelCount = new Set(selectedCandidates.map((item) => benchmarkModelKey(item.name))).size;
     const optionalCount = (kind: BenchmarkOptionalProtocol) => selectedCandidates.filter((item) => item.optional === kind).length;
     const confirmed = await confirmDialog(
-      t("La suite medirá {length} modelo(s) ({totalSize} en disco). ", { length: selectedCandidates.length, totalSize: bytes(totalSize) })
+      t("La suite medirá {length} modelo(s) ({totalSize} en disco). ", { length: modelCount, totalSize: bytes(totalSize) })
       + t("Incluye {tools} prueba(s) de uso de herramientas y {cyber} de ciberseguridad. ", { tools: optionalCount("tool-calling"), cyber: optionalCount("cyber") })
       + t("Puede tardar muchas horas. Durante todo el proceso el chat, el gateway y los perfiles ")
       + t("no estarán disponibles. MyDGX descargará todos los modelos de memoria, medirá uno por ")
@@ -8920,13 +8974,25 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     const run = runs.find((item) => item.status === "completed" && item.valid) ?? runs[0];
     return { runs, run, modality: modalityOf(run) };
   });
-  const categoryCounts = Object.fromEntries(BENCHMARK_CATEGORIES.map((category) => [
-    category.id,
-    category.id === "all" ? artifactGroups.length : artifactGroups.filter((group) => category.modalities.includes(group.modality)).length,
-  ])) as Record<BenchmarkCategoryId, number>;
   const activeCategory = BENCHMARK_CATEGORIES.find((category) => category.id === benchCategory) ?? BENCHMARK_CATEGORIES[0];
   const inCategory = (modality: string) => activeCategory.id === "all" || activeCategory.modalities.includes(modality);
   const modalityOrder = BENCHMARK_CATEGORIES.flatMap((category) => category.modalities);
+  const modelGroups = Array.from(artifactGroups.reduce((groups, group) => {
+    const key = benchmarkModelKey(group.run.source_id);
+    const results = groups.get(key) ?? [];
+    results.push(group);
+    groups.set(key, results);
+    return groups;
+  }, new Map<string, typeof artifactGroups>()).entries()).map(([key, results]) => ({
+    key,
+    results: results.sort((a, b) => modalityOrder.indexOf(a.modality) - modalityOrder.indexOf(b.modality)
+      || Number(b.run.valid) - Number(a.run.valid)
+      || Number(b.run.score ?? 0) - Number(a.run.score ?? 0)),
+  }));
+  const categoryCounts = Object.fromEntries(BENCHMARK_CATEGORIES.map((category) => [
+    category.id,
+    category.id === "all" ? modelGroups.length : modelGroups.filter((group) => group.results.some((result) => category.modalities.includes(result.modality))).length,
+  ])) as Record<BenchmarkCategoryId, number>;
   const chartModalities = modalityOrder.filter((modality) => inCategory(modality) && (comparableByModality.get(modality)?.length ?? 0) > 0);
   const searchTerms = benchSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matchesSearch = ({ run, modality }: { run: BenchmarkRun; modality: string }) => {
@@ -8939,14 +9005,20 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     ].filter(Boolean).join(" ").toLowerCase();
     return searchTerms.every((term) => haystack.includes(term));
   };
-  const visibleGroups = artifactGroups
-    .filter((group) => inCategory(group.modality) && matchesSearch(group))
+  const visibleGroups = modelGroups
+    .flatMap((group) => {
+      const focus = group.results.find((result) => inCategory(result.modality));
+      return focus && group.results.some(matchesSearch) ? [{ ...group, focus }] : [];
+    })
     .sort((a, b) => {
-      if (benchSort === "name") return shortModelName(a.run).localeCompare(shortModelName(b.run));
-      if (benchSort === "recent") return b.run.created_at.localeCompare(a.run.created_at);
-      return modalityOrder.indexOf(a.modality) - modalityOrder.indexOf(b.modality)
-        || Number(b.run.valid) - Number(a.run.valid)
-        || Number(b.run.score ?? 0) - Number(a.run.score ?? 0);
+      if (benchSort === "name") return shortModelName(a.focus.run).localeCompare(shortModelName(b.focus.run));
+      if (benchSort === "recent") {
+        const latest = (group: typeof a) => group.results.reduce((value, result) => (result.run.created_at > value ? result.run.created_at : value), "");
+        return latest(b).localeCompare(latest(a));
+      }
+      return modalityOrder.indexOf(a.focus.modality) - modalityOrder.indexOf(b.focus.modality)
+        || Number(b.focus.run.valid) - Number(a.focus.run.valid)
+        || Number(b.focus.run.score ?? 0) - Number(a.focus.run.score ?? 0);
     });
   const pendingQueue = data.queue.filter((entry) => entry.status === "pending" || entry.status === "running");
   const activeJob = benchmarkJobs.find((job) => activeJobStatuses.has(job.status));
@@ -8956,45 +9028,86 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const suiteJob = activeSuite
     ? jobs.find((job) => job.id === activeSuite.job_id)
     : undefined;
-  const runnableCandidates = data.suite_candidates.filter((item) => item.runnable !== false);
-  const suiteCandidates = data.suite_candidates.filter(includesCandidate);
+  const suiteCandidates = data.suite_candidates;
   const selectableCandidates = suiteCandidates.filter((item) => item.runnable !== false);
   const selectedSuiteCandidates = selectableCandidates.filter(
     (item) => selectedCandidateKeys.has(item.candidate_key),
   );
-  const pendingSuiteCount = selectableCandidates.filter((item) => !item.suite_completed).length;
-  const blockedSuiteCount = suiteCandidates.length - selectableCandidates.length;
-  const suiteInventory = activeSuite?.items ?? suiteCandidates;
+  const isRunnable = (item: BenchmarkSuiteCandidate | BenchmarkSuiteItem) => !("runnable" in item) || item.runnable !== false;
+  const suiteInventory: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem> = activeSuite?.items ?? suiteCandidates;
+  const suiteRows = Array.from(suiteInventory.reduce((rows, item) => {
+    const name = "model_name" in item ? item.model_name : item.name;
+    const key = benchmarkModelKey(name);
+    const row = rows.get(key) ?? { key, name, items: [] as Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem> };
+    row.items.push(item);
+    rows.set(key, row);
+    return rows;
+  }, new Map<string, { key: string; name: string; items: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem> }>()).values());
+  const pendingSuiteModels = suiteRows.filter((row) => row.items.some((item) => (
+    "suite_completed" in item && !item.suite_completed && !item.optional && isRunnable(item)
+  ))).length;
+  const blockedSuiteModels = suiteRows.filter((row) => !row.items.some(isRunnable)).length;
+  const selectedSuiteModels = suiteRows.filter((row) => row.items.some((item) => selectedCandidateKeys.has(item.candidate_key))).length;
   const suiteSearchTerms = activeSuite ? [] : suiteSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const suiteSearchMatches = suiteCandidates.filter((item) => {
-    const haystack = [item.name, item.variant, item.engine, item.modality, item.protocol_id, item.artifact_hash]
-      .join(" ").toLowerCase();
-    return suiteSearchTerms.every((term) => haystack.includes(term));
-  });
-  const visibleSuiteInventory = suiteSearchTerms.length ? suiteSearchMatches : suiteInventory;
-  const visibleSelectable = suiteSearchTerms.length
-    ? suiteSearchMatches.filter((item) => item.runnable !== false)
-    : runnableCandidates;
-  const replaceVisibleSelection = (keys: string[]) => {
+  const visibleSuiteRows = suiteSearchTerms.length
+    ? suiteRows.filter((row) => {
+      const haystack = [row.name, ...row.items.flatMap((item) => [
+        "variant" in item ? item.variant : "", item.engine, item.modality, item.protocol_id, item.artifact_hash,
+      ])].join(" ").toLowerCase();
+      return suiteSearchTerms.every((term) => haystack.includes(term));
+    })
+    : suiteRows;
+  const visibleCandidates = visibleSuiteRows.flatMap((row) => row.items)
+    .filter((item): item is BenchmarkSuiteCandidate => !("position" in item));
+  const updateSuiteSelection = (scope: BenchmarkSuiteCandidate[], add: BenchmarkSuiteCandidate[]) => {
     selectionTouched.current = true;
-    if (!suiteSearchTerms.length) {
-      setSelectedCandidateKeys(new Set(keys));
-      return;
-    }
-    const visibleKeys = new Set(visibleSelectable.map((item) => item.candidate_key));
+    const scopeKeys = new Set(scope.map((item) => item.candidate_key));
     setSelectedCandidateKeys((current) => new Set([
-      ...[...current].filter((key) => !visibleKeys.has(key)),
-      ...keys,
+      ...[...current].filter((key) => !scopeKeys.has(key)),
+      ...add.filter(isRunnable).map((item) => item.candidate_key),
     ]));
   };
-  const optionalSuiteOptions: Array<{ id: BenchmarkOptionalProtocol; label: string; hint: string }> = [
-    { id: "tool-calling", label: t("Incluir uso de herramientas"), hint: t("Añade tool-eval-bench a cada modelo de chat (unos 12 min por modelo)") },
-    { id: "cyber", label: t("Incluir ciberseguridad"), hint: t("Añade FAITH a cada modelo de chat (más de una hora por modelo)") },
-  ];
-  const suiteTotalSize = (activeSuite ? suiteInventory : selectedSuiteCandidates).reduce(
-    (total, item) => total + Number(item.artifact_size || 0),
-    0,
+  const visibleStandard = visibleCandidates.filter((item) => !item.optional);
+  const suiteKindLabel = (kind: BenchmarkSuiteKind, items: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem>) => (
+    kind === "tool-calling" ? t("Herramientas")
+      : kind === "cyber" ? t("Ciber · FAITH")
+        : [...new Set(items.map((item) => benchmarkCategory(item.modality).label))].join(" · ")
   );
+  const suiteKindHint = (kind: BenchmarkSuiteKind) => (
+    kind === "tool-calling" ? t("tool-eval-bench · unos 12 min por modelo")
+      : kind === "cyber" ? t("FAITH · más de una hora por modelo")
+        : t("Protocolo estándar de su tipo")
+  );
+  const renderSuiteChips = (items: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem>) => BENCHMARK_SUITE_KINDS.map((kind) => {
+    const kindItems = items.filter((item) => benchmarkSuiteKind(item.modality) === kind);
+    if (!kindItems.length) return null;
+    const label = suiteKindLabel(kind, kindItems);
+    const icon = kind === "cyber" ? <ShieldCheck size={12} /> : kind === "tool-calling" ? <Wrench size={12} /> : <ModalityIcon modality={kindItems[0].modality} size={12} />;
+    if (activeSuite) {
+      const statuses = kindItems.map((item) => ("status" in item ? item.status : "pending"));
+      const status = statuses.find((value) => value === "running" || value === "loading")
+        ?? statuses.find((value) => value === "failed")
+        ?? (statuses.every((value) => value === "completed") ? "completed" : statuses.every((value) => value === "pending") ? "pending" : "running");
+      return <span key={kind} className={`bpm-chip status-${status}`} title={suiteKindHint(kind)}>
+        {status === "completed" ? <CheckCircle2 size={12} /> : status === "failed" ? <TriangleAlert size={12} /> : icon}{label}
+      </span>;
+    }
+    const candidates = kindItems.filter((item): item is BenchmarkSuiteCandidate => !("position" in item));
+    const runnable = candidates.filter(isRunnable);
+    const selected = runnable.filter((item) => selectedCandidateKeys.has(item.candidate_key)).length;
+    const done = candidates.every((item) => item.suite_completed);
+    const allSelected = runnable.length > 0 && selected === runnable.length;
+    return <button
+      key={kind}
+      type="button"
+      className={`bpm-chip${allSelected ? " is-on" : selected ? " is-partial" : ""}${done ? " is-done" : ""}`}
+      aria-pressed={allSelected}
+      disabled={!runnable.length}
+      title={!runnable.length ? candidates[0]?.blocked_reason : `${suiteKindHint(kind)}${done ? ` · ${t("Ya medido")}` : ""}`}
+      onClick={() => updateSuiteSelection(candidates, allSelected ? [] : runnable)}
+    >{allSelected || selected ? <Check size={12} /> : icon}{label}{done ? <CheckCircle2 className="bpm-chip-done" size={11} /> : null}</button>;
+  });
+  const suiteTotalSize = distinctArtifactSize(activeSuite ? suiteInventory : selectedSuiteCandidates);
   const suiteHasEstimatedSize = !activeSuite && selectedSuiteCandidates.some(
     (item) => item.artifact_size_estimated,
   );
@@ -9090,8 +9203,8 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
             </p>
           </div>
           <div className="benchmark-pipeline-stat">
-            <strong>{activeSuite ? `${activeSuite.completed_models}/${activeSuite.total_models}` : selectedSuiteCandidates.length}</strong>
-            <small>{activeSuite ? t("modelos procesados") : t("seleccionados · {count} pendientes", { count: pendingSuiteCount })}</small>
+            <strong>{activeSuite ? `${activeSuite.completed_models}/${activeSuite.total_models}` : selectedSuiteModels}</strong>
+            <small>{activeSuite ? t("pruebas procesadas") : t("modelos · {tests} pruebas · {count} pendientes", { tests: selectedSuiteCandidates.length, count: pendingSuiteModels })}</small>
             <span>{suiteHasEstimatedSize ? "≈ " : ""}{bytes(suiteTotalSize)}{suiteHasEstimatedSize ? t(" (incluye estimaciones)") : t(" en disco")}</span>
           </div>
         </div>
@@ -9138,17 +9251,17 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
               <ChevronRight className={Boolean(activeSuite) || suiteInventoryOpen ? "is-open" : ""} size={15} />
               {Boolean(activeSuite) || suiteInventoryOpen
                 ? t("Ocultar modelos")
-                : t("Mostrar {length} modelos", { length: suiteInventory.length })}
+                : t("Mostrar {length} modelos", { length: suiteRows.length })}
             </span>
-            <small>{t("{selected} de {total}", { selected: activeSuite ? suiteInventory.length : selectedSuiteCandidates.length, total: suiteInventory.length })} · {suiteHasEstimatedSize ? "≈ " : ""}{bytes(suiteTotalSize)}</small>
+            <small>{t("{selected} de {total}", { selected: activeSuite ? suiteRows.length : selectedSuiteModels, total: suiteRows.length })} · {suiteHasEstimatedSize ? "≈ " : ""}{bytes(suiteTotalSize)}</small>
           </summary>
           <div>
             {!activeSuite && suiteInventory.length > 0 && <div className="benchmark-pipeline-selection">
               <span>
-                {selectedSuiteCandidates.length}{" "}{t("seleccionados ·")}{" "}{t("{count} pendientes", { count: pendingSuiteCount })}
-                {blockedSuiteCount ? t(" · {blockedSuiteCount} sin runtime activo", { blockedSuiteCount: blockedSuiteCount }) : ""}
+                {selectedSuiteModels}{" "}{t("seleccionados ·")}{" "}{t("{count} pendientes", { count: pendingSuiteModels })}
+                {blockedSuiteModels ? t(" · {blockedSuiteCount} sin runtime activo", { blockedSuiteCount: blockedSuiteModels }) : ""}
               </span>
-              <label className={`benchmark-search${searchStateClass(suiteSearch, suiteSearchMatches.length)}`} data-count={searchCountLabel(suiteSearch, suiteSearchMatches.length)}>
+              <label className={`benchmark-search${searchStateClass(suiteSearch, visibleSuiteRows.length)}`} data-count={searchCountLabel(suiteSearch, visibleSuiteRows.length)}>
                 <Search size={14} />
                 <input
                   type="search"
@@ -9161,76 +9274,75 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                 {suiteSearch && <button type="button" onClick={() => setSuiteSearch("")} aria-label={t("Limpiar búsqueda")}><X size={13} /></button>}
               </label>
               <div>
-                <button type="button" onClick={() => replaceVisibleSelection(
-                  visibleSelectable.filter((item) => !item.suite_completed).map((item) => item.candidate_key),
+                <button type="button" title={t("Estándar de los modelos sin medir; conserva herramientas y ciber")} onClick={() => updateSuiteSelection(
+                  visibleStandard, visibleStandard.filter((item) => !item.suite_completed),
                 )}>{t("Pendientes")}</button>
-                <button type="button" onClick={() => replaceVisibleSelection(
-                  visibleSelectable.map((item) => item.candidate_key),
+                <button type="button" title={t("Estándar de todos los modelos; conserva herramientas y ciber")} onClick={() => updateSuiteSelection(
+                  visibleStandard, visibleStandard,
                 )}>{t("Seleccionar todo")}</button>
-                <button type="button" onClick={() => replaceVisibleSelection([])}>{t("Ninguno")}</button>
+                <button type="button" onClick={() => updateSuiteSelection(visibleCandidates, [])}>{t("Ninguno")}</button>
               </div>
             </div>}
-            {visibleSuiteInventory.length ? visibleSuiteInventory.map((item) => {
-              const status = "status" in item ? item.status : "pending";
-              const blocked = "runnable" in item && item.runnable === false;
-              const completedBefore = "suite_completed" in item && Boolean(item.suite_completed);
-              return <div
-                className={`benchmark-pipeline-model status-${status}${blocked ? " is-blocked" : ""}${completedBefore ? " is-done" : ""}`}
-                key={item.candidate_key}
-              >
-                {"position" in item
-                  ? <span className="benchmark-pipeline-model-order">{item.position}</span>
-                  : <label
-                      className="benchmark-pipeline-model-check"
-                      title={blocked ? item.blocked_reason : t("Incluir {name}", { name: item.name })}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={blocked}
-                        checked={!blocked && selectedCandidateKeys.has(item.candidate_key)}
-                        onChange={(event) => {
-                          selectionTouched.current = true;
-                          const checked = event.target.checked;
-                          setSelectedCandidateKeys((current) => {
-                            const next = new Set(current);
-                            if (checked) next.add(item.candidate_key);
-                            else next.delete(item.candidate_key);
-                            return next;
-                          });
-                        }}
-                        aria-label={t("Incluir {name} en la suite", { name: item.name })}
-                      />
-                    </label>}
-                <span>
-                  <strong>
-                    {"model_name" in item ? item.model_name : item.name}
-                    {"variant" in item && item.variant ? <i> · {item.variant}</i> : null}
-                  </strong>
-                  <small>
-                    {item.engine} · {item.modality} · {item.artifact_hash.slice(0, 10)}…
-                    {"measured" in item && item.measured ? t(" · benchmark individual existente") : ""}
-                  </small>
-                  {blocked && <small className="benchmark-pipeline-model-blocked">
-                    <TriangleAlert size={11} /> {item.blocked_reason}
-                  </small>}
-                </span>
-                <b title={"artifact_size_estimated" in item && item.artifact_size_estimated
-                  ? t("Estimación de memoria del perfil; el archivo de pesos no está declarado")
-                  : t("Tamaño exacto de los artefactos locales")}>
-                  {"artifact_size_estimated" in item && item.artifact_size_estimated ? "≈ " : ""}
-                  {bytes(item.artifact_size)}
-                </b>
-                <em>
-                  {status === "completed" ? t("Completado")
-                    : status === "running" ? t("Midiendo")
-                      : status === "loading" ? t("Cargando")
-                        : status === "failed" ? t("Falló")
-                          : status === "cancelled" ? t("Cancelado")
-                            : status === "skipped" ? t("Omitido")
-                              : blocked ? t("No disponible")
-                                : completedBefore ? t("Ya medido")
-                                  : t("Pendiente")}
-                </em>
+            {visibleSuiteRows.length ? visibleSuiteRows.map((row) => {
+              const variants = Array.from(row.items.reduce((groups, item) => {
+                const items = groups.get(item.target) ?? [];
+                items.push(item);
+                groups.set(item.target, items);
+                return groups;
+              }, new Map<string, Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem>>()).entries()).map(([target, items]) => {
+                const first = items[0];
+                const variant = "variant" in first && first.variant ? first.variant : "";
+                return { target, items, name: variant, label: variant || `${first.engine} · ${first.artifact_hash.slice(0, 10)}…` };
+              });
+              const blocked = !row.items.some(isRunnable);
+              const blockedReason = row.items.find((item) => "blocked_reason" in item && item.blocked_reason);
+              const selected = row.items.some((item) => selectedCandidateKeys.has(item.candidate_key));
+              const current = row.items.some((item) => "status" in item && (item.status === "running" || item.status === "loading"));
+              const estimated = row.items.some((item) => "artifact_size_estimated" in item && item.artifact_size_estimated);
+              const expanded = expandedSuiteRows.has(row.key);
+              const engines = [...new Set(row.items.map((item) => item.engine))].join(" · ");
+              return <div className={`bpm-model${blocked ? " is-blocked" : ""}${selected && !activeSuite ? " is-selected" : ""}${current ? " is-current" : ""}`} key={row.key}>
+                <div className="bpm-row">
+                  <span className="bpm-main">
+                    <strong title={row.name}>{row.name}</strong>
+                    <small>
+                      {engines}
+                      {variants.length > 1
+                        ? ` · ${t("{count} variantes", { count: variants.length })}`
+                        : variants[0].name ? ` · ${variants[0].name}` : ""}
+                    </small>
+                    {blocked && blockedReason && "blocked_reason" in blockedReason && <small className="benchmark-pipeline-model-blocked">
+                      <TriangleAlert size={11} /> {blockedReason.blocked_reason}
+                    </small>}
+                  </span>
+                  <div className="bpm-chips">{renderSuiteChips(row.items)}</div>
+                  <b title={estimated
+                    ? t("Estimación de memoria del perfil; el archivo de pesos no está declarado")
+                    : t("Tamaño exacto de los artefactos locales")}>
+                    {estimated ? "≈ " : ""}{bytes(distinctArtifactSize(row.items))}
+                  </b>
+                  {variants.length > 1
+                    ? <button
+                        type="button"
+                        className="bpm-expand"
+                        aria-expanded={expanded}
+                        title={expanded ? t("Ocultar variantes") : t("Elegir por variante")}
+                        onClick={() => setExpandedSuiteRows((currentRows) => {
+                          const next = new Set(currentRows);
+                          if (next.has(row.key)) next.delete(row.key);
+                          else next.add(row.key);
+                          return next;
+                        })}
+                      ><ChevronRight className={expanded ? "is-open" : ""} size={14} /></button>
+                    : <span className="bpm-expand-spacer" />}
+                </div>
+                {expanded && variants.map((variant) => <div className="bpm-variant" key={variant.target}>
+                  <span className="bpm-main">
+                    <strong title={variant.label}>{variant.label}</strong>
+                    <small>{variant.items[0].engine} · {variant.items[0].artifact_hash.slice(0, 10)}… · {bytes(distinctArtifactSize(variant.items))}</small>
+                  </span>
+                  <div className="bpm-chips">{renderSuiteChips(variant.items)}</div>
+                </div>)}
               </div>;
             }) : suiteSearchTerms.length
               ? <div className="benchmark-pipeline-empty"><Search size={18} />{" "}{t("Nada coincide con «{trim}»", { trim: suiteSearch.trim() })}</div>
@@ -9294,35 +9406,6 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
               title={t("Detiene el tráfico del resto de servicios durante cada medición")}
               onClick={() => setStrictIsolation((current) => !current)}
             ><ShieldCheck size={14} />{t("Aislamiento estricto")}</button>
-            {optionalSuiteOptions.map((option) => {
-              const ready = Boolean(data.optional_runners?.[option.id]);
-              const enabled = ready && optionalProtocols.has(option.id);
-              return <button
-                key={option.id}
-                type="button"
-                className={`benchmark-toggle${enabled ? " is-on" : ""}`}
-                aria-pressed={enabled}
-                disabled={!ready}
-                title={ready ? option.hint : t("Instálalo desde Componentes para poder incluirlo")}
-                onClick={() => {
-                  const enabling = !optionalProtocols.has(option.id);
-                  setOptionalProtocols((current) => {
-                    const next = new Set(current);
-                    if (enabling) next.add(option.id);
-                    else next.delete(option.id);
-                    return next;
-                  });
-                  if (enabling) {
-                    setSelectedCandidateKeys((current) => new Set([
-                      ...current,
-                      ...runnableCandidates
-                        .filter((item) => item.optional === option.id && !item.suite_completed)
-                        .map((item) => item.candidate_key),
-                    ]));
-                  }
-                }}
-              >{option.id === "cyber" ? <ShieldCheck size={14} /> : <Wrench size={14} />}{option.label}</button>;
-            })}
           </div>}
           {activeSuite
             ? <button
@@ -9419,18 +9502,17 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         </div>}
       />
       {visibleGroups.length ? <div className="benchmark-model-grid">
-        {visibleGroups.map(({ runs, run, modality }) => <BenchmarkModelCard
-          key={`${run.artifact_hash}|${run.protocol_id}`}
-          run={run}
-          runs={runs}
-          modality={modality}
-          peers={comparableByModality.get(modality) ?? [run]}
+        {visibleGroups.map(({ key, results, focus }) => <BenchmarkModelCard
+          key={key}
+          results={results}
+          focusKey={benchmarkResultKey(focus.run)}
+          peersFor={(modality, run) => comparableByModality.get(modality) ?? [run]}
           active={Boolean(data.active)}
-          rerunning={rerunningArtifact === `${run.artifact_hash}|${run.protocol_id}`}
+          rerunningKey={rerunningArtifact}
           detailLoading={detailLoading}
-          onRerun={() => void rerunBenchmark(run)}
-          onOpen={() => void openRun(run.id)}
-          onExport={() => void exportRun(run.id)}
+          onRerun={(run) => void rerunBenchmark(run)}
+          onOpen={(run) => void openRun(run.id)}
+          onExport={(run) => void exportRun(run.id)}
           onOpenRun={(id) => void openRun(id)}
         />)}
       </div> : <Empty icon={<Gauge />} title={!artifactGroups.length ? t("Todavía no hay benchmarks") : searchTerms.length ? t("Nada coincide con «{trim}»", { trim: benchSearch.trim() }) : t("Sin modelos en esta categoría")} text={searchTerms.length ? t("Prueba con otro término o cambia de categoría.") : t("Selecciona un modelo y ejecuta la suite reproducible.")} />}

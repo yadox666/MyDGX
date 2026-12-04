@@ -7939,8 +7939,9 @@ function metricRelative(metric: BenchmarkMetric, value: number | null, peers: Ar
 }
 
 function shortModelName(run: BenchmarkRun) {
-  let name = (run.model_info?.name || run.source_id.split("/").pop() || run.source_id).replace(/^ARTIFEX · /, "");
-  name = name.split("/").pop() || name;
+  // The repository id is the real name; model_info.name can be a profile label or alias.
+  let name = run.source_id.split("/").pop() || run.model_info?.name || run.source_id;
+  name = name.replace(/\.(safetensors|gguf)$/i, "");
   // Requantizers name repos "<original author>_<model>"; the base_model says who that author is.
   const authors = (run.model_info?.base_model ?? "").split(",").map((item) => item.trim().split("/")[0]).filter(Boolean);
   const author = authors.find((item) => name.toLowerCase().startsWith(`${item.toLowerCase()}_`) || name.toLowerCase().startsWith(`${item.toLowerCase()}.`));

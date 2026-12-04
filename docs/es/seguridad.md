@@ -77,7 +77,9 @@ Una app solo se ejecuta si cumple todas estas condiciones:
 
 Se lanza con un entorno mínimo, sin `HF_TOKEN` ni claves de MyDGX, y su salida va
 a `logs/apps/`. Si se cancela o supera el tiempo máximo, se detiene su grupo de
-procesos completo.
+procesos completo. Con linger, `start` y `restart` corren en una unidad
+transitoria del systemd del usuario (mismo usuario, sin privilegios extra), así
+que la app no hereda el endurecimiento de `mydgx.service`, como `PrivateTmp`.
 
 ## Secretos y logs
 

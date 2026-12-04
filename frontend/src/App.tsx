@@ -177,6 +177,7 @@ type ModelMetricsResponse = {
 type Overview = {
   metrics: Metrics;
   running_profiles?: Array<{ id: string; name: string; app: string; models?: string[] }>;
+  restoring_profiles?: string[];
   web_apps?: WebApp[];
   host: {
     hostname: string;
@@ -2138,12 +2139,21 @@ function jobNextStep(job: Job): string {
   return t("MyDGX continuará con la siguiente etapa y registrará aquí el resultado.");
 }
 
-function SidebarOperations({ jobs }: { jobs: Job[] }) {
+function SidebarOperations({ jobs, restoring = [] }: { jobs: Job[]; restoring?: string[] }) {
   const active = jobs.filter((job) => activeJobStatuses.has(job.status)).slice(0, 2);
-  if (!active.length) return null;
+  if (!active.length && !restoring.length) return null;
   return (
     <section className="sidebar-operations" aria-label={t("Operaciones en curso")}>
-      <div className="sidebar-operations-title"><Activity size={12} /><span>{t("EN CURSO")}</span><strong>{active.length}</strong></div>
+      <div className="sidebar-operations-title"><Activity size={12} /><span>{t("EN CURSO")}</span><strong>{active.length + restoring.length}</strong></div>
+      {restoring.map((name) => (
+        <div className="sidebar-operation" key={`restore:${name}`}>
+          <div>
+            <RefreshCw size={12} className="spin" />
+            <span><strong>{t("Restaurando perfil")}</strong><small>{name}</small></span>
+          </div>
+          <div className="sidebar-operation-progress indeterminate"><span /></div>
+        </div>
+      ))}
       {active.map((job) => (
         <div className={`sidebar-operation ${job.kind === "benchmark.suite" ? "benchmark-suite-operation" : ""}`} key={job.id}>
           <div>
@@ -3249,6 +3259,162 @@ function SectionHeading({
   );
 }
 
+type EnergyTotals = { kwh: number; cost: number; covered_hours: number; average_watts: number };
+type EnergyAmount = { kwh: number; cost: number };
+type EnergySettings = { price_per_kwh: number; currency: string; rest_watts: number; efficiency: number };
+type EnergyReport = {
+  settings: EnergySettings;
+  current: { gpu_watts: number | null; wall_watts: number | null };
+  today: EnergyTotals;
+  week: EnergyTotals;
+  month: EnergyTotals & { label: string; coverage: number; to_date: EnergyAmount; projected: EnergyAmount };
+  monthly_estimate: EnergyAmount;
+  days: Array<EnergyTotals & { day: string }>;
+};
+
+function energyMoney(value: number, currency: string) {
+  return `${value.toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+}
+
+function energyKwh(value: number) {
+  return `${value.toLocaleString(locale, { maximumFractionDigits: value < 10 ? 2 : 1 })} kWh`;
+}
+
+function EnergySection() {
+  const [report, setReport] = useState<EnergyReport | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => api<EnergyReport>("/api/energy").then((next) => {
+    setReport(next);
+    setError("");
+  }).catch((exc: Error) => setError(exc.message)), []);
+  useEffect(() => {
+    const first = window.setTimeout(() => void load(), 0);
+    const timer = window.setInterval(() => void load(), 60_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [load]);
+  if (!report) {
+    return error ? <section className="energy-section"><div className="telemetry-history-error"><TriangleAlert size={14} />{error}<button onClick={() => void load()}>{t("Reintentar")}</button></div></section> : null;
+  }
+  const { settings, current, today, month, monthly_estimate: estimate, week } = report;
+  const money = (value: number) => energyMoney(value, settings.currency);
+  const chart = report.days.map((day) => ({
+    day: new Date(`${day.day}T12:00:00`).toLocaleDateString(locale, { day: "numeric", month: "short" }),
+    cost: day.cost,
+    kwh: day.kwh,
+  }));
+  return (
+    <section className="energy-section">
+      <SectionHeading eyebrow={t("ESTIMACIÓN EN EL ENCHUFE")} title={t("Consumo eléctrico")} />
+      <div className="energy-stats">
+        <Card className="energy-stat">
+          <small><Zap size={14} />{" "}{t("Ahora")}</small>
+          <strong>{current.wall_watts == null ? "—" : `${current.wall_watts.toFixed(0)} W`}</strong>
+          <span>{current.gpu_watts == null ? t("GPU sin datos") : t("GPU {value} W", { value: current.gpu_watts.toFixed(1) })}</span>
+        </Card>
+        <Card className="energy-stat">
+          <small>{t("Hoy")}</small>
+          <strong>{money(today.cost)}</strong>
+          <span>{energyKwh(today.kwh)}</span>
+        </Card>
+        <Card className="energy-stat">
+          <small>{t("Este mes hasta hoy")}</small>
+          <strong>{money(month.to_date.cost)}</strong>
+          <span title={t("Horas con telemetría frente a horas transcurridas del mes; el resto se estima con la media")}>{energyKwh(month.to_date.kwh)} · {t("{pct} % medido", { pct: Math.round(month.coverage * 100) })}</span>
+        </Card>
+        <Card className="energy-stat">
+          <small>{t("Previsión del mes")}</small>
+          <strong>{money(month.projected.cost)}</strong>
+          <span>{energyKwh(month.projected.kwh)}</span>
+        </Card>
+        <Card className="energy-stat">
+          <small>{t("Coste mensual al ritmo de 7 días")}</small>
+          <strong>{money(estimate.cost)}</strong>
+          <span>{t("{kwh} · media {watts} W", { kwh: energyKwh(estimate.kwh), watts: week.average_watts.toFixed(0) })}</span>
+        </Card>
+      </div>
+      {chart.length > 1 && <Card className="energy-chart">
+        <div className="telemetry-chart-head"><div><i />{t("Coste por día")}</div><small>{t("Últimos {count} días", { count: chart.length })}</small></div>
+        <ResponsiveContainer width="100%" height={170}>
+          <BarChart data={chart} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+            <XAxis dataKey="day" tick={{ fontSize: 11 }} interval="preserveStartEnd" />
+            <YAxis tick={{ fontSize: 11 }} width={44} />
+            <Tooltip
+              contentStyle={{ background: "var(--surface-raised)", border: "1px solid var(--border)", borderRadius: 8 }}
+              formatter={(value, _name, item) => [`${money(Number(value))} · ${energyKwh(Number((item.payload as { kwh: number }).kwh))}`, t("Coste")]}
+            />
+            <Bar dataKey="cost" fill="#f0a22e" radius={[3, 3, 0, 0]} />
+          </BarChart>
+        </ResponsiveContainer>
+      </Card>}
+      <p className="telemetry-retention-note">
+        {t("Estimación: (potencia de la GPU + {rest} W del resto del equipo) / {efficiency} % de eficiencia de la fuente, a {price} por kWh. El precio y la calibración se cambian en Configuración; con un enchufe medidor el error baja a ±5 %.", {
+          rest: settings.rest_watts.toFixed(0),
+          efficiency: Math.round(settings.efficiency * 100),
+          price: money(settings.price_per_kwh),
+        })}
+      </p>
+    </section>
+  );
+}
+
+function EnergySettingsCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [draft, setDraft] = useState<Record<keyof EnergySettings, string> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const fill = (settings: EnergySettings) => setDraft({
+    price_per_kwh: String(settings.price_per_kwh),
+    currency: settings.currency,
+    rest_watts: String(settings.rest_watts),
+    efficiency: String(Math.round(settings.efficiency * 100)),
+  });
+  useEffect(() => {
+    api<EnergyReport>("/api/energy").then((report) => fill(report.settings)).catch((error) => notify(error.message, true));
+  }, [notify]);
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!draft) return;
+    const number = (value: string) => Number(value.replace(",", "."));
+    setBusy(true);
+    try {
+      const report = await api<EnergyReport>("/api/energy/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          price_per_kwh: number(draft.price_per_kwh),
+          currency: draft.currency.trim(),
+          rest_watts: number(draft.rest_watts),
+          efficiency: number(draft.efficiency) / 100,
+        }),
+      });
+      fill(report.settings);
+      notify(t("Precio y calibración guardados; el coste se recalcula con ellos, también el de días anteriores."));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Card className="gateway-settings">
+    <div className="gateway-settings-head">
+      <div><Zap size={17} /><span><strong>{t("Coste de la electricidad")}</strong><small>{t("Precio del kWh de tu factura y calibración para pasar de la potencia de la GPU al consumo del equipo en el enchufe.")}</small></span></div>
+    </div>
+    {draft && <form onSubmit={save}>
+      <label>{t("Precio del kWh")}<input inputMode="decimal" required value={draft.price_per_kwh} onChange={(event) => setDraft({ ...draft, price_per_kwh: event.target.value })} /></label>
+      <label>{t("Moneda")}<input maxLength={4} required value={draft.currency} onChange={(event) => setDraft({ ...draft, currency: event.target.value })} /></label>
+      <label>{t("Resto del equipo (W)")}<input inputMode="decimal" required value={draft.rest_watts} onChange={(event) => setDraft({ ...draft, rest_watts: event.target.value })} /></label>
+      <label>{t("Eficiencia de la fuente (%)")}<input inputMode="decimal" required value={draft.efficiency} onChange={(event) => setDraft({ ...draft, efficiency: event.target.value })} /></label>
+      <div className="gateway-actions">
+        <small>{t("Para calibrar con un enchufe medidor: en reposo, ajusta el resto del equipo hasta que «Ahora» coincida con el medidor.")}</small>
+        <button className="button primary" type="submit" disabled={busy}>{t("Guardar")}</button>
+      </div>
+    </form>}
+  </Card>;
+}
+
 function ActivitySection({ eyebrow, title, total, active, children }: {
   eyebrow: string;
   title: string;
@@ -3817,6 +3983,8 @@ function Dashboard({
         </div>
         <p className="telemetry-retention-note">{t("Las muestras se conservan en SQLite durante")}{" "}{modelMetrics.retention_hours || 168}{" "}{t("horas. Las tasas de red y disco se calculan entre muestras consecutivas.")}</p>
       </section>
+
+      <EnergySection />
 
       <section className="model-telemetry-section">
         <SectionHeading eyebrow={t("POR MODELO · ÚLTIMA HORA")} title={t("Consumo de inferencia")} />
@@ -5082,6 +5250,7 @@ function ModelsView({
                   badges={<>
                     {loadedBy.filter((owner) => owner !== "Ollama").map((owner) => <span className={`badge runtime ${owner === "Quick" ? "quick" : ""}`} key={owner}>{owner}</span>)}
                     {Boolean(model.assistant) && <span className="badge assistant"><Bot size={11} />{" "}{t("Chatbot")}</span>}
+                    {Boolean(model.assistant) && !loaded && <span className="badge" title={t("Ollama lo carga con el primer mensaje del chat y lo libera tras unos minutos sin uso; ahora no ocupa memoria")}>{t("En espera · no está en memoria")}</span>}
                     {Boolean(model.persistent) && <span className="badge">{t("Default")}</span>}
                     <UncensoredBadge name={name} />
                     {model.health ? <ModelHealthBadge health={model.health as ModelHealth} /> : null}
@@ -6251,12 +6420,17 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
     data?.runtime.profile_ids?.includes(profile.id)
     || (data?.runtime.running && data?.runtime.profile_id === profile.id)
   );
+  const profileIsRestoring = (profile: Profile) => Boolean(
+    data?.runtime.boot_restore?.state === "restoring"
+    && data.runtime.boot_restore.pending.includes(profile.name)
+    && !profileIsRunning(profile)
+  );
   const byFavorite = (left: Profile, right: Profile) => Number(Boolean(right.favorite)) - Number(Boolean(left.favorite));
   const profileCategoriesOf = (profile: Profile) => profileCategories(profile.models);
   const visibleProfiles = searchedProfiles.filter((profile) => profileCategory === "all" || profileCategoriesOf(profile).includes(profileCategory));
   const profileFilterText = [profileSearch, profileCategory === "all" ? "" : profileCategory].join(" ");
-  const activeProfiles = visibleProfiles.filter(profileIsRunning).sort(byFavorite);
-  const availableProfiles = visibleProfiles.filter((profile) => !profileIsRunning(profile)).sort(byFavorite);
+  const activeProfiles = visibleProfiles.filter((profile) => profileIsRunning(profile) || profileIsRestoring(profile)).sort(byFavorite);
+  const availableProfiles = visibleProfiles.filter((profile) => !profileIsRunning(profile) && !profileIsRestoring(profile)).sort(byFavorite);
 
   function renderProfileCard(profile: Profile) {
     if (!data) return null;
@@ -6284,8 +6458,10 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
       && ["queued", "running", "cancelling"].includes(job.status)
     ));
     const requestedJob = jobs.find((job) => job.id === requestedStarts[profile.id]);
+    const restoring = profileIsRestoring(profile);
     const preparing = Boolean(
       startJob
+      || restoring
       || (
         requestedStarts[profile.id]
         && (!requestedJob || ["queued", "running", "cancelling"].includes(requestedJob.status))
@@ -6312,6 +6488,7 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
             {profile.recipe_id ? <span className="badge" title={profile.recipe_modified ? t("Receta editada: las versiones nuevas no se aplican solas para no perder tus cambios") : t("Receta: se actualiza sola mientras no la edites")}>{t("Receta")} · v{profile.recipe_version}{profile.recipe_modified ? ` · ${t("editada")}` : ""}</span> : null}
             {profile.active ? <span className="badge live">{t("Predeterminado")}</span> : null}
             {running ? <span className="badge running">{t("Cargado")}</span> : null}
+            {restoring ? <span className="badge warning" title={t("MyDGX lo está volviendo a cargar tras el arranque")}><RefreshCw className="spin" size={11} />{" "}{t("Restaurando…")}</span> : null}
             {profile.grounding_prompt_models ? <span className="badge grounding" title={t("{count} modelo(s) de chat reciben el prompt anti-alucinación cuando la petición no trae mensaje de sistema", { count: profile.grounding_prompt_models })}>{t("Anti-alucinación")}</span> : null}
             {profile.cpu_affinity === "efficiency" ? <span className="badge cpu-affinity" title={t("Experimental: llama.cpp y Privacy Filter corren solo en los núcleos de eficiencia para generar menos calor")}>{t("Núcleos de eficiencia")}</span> : null}
             {profile.chat_template_pin ? <span
@@ -6928,11 +7105,13 @@ type ComfyUIModel = {
   name: string;
   license: string;
   gated: boolean;
+  uncensored?: boolean;
   size_gb: number;
   seconds: number;
   description: Partial<Record<"es" | "en", string>>;
   installed: boolean;
   downloadable: boolean;
+  loaded?: boolean;
 };
 
 type ComfyUIModels = {
@@ -6940,6 +7119,7 @@ type ComfyUIModels = {
   default: string;
   selected: string;
   active: string;
+  preloading?: boolean;
   models: ComfyUIModel[];
 };
 
@@ -6947,13 +7127,13 @@ function comfyUIModelsCopy(kind: "image" | "video") {
   return kind === "image"
     ? {
       title: t("Modelo de imagen"),
-      help: t("El modelo elegido responde como comfyui-image en el gateway, en Open WebUI y en el Laboratorio IA. ComfyUI lo carga al generar; al cambiarlo se libera la memoria del anterior."),
+      help: t("El modelo en uso responde como comfyui-image en el gateway, en Open WebUI y en el Laboratorio IA. MyDGX lo precarga al arrancar ComfyUI si hay memoria libre; si no, se carga al generar. Al cambiarlo se libera la memoria del anterior y se precarga el nuevo."),
       chosen: (name: string) => t("{name} genera ahora las imágenes de comfyui-image", { name }),
       seconds: (value: number) => t("~{value} s por imagen", { value }),
     }
     : {
       title: t("Modelo de vídeo"),
-      help: t("El modelo elegido responde como comfyui-video en el gateway, en Open WebUI y en el Laboratorio IA. ComfyUI lo carga al generar; al cambiarlo se libera la memoria del anterior."),
+      help: t("El modelo en uso responde como comfyui-video en el gateway, en Open WebUI y en el Laboratorio IA. MyDGX lo precarga al arrancar ComfyUI si hay memoria libre; si no, se carga al generar. Al cambiarlo se libera la memoria del anterior y se precarga el nuevo."),
       chosen: (name: string) => t("{name} genera ahora los vídeos de comfyui-video", { name }),
       seconds: (value: number) => t("~{value} s por clip", { value }),
     };
@@ -7025,11 +7205,37 @@ function ComfyUIModelsPanel({ kind, notify }: { kind: "image" | "video"; notify:
     }
   }
 
+  async function release() {
+    if (!await confirmDialog(t("¿Liberar la memoria de ComfyUI? Se descargan todos sus modelos, de imagen y de vídeo, y no se vuelven a precargar hasta que ComfyUI se reinicie o cambies de modelo."), { tone: "danger", confirmLabel: t("Liberar memoria") })) return;
+    setBusy("release");
+    try {
+      await api(`/api/models/comfyui/release`, { method: "POST" });
+      notify(t("Memoria de ComfyUI liberada"));
+      await load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const preloading = Boolean(data?.preloading);
+  useEffect(() => {
+    if (!preloading) return;
+    const timer = window.setInterval(() => { void load(); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [preloading, load]);
+
   if (!data?.enabled) return null;
+  const anyLoaded = data.models.some((model) => model.loaded);
   return <>
-    <SectionHeading eyebrow={t("COMFYUI")} title={copy.title} action={<button className="icon-button" onClick={() => void load()} title={t("Comprobar estado")}><RefreshCw size={16} /></button>} />
+    <SectionHeading eyebrow={t("COMFYUI")} title={copy.title} action={<div className="dialog-heading-actions">
+      {anyLoaded && <button className="secondary" disabled={busy !== null} onClick={() => void release()} title={t("ComfyUI solo puede liberar todos sus modelos a la vez")}><Square size={13} />{" "}{busy === "release" ? t("Procesando…") : t("Liberar memoria")}</button>}
+      <button className="icon-button" onClick={() => void load()} title={t("Comprobar estado")}><RefreshCw size={16} /></button>
+    </div>} />
     <Card className="engine-card comfyui-image-models">
       <small>{copy.help}</small>
+      {preloading && <small><RefreshCw className="spin" size={11} />{" "}{t("Precargando los modelos en uso de ComfyUI…")}</small>}
       {data.selected !== data.active && <small className="engine-protection warning"><TriangleAlert size={12} />{" "}{t("El modelo guardado no está completo; mientras tanto se usa {name}.", { name: data.models.find((model) => model.id === data.active)?.name ?? data.active })}</small>}
       <div className="comfyui-image-model-list">
         {data.models.map((model) => {
@@ -7037,7 +7243,7 @@ function ComfyUIModelsPanel({ kind, notify }: { kind: "image" | "video"; notify:
           const progress = downloads[model.id];
           return <div className={`comfyui-image-model${active ? " active" : ""}`} key={model.id}>
             <span>
-              <strong>{model.name}{model.id === data.default && <span className="badge live">{t("Recomendado")}</span>}{active && <span className="badge running">{t("En uso")}</span>}</strong>
+              <strong>{model.name}<UncensoredBadge name={model.name} flagged={model.uncensored} />{model.id === data.default && <span className="badge live">{t("Recomendado")}</span>}{active && <span className="badge running">{t("En uso")}</span>}{model.loaded && <span className="badge live" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("En memoria")}</span>}</strong>
               <small>{model.description[language] || model.description.en || model.description.es}</small>
               <small>{model.license} · {model.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB{model.seconds ? ` · ${copy.seconds(model.seconds)}` : ""}{model.gated ? ` · ${t("requiere HF_TOKEN")}` : ""}</small>
               {progress && <small><RefreshCw className="spin" size={11} />{" "}{translateServerText(progress.message)}</small>}
@@ -8184,6 +8390,7 @@ function BenchmarkModelCard({
         <strong title={run.source_id}>{shortModelName(run)}</strong>
         <div className="bmc-badges">
           <span className={`badge ${run.valid ? "live" : ""}`}>{run.valid ? t("Válido") : run.status}</span>
+          <UncensoredBadge name={`${run.source_id} ${run.model_info?.name ?? ""}`} />
           {run.summary.score_provisional ? <span className="badge" title={modality === "cyber" ? t("Algún caso de FAITH no terminó y cuenta como 0") : t("Con una sola repetición no se puede medir la estabilidad")}>{t("Provisional")}</span> : null}
           {parameterLabel(info) && <span className="badge">{parameterLabel(info)}</span>}
           {run.quantization && <span className="badge">{run.quantization}</span>}
@@ -9326,6 +9533,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                   <span className="bpm-main">
                     <strong title={row.name}>{row.name}</strong>
                     <small>
+                      <UncensoredBadge name={`${row.name} ${row.items.map((item) => item.target).join(" ")}`} />
                       {engines}
                       {variants.length > 1
                         ? ` · ${t("{count} variantes", { count: variants.length })}`
@@ -11444,6 +11652,7 @@ function SettingsView({ config, themePreference, setThemePreference, notify }: {
           <div><Server size={16} /><span><strong>{t("Servicios")}</strong><small>{t("systemd con lista permitida")}</small></span><span className={`badge ${config?.service_control_enabled ? "live" : ""}`}>{config?.service_control_enabled ? t("Activado") : t("Solo lectura")}</span></div>
         </div>
       </Card>
+      <EnergySettingsCard notify={notify} />
       <ClockCapCard notify={notify} />
       <VoiceLibraryCard notify={notify} />
       <ServerSettingsCard notify={notify} />
@@ -11799,12 +12008,28 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   }, [refreshCore, refreshJobs, refreshModels, refreshOverview]);
 
   const runningProfileTotal = overview?.running_profiles?.length ?? 0;
-  const loadedModelTotal = new Set(
+  const restoringProfileTotal = overview?.restoring_profiles?.length ?? 0;
+  const profileNavTotal = runningProfileTotal + restoringProfileTotal;
+  const profileModelTotal = new Set(
     (overview?.running_profiles ?? []).flatMap((profile) => profile.models ?? []).map((name) => name.toLocaleLowerCase()),
   ).size;
+  const ollamaRunning = new Set((models?.running ?? []).map((model) => String(model.name)));
+  const residentModelTotal = models
+    ? models.ollama.filter((model) => Boolean(model.loaded) || ollamaRunning.has(String(model.name))).length
+      + models.huggingface.filter((model) => model.loaded).length
+      + models.runtime_models.length
+      + (models.service_models ?? []).filter((model) => model.running).length
+    : 0;
+  const loadedModelTotal = Math.max(profileModelTotal, residentModelTotal);
   const hasActiveModels = loadedModelTotal > 0 || (models?.running.length ?? 0) > 0;
   const navCounts: Partial<Record<View, { value: number; title: string }>> = {
-    profiles: { value: runningProfileTotal, title: t(runningProfileTotal === 1 ? "{count} perfil levantado" : "{count} perfiles levantados", { count: runningProfileTotal }) },
+    profiles: {
+      value: profileNavTotal,
+      title: [
+        t(runningProfileTotal === 1 ? "{count} perfil levantado" : "{count} perfiles levantados", { count: runningProfileTotal }),
+        restoringProfileTotal ? t("{count} restaurándose: {names}", { count: restoringProfileTotal, names: overview?.restoring_profiles?.join(", ") ?? "" }) : "",
+      ].filter(Boolean).join(" · "),
+    },
     models: { value: loadedModelTotal, title: t(loadedModelTotal === 1 ? "{count} modelo cargado" : "{count} modelos cargados", { count: loadedModelTotal }) },
     benchmarks: { value: pendingBenchmarks, title: t(pendingBenchmarks === 1 ? "{count} benchmark pendiente" : "{count} benchmarks pendientes", { count: pendingBenchmarks }) },
   };
@@ -11860,7 +12085,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
             ) : null}
             <UnifiedMemoryMap models={models} overview={overview} modelMetrics={modelMetrics} compact />
           </div>
-          <SidebarOperations jobs={jobs} />
+          <SidebarOperations jobs={jobs} restoring={overview?.restoring_profiles} />
         </div>
       </aside>
       {menuOpen && <button className="backdrop" onClick={() => setMenuOpen(false)} aria-label={t("Cerrar menú")} />}

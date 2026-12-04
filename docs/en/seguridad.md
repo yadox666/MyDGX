@@ -76,7 +76,9 @@ An app only runs if it meets all of these conditions:
 
 It is launched with a minimal environment, without `HF_TOKEN` or MyDGX keys, and its output goes
 to `logs/apps/`. If it is cancelled or exceeds the maximum time, its entire process
-group is stopped.
+group is stopped. With linger, `start` and `restart` run in a transient unit of the
+user's systemd (same user, no extra privileges), so the app does not inherit the
+`mydgx.service` hardening such as `PrivateTmp`.
 
 ## Secrets and logs
 

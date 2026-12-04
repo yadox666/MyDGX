@@ -374,6 +374,13 @@ and `status`, the last one returning exit code `0` if it is running. MyDGX
 starts it when the profile is ready and stops it when the profile stops. If two loaded
 profiles use the same app, it only stops when the last one stops.
 
+Restarting or deploying MyDGX does not stop apps. With *linger* enabled for the
+MyDGX user (the deploy enables it with `loginctl enable-linger`), `start.sh
+start` runs as the `mydgx-app-<name>.service` unit of the user's systemd,
+outside `mydgx.service`. When MyDGX comes back it adopts the app if
+`start.sh status` returns `0`, so a model that takes minutes to load stays in
+memory. Without *linger*, the app starts as before and restarts with MyDGX.
+
 If the app is what serves the profile's external endpoints (for example,
 tts-lab with `tts-lab` protocol profiles) and those endpoints do not answer yet,
 MyDGX runs `start.sh start` first and waits up to 60 s for them. This way the

@@ -92,6 +92,9 @@ nav button.active { color: var(--accent-strong); background: var(--accent-soft);
 .sidebar-operation b { color: var(--accent-strong); font-size: calc(13px * var(--font-scale)); }
 .sidebar-operation-progress { height: 3px; overflow: hidden; border-radius: 3px; background: var(--surface-soft); }
 .sidebar-operation-progress span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .3s ease; }
+.sidebar-operation-progress.indeterminate span { width: 35%; animation: sidebar-indeterminate 1.4s ease-in-out infinite; }
+@keyframes sidebar-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+@media (prefers-reduced-motion: reduce) { .sidebar-operation-progress.indeterminate span { width: 100%; animation: none; opacity: .5; } }
 .sidebar-operation.benchmark-suite-operation { margin: 0 -3px; padding: 8px 7px 2px; border: 1px solid color-mix(in srgb, var(--blue) 25%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--blue) 6%, var(--surface)); }
 .sidebar-operation.benchmark-suite-operation svg { color: var(--blue); }
 .sidebar-operation.benchmark-suite-operation .sidebar-operation-progress span { background: linear-gradient(90deg, var(--blue), var(--accent)); }
@@ -410,6 +413,14 @@ button.no-fit:disabled { cursor: help; pointer-events: auto; color: var(--text-m
 .recharts-default-tooltip { font-size: calc(13px * var(--font-scale)); }
 .telemetry-retention-note { margin: 0; color: var(--text-muted); font-size: calc(13px * var(--font-scale)); line-height: 1.5; }
 .model-telemetry-section { display: flex; flex-direction: column; gap: 10px; }
+.energy-section { display: flex; flex-direction: column; gap: 10px; }
+.energy-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.energy-stat { min-width: 0; padding: 14px; display: flex; flex-direction: column; gap: 5px; box-shadow: none; }
+.energy-stat small { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: calc(12px * var(--font-scale)); font-weight: 700; text-transform: uppercase; }
+.energy-stat strong { font-size: calc(22px * var(--font-scale)); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.energy-stat span { overflow: hidden; color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); text-overflow: ellipsis; white-space: nowrap; }
+.energy-chart { min-width: 0; padding: 14px 14px 6px; box-shadow: none; }
+.energy-chart .telemetry-chart-head small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); }
 .model-telemetry-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .model-telemetry-card { min-width: 0; padding: 16px; display: flex; flex-direction: column; gap: 11px; box-shadow: none; }
 .model-telemetry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
@@ -2121,6 +2132,7 @@ button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
   .quick-grid { grid-template-columns: 1fr; }
   .telemetry-chart-grid { grid-template-columns: 1fr; }
   .model-telemetry-grid { grid-template-columns: 1fr; }
+  .energy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .catalog-grid { grid-template-columns: 1fr; }
   .spark-search-panel { padding: 15px; }
   .recommendation-filters { grid-template-columns: 1fr; }

@@ -378,6 +378,14 @@ y `status`, este último con código de salida `0` si está en marcha. MyDGX la
 arranca cuando el perfil está listo y la para al detenerlo. Si dos perfiles
 cargados usan la misma app, solo se para cuando se detiene el último.
 
+Reiniciar o desplegar MyDGX no para las apps. Con *linger* activo para el
+usuario de MyDGX (el despliegue lo activa con `loginctl enable-linger`),
+`start.sh start` corre como unidad `mydgx-app-<nombre>.service` del systemd del
+usuario, fuera de `mydgx.service`. Al volver, MyDGX la adopta si
+`start.sh status` devuelve `0`, así que un modelo que tarda minutos en cargar
+sigue en memoria. Sin *linger*, la app se arranca como antes y se reinicia con
+MyDGX.
+
 Si la app es la que sirve los endpoints externos del perfil (por ejemplo,
 tts-lab con perfiles de protocolo `tts-lab`) y esos endpoints aún no responden,
 MyDGX ejecuta antes `start.sh start` y espera hasta 60 s a que respondan. Así el

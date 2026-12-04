@@ -4321,6 +4321,32 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(files(3_000, 9 * 1024**3, 0), set())
         self.assertEqual(files(1_000, 3 * 1024**3, 0), set())
 
+    def test_comfyui_image_and_video_warm_ups_both_count_as_loaded(self) -> None:
+        def run(prompt_id: str, created: int, key: str, filename: str) -> dict[str, object]:
+            return {
+                "status": {"status_str": "success"},
+                "prompt": [0, prompt_id, {"1": {"inputs": {key: filename}}}, {"create_time": created}],
+            }
+
+        history = {
+            "image": run("image", 2_000_000, "unet_name", "z_image_turbo.safetensors"),
+            "video": run("video", 2_100_000, "unet_name", "ltx-2.5.safetensors"),
+        }
+        response = httpx.Response(200, json=history, request=httpx.Request("GET", "http://127.0.0.1:8188/history"))
+        sizes = {"z_image_turbo.safetensors": 12 * 1024**3, "ltx-2.5.safetensors": 40 * 1024**3}
+
+        def files(resident: int) -> set[str]:
+            process = {"kind": "comfyui", "started_at": 1_000, "anon_bytes": resident, "shared_bytes": 0}
+            with (
+                patch.object(main_module, "_comfyui_freed_at", 0),
+                patch("backend.main.httpx.AsyncClient.get", new=AsyncMock(return_value=response)),
+                patch("backend.main.comfyui_component_bytes", side_effect=lambda names: sum(sizes[name] for name in names)),
+            ):
+                return asyncio.run(main_module.comfyui_loaded_model_files([process]))
+
+        self.assertEqual(files(50 * 1024**3), set(sizes))
+        self.assertEqual(files(22 * 1024**3), {"ltx-2.5.safetensors"})
+
     def test_memory_breakdown_attributes_every_byte_of_unified_memory(self) -> None:
         gib = 1024**3
         meminfo = {
@@ -7633,6 +7659,43 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertEqual(main_module.Settings(_env_file=env_file).mydgx_spark_language, "es")
         db.path = original_path
 
+    def test_new_gateway_models_become_public_in_open_webui(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.openwebui_fixture(root)
+            with closing(sqlite3.connect(root / "data" / "webui.db")) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE user (id TEXT PRIMARY KEY, role TEXT, created_at BIGINT);
+                    CREATE TABLE model (
+                        id TEXT PRIMARY KEY, user_id TEXT, base_model_id TEXT, name TEXT, params JSON, meta JSON,
+                        version_id TEXT, is_active BOOLEAN, updated_at BIGINT, created_at BIGINT
+                    );
+                    CREATE TABLE access_grant (
+                        id TEXT PRIMARY KEY, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+                        principal_type TEXT NOT NULL, principal_id TEXT NOT NULL, permission TEXT NOT NULL,
+                        created_at BIGINT NOT NULL,
+                        UNIQUE(resource_type, resource_id, principal_type, principal_id, permission)
+                    );
+                    INSERT INTO user VALUES ('member', 'user', 1), ('admin', 'admin', 2);
+                    INSERT INTO model(id, user_id, name, params, meta, is_active) VALUES ('private', 'admin', 'Private', '{}', '{}', 1);
+                    """
+                )
+                connection.commit()
+
+            shared = main_module.share_openwebui_models({"qwen": "Qwen 3", "private": "Private"}, root)
+            self.assertEqual(shared, ["qwen"])
+            self.assertEqual(main_module.share_openwebui_models({"qwen": "Qwen 3"}, root), [])
+            with closing(sqlite3.connect(root / "data" / "webui.db")) as connection:
+                self.assertEqual(
+                    connection.execute("SELECT user_id, base_model_id, name, is_active FROM model WHERE id='qwen'").fetchone(),
+                    ("admin", None, "Qwen 3", 1),
+                )
+                self.assertEqual(
+                    connection.execute("SELECT resource_id, principal_type, principal_id, permission FROM access_grant").fetchall(),
+                    [("qwen", "user", "*", "read")],
+                )
+
     def test_spark_language_keeps_what_an_open_webui_admin_chose(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -8005,6 +8068,82 @@ class ProfileApiTests(unittest.TestCase):
             self.assertEqual(calls, ["status", "start"])
             self.assertEqual(main_module._runtime_profile_apps["voices"], "tts-lab")
             self.assertEqual(main_module._profile_app_state["tts-lab"]["state"], "running")
+
+    def test_service_shutdown_keeps_profile_apps_but_benchmarks_release_them(self) -> None:
+        action = AsyncMock(return_value=0)
+        with patch.object(main_module, "run_profile_app_action", action), \
+                patch.object(main_module, "save_managed_models"), \
+                patch.object(main_module, "save_desired_profile_ids"), \
+                patch.object(main_module.db, "log"), \
+                patch.dict(main_module._runtime_profile_apps, {"haru-profile": "haru"}, clear=True), \
+                patch.dict(main_module._profile_app_state, {}, clear=True):
+            asyncio.run(main_module.stop_profile_process(preserve_desired=True, keep_apps=True))
+            action.assert_not_called()
+            self.assertEqual(main_module._runtime_profile_apps, {})
+
+            main_module._runtime_profile_apps["haru-profile"] = "haru"
+            asyncio.run(main_module.stop_profile_process(preserve_desired=True))
+            action.assert_awaited_once_with("haru", "stop")
+
+    def test_profile_app_starts_as_user_unit_outside_the_panel_service(self) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        async def fake_exec(*args: str, **_kwargs: object) -> object:
+            calls.append(args)
+            return SimpleNamespace(pid=4242, returncode=0, wait=AsyncMock(return_value=0))
+
+        async def fake_systemctl(_bus: Path, *args: str) -> tuple[int, str]:
+            calls.append(("systemctl", *args))
+            return 0, "inactive" if args[0] == "show" else ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            app_dir = Path(directory) / "haru"
+            app_dir.mkdir()
+            with patch.object(main_module, "ROOT", Path(directory)), \
+                    patch.object(main_module, "profile_app_dir", return_value=app_dir), \
+                    patch.object(main_module, "profile_app_user_bus", return_value=Path("/run/user/1001/bus")), \
+                    patch.object(main_module, "profile_app_systemctl", side_effect=fake_systemctl), \
+                    patch.object(main_module, "profile_app_environment", return_value={"MYDGX_APP_PORT": "8998"}), \
+                    patch.object(main_module.asyncio, "create_subprocess_exec", side_effect=fake_exec):
+                self.assertEqual(asyncio.run(main_module.run_profile_app_action("haru", "start")), 0)
+                self.assertEqual(asyncio.run(main_module.run_profile_app_action("haru", "status")), 0)
+        run = next(call for call in calls if call[0] == "systemd-run")
+        self.assertIn("--unit=mydgx-app-haru.service", run)
+        self.assertIn("--property=RemainAfterExit=yes", run)
+        self.assertIn("--setenv=MYDGX_APP_PORT=8998", run)
+        self.assertEqual(run[-3:], ("/bin/bash", str(app_dir / "start.sh"), "start"))
+        self.assertIn(("systemctl", "stop", "mydgx-app-haru.service"), calls)
+        self.assertEqual(calls[-1], ("/bin/bash", str(app_dir / "start.sh"), "status"))
+
+    def test_profile_app_start_waits_for_a_unit_still_loading(self) -> None:
+        states = iter(["activating", "activating", "active"])
+        calls: list[tuple[str, ...]] = []
+
+        async def fake_systemctl(_bus: Path, *args: str) -> tuple[int, str]:
+            calls.append(args)
+            return 0, next(states) if args[0] == "show" else ""
+
+        exec_mock = AsyncMock()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(main_module, "profile_app_systemctl", side_effect=fake_systemctl), \
+                patch.object(main_module.asyncio, "sleep", AsyncMock()), \
+                patch.object(main_module.asyncio, "create_subprocess_exec", exec_mock):
+            code = asyncio.run(main_module.run_profile_app_unit(
+                "haru", Path(directory), "start", Path("/run/user/1001/bus"), Path(directory) / "haru.log",
+            ))
+        self.assertEqual(code, 0)
+        exec_mock.assert_not_called()
+        self.assertNotIn("stop", [args[0] for args in calls])
+
+    def test_profile_app_user_unit_requires_linger(self) -> None:
+        with patch.object(main_module.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                patch.object(main_module.Path, "is_socket", return_value=True), \
+                patch.object(main_module.Path, "exists", return_value=False):
+            self.assertIsNone(main_module.profile_app_user_bus())
+        with patch.object(main_module.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                patch.object(main_module.Path, "is_socket", return_value=True), \
+                patch.object(main_module.Path, "exists", return_value=True):
+            self.assertEqual(main_module.profile_app_user_bus(), Path(f"/run/user/{os.getuid()}/bus"))
 
     def test_profile_app_waits_for_inference_when_endpoints_answer(self) -> None:
         action = AsyncMock(return_value=0)
@@ -9248,6 +9387,87 @@ class ProfileApiTests(unittest.TestCase):
                 db.path = original_path
 
 
+class EnergyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.original_db = db.path
+        db.path = Path(self.directory.name) / "energy.db"
+        db.initialize()
+        main_module._energy_last_sample_at = None
+
+    def tearDown(self) -> None:
+        db.path = self.original_db
+        main_module._energy_last_sample_at = None
+        self.directory.cleanup()
+
+    def test_gpu_power_becomes_wall_energy_and_cost(self) -> None:
+        now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+        today = main_module.energy_day(now)
+        main_module.add_energy(today, 20 * 24, 86400)
+        report = main_module.energy_report(now)
+        self.assertEqual(report["settings"], main_module.ENERGY_DEFAULTS)
+        self.assertEqual((report["today"]["kwh"], report["today"]["cost"]), (1.333, 0.24))
+        self.assertEqual(report["today"]["average_watts"], 55.6)
+        self.assertEqual(report["monthly_estimate"], {"kwh": 40.56, "cost": 7.3})
+        self.assertEqual(report["days"][-1]["day"], today)
+
+        client = TestClient(main_module.app)
+        payload = {"price_per_kwh": 0.25, "currency": "€", "rest_watts": 30, "efficiency": 0.9}
+        self.assertEqual(client.put("/api/energy/settings", json={**payload, "efficiency": 0.3}).status_code, 422)
+        self.assertEqual(client.put("/api/energy/settings", json={**payload, "currency": "<b>"}).status_code, 422)
+        self.assertEqual(client.put("/api/energy/settings", json=payload).status_code, 200)
+        self.assertEqual(main_module.energy_report(now)["today"]["cost"], 0.33)
+
+    def test_samples_accumulate_and_gaps_count_only_three_intervals(self) -> None:
+        start = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+        for offset, watts in ((0, 36.0), (5, 36.0), (3605, 36.0), (3610, None)):
+            main_module.accumulate_energy({
+                "created_at": (start + timedelta(seconds=offset)).isoformat(), "gpu_power_watts": watts,
+            })
+        row = db.rows("SELECT gpu_wh,covered_seconds FROM energy_daily")[0]
+        self.assertEqual(row["covered_seconds"], 5 + 5 + 15)
+        self.assertAlmostEqual(row["gpu_wh"], 36 * 25 / 3600)
+        main_module.backfill_energy_daily()
+        self.assertEqual(len(db.rows("SELECT * FROM energy_daily")), 1)
+
+
+class LoadedModelsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.original_db = db.path
+        db.path = Path(self.directory.name) / "loaded.db"
+        db.initialize()
+
+    def tearDown(self) -> None:
+        db.path = self.original_db
+        self.directory.cleanup()
+
+    def models(self, cached: list[dict[str, Any]], tts: Optional[dict[str, Any]]) -> dict[str, Any]:
+        async def no_ollama(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise HTTPException(status_code=503, detail="sin Ollama")
+
+        with (
+            patch("backend.main.ollama_payload", new=no_ollama),
+            patch("backend.main.local_hf_models", return_value=cached),
+            patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())),
+            patch("backend.main.whisper_loaded_runtime_models", new=AsyncMock(return_value=[])),
+            patch("backend.main.docling_service_model", new=AsyncMock(return_value=None)),
+            patch("backend.main.managed_tts_health", new=AsyncMock(return_value=tts)),
+            patch("backend.main.resolved_assistant_reference", new=AsyncMock(return_value=None)),
+            patch("backend.main.running_profiles", return_value=[]),
+        ):
+            return asyncio.run(main_module.models())
+
+    def test_the_tts_runtime_model_counts_as_loaded(self) -> None:
+        repo = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+        payload = self.models([{"repo_id": repo}, {"repo_id": "other/model"}], {"status": "ok", "loaded": repo})
+        self.assertEqual({item["repo_id"]: item["loaded_by"] for item in payload["huggingface"] if item["loaded"]}, {repo: ["TTS CUDA"]})
+        self.assertEqual(payload["runtime_models"], [])
+        payload = self.models([], {"status": "ok", "loaded": repo})
+        self.assertEqual([(item["model_id"], item["engine"]) for item in payload["runtime_models"]], [(repo, "tts")])
+        self.assertEqual(self.models([{"repo_id": repo}], None)["huggingface"][0]["loaded"], False)
+
+
 class ComponentInstallerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -9583,6 +9803,39 @@ class ComfyUIImageModelTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"weights")
 
+    def test_preload_runs_the_active_model_on_a_tiny_graph_when_memory_allows(self) -> None:
+        self.install("z-image-turbo")
+        execute = AsyncMock(return_value={})
+        with patch("backend.main.execute_managed_comfyui", execute), \
+                patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
+                patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 30 * 1024**3}):
+            result = asyncio.run(main_module.preload_comfyui_model("image"))
+        self.assertIn("cargado en memoria", result)
+        args, kwargs = execute.call_args
+        self.assertEqual(args[0], "image-generation")
+        self.assertEqual((kwargs["width"], kwargs["height"], kwargs["persist_output"]), (256, 256, False))
+        self.assertEqual(kwargs["spec"]["workflow"], "z-image-turbo-api.json")
+        self.assertTrue(kwargs["fresh_execution"])
+
+        execute.reset_mock()
+        with patch("backend.main.execute_managed_comfyui", execute), \
+                patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
+                patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 10 * 1024**3}):
+            result = asyncio.run(main_module.preload_comfyui_model("image"))
+        self.assertIn("no se precarga", result)
+        execute.assert_not_called()
+
+        weights = main_module.comfyui_choice_weight_files("image", main_module.comfyui_image_choice("z-image-turbo"))
+        with patch("backend.main.execute_managed_comfyui", execute), \
+                patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=weights)):
+            report = asyncio.run(main_module.comfyui_models_report_with_memory("image"))
+            result = asyncio.run(main_module.preload_comfyui_model("image"))
+        self.assertIn("ya estaba en memoria", result)
+        execute.assert_not_called()
+        loaded = {item["id"]: item["loaded"] for item in report["models"]}
+        self.assertTrue(loaded["z-image-turbo"])
+        self.assertFalse(loaded["qwen-image-turbo"])
+
     def test_every_catalog_workflow_is_a_valid_recipe_workflow(self) -> None:
         catalog = main_module.comfyui_image_catalog()
         self.assertEqual(catalog["default"], "z-image-turbo")
@@ -9649,8 +9902,24 @@ class ComfyUIImageModelTests(unittest.TestCase):
         catalog = main_module.comfyui_model_catalog("video")
         self.assertEqual(catalog["default"], "ltx-2.5")
         self.assertEqual(
-            {choice["id"] for choice in catalog["models"]}, {"ltx-2.5", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
+            {choice["id"] for choice in catalog["models"]},
+            {"ltx-2.5", "ltx-2.5-uncensored", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
         )
+        report = main_module.comfyui_models_report("video")
+        self.assertEqual(
+            {model["id"] for model in report["models"] if model["uncensored"]}, {"ltx-2.5-uncensored"},
+        )
+        report = main_module.comfyui_models_report("image")
+        self.assertEqual(
+            {model["id"] for model in report["models"] if model["uncensored"]}, {"qwen-image-uncensored"},
+        )
+        workflow = main_module.comfyui_workflow(
+            "image-generation", "a poster", seed=3, width=768, height=512,
+            spec={"workflow": "qwen-image-2.1-uncensored-turbo-api.json"},
+        )
+        self.assertEqual((workflow["9"]["inputs"]["seed"], workflow["9"]["inputs"]["steps"]), (3, 8))
+        for node_id in ("4", "8"):
+            self.assertEqual((workflow[node_id]["inputs"]["width"], workflow[node_id]["inputs"]["height"]), (768, 512))
         for choice in catalog["models"]:
             if not choice["workflow"]:
                 continue

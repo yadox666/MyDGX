@@ -53,6 +53,57 @@
       ]
     },
     {
+      "id": "ltx-2.5-uncensored",
+      "name": "LTX-2.5 Uncensored v1.1",
+      "workflow": "ltx-2.5-uncensored-t2v-api.json",
+      "license": "LTX-2 Community (derivado; licencia del repositorio no declarada)",
+      "uncensored": true,
+      "size_gb": 37.5,
+      "seconds": 81,
+      "output": { "width": 1280, "height": 704, "frames": 121, "fps": 24 },
+      "description": {
+        "es": "Versión sin censura (NSFW) de LTX-2.5 de ChrisColeTech, con LoRAs Eros10, DMD destilado, IC-LoRA e Img2Vid integrados y codificador Gemma4 12B sin censura. Mismo flujo y salida que LTX-2.5 Distilled: clips de 5 s a 1280×704 y 24 fps con audio. Repositorio sin acceso restringido. Solo contenido legal entre adultos y sin personas reales sin su consentimiento.",
+        "en": "ChrisColeTech's uncensored (NSFW) LTX-2.5, with the Eros10, DMD distilled, IC-LoRA and Img2Vid LoRAs merged in and an uncensored Gemma4 12B text encoder. Same workflow and output as LTX-2.5 Distilled: 5 s clips at 1280×704 and 24 fps with audio. Ungated repository. Legal adult content only, and no real people without their consent."
+      },
+      "files": [
+        {
+          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
+          "filename": "split/diffusion_models/ltx25_uncensored_v1.1-fp8_scaled.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "25a62cfdbcf7337c5c610447ce446330d21ccde44c8d31a4ae725bab0a9e9de9"
+        },
+        {
+          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
+          "filename": "split/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors",
+          "folder": "text_encoders",
+          "sha256": "61e0ada28e8e016e5c5bbd7a830b0c4ed4a574a203e0d7d347db6474b77d00c9"
+        },
+        {
+          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
+          "filename": "split/vae/ltx25_uncensored_video_vae.safetensors",
+          "folder": "vae",
+          "sha256": "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3"
+        },
+        {
+          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
+          "filename": "split/vae/ltx25_uncensored_audio_vae.safetensors",
+          "folder": "vae",
+          "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+        },
+        {
+          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
+          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
+          "filename": "split/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+          "folder": "latent_upscale_models",
+          "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8"
+        }
+      ]
+    },
+    {
       "id": "wan2.2-t2v-a14b",
       "name": "Wan 2.2 T2V A14B",
       "workflow": "wan2.2-t2v-a14b-4step-api.json",

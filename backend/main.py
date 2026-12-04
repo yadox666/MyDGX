@@ -17,6 +17,7 @@ import math
 import mmap
 import os
 import pickletools
+import pwd
 import signal
 import re
 import shlex
@@ -859,6 +860,13 @@ class Database:
                     network_received INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_metric_created_at ON metric_samples(created_at);
+
+                CREATE TABLE IF NOT EXISTS energy_daily (
+                    day TEXT PRIMARY KEY,
+                    gpu_wh REAL NOT NULL DEFAULT 0,
+                    covered_seconds REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS model_metric_samples (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1937,6 +1945,65 @@ def apply_openwebui_language(language: str, root: Path | None = None) -> dict[st
         temporary.unlink(missing_ok=True)
         raise
     return {"configured": True, "restart_required": locale_changed}
+
+
+OPENWEBUI_MODEL_SHARE_INTERVAL_SECONDS = 30
+
+
+def share_openwebui_models(models: dict[str, str], root: Path | None = None) -> list[str]:
+    """Open WebUI hides models without an entry from non-admin users; each new gateway model gets a public one.
+
+    Models that already have an entry are left alone, so an admin can still make one private.
+    """
+    database = (root or OPENWEBUI_ROOT) / "data" / "webui.db"
+    if not models or not database.is_file() or database.is_symlink():
+        return []
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"model", "access_grant", "user"} <= tables:
+            return []
+        owner = connection.execute("SELECT id FROM user WHERE role='admin' ORDER BY created_at LIMIT 1").fetchone()
+        if owner is None:
+            return []
+        placeholders = ",".join("?" * len(models))
+        known = {row[0] for row in connection.execute(f"SELECT id FROM model WHERE id IN ({placeholders})", list(models))}
+        now = int(time.time())
+        shared = []
+        for model_id, name in models.items():
+            if model_id in known:
+                continue
+            connection.execute(
+                "INSERT INTO model(id, user_id, base_model_id, name, params, meta, is_active, updated_at, created_at) "
+                "VALUES(?, ?, NULL, ?, '{}', '{}', 1, ?, ?)",
+                (model_id, owner[0], name, now, now),
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO access_grant"
+                "(id, resource_type, resource_id, principal_type, principal_id, permission, created_at) "
+                "VALUES(?, 'model', ?, 'user', '*', 'read', ?)",
+                (str(uuid.uuid4()), model_id, now),
+            )
+            shared.append(model_id)
+        connection.commit()
+    return shared
+
+
+async def openwebui_model_share_watcher() -> None:
+    from backend import gateway as gateway_module
+
+    while True:
+        await asyncio.sleep(OPENWEBUI_MODEL_SHARE_INTERVAL_SECONDS)
+        try:
+            _, routes = await gateway_module.loaded_routes()
+        except HTTPException:
+            continue
+        try:
+            models = {alias: gateway_model_full_name(model) or alias for alias, model in routes.items()}
+            if shared := await asyncio.to_thread(share_openwebui_models, models):
+                db.audit("openwebui.models.share", ",".join(shared)[:500], True)
+        except Exception as exc:
+            with suppress(Exception):
+                db.log("error", "openwebui", "openwebui.models.share_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
 
 
 DASHBOARD_SESSION_COOKIE = "mydgx_session"
@@ -3518,12 +3585,163 @@ def health_center_payload(
     }
 
 
+ENERGY_SETTINGS_KEY = "energy.settings"
+ENERGY_DEFAULTS: dict[str, Any] = {"price_per_kwh": 0.18, "currency": "€", "rest_watts": 30.0, "efficiency": 0.9}
+ENERGY_HOURS_PER_MONTH = 730.0
+_energy_last_sample_at: datetime | None = None
+
+
+class EnergySettingsPayload(BaseModel):
+    price_per_kwh: float = Field(ge=0, le=10)
+    currency: str = Field(min_length=1, max_length=4, pattern=r"^[^\s<>&\"']+$")
+    rest_watts: float = Field(ge=0, le=300)
+    efficiency: float = Field(ge=0.5, le=1.0)
+
+
+def energy_settings() -> dict[str, Any]:
+    try:
+        stored = json.loads(preference_value(ENERGY_SETTINGS_KEY) or "{}")
+        return EnergySettingsPayload.model_validate({**ENERGY_DEFAULTS, **stored}).model_dump()
+    except (ValueError, ValidationError):
+        return dict(ENERGY_DEFAULTS)
+
+
+def energy_day(moment: datetime) -> str:
+    """Days follow the Spark's local clock, the same one the electricity bill uses."""
+    return moment.astimezone().date().isoformat()
+
+
+def energy_sample_seconds(previous: datetime | None, current: datetime) -> float:
+    """Seconds one sample stands for; a gap longer than three intervals means MyDGX was not sampling."""
+    interval = float(max(2, settings.metrics_interval_seconds))
+    if previous is None:
+        return interval
+    gap = (current - previous).total_seconds()
+    return 0.0 if gap <= 0 else min(gap, interval * 3)
+
+
+def energy_wall_watts(gpu_watts: float, config: dict[str, Any]) -> float:
+    return (gpu_watts + config["rest_watts"]) / config["efficiency"]
+
+
+def energy_kwh(gpu_wh: float, covered_seconds: float, config: dict[str, Any]) -> float:
+    return (gpu_wh + config["rest_watts"] * covered_seconds / 3600) / config["efficiency"] / 1000
+
+
+def add_energy(day: str, gpu_wh: float, covered_seconds: float) -> None:
+    db.execute(
+        """
+        INSERT INTO energy_daily(day,gpu_wh,covered_seconds,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(day) DO UPDATE SET gpu_wh=gpu_wh+excluded.gpu_wh,
+            covered_seconds=covered_seconds+excluded.covered_seconds, updated_at=excluded.updated_at
+        """,
+        (day, gpu_wh, covered_seconds, utc_now()),
+    )
+
+
+def accumulate_energy(sample: dict[str, Any]) -> None:
+    global _energy_last_sample_at
+    watts = sample.get("gpu_power_watts")
+    try:
+        created = datetime.fromisoformat(str(sample["created_at"]))
+    except (KeyError, ValueError):
+        return
+    seconds = energy_sample_seconds(_energy_last_sample_at, created)
+    _energy_last_sample_at = created
+    if isinstance(watts, (int, float)) and seconds:
+        add_energy(energy_day(created), float(watts) * seconds / 3600, seconds)
+
+
+def backfill_energy_daily() -> None:
+    """Seed the daily totals from the retained samples once, so a new install starts with history."""
+    global _energy_last_sample_at
+    rows = db.rows(
+        "SELECT created_at,gpu_power_watts FROM metric_samples WHERE gpu_power_watts IS NOT NULL ORDER BY created_at"
+    )
+    if rows:
+        _energy_last_sample_at = datetime.fromisoformat(rows[-1]["created_at"])
+    if db.rows("SELECT 1 FROM energy_daily LIMIT 1"):
+        return
+    totals: dict[str, list[float]] = {}
+    previous: datetime | None = None
+    for row in rows:
+        created = datetime.fromisoformat(row["created_at"])
+        seconds = energy_sample_seconds(previous, created)
+        previous = created
+        day = totals.setdefault(energy_day(created), [0.0, 0.0])
+        day[0] += float(row["gpu_power_watts"]) * seconds / 3600
+        day[1] += seconds
+    for day, (gpu_wh, seconds) in totals.items():
+        add_energy(day, gpu_wh, seconds)
+
+
+def energy_report(now: datetime | None = None) -> dict[str, Any]:
+    config = energy_settings()
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    today = now.date()
+    rows = db.rows(
+        "SELECT day,gpu_wh,covered_seconds FROM energy_daily WHERE day >= ? ORDER BY day",
+        ((today - timedelta(days=62)).isoformat(),),
+    )
+
+    def average_watts(selected: list[dict[str, Any]]) -> float:
+        seconds = sum(float(row["covered_seconds"]) for row in selected)
+        kwh = sum(energy_kwh(float(row["gpu_wh"]), float(row["covered_seconds"]), config) for row in selected)
+        return kwh * 1000 / (seconds / 3600) if seconds else 0.0
+
+    def summary(selected: list[dict[str, Any]]) -> dict[str, float]:
+        seconds = sum(float(row["covered_seconds"]) for row in selected)
+        kwh = sum(energy_kwh(float(row["gpu_wh"]), float(row["covered_seconds"]), config) for row in selected)
+        return {
+            "kwh": round(kwh, 3),
+            "cost": round(kwh * config["price_per_kwh"], 2),
+            "covered_hours": round(seconds / 3600, 2),
+            "average_watts": round(average_watts(selected), 1),
+        }
+
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    next_month = (month_start + timedelta(days=32)).replace(day=1)
+    month_rows = [row for row in rows if row["day"] >= month_start.date().isoformat()]
+    week_rows = [row for row in rows if row["day"] >= (today - timedelta(days=6)).isoformat()]
+    month = summary(month_rows)
+    elapsed_hours = (now - month_start).total_seconds() / 3600
+    month_hours = (next_month - month_start).total_seconds() / 3600
+    month_average = average_watts(month_rows)
+    week = summary(week_rows)
+    week_average = average_watts(week_rows)
+    latest = db.rows("SELECT gpu_power_watts FROM metric_samples ORDER BY created_at DESC LIMIT 1")
+    gpu_now = latest[0]["gpu_power_watts"] if latest else None
+
+    def cost(kwh: float) -> dict[str, float]:
+        return {"kwh": round(kwh, 2), "cost": round(kwh * config["price_per_kwh"], 2)}
+
+    return {
+        "settings": config,
+        "current": {
+            "gpu_watts": gpu_now,
+            "wall_watts": round(energy_wall_watts(float(gpu_now), config), 1) if isinstance(gpu_now, (int, float)) else None,
+        },
+        "today": summary([row for row in rows if row["day"] == today.isoformat()]),
+        "month": {
+            **month,
+            "label": month_start.strftime("%Y-%m"),
+            "coverage": round(min(1.0, month["covered_hours"] / elapsed_hours), 3) if elapsed_hours else 0.0,
+            "to_date": cost(month_average * elapsed_hours / 1000),
+            "projected": cost(month_average * month_hours / 1000),
+        },
+        "week": week,
+        "monthly_estimate": cost(week_average * ENERGY_HOURS_PER_MONTH / 1000),
+        "days": [{"day": row["day"], **summary([row])} for row in rows][-31:],
+    }
+
+
 async def metrics_sampler() -> None:
     while True:
         await asyncio.sleep(max(2, settings.metrics_interval_seconds))
         try:
             sample = await asyncio.to_thread(collect_metrics)
             persist_metrics(sample)
+            accumulate_energy(sample)
             metric_findings, metric_ids = metric_health_findings(sample)
             model_findings, model_ids = model_run_health_findings()
             power_findings, power_ids = low_power_health_findings()
@@ -5307,11 +5525,20 @@ def runtime_stop_marker(profile_id: str) -> tuple[int, int]:
     return _runtime_stop_generation["*"], _runtime_stop_generation.get(profile_id, 0)
 
 
-async def stop_profile_process(*, preserve_desired: bool = False) -> None:
+async def stop_profile_process(*, preserve_desired: bool = False, keep_apps: bool = False) -> None:
+    """Stop every loaded profile; keep_apps leaves profile apps running for the next start to adopt."""
     global _runtime_profile_id
     _runtime_stop_generation["*"] += 1
     for profile_id in {*_runtime_profile_apps, *_profile_app_tasks}:
-        await release_profile_app(profile_id)
+        if not keep_apps:
+            await release_profile_app(profile_id)
+            continue
+        _runtime_profile_apps.pop(profile_id, None)
+        task = _profile_app_tasks.pop(profile_id, None)
+        if task and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
     for model_id in list(_profile_processes):
         await stop_model_process(model_id)
     _external_model_ids.clear()
@@ -5509,6 +5736,98 @@ def profile_app_log_tail(name: str, limit: int = 600) -> str:
         return ""
 
 
+def profile_app_user_bus() -> Path | None:
+    """Socket of the user's systemd manager, which can host apps outside the mydgx.service cgroup.
+
+    Only with linger: otherwise that manager stops, apps included, when the last SSH session closes.
+    """
+    bus = Path(f"/run/user/{os.getuid()}/bus")
+    linger = Path("/var/lib/systemd/linger") / pwd.getpwuid(os.getuid()).pw_name
+    if not (shutil.which("systemd-run") and shutil.which("systemctl") and linger.exists() and bus.is_socket()):
+        return None
+    return bus
+
+
+def profile_app_unit(name: str) -> str:
+    return f"mydgx-app-{name}.service"
+
+
+def profile_app_user_env(bus: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(Path.home()),
+        "XDG_RUNTIME_DIR": str(bus.parent),
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}",
+    }
+
+
+async def profile_app_systemctl(bus: Path, *args: str) -> tuple[int, str]:
+    process = await asyncio.create_subprocess_exec(
+        "systemctl", "--user", *args,
+        env=profile_app_user_env(bus),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        return 1, ""
+    return process.returncode or 0, stdout.decode("utf-8", "replace").strip()
+
+
+async def wait_profile_app_unit(bus: Path, unit: str, timeout: float) -> int:
+    """Wait for a start job left running by a previous MyDGX process instead of killing it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        _, state = await profile_app_systemctl(bus, "show", "--property=ActiveState", "--value", unit)
+        if state != "activating":
+            return 0 if state == "active" else 1
+        await asyncio.sleep(2)
+    raise RuntimeError(f"{unit} sigue arrancando tras {int(timeout)} s")
+
+
+async def run_profile_app_unit(name: str, directory: Path, action: str, bus: Path, log_path: Path) -> int:
+    """Run start.sh start/restart as a transient unit of the user's systemd manager.
+
+    Apps started there do not belong to mydgx.service, so a panel restart or deploy keeps a model
+    that took minutes to load; the next start adopts it through start.sh status.
+    """
+    unit = profile_app_unit(name)
+    timeout = PROFILE_APP_TIMEOUTS[action]
+    _, state = await profile_app_systemctl(bus, "show", "--property=ActiveState", "--value", unit)
+    if state == "activating":
+        return await wait_profile_app_unit(bus, unit, timeout)
+    await profile_app_systemctl(bus, "stop", unit)
+    await profile_app_systemctl(bus, "reset-failed", unit)
+    process = await asyncio.create_subprocess_exec(
+        "systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+        "--property=Type=oneshot", "--property=RemainAfterExit=yes", "--property=TimeoutStartSec=infinity",
+        f"--property=StandardOutput=append:{log_path}", f"--property=StandardError=append:{log_path}",
+        f"--working-directory={directory}",
+        *(f"--setenv={key}={value}" for key, value in profile_app_environment(name).items()),
+        "/bin/bash", str(directory / "start.sh"), action,
+        env=profile_app_user_env(bus),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        return await asyncio.wait_for(process.wait(), timeout=timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        with suppress(ProcessLookupError):
+            process.kill()
+        if isinstance(exc, asyncio.CancelledError):
+            # The unit keeps starting: either MyDGX is restarting and will adopt it, or the
+            # profile is being stopped and start.sh stop cleans it up.
+            raise
+        await profile_app_systemctl(bus, "stop", unit)
+        raise RuntimeError(f"start.sh {action} superó {timeout} s") from exc
+
+
 async def run_profile_app_action(name: str, action: str) -> int:
     directory = profile_app_dir(name)
     if directory is None:
@@ -5516,22 +5835,30 @@ async def run_profile_app_action(name: str, action: str) -> int:
     timeout = PROFILE_APP_TIMEOUTS[action]
     log_dir = ROOT / "logs" / "apps"
     log_dir.mkdir(parents=True, exist_ok=True)
-    with (log_dir / f"{name}.log").open("ab") as log:
+    log_path = log_dir / f"{name}.log"
+    bus = profile_app_user_bus()
+    with log_path.open("ab") as log:
         if action != "status":
             log.write(f"\n==> {utc_now()} start.sh {action}\n".encode())
             log.flush()
-        # A log file instead of a pipe: start.sh may leave a daemon holding stdout open.
-        process = await asyncio.create_subprocess_exec(
-            "/bin/bash", str(directory / "start.sh"), action,
-            cwd=str(directory),
-            env=profile_app_environment(name),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL if action == "status" else log,
-            stderr=asyncio.subprocess.DEVNULL if action == "status" else asyncio.subprocess.STDOUT,
-            start_new_session=True,
-        )
+        if bus and action in {"start", "restart"}:
+            process = None
+        else:
+            # A log file instead of a pipe: start.sh may leave a daemon holding stdout open.
+            process = await asyncio.create_subprocess_exec(
+                "/bin/bash", str(directory / "start.sh"), action,
+                cwd=str(directory),
+                env=profile_app_environment(name),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL if action == "status" else log,
+                stderr=asyncio.subprocess.DEVNULL if action == "status" else asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+    if process is None and bus is not None:
+        return await run_profile_app_unit(name, directory, action, bus, log_path)
+    assert process is not None
     try:
-        return await asyncio.wait_for(process.wait(), timeout=timeout)
+        code = await asyncio.wait_for(process.wait(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
@@ -5543,6 +5870,9 @@ async def run_profile_app_action(name: str, action: str) -> int:
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise RuntimeError(f"start.sh {action} superó {timeout} s") from exc
+    if bus and action == "stop" and code == 0:
+        await profile_app_systemctl(bus, "stop", profile_app_unit(name))
+    return code
 
 
 def set_profile_app_state(name: str, state: str, message: str = "") -> None:
@@ -6730,6 +7060,10 @@ async def lifespan(_: FastAPI):
             detail={"pids": reaped},
         )
     persist_metrics(await asyncio.to_thread(collect_metrics))
+    try:
+        await asyncio.to_thread(backfill_energy_daily)
+    except Exception as exc:
+        db.log("error", "metrics", "energy.backfill.failed", redact_log_text(str(exc), 500))
     sampler = asyncio.create_task(metrics_sampler())
     restore_task = asyncio.create_task(boot_restore_runtime(profile))
     memory_mode_task = asyncio.create_task(reapply_memory_mode())
@@ -6740,11 +7074,17 @@ async def lifespan(_: FastAPI):
     unsafe_shutdown_task = asyncio.create_task(watch_nvme_unsafe_shutdowns())
     firmware_task = asyncio.create_task(firmware_update_watcher())
     health_task = asyncio.create_task(health_center_watchdog())
+    openwebui_share_task = asyncio.create_task(openwebui_model_share_watcher())
+    comfyui_preload_task = asyncio.create_task(comfyui_preload_watcher())
     yield
     mark_clean_stop()
     unsafe_shutdown_task.cancel()
     firmware_task.cancel()
     health_task.cancel()
+    openwebui_share_task.cancel()
+    comfyui_preload_task.cancel()
+    for task in list(_comfyui_preload_tasks):
+        task.cancel()
     db.log(
         "info",
         "application",
@@ -6762,7 +7102,7 @@ async def lifespan(_: FastAPI):
         task.cancel()
     if _benchmark_background_tasks:
         await asyncio.gather(*list(_benchmark_background_tasks), return_exceptions=True)
-    await stop_profile_process(preserve_desired=True)
+    await stop_profile_process(preserve_desired=True, keep_apps=True)
     try:
         await sampler
     except asyncio.CancelledError:
@@ -7482,6 +7822,7 @@ async def overview() -> dict[str, Any]:
             }
             for profile in running_profiles()
         ],
+        "restoring_profiles": list(_boot_restore["pending"]) if _boot_restore["state"] == "restoring" else [],
         "web_apps": await profile_web_apps(),
         "dashboard_password_claimed": DASHBOARD_PASSWORD_CLAIMED.exists(),
         "language": spark_language(),
@@ -7544,6 +7885,22 @@ async def metrics_history(
     if sampled[-1]["id"] != rows[-1]["id"]:
         sampled.append(rows[-1])
     return sampled
+
+
+@app.get("/api/energy", dependencies=secure)
+async def energy() -> dict[str, Any]:
+    return await asyncio.to_thread(energy_report)
+
+
+@app.put("/api/energy/settings", dependencies=secure)
+async def update_energy_settings(payload: EnergySettingsPayload) -> dict[str, Any]:
+    save_preference(ENERGY_SETTINGS_KEY, json.dumps(payload.model_dump()))
+    db.audit(
+        "energy.settings",
+        f"price={payload.price_per_kwh} rest={payload.rest_watts}W efficiency={payload.efficiency}",
+        True,
+    )
+    return await asyncio.to_thread(energy_report)
 
 
 @app.get("/api/metrics/models", dependencies=secure)
@@ -8968,11 +9325,14 @@ async def comfyui_loaded_model_files(processes: list[dict[str, Any]] | None = No
         key=created_seconds,
         reverse=True,
     )
+    # Runs since the start or last free add up (the image and video warm-ups both stay resident)
+    # while the process still holds at least half of their combined weights.
+    loaded: set[str] = set()
     for entry in entries:
+        if created_seconds(entry) <= max(started_at, _comfyui_freed_at):
+            break
         if entry.get("status", {}).get("status_str") != "success":
             continue
-        if created_seconds(entry) <= max(started_at, _comfyui_freed_at):
-            return set()
         prompt = entry.get("prompt")
         if not isinstance(prompt, list) or len(prompt) < 3 or not isinstance(prompt[2], dict):
             continue
@@ -8987,9 +9347,14 @@ async def comfyui_loaded_model_files(processes: list[dict[str, Any]] | None = No
                 value = inputs.get(key)
                 if isinstance(value, str) and value:
                     filenames.add(Path(value).name.casefold())
-        weights = await asyncio.to_thread(comfyui_component_bytes, frozenset(filenames))
-        return filenames if resident >= weights // 2 else set()
-    return set()
+        if not filenames or filenames <= loaded:
+            continue
+        candidate = loaded | filenames
+        weights = await asyncio.to_thread(comfyui_component_bytes, frozenset(candidate))
+        if resident < weights // 2:
+            break
+        loaded = candidate
+    return loaded
 
 
 @lru_cache(maxsize=16)
@@ -9227,12 +9592,14 @@ async def models() -> dict[str, Any]:
         model["assistant"] = bool(
             assistant_reference and assistant_reference.casefold() == name.casefold()
         )
-    huggingface, comfyui_files, runtime_models, docling = await asyncio.gather(
+    huggingface, comfyui_files, runtime_models, docling, tts = await asyncio.gather(
         asyncio.to_thread(local_hf_models),
         comfyui_loaded_model_files(),
         whisper_loaded_runtime_models(),
         docling_service_model(),
+        managed_tts_health(),
     )
+    tts_loaded = str((tts or {}).get("loaded") or "")
     assistant_hf_repo = ""
     if assistant_reference and assistant_reference.startswith("profile:"):
         assistant_profile = assistant_profile_model(assistant_reference)
@@ -9248,12 +9615,24 @@ async def models() -> dict[str, Any]:
             loaded_by.append("Perfil")
         if hf_repo_contains_any_file(model, comfyui_files):
             loaded_by.append("ComfyUI")
+        if tts_loaded and model["repo_id"].casefold() == tts_loaded.casefold():
+            loaded_by.append(OPTIONAL_SERVICES["tts"]["name"])
         model["loaded"] = bool(loaded_by)
         model["loaded_by"] = loaded_by
         model["profile_starts"] = profile_starters.get(model["repo_id"].casefold(), [])
         model["assistant"] = bool(
             assistant_hf_repo and model["repo_id"].casefold() == assistant_hf_repo
         )
+    if tts_loaded and not any(model["repo_id"].casefold() == tts_loaded.casefold() for model in huggingface):
+        runtime_models.append({
+            "name": tts_loaded.rsplit("/", 1)[-1],
+            "model_id": tts_loaded,
+            "engine": "tts",
+            "runtime": "mydgx-tts",
+            "runtime_version": "",
+            "size": 0,
+            "estimated": True,
+        })
     loaded_rows = running_profiles()
     current_quick = managed_models(QUICK_PROFILE_ID)
 
@@ -11128,6 +11507,7 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
                 "name": choice.get("name") or choice["id"],
                 "license": choice.get("license") or "",
                 "gated": bool(choice.get("gated")),
+                "uncensored": bool(choice.get("uncensored")),
                 "size_gb": float(choice.get("size_gb") or 0),
                 "seconds": int(choice.get("seconds") or 0),
                 "description": choice.get("description") or {},
@@ -11164,8 +11544,130 @@ async def set_comfyui_model(kind: str, choice_id: str) -> dict[str, Any]:
     if previous != choice["id"]:
         # The previous model would otherwise stay resident in unified memory until ComfyUI needs the space.
         await release_comfyui_models()
+        schedule_comfyui_preload(f"cambio de modelo de {COMFYUI_PRELOAD_KIND_NAMES[kind]}")
     db.audit(f"comfyui.{kind}_model", choice["id"], True, previous)
-    return await asyncio.to_thread(comfyui_models_report, kind)
+    return await comfyui_models_report_with_memory(kind)
+
+
+COMFYUI_PRELOAD_KEY = "comfyui.preloaded_process"
+COMFYUI_PRELOAD_INTERVAL_SECONDS = 20
+COMFYUI_PRELOAD_TIMEOUT_SECONDS = 900
+COMFYUI_PRELOAD_RESERVE_BYTES = 8 * 1024**3
+COMFYUI_PRELOAD_KIND_NAMES = {"image": "imagen", "video": "vídeo"}
+# Smallest graph each workflow accepts: 256 px is a multiple of 32 and 9 frames fit LTX (8n+1) and Wan (4n+1).
+COMFYUI_PRELOAD_INPUTS: dict[str, tuple[str, dict[str, int]]] = {
+    "image": ("image-generation", {"width": 256, "height": 256}),
+    "video": ("video-generation", {"width": 256, "height": 256, "frames": 9}),
+}
+_comfyui_preload_lock: asyncio.Lock | None = None
+_comfyui_preload_tasks: set[asyncio.Task[None]] = set()
+
+
+def comfyui_choice_weight_files(kind: str, choice: dict[str, Any] | None) -> set[str]:
+    """Diffusion weights that identify a choice in ComfyUI's history; encoders and VAEs are shared."""
+    if not choice:
+        return set()
+    if not choice.get("workflow"):
+        return {(managed_flux_checkpoint() if kind == "image" else managed_wan21_unet()).name.casefold()}
+    return {
+        Path(str(item.get("filename") or "")).name.casefold()
+        for item in choice.get("files") or []
+        if item.get("folder") == "diffusion_models" and item.get("filename")
+    }
+
+
+async def comfyui_models_report_with_memory(kind: str) -> dict[str, Any]:
+    report = await asyncio.to_thread(comfyui_models_report, kind)
+    loaded = await comfyui_loaded_model_files() if report["enabled"] else set()
+    for item in report["models"]:
+        weights = comfyui_choice_weight_files(kind, comfyui_model_choice(kind, item["id"]))
+        item["loaded"] = bool(weights) and weights <= loaded
+    report["preloading"] = bool(_comfyui_preload_lock and _comfyui_preload_lock.locked())
+    return report
+
+
+async def preload_comfyui_model(kind: str) -> str:
+    """Run the active model once on a tiny graph so ComfyUI keeps its weights in memory."""
+    choice = await asyncio.to_thread(selected_comfyui_model_choice, kind)
+    name = str(choice.get("name") or choice["id"])
+    if not await asyncio.to_thread(comfyui_model_choice_installed, kind, choice):
+        return f"{name}: no está descargado"
+    weights = comfyui_choice_weight_files(kind, choice)
+    if weights and weights <= await comfyui_loaded_model_files():
+        return f"{name}: ya estaba en memoria"
+    available = (await asyncio.to_thread(meminfo_bytes)).get("MemAvailable", 0)
+    required = int(float(choice.get("size_gb") or 0) * 1.1 * 1024**3) + COMFYUI_PRELOAD_RESERVE_BYTES
+    if available < required:
+        return (
+            f"{name}: no se precarga, necesita ~{required / 1024**3:.0f} GiB libres "
+            f"y hay {available / 1024**3:.0f} GiB; se cargará al generar"
+        )
+    model = managed_comfyui_model(COMFYUI_MODEL_KINDS[kind][2])
+    task, inputs = COMFYUI_PRELOAD_INPUTS[kind]
+    await execute_managed_comfyui(
+        task, "MyDGX warm-up", COMFYUI_PRELOAD_TIMEOUT_SECONDS,
+        model_endpoint(model) or settings.comfyui_url,
+        seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
+    )
+    return f"{name}: cargado en memoria"
+
+
+async def preload_comfyui_defaults(reason: str) -> None:
+    global _comfyui_preload_lock
+    _comfyui_preload_lock = _comfyui_preload_lock or asyncio.Lock()
+    async with _comfyui_preload_lock:
+        for kind in COMFYUI_PRELOAD_INPUTS:
+            try:
+                result = await preload_comfyui_model(kind)
+                db.log("info", "comfyui", "comfyui.preload", f"Precarga por {reason}: {result}")
+            except Exception as exc:
+                detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
+                db.log(
+                    "warning", "comfyui", "comfyui.preload_failed",
+                    f"Precarga de {COMFYUI_PRELOAD_KIND_NAMES[kind]} por {reason}: {redact_log_text(str(detail), 300)}",
+                )
+
+
+def schedule_comfyui_preload(reason: str) -> None:
+    if not managed_comfyui_enabled():
+        return
+    task = asyncio.create_task(preload_comfyui_defaults(reason))
+    _comfyui_preload_tasks.add(task)
+    task.add_done_callback(_comfyui_preload_tasks.discard)
+
+
+async def comfyui_answers() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            response = await client.get(f"{settings.comfyui_url.rstrip('/')}/system_stats")
+            response.raise_for_status()
+    except httpx.HTTPError:
+        return False
+    return True
+
+
+async def comfyui_preload_watcher() -> None:
+    """Preload the active image and video models once per ComfyUI process.
+
+    A manual free keeps memory empty until ComfyUI restarts, and profiles restored at boot load first.
+    """
+    while True:
+        await asyncio.sleep(COMFYUI_PRELOAD_INTERVAL_SECONDS)
+        try:
+            if not managed_comfyui_enabled() or _boot_restore["state"] == "restoring" or _benchmark_background_tasks:
+                continue
+            processes = await asyncio.to_thread(memory_runtime_processes)
+            comfyui = next((item for item in processes if item["kind"] == "comfyui"), None)
+            if not comfyui:
+                continue
+            identity = f"{comfyui['pid']}:{int(comfyui['started_at'])}"
+            if preference_value(COMFYUI_PRELOAD_KEY) == identity or not await comfyui_answers():
+                continue
+            save_preference(COMFYUI_PRELOAD_KEY, identity)
+            await preload_comfyui_defaults("arranque de ComfyUI")
+        except Exception as exc:
+            with suppress(Exception):
+                db.log("error", "comfyui", "comfyui.preload_watcher_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
 
 
 def start_comfyui_model_download(kind: str, choice_id: str, background: BackgroundTasks) -> dict[str, str]:
@@ -11182,7 +11684,7 @@ def start_comfyui_model_download(kind: str, choice_id: str, background: Backgrou
 
 @app.get("/api/comfyui/image-models", dependencies=secure)
 async def get_comfyui_image_models() -> dict[str, Any]:
-    return await asyncio.to_thread(comfyui_models_report, "image")
+    return await comfyui_models_report_with_memory("image")
 
 
 @app.put("/api/comfyui/image-model", dependencies=secure)
@@ -11197,7 +11699,7 @@ async def download_comfyui_image_model(choice_id: str, background: BackgroundTas
 
 @app.get("/api/comfyui/video-models", dependencies=secure)
 async def get_comfyui_video_models() -> dict[str, Any]:
-    return await asyncio.to_thread(comfyui_models_report, "video")
+    return await comfyui_models_report_with_memory("video")
 
 
 @app.put("/api/comfyui/video-model", dependencies=secure)

@@ -62,8 +62,8 @@ o un servidor compatible. MyDGX incluye un adaptador nativo para su ComfyUI
 administrado:
 
 - imagen mediante `comfyui-image`, con el modelo elegido en **Motores → Modelo
-  de imagen**: Z-Image-Turbo por defecto, o Qwen-Image 2.1 Turbo, MOSS-Image,
-  FLUX 3 Klein y FLUX.1 Schnell FP8. Cada uno se descarga desde ahí con sus
+  de imagen**: Z-Image-Turbo por defecto, o Qwen-Image 2.1 Turbo, Qwen-Image 2.1
+  Uncensored Omni (sin censura), MOSS-Image, FLUX 3 Klein y FLUX.1 Schnell FP8. Cada uno se descarga desde ahí con sus
   archivos fijados y comprobados. Si el elegido no está completo, se usa
   FLUX.1 Schnell. La edición de imágenes usa siempre FLUX.1 Schnell;
 - Wan 2.1 T2V 1.3B para vídeo mediante `comfyui-video`;

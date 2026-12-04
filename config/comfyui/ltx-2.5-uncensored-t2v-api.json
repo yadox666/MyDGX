@@ -1,0 +1,194 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "ltx25_uncensored_v1.1-fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": { "title": "Load Diffusion Model" }
+  },
+  "2": {
+    "inputs": {
+      "clip_name": "gemma4_12b_ltx25_uncensored-int8.safetensors",
+      "type": "ltxv",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "Load CLIP" }
+  },
+  "3": {
+    "inputs": { "vae_name": "ltx25_uncensored_video_vae.safetensors" },
+    "class_type": "VAELoader",
+    "_meta": { "title": "Load Video VAE" }
+  },
+  "4": {
+    "inputs": { "vae_name": "ltx25_uncensored_audio_vae.safetensors" },
+    "class_type": "VAELoader",
+    "_meta": { "title": "Load Audio VAE" }
+  },
+  "5": {
+    "inputs": { "model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" },
+    "class_type": "LatentUpscaleModelLoader",
+    "_meta": { "title": "Load Latent Upscale Model" }
+  },
+  "6": {
+    "inputs": { "text": "", "clip": ["2", 0] },
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "MyDGX Prompt" }
+  },
+  "7": {
+    "inputs": {
+      "text": "pc game, console game, video game, cartoon, childish, ugly",
+      "clip": ["2", 0]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": { "title": "Negative Prompt" }
+  },
+  "8": {
+    "inputs": { "frame_rate": 24, "positive": ["6", 0], "negative": ["7", 0] },
+    "class_type": "LTXVConditioning",
+    "_meta": { "title": "LTXV Conditioning" }
+  },
+  "9": {
+    "inputs": { "width": 640, "height": 352, "length": 121, "batch_size": 1 },
+    "class_type": "EmptyLTXVLatentVideo",
+    "_meta": { "title": "Half-size Video Latent" }
+  },
+  "10": {
+    "inputs": { "frames_number": 121, "frame_rate": 24, "batch_size": 1, "audio_vae": ["4", 0] },
+    "class_type": "LTXVEmptyLatentAudio",
+    "_meta": { "title": "Audio Latent" }
+  },
+  "11": {
+    "inputs": { "video_latent": ["9", 0], "audio_latent": ["10", 0] },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": { "title": "Concat AV Latent" }
+  },
+  "12": {
+    "inputs": { "noise_seed": 0 },
+    "class_type": "RandomNoise",
+    "_meta": { "title": "MyDGX Seed" }
+  },
+  "13": {
+    "inputs": { "sampler_name": "euler_ancestral" },
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "Sampler" }
+  },
+  "14": {
+    "inputs": { "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0" },
+    "class_type": "ManualSigmas",
+    "_meta": { "title": "Distilled Sigmas" }
+  },
+  "15": {
+    "inputs": {
+      "video_cfg": 1,
+      "audio_cfg": 1,
+      "model": ["1", 0],
+      "positive": ["8", 0],
+      "negative": ["8", 1]
+    },
+    "class_type": "LTXVDualCFGGuider",
+    "_meta": { "title": "Guider" }
+  },
+  "16": {
+    "inputs": {
+      "noise": ["12", 0],
+      "guider": ["15", 0],
+      "sampler": ["13", 0],
+      "sigmas": ["14", 0],
+      "latent_image": ["11", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "First Pass" }
+  },
+  "17": {
+    "inputs": { "av_latent": ["16", 0] },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": { "title": "Separate AV Latent" }
+  },
+  "18": {
+    "inputs": { "samples": ["17", 0], "upscale_model": ["5", 0], "vae": ["3", 0] },
+    "class_type": "LTXVLatentUpsampler",
+    "_meta": { "title": "Spatial Upscale x2" }
+  },
+  "19": {
+    "inputs": { "video_latent": ["18", 0], "audio_latent": ["17", 1] },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": { "title": "Concat Upscaled AV Latent" }
+  },
+  "20": {
+    "inputs": { "noise_seed": 42 },
+    "class_type": "RandomNoise",
+    "_meta": { "title": "Refine Noise" }
+  },
+  "21": {
+    "inputs": { "sampler_name": "euler_ancestral" },
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "Refine Sampler" }
+  },
+  "22": {
+    "inputs": { "sigmas": "0.85, 0.7250, 0.4219, 0.0" },
+    "class_type": "ManualSigmas",
+    "_meta": { "title": "Refine Sigmas" }
+  },
+  "23": {
+    "inputs": {
+      "video_cfg": 1,
+      "audio_cfg": 1,
+      "model": ["1", 0],
+      "positive": ["8", 0],
+      "negative": ["8", 1]
+    },
+    "class_type": "LTXVDualCFGGuider",
+    "_meta": { "title": "Refine Guider" }
+  },
+  "24": {
+    "inputs": {
+      "noise": ["20", 0],
+      "guider": ["23", 0],
+      "sampler": ["21", 0],
+      "sigmas": ["22", 0],
+      "latent_image": ["19", 0]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "Refine Pass" }
+  },
+  "25": {
+    "inputs": { "av_latent": ["24", 0] },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": { "title": "Separate Final AV Latent" }
+  },
+  "26": {
+    "inputs": {
+      "tile_size": 512,
+      "overlap": 64,
+      "temporal_size": 64,
+      "temporal_overlap": 16,
+      "samples": ["25", 0],
+      "vae": ["3", 0]
+    },
+    "class_type": "VAEDecodeTiled",
+    "_meta": { "title": "Decode Video" }
+  },
+  "27": {
+    "inputs": { "samples": ["25", 1], "audio_vae": ["4", 0] },
+    "class_type": "LTXVAudioVAEDecode",
+    "_meta": { "title": "Decode Audio" }
+  },
+  "28": {
+    "inputs": { "fps": 24, "images": ["26", 0], "audio": ["27", 0] },
+    "class_type": "CreateVideo",
+    "_meta": { "title": "Create Video" }
+  },
+  "29": {
+    "inputs": {
+      "filename_prefix": "video/MyDGX-LTX-Uncensored",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": ["28", 0]
+    },
+    "class_type": "SaveVideo",
+    "_meta": { "title": "Save Video" }
+  }
+}

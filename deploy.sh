@@ -2091,6 +2091,12 @@ if [[ -d /run/systemd/system ]] &&
     done
     log "Servicios systemd existentes; se omite su reinstalación" "Existing systemd services; skipping reinstallation"
   fi
+  # Profile apps run under the user's systemd manager, so restarting MyDGX keeps their loaded models.
+  if [[ ! -e "/var/lib/systemd/linger/$(id -un)" ]]; then
+    sudo -n loginctl enable-linger "$(id -un)" 2>/dev/null ||
+      say "No se pudo activar linger: las apps de perfil se reiniciarán con MyDGX." \
+        "Could not enable linger: profile apps will restart with MyDGX." >&2
+  fi
   if [[ "$restart_required" == "1" ]]; then
     sudo -n systemctl restart mydgx-repair
     sudo -n systemctl restart mydgx

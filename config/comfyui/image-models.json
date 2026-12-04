@@ -72,6 +72,49 @@
       ]
     },
     {
+      "id": "qwen-image-uncensored",
+      "name": "Qwen-Image 2.1 Uncensored Omni",
+      "workflow": "qwen-image-2.1-uncensored-turbo-api.json",
+      "license": "Qwen Research (derivado de chatrlabs)",
+      "uncensored": true,
+      "size_gb": 18.0,
+      "seconds": 12,
+      "description": {
+        "es": "Qwen-Image 2.1 sin censura de chatrlabs con su LoRA Turbo de 8 pasos; comparte encoder y VAE con Qwen-Image 2.1 Turbo. Solo para adultos, investigación y uso no comercial.",
+        "en": "chatrlabs' uncensored Qwen-Image 2.1 with its 8-step Turbo LoRA; shares the encoder and VAE with Qwen-Image 2.1 Turbo. Adults only, research and non-commercial use."
+      },
+      "files": [
+        {
+          "repo": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+          "revision": "735eb98bf4f0d1a2d61418bc5b03798ae943f1c9",
+          "filename": "qwen-image-2.1-step90000-INT8-ConvRot-comfy.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "90ad49ec21d9477f8ae4f976ba9a9a5d97b8c4248b813eae2cc214a2f50f490e"
+        },
+        {
+          "repo": "chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1",
+          "revision": "c461050a4c3df0d2a5188565d90c88b5f247a340",
+          "filename": "chatrlabs-omni-turbo-8step-fp32.safetensors",
+          "folder": "loras",
+          "sha256": "77e8863bed85e7baebd31e242810a708e11071674e42b7c21b0ff9c88cd94b43"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "filename": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+          "folder": "text_encoders",
+          "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "filename": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "folder": "vae",
+          "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9"
+        }
+      ]
+    },
+    {
       "id": "moss-image",
       "name": "MOSS-Image SFT",
       "workflow": "moss-image-sft-api.json",

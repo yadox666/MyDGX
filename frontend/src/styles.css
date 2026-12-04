@@ -421,6 +421,24 @@ button.no-fit:disabled { cursor: help; pointer-events: auto; color: var(--text-m
 .energy-stat span { overflow: hidden; color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); text-overflow: ellipsis; white-space: nowrap; }
 .energy-chart { min-width: 0; padding: 14px 14px 6px; box-shadow: none; }
 .energy-chart .telemetry-chart-head small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); }
+.energy-history { min-width: 0; padding: 14px; display: flex; flex-direction: column; gap: 12px; box-shadow: none; }
+.energy-history .telemetry-chart-head small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); }
+.energy-history-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.energy-history-controls label { display: flex; flex-direction: column; gap: 4px; color: var(--text-muted); font-size: calc(12px * var(--font-scale)); font-weight: 700; }
+.energy-history-controls input, .energy-history-controls select { min-height: 32px; }
+.energy-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-right: auto; }
+.energy-presets button { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); }
+.energy-presets button.active { border-color: #f0a22e; color: var(--text); background: color-mix(in srgb, #f0a22e 14%, var(--surface)); }
+.energy-history-total { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.energy-history-total span { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.energy-history-total small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); font-weight: 700; text-transform: uppercase; }
+.energy-history-total strong { font-size: calc(18px * var(--font-scale)); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.energy-history-table { max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.energy-history-table table { width: 100%; border-collapse: collapse; font-size: calc(13px * var(--font-scale)); font-variant-numeric: tabular-nums; }
+.energy-history-table th { position: sticky; top: 0; padding: 8px 10px; background: var(--surface-raised); color: var(--text-muted); font-size: calc(12px * var(--font-scale)); text-align: right; }
+.energy-history-table td { padding: 7px 10px; border-top: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.energy-history-table th:first-child, .energy-history-table td:first-child { text-align: left; }
+.energy-history-table tr.empty td { color: var(--text-muted); }
 .model-telemetry-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .model-telemetry-card { min-width: 0; padding: 16px; display: flex; flex-direction: column; gap: 11px; box-shadow: none; }
 .model-telemetry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
@@ -2133,6 +2151,7 @@ button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
   .telemetry-chart-grid { grid-template-columns: 1fr; }
   .model-telemetry-grid { grid-template-columns: 1fr; }
   .energy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .energy-history-total { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .catalog-grid { grid-template-columns: 1fr; }
   .spark-search-panel { padding: 15px; }
   .recommendation-filters { grid-template-columns: 1fr; }

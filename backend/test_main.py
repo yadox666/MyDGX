@@ -23,7 +23,7 @@ import zipfile
 import zlib
 from collections import namedtuple
 from contextlib import closing, redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -9430,6 +9430,41 @@ class EnergyTests(unittest.TestCase):
         main_module.backfill_energy_daily()
         self.assertEqual(len(db.rows("SELECT * FROM energy_daily")), 1)
 
+    def test_history_groups_a_date_range_by_day_or_month(self) -> None:
+        main_module.add_energy("2026-10-31", 20 * 24, 86400)
+        main_module.add_energy("2026-11-01", 20 * 24, 86400)
+        main_module.add_energy("2026-11-02", 20 * 12, 43200)
+        now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+
+        daily = main_module.energy_history(date(2026, 11, 1), date(2026, 11, 3), "day", now)
+        self.assertEqual([period["period"] for period in daily["periods"]], ["2026-11-01", "2026-11-02", "2026-11-03"])
+        self.assertEqual(daily["periods"][0]["kwh"], 1.333)
+        self.assertEqual(daily["periods"][1]["coverage"], 0.5)
+        self.assertEqual((daily["periods"][2]["kwh"], daily["periods"][2]["covered_hours"]), (0.0, 0.0))
+        self.assertEqual(daily["total"]["kwh"], 2.0)
+        self.assertEqual(daily["first_day"], "2026-10-31")
+
+        monthly = main_module.energy_history(date(2026, 10, 15), date(2026, 12, 15), "month", now)
+        self.assertEqual([period["period"] for period in monthly["periods"]], ["2026-10", "2026-11", "2026-12"])
+        self.assertEqual([period["kwh"] for period in monthly["periods"]], [1.333, 2.0, 0.0])
+
+    def test_history_csv_export_validates_the_range_and_neutralizes_formulas(self) -> None:
+        main_module.add_energy("2026-11-01", 20 * 24, 86400)
+        main_module.save_preference(main_module.ENERGY_SETTINGS_KEY, json.dumps(
+            {"price_per_kwh": 0.18, "currency": "=EUR", "rest_watts": 30, "efficiency": 0.9},
+        ))
+        client = TestClient(main_module.app)
+        response = client.get("/api/energy/history.csv", params={"start": "2026-11-01", "end": "2026-11-02", "group": "day"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("attachment", response.headers["content-disposition"])
+        lines = response.content.decode("utf-8-sig").splitlines()
+        self.assertEqual(lines[0], ",".join(main_module.ENERGY_CSV_COLUMNS))
+        self.assertEqual(lines[1].split(",")[:4], ["2026-11-01", "1.333", "0.24", "'=EUR"])
+        self.assertTrue(lines[-1].startswith("TOTAL,1.333,0.24"))
+        self.assertEqual(client.get("/api/energy/history", params={"start": "2026-11-05", "end": "2026-11-01"}).status_code, 422)
+        self.assertEqual(client.get("/api/energy/history", params={"start": "2010-01-01", "end": "2026-11-01"}).status_code, 422)
+        self.assertEqual(client.get("/api/energy/history", params={"group": "week"}).status_code, 422)
+
 
 class LoadedModelsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -9802,6 +9837,13 @@ class ComfyUIImageModelTests(unittest.TestCase):
             target = main_module.comfyui_file_target(item)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"weights")
+
+    def test_catalog_repositories_are_listed_as_image_or_video_models(self) -> None:
+        tasks = main_module.comfyui_repo_tasks()
+        self.assertEqual(tasks["comfy-org/z-image-turbo"], "text-to-image")
+        self.assertEqual(tasks["comfy-org/moss-image"], "text-to-image")
+        self.assertEqual(tasks["lightricks/ltx-2.5"], "text-to-video")
+        self.assertEqual(tasks["comfy-org/wan_2.2_comfyui_repackaged"], "text-to-video")
 
     def test_preload_runs_the_active_model_on_a_tiny_graph_when_memory_allows(self) -> None:
         self.install("z-image-turbo")

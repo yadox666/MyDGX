@@ -5,6 +5,7 @@ import base64
 import binascii
 import bz2
 import concurrent.futures
+import csv
 import hashlib
 import hmac
 import html
@@ -35,7 +36,7 @@ import uuid
 import wave
 import zlib
 from contextlib import asynccontextmanager, closing, suppress
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
@@ -3733,6 +3734,102 @@ def energy_report(now: datetime | None = None) -> dict[str, Any]:
         "monthly_estimate": cost(week_average * ENERGY_HOURS_PER_MONTH / 1000),
         "days": [{"day": row["day"], **summary([row])} for row in rows][-31:],
     }
+
+
+ENERGY_HISTORY_MAX_DAYS = 3660
+ENERGY_CSV_COLUMNS = (
+    "period", "kwh", "cost", "currency", "price_per_kwh", "covered_hours", "coverage_pct", "average_watts",
+)
+
+
+def energy_period_keys(start: date, end: date, group: str) -> list[str]:
+    if group == "day":
+        return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
+    keys, cursor = [], start.replace(day=1)
+    while cursor <= end:
+        keys.append(cursor.strftime("%Y-%m"))
+        cursor = (cursor + timedelta(days=32)).replace(day=1)
+    return keys
+
+
+def energy_period_bounds(key: str, group: str, start: date, end: date) -> tuple[date, date]:
+    """First and last day of a period, clipped to the requested range."""
+    first = date.fromisoformat(key) if group == "day" else date.fromisoformat(f"{key}-01")
+    last = first if group == "day" else (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    return max(first, start), min(last, end)
+
+
+def energy_history(start: date, end: date, group: str, now: datetime | None = None) -> dict[str, Any]:
+    """Measured totals per day or month between two local dates; periods without telemetry stay at zero."""
+    config = energy_settings()
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    rows = db.rows(
+        "SELECT day,gpu_wh,covered_seconds FROM energy_daily WHERE day >= ? AND day <= ? ORDER BY day",
+        (start.isoformat(), end.isoformat()),
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(row["day"] if group == "day" else row["day"][:7], []).append(row)
+
+    def totals(selected: list[dict[str, Any]], first: date, last: date) -> dict[str, float]:
+        seconds = sum(float(row["covered_seconds"]) for row in selected)
+        kwh = sum(energy_kwh(float(row["gpu_wh"]), float(row["covered_seconds"]), config) for row in selected)
+        opened = datetime.combine(first, datetime.min.time()).astimezone()
+        closed = datetime.combine(last + timedelta(days=1), datetime.min.time()).astimezone()
+        elapsed = max(0.0, (min(closed, now) - opened).total_seconds())
+        return {
+            "kwh": round(kwh, 3),
+            "cost": round(kwh * config["price_per_kwh"], 2),
+            "covered_hours": round(seconds / 3600, 2),
+            "coverage": round(min(1.0, seconds / elapsed), 3) if elapsed else 0.0,
+            "average_watts": round(kwh * 1000 / (seconds / 3600), 1) if seconds else 0.0,
+        }
+
+    periods = [
+        {"period": key, **totals(grouped.get(key, []), *energy_period_bounds(key, group, start, end))}
+        for key in energy_period_keys(start, end, group)
+    ]
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "group": group,
+        "settings": config,
+        "first_day": (db.rows("SELECT MIN(day) AS day FROM energy_daily") or [{}])[0].get("day"),
+        "periods": periods,
+        "total": totals(rows, start, end),
+    }
+
+
+def energy_csv_cell(value: Any) -> Any:
+    """Spreadsheets run cells starting with = + - @ as formulas; the currency symbol is user text."""
+    if isinstance(value, str) and value[:1] in {"=", "+", "-", "@", "\t", "\r"}:
+        return f"'{value}"
+    return value
+
+
+def energy_history_csv(history: dict[str, Any]) -> str:
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(ENERGY_CSV_COLUMNS)
+    currency = energy_csv_cell(history["settings"]["currency"])
+    price = history["settings"]["price_per_kwh"]
+    for row in [*history["periods"], {"period": "TOTAL", **history["total"]}]:
+        writer.writerow([
+            row["period"], row["kwh"], row["cost"], currency, price,
+            row["covered_hours"], round(row["coverage"] * 100, 1), row["average_watts"],
+        ])
+    return "\ufeff" + output.getvalue()
+
+
+def energy_history_range(start: date | None, end: date | None) -> tuple[date, date]:
+    today = datetime.now(timezone.utc).astimezone().date()
+    end = end or today
+    start = start or end - timedelta(days=29)
+    if start > end:
+        raise HTTPException(status_code=422, detail="La fecha inicial es posterior a la final")
+    if (end - start).days >= ENERGY_HISTORY_MAX_DAYS:
+        raise HTTPException(status_code=422, detail=f"El rango máximo es de {ENERGY_HISTORY_MAX_DAYS} días")
+    return start, end
 
 
 async def metrics_sampler() -> None:
@@ -7892,6 +7989,32 @@ async def energy() -> dict[str, Any]:
     return await asyncio.to_thread(energy_report)
 
 
+@app.get("/api/energy/history", dependencies=secure)
+async def energy_history_endpoint(
+    start: date | None = Query(default=None),
+    end: date | None = Query(default=None),
+    group: Literal["day", "month"] = Query(default="day"),
+) -> dict[str, Any]:
+    first, last = energy_history_range(start, end)
+    return await asyncio.to_thread(energy_history, first, last, group)
+
+
+@app.get("/api/energy/history.csv", dependencies=secure)
+async def energy_history_export(
+    start: date | None = Query(default=None),
+    end: date | None = Query(default=None),
+    group: Literal["day", "month"] = Query(default="day"),
+) -> Response:
+    first, last = energy_history_range(start, end)
+    history = await asyncio.to_thread(energy_history, first, last, group)
+    filename = f"mydgx-energy-{first.isoformat()}-{last.isoformat()}-{group}.csv"
+    return Response(
+        energy_history_csv(history),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+    )
+
+
 @app.put("/api/energy/settings", dependencies=secure)
 async def update_energy_settings(payload: EnergySettingsPayload) -> dict[str, Any]:
     save_preference(ENERGY_SETTINGS_KEY, json.dumps(payload.model_dump()))
@@ -9600,6 +9723,7 @@ async def models() -> dict[str, Any]:
         managed_tts_health(),
     )
     tts_loaded = str((tts or {}).get("loaded") or "")
+    comfyui_tasks = comfyui_repo_tasks()
     assistant_hf_repo = ""
     if assistant_reference and assistant_reference.startswith("profile:"):
         assistant_profile = assistant_profile_model(assistant_reference)
@@ -9610,6 +9734,8 @@ async def models() -> dict[str, Any]:
         identity = f"huggingface:{model['repo_id'].casefold()}"
         model["persistent"] = identity in persistent
         model["quick"] = identity in quick
+        if task := comfyui_tasks.get(model["repo_id"].casefold()):
+            model["pipeline_tag"] = task
         loaded_by = list(owners.get(identity, []))
         if not loaded_by and model["repo_id"].casefold() in loaded_hf_repos:
             loaded_by.append("Perfil")
@@ -17867,6 +17993,18 @@ def comfyui_model_catalog(kind: str) -> dict[str, Any]:
         models.append({"id": legacy, "name": legacy_name, "workflow": "", "files": []})
     default = str(catalog.get("default") or legacy)
     return {"default": default, "models": models}
+
+
+@lru_cache(maxsize=1)
+def comfyui_repo_tasks() -> dict[str, str]:
+    """Repositories of the ComfyUI catalogs by task, so their cache entries are not listed as text models."""
+    tasks: dict[str, str] = {}
+    for kind, task in (("image", "text-to-image"), ("video", "text-to-video")):
+        for choice in comfyui_model_catalog(kind)["models"]:
+            for item in choice.get("files") or []:
+                if repo := str(item.get("repo") or "").casefold():
+                    tasks.setdefault(repo, task)
+    return tasks
 
 
 def comfyui_model_choice(kind: str, choice_id: str) -> dict[str, Any] | None:

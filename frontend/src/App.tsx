@@ -2723,7 +2723,7 @@ function localModelCategoryKey(searchable: string): ModelCategoryKey {
   const text = searchable.toLowerCase();
   if (/(audio|voice|speech|whisper|tts|asr|wav2vec|bark|vocos|vocoder|snac|encodec|chatterbox|kokoro|xtts|parler|\d+khz)/.test(text)) return "audio";
   if (/(wan2|wan_2|ltx|video|text-to-video|image-to-video)/.test(text)) return "video";
-  if (/(flux|diffusion|sdxl|sd3|hidream|image-gen|qwen-image|text-to-image)/.test(text)) return "image";
+  if (/(flux|diffusion|sdxl|sd3|hidream|image-gen|qwen-image|z-image|moss-image|text-to-image)/.test(text)) return "image";
   if (/(vision|llava|[-_.]vl\b|[-_.]vl[-_.]|clip|siglip|mmproj)/.test(text)) return "vision";
   if (/(embed|rerank|bge|e5-|gte-|sentence-transformers|minilm|mpnet)/.test(text)) return "embeddings";
   if (/(coder|code)/.test(text)) return "code";
@@ -3280,6 +3280,129 @@ function energyKwh(value: number) {
   return `${value.toLocaleString(locale, { maximumFractionDigits: value < 10 ? 2 : 1 })} kWh`;
 }
 
+type EnergyGroup = "day" | "month";
+type EnergyPeriodTotals = { kwh: number; cost: number; covered_hours: number; coverage: number; average_watts: number };
+type EnergyHistory = {
+  start: string;
+  end: string;
+  group: EnergyGroup;
+  settings: EnergySettings;
+  first_day: string | null;
+  periods: Array<EnergyPeriodTotals & { period: string }>;
+  total: EnergyPeriodTotals;
+};
+type EnergyRange = { start: string; end: string; group: EnergyGroup; preset: string };
+
+function localIsoDay(value: Date) {
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+}
+
+function energyPresets(): Array<EnergyRange & { label: string }> {
+  const today = new Date();
+  const year = today.getFullYear();
+  const month = today.getMonth();
+  const end = localIsoDay(today);
+  return [
+    { preset: "month", label: t("Este mes"), start: localIsoDay(new Date(year, month, 1)), end, group: "day" },
+    { preset: "previous", label: t("Mes anterior"), start: localIsoDay(new Date(year, month - 1, 1)), end: localIsoDay(new Date(year, month, 0)), group: "day" },
+    { preset: "30d", label: t("Últimos 30 días"), start: localIsoDay(new Date(year, month, today.getDate() - 29)), end, group: "day" },
+    { preset: "year", label: t("Este año"), start: localIsoDay(new Date(year, 0, 1)), end, group: "month" },
+    { preset: "12m", label: t("Últimos 12 meses"), start: localIsoDay(new Date(year, month - 11, 1)), end, group: "month" },
+  ];
+}
+
+function energyPeriodLabel(period: string, group: EnergyGroup, long = false) {
+  const value = new Date(`${group === "day" ? period : `${period}-01`}T12:00:00`);
+  return group === "day"
+    ? value.toLocaleDateString(locale, long ? { weekday: "short", day: "numeric", month: "short", year: "numeric" } : { day: "numeric", month: "short" })
+    : value.toLocaleDateString(locale, { month: long ? "long" : "short", year: "numeric" });
+}
+
+function EnergyHistoryCard() {
+  const [range, setRange] = useState<EnergyRange>(() => energyPresets()[0]);
+  const [history, setHistory] = useState<EnergyHistory | null>(null);
+  const [error, setError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const query = `start=${range.start}&end=${range.end}&group=${range.group}`;
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api<EnergyHistory>(`/api/energy/history?${query}`)
+        .then((next) => { if (!cancelled) { setHistory(next); setError(""); } })
+        .catch((exc: Error) => { if (!cancelled) setError(exc.message); });
+    }, 0);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [query]);
+
+  async function exportCsv() {
+    setExporting(true);
+    try {
+      const url = URL.createObjectURL(await apiBlob(`/api/energy/history.csv?${query}`));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `mydgx-energy-${range.start}-${range.end}-${range.group}.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (exc) {
+      setError((exc as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const today = localIsoDay(new Date());
+  const currency = history?.settings.currency ?? "€";
+  const money = (value: number) => energyMoney(value, currency);
+  const chart = (history?.periods ?? []).map((period) => ({ label: energyPeriodLabel(period.period, history?.group ?? "day"), cost: period.cost, kwh: period.kwh }));
+  return <Card className="energy-history">
+    <div className="telemetry-chart-head"><div><i />{t("Histórico")}</div>{history?.first_day && <small>{t("Datos desde {date}", { date: new Date(`${history.first_day}T12:00:00`).toLocaleDateString(locale) })}</small>}</div>
+    <div className="energy-history-controls">
+      <div className="energy-presets">
+        {energyPresets().map((preset) => <button key={preset.preset} type="button" className={range.preset === preset.preset ? "active" : ""} onClick={() => setRange(preset)}>{preset.label}</button>)}
+      </div>
+      <label>{t("Desde")}<input type="date" value={range.start} max={range.end} onChange={(event) => event.target.value && setRange({ ...range, start: event.target.value, preset: "custom" })} /></label>
+      <label>{t("Hasta")}<input type="date" value={range.end} min={range.start} max={today} onChange={(event) => event.target.value && setRange({ ...range, end: event.target.value, preset: "custom" })} /></label>
+      <label>{t("Agrupar")}<select value={range.group} onChange={(event) => setRange({ ...range, group: event.target.value as EnergyGroup })}><option value="day">{t("Por día")}</option><option value="month">{t("Por mes")}</option></select></label>
+      <button type="button" className="secondary" disabled={exporting || !history} onClick={() => void exportCsv()}><Download size={13} />{" "}{exporting ? t("Exportando…") : t("Exportar CSV")}</button>
+    </div>
+    {error && <div className="telemetry-history-error"><TriangleAlert size={14} />{translateServerText(error)}</div>}
+    {history && <>
+      <div className="energy-history-total">
+        <span><small>{t("Coste")}</small><strong>{money(history.total.cost)}</strong></span>
+        <span><small>{t("Energía")}</small><strong>{energyKwh(history.total.kwh)}</strong></span>
+        <span><small>{t("Media")}</small><strong>{history.total.average_watts.toFixed(0)} W</strong></span>
+        <span title={t("Horas con telemetría frente a horas transcurridas del periodo; sin telemetría no se suma consumo")}><small>{t("Medido")}</small><strong>{Math.round(history.total.coverage * 100)} %</strong></span>
+      </div>
+      {chart.length > 1 && <ResponsiveContainer width="100%" height={170}>
+        <BarChart data={chart} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+          <XAxis dataKey="label" tick={{ fontSize: 11 }} interval="preserveStartEnd" />
+          <YAxis tick={{ fontSize: 11 }} width={44} />
+          <Tooltip
+            contentStyle={{ background: "var(--surface-raised)", border: "1px solid var(--border)", borderRadius: 8 }}
+            formatter={(value, _name, item) => [`${money(Number(value))} · ${energyKwh(Number((item.payload as { kwh: number }).kwh))}`, t("Coste")]}
+          />
+          <Bar dataKey="cost" fill="#f0a22e" radius={[3, 3, 0, 0]} />
+        </BarChart>
+      </ResponsiveContainer>}
+      <div className="energy-history-table">
+        <table>
+          <thead><tr><th>{history.group === "day" ? t("Día") : t("Mes")}</th><th>kWh</th><th>{t("Coste")}</th><th>{t("Media")}</th><th>{t("Medido")}</th></tr></thead>
+          <tbody>
+            {[...history.periods].reverse().map((period) => <tr key={period.period} className={period.covered_hours ? "" : "empty"}>
+              <td>{energyPeriodLabel(period.period, history.group, true)}</td>
+              <td>{period.kwh.toLocaleString(locale, { maximumFractionDigits: 2 })}</td>
+              <td>{money(period.cost)}</td>
+              <td>{period.covered_hours ? `${period.average_watts.toFixed(0)} W` : "—"}</td>
+              <td>{Math.round(period.coverage * 100)} %</td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+    </>}
+  </Card>;
+}
+
 function EnergySection() {
   const [report, setReport] = useState<EnergyReport | null>(null);
   const [error, setError] = useState("");
@@ -3350,6 +3473,7 @@ function EnergySection() {
           </BarChart>
         </ResponsiveContainer>
       </Card>}
+      <EnergyHistoryCard />
       <p className="telemetry-retention-note">
         {t("Estimación: (potencia de la GPU + {rest} W del resto del equipo) / {efficiency} % de eficiencia de la fuente, a {price} por kWh. El precio y la calibración se cambian en Configuración; con un enchufe medidor el error baja a ±5 %.", {
           rest: settings.rest_watts.toFixed(0),
@@ -12021,6 +12145,11 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
       + (models.service_models ?? []).filter((model) => model.running).length
     : 0;
   const loadedModelTotal = Math.max(profileModelTotal, residentModelTotal);
+  const standbyAssistantTotal = models
+    ? models.ollama.filter((model) => Boolean(model.assistant) && !model.loaded && !ollamaRunning.has(String(model.name))).length
+      + models.huggingface.filter((model) => model.assistant && !model.loaded).length
+    : 0;
+  const activeModelTotal = loadedModelTotal + standbyAssistantTotal;
   const hasActiveModels = loadedModelTotal > 0 || (models?.running.length ?? 0) > 0;
   const navCounts: Partial<Record<View, { value: number; title: string }>> = {
     profiles: {
@@ -12030,7 +12159,13 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
         restoringProfileTotal ? t("{count} restaurándose: {names}", { count: restoringProfileTotal, names: overview?.restoring_profiles?.join(", ") ?? "" }) : "",
       ].filter(Boolean).join(" · "),
     },
-    models: { value: loadedModelTotal, title: t(loadedModelTotal === 1 ? "{count} modelo cargado" : "{count} modelos cargados", { count: loadedModelTotal }) },
+    models: {
+      value: activeModelTotal,
+      title: [
+        t(loadedModelTotal === 1 ? "{count} modelo cargado" : "{count} modelos cargados", { count: loadedModelTotal }),
+        standbyAssistantTotal ? t("chatbot en espera, se carga al usarlo") : "",
+      ].filter(Boolean).join(" · "),
+    },
     benchmarks: { value: pendingBenchmarks, title: t(pendingBenchmarks === 1 ? "{count} benchmark pendiente" : "{count} benchmarks pendientes", { count: pendingBenchmarks }) },
   };
   const currentLabel = useMemo(() => view === "multimodal" ? t("Laboratorio IA") : navItems.find((item) => item.id === view)?.label ?? "MyDGX", [view]);

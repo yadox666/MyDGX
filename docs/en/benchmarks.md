@@ -177,9 +177,9 @@ The suite list groups by model (Hugging Face repository or Ollama name): one row
 with a chip per benchmark. **Pending** and **Select all** only tick the standard
 benchmark and keep whatever tool calling and cyber you chose; **None** clears
 everything. When a model has several files or profiles, the row's arrow expands
-them so you can choose per variant. Results follow the same rule: one card per
-model, with a tab per benchmark and file, and the category filter opens the
-matching tab.
+them so you can choose per variant. Results are per file: each quantization (for
+example Q6 and Q5 of the same model) has its own card, with a tab per benchmark,
+and the category filter opens the matching tab.
 
 ### Benchmark report
 

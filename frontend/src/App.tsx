@@ -8979,7 +8979,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const inCategory = (modality: string) => activeCategory.id === "all" || activeCategory.modalities.includes(modality);
   const modalityOrder = BENCHMARK_CATEGORIES.flatMap((category) => category.modalities);
   const modelGroups = Array.from(artifactGroups.reduce((groups, group) => {
-    const key = benchmarkModelKey(group.run.source_id);
+    const key = group.run.artifact_hash;
     const results = groups.get(key) ?? [];
     results.push(group);
     groups.set(key, results);

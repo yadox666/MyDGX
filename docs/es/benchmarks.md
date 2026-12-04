@@ -180,8 +180,9 @@ Ollama): una fila con un chip por benchmark. **Pendientes** y **Seleccionar
 todo** solo marcan el estándar y conservan lo que hayas elegido de herramientas
 y ciber; **Ninguno** lo desmarca todo. Si el modelo está en varios archivos o
 perfiles, la flecha de la fila los despliega para elegir por variante. Los
-resultados siguen la misma regla: una ficha por modelo, con una pestaña por
-benchmark y archivo, y el filtro por categoría abre la pestaña que corresponde.
+resultados van por archivo: cada cuantización (por ejemplo Q6 y Q5 del mismo
+modelo) tiene su ficha, con una pestaña por benchmark, y el filtro por categoría
+abre la pestaña que corresponde.
 
 ### Informe de benchmarks
 

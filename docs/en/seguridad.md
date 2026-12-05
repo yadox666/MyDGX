@@ -60,6 +60,17 @@ Each rejection is recorded in the logs as `http.cross_site_blocked`.
   `apply-efficient` and `clear` only. **Never** `NOPASSWD: ALL`. The browser cannot send
   arbitrary commands. The clock cap also requires the confirmation phrase
   `APLICAR LIMITE GB10` or `QUITAR LIMITE GB10` after the Settings dialog.
+- **Purge logs and temporary files** (Settings) deletes logs, Open WebUI
+  chats, ComfyUI prompts and outputs and other generated files, one category
+  at a time, after a dialog and the phrase `PURGAR REGISTROS`. It never
+  deletes the audit trail, which records who purged what. Only files owned by
+  the MyDGX user are touched and symbolic links are not followed. Emptying the
+  system journal and the Docker logs goes through the repair script with the
+  fixed modes `--purge-journal` and `--purge-docker-logs`. journald cannot
+  delete one service's entries, so that option empties the whole journal,
+  kernel and login records included. Both options show as unavailable until
+  `./deploy.sh --repair --interactive` reinstalls the sudoers file. The purge
+  does not stop logging: new prompts are written again from then on.
 - The assistant only **proposes** actions. They run when the user
   confirms them and expire after `ASSISTANT_ACTION_TTL_SECONDS`.
 - Every action is recorded in the audit (`GET /api/audit`).

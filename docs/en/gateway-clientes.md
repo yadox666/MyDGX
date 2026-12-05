@@ -98,6 +98,12 @@ jobs can take several minutes, so Open WebUI waits for up to 30 minutes. Existin
 video connections created by an administrator are preserved, and all standard local
 users receive permission to use this local connection. No external API key is needed.
 
+Both models also appear in the chat's model selector, named after the model chosen in
+Engines. If you pick the image model and write, the reply is the image. If you pick
+the video model, the reply says it is generating and, when done, plays the video in
+the message; meanwhile the gateway keeps the connection open. The video only stays in
+the conversation; it is not saved in MyDGX or in ComfyUI's output folder.
+
 The **MyDGX Laboratorio IA** OpenAPI connection remains available as an optional
 agent tool for starting a job, checking its progress and retrieving its result. It
 uses its own deployment-generated credential and never reuses or exposes the general

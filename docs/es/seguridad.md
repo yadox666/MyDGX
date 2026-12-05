@@ -61,6 +61,18 @@ Cada rechazo queda en los logs como `http.cross_site_blocked`.
   enviar comandos arbitrarios. El límite de reloj exige además la frase
   `APLICAR LIMITE GB10` o `QUITAR LIMITE GB10` después del diálogo de
   Configuración.
+- **Purgar logs y temporales** (Configuración) borra logs, chats de Open
+  WebUI, prompts y salidas de ComfyUI y demás archivos generados, categoría
+  por categoría, tras un diálogo y la frase `PURGAR REGISTROS`. Nunca borra la
+  auditoría, que anota quién purgó qué. Solo toca archivos del usuario de
+  MyDGX y no sigue enlaces simbólicos. Vaciar el diario del sistema y los logs
+  de Docker pasa por el script de reparación con los modos fijos
+  `--purge-journal` y `--purge-docker-logs`. journald no puede borrar las
+  entradas de un solo servicio, así que esa opción vacía el diario entero,
+  incluidos los registros del kernel y de acceso. Las dos opciones aparecen
+  como no disponibles hasta que `./deploy.sh --repair --interactive` reinstala
+  el fichero de sudoers. La purga no desactiva los logs: los prompts nuevos se
+  vuelven a escribir desde ese momento.
 - El asistente solo **propone** acciones. Se ejecutan cuando el usuario las
   confirma y caducan a los `ASSISTANT_ACTION_TTL_SECONDS`.
 - Toda acción queda en la auditoría (`GET /api/audit`).

@@ -53,53 +53,46 @@
       ]
     },
     {
-      "id": "ltx-2.5-uncensored",
-      "name": "LTX-2.5 Uncensored v1.1",
-      "workflow": "ltx-2.5-uncensored-t2v-api.json",
-      "license": "LTX-2 Community (derivado; licencia del repositorio no declarada)",
+      "id": "minimax-h3-10eros",
+      "name": "MiniMax H3 · 10Eros-Max v1.0",
+      "workflow": "minimax-h3-10eros-t2v-api.json",
+      "license": "MiniMax H3 Community (excluye UE, Reino Unido, EE. UU. y Corea del Sur sin licencia aparte); codificador: solo uso personal",
       "uncensored": true,
-      "size_gb": 37.5,
-      "seconds": 81,
-      "output": { "width": 1280, "height": 704, "frames": 121, "fps": 24 },
+      "size_gb": 52.1,
+      "seconds": 170,
+      "output": { "width": 960, "height": 544, "frames": 124, "fps": 24 },
       "description": {
-        "es": "Versión sin censura (NSFW) de LTX-2.5 de ChrisColeTech, con LoRAs Eros10, DMD destilado, IC-LoRA e Img2Vid integrados y codificador Gemma4 12B sin censura. Mismo flujo y salida que LTX-2.5 Distilled: clips de 5 s a 1280×704 y 24 fps con audio. Repositorio sin acceso restringido. Solo contenido legal entre adultos y sin personas reales sin su consentimiento.",
-        "en": "ChrisColeTech's uncensored (NSFW) LTX-2.5, with the Eros10, DMD distilled, IC-LoRA and Img2Vid LoRAs merged in and an uncensored Gemma4 12B text encoder. Same workflow and output as LTX-2.5 Distilled: 5 s clips at 1280×704 and 24 fps with audio. Ungated repository. Legal adult content only, and no real people without their consent."
+        "es": "MiniMax H3 sin censura (NSFW): 10Eros-Max v1.0 de TenStrip, con turbo de 8 pasos integrado y datos de Sulphur3, y codificador Qwen3-VL 32B sin censura de linjian257. Clips de unos 5 s a 960×544 y 24 fps con audio estéreo. Escribe el prompt en inglés y descriptivo: escena, acción, cámara y sonido. La licencia de MiniMax H3 excluye la UE, el Reino Unido, EE. UU. y Corea del Sur salvo licencia aparte; el codificador es solo para uso personal. Solo contenido legal entre adultos y sin personas reales sin su consentimiento.",
+        "en": "Uncensored (NSFW) MiniMax H3: TenStrip's 10Eros-Max v1.0, with a built-in 8-step turbo and Sulphur3 data, and linjian257's uncensored Qwen3-VL 32B text encoder. About 5 s clips at 960×544 and 24 fps with stereo audio. Write the prompt in English and describe the scene, action, camera and sound. The MiniMax H3 license excludes the EU, the UK, the US and South Korea without a separate license; the text encoder is for personal use only. Legal adult content only, and no real people without their consent."
       },
       "files": [
         {
-          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
-          "filename": "split/diffusion_models/ltx25_uncensored_v1.1-fp8_scaled.safetensors",
+          "repo": "TenStrip/10Eros-Max",
+          "revision": "e2411fbe43e7a4629e271aba9aad68fe3a5c0137",
+          "filename": "10Eros_Max_8stepTurbo_v1.0_hybrid-int8_HQ.safetensors",
           "folder": "diffusion_models",
-          "sha256": "25a62cfdbcf7337c5c610447ce446330d21ccde44c8d31a4ae725bab0a9e9de9"
+          "sha256": "776194990379ecaf81f8c56925164894f78f3ab27d905c23d85c1164f20ec5bc"
         },
         {
-          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
-          "filename": "split/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors",
+          "repo": "linjian257/qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257",
+          "revision": "19a1c202af96b9c3d51dd346ecd0168c2720b0d3",
+          "filename": "qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257.safetensors",
           "folder": "text_encoders",
-          "sha256": "61e0ada28e8e016e5c5bbd7a830b0c4ed4a574a203e0d7d347db6474b77d00c9"
+          "sha256": "e385249aa3a219cc6b3addb00c444d00e39d28e6e6edbea92b79719d5fe46f13"
         },
         {
-          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
-          "filename": "split/vae/ltx25_uncensored_video_vae.safetensors",
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "filename": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
           "folder": "vae",
-          "sha256": "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3"
+          "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e"
         },
         {
-          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
-          "filename": "split/vae/ltx25_uncensored_audio_vae.safetensors",
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "filename": "vae/minimax_h3_audio_vae_fp32.safetensors",
           "folder": "vae",
-          "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
-        },
-        {
-          "repo": "ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8",
-          "revision": "592aaa11f13a7e480169455aa885f58c42d89766",
-          "filename": "split/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
-          "folder": "latent_upscale_models",
-          "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8"
+          "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
         }
       ]
     },

@@ -103,6 +103,13 @@ se utiliza. Como estos trabajos pueden tardar varios minutos, Open WebUI espera 
 los usuarios locales estándar reciben permiso para usar esta conexión local. No hace
 falta ninguna clave de API externa.
 
+Los dos modelos aparecen también en el selector de modelos del chat, con el nombre
+del modelo elegido en Motores. Si eliges el de imagen y escribes, la respuesta es la
+imagen. Si eliges el de vídeo, la respuesta avisa de que lo está generando y, al
+terminar, muestra el vídeo en el mensaje; mientras tanto, el gateway mantiene la
+conexión abierta. El vídeo solo queda en la conversación, no se guarda en MyDGX ni
+en la carpeta de salida de ComfyUI.
+
 La conexión OpenAPI **MyDGX Laboratorio IA** sigue disponible como herramienta
 opcional para que un agente inicie un trabajo, consulte su progreso y recupere el
 resultado. Usa una credencial propia generada durante el deployment y nunca reutiliza

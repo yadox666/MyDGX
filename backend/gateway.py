@@ -1295,6 +1295,15 @@ def chat_draws_image(model: dict[str, Any], endpoint: str) -> bool:
     )
 
 
+def chat_films_video(model: dict[str, Any], endpoint: str) -> bool:
+    """Chatting with a ComfyUI video model renders the prompt as a clip inside the reply."""
+    return (
+        endpoint == "/v1/chat/completions"
+        and model.get("task") == "video-generation"
+        and model.get("api_protocol") == "comfyui"
+    )
+
+
 def chat_redacts_text(model: dict[str, Any], endpoint: str) -> bool:
     """Chat clients list Privacy Filter too; chatting with it returns the message with placeholders."""
     return endpoint == "/v1/chat/completions" and model.get("task") == "redaction"
@@ -1305,7 +1314,7 @@ def supports_gateway_protocol(model: dict[str, Any], endpoint: str) -> bool:
     if protocol in {"openai", "ollama"}:
         return True
     if protocol == "comfyui":
-        return chat_draws_image(model, endpoint) or endpoint in {
+        return chat_draws_image(model, endpoint) or chat_films_video(model, endpoint) or endpoint in {
             "/v1/images/generations",
             "/v1/images/edits",
             "/v1/videos/generations",
@@ -1343,6 +1352,7 @@ async def resolve_route(requested: str, endpoint: str) -> tuple[str, dict[str, A
     if unsupported or (
         not supports_endpoint(model, endpoint)
         and not chat_draws_image(model, endpoint)
+        and not chat_films_video(model, endpoint)
         and not chat_redacts_text(model, endpoint)
     ):
         if endpoints := task_endpoints(model):
@@ -1476,6 +1486,71 @@ async def managed_comfyui_chat_response(model: dict[str, Any], payload: dict[str
     return chat_completion_response(payload, alias, f"![{alias}](data:{content_type};base64,{encoded})")
 
 
+CHAT_VIDEO_KEEPALIVE_SECONDS = 15
+
+
+def chat_video_content(result: dict[str, Any]) -> str | None:
+    encoded = str(result.get("data_base64") or "")
+    if not encoded:
+        return None
+    content_type = str(result.get("content_type") or "video/mp4")
+    # Open WebUI plays the text between the tags as the source of its video player, but only when markdown
+    # parses the element as one HTML block; on a single line the tags split into inline pieces shown as text.
+    return f"\n<video>\ndata:{content_type};base64,{encoded}\n</video>\n"
+
+
+async def managed_comfyui_video_chat_stream(model: dict[str, Any], request: MultimodalRunRequest) -> AsyncIterator[bytes]:
+    alias = str(model.get("model_alias") or model["model_ref"])
+    completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+
+    def chunk(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
+        return ("data: " + json.dumps({
+            "id": completion_id, "object": "chat.completion.chunk", "created": created, "model": alias,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }) + "\n\n").encode()
+
+    name = str(model.get("name") or alias)
+    yield chunk({"role": "assistant", "content": f"Generando el vídeo con {name}…\n\n"})
+    generation = asyncio.create_task(execute_multimodal_request(request, persist_output=False, keep_comfyui_output=True))
+    try:
+        # A clip takes minutes; comment lines keep the connection and any proxy in between open.
+        while not (await asyncio.wait({generation}, timeout=CHAT_VIDEO_KEEPALIVE_SECONDS))[0]:
+            yield b": generando\n\n"
+        try:
+            text = chat_video_content(generation.result()) or "ComfyUI no devolvió un vídeo."
+        except HTTPException as exc:
+            text = f"No se pudo generar el vídeo: {exc.detail}"
+        except Exception as exc:
+            text = f"No se pudo generar el vídeo ({type(exc).__name__})."
+        yield chunk({"content": text})
+        yield chunk({}, "stop")
+        yield b"data: [DONE]\n\n"
+    finally:
+        if not generation.done():
+            generation.cancel()
+
+
+async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: dict[str, Any]) -> Response:
+    alias = str(model.get("model_alias") or model["model_ref"])
+    prompt, background_task = chat_image_prompt(payload)
+    if background_task:
+        return chat_completion_response(payload, alias, "{}")
+    if not prompt:
+        return openai_error("Describe en el mensaje el vídeo que quieres", 400, "prompt_required")
+    request = MultimodalRunRequest(model=alias, task="video-generation", prompt=prompt)
+    if payload.get("stream"):
+        return StreamingResponse(
+            managed_comfyui_video_chat_stream(model, request), media_type="text/event-stream", headers=NO_BUFFERING,
+        )
+    content = chat_video_content(
+        await execute_multimodal_request(request, persist_output=False, keep_comfyui_output=True)
+    )
+    if content is None:
+        return openai_error("ComfyUI no devolvió un vídeo", 502, "invalid_upstream_response")
+    return chat_completion_response(payload, alias, content)
+
+
 # Privacy Filter misses credentials with an unambiguous shape, so the chat adapter masks them as well.
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
@@ -1559,6 +1634,8 @@ async def managed_comfyui_response(
 ) -> Response:
     if chat_draws_image(model, endpoint):
         return await managed_comfyui_chat_response(model, payload)
+    if chat_films_video(model, endpoint):
+        return await managed_comfyui_video_chat_response(model, payload)
     prompt = payload.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return openai_error("El campo prompt es obligatorio", 400, "prompt_required")

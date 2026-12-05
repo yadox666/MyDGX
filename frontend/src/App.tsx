@@ -513,6 +513,7 @@ type Models = {
     loaded_by: string[];
     profile_starts?: { id: string; name: string }[];
     assistant: boolean;
+    comfyui_default?: "image" | "video" | "";
     uncensored?: boolean;
     tasks?: string[];
     pipeline_tag?: string;
@@ -3389,7 +3390,7 @@ function EnergyHistoryCard() {
         <table>
           <thead><tr><th>{history.group === "day" ? t("Día") : t("Mes")}</th><th>kWh</th><th>{t("Coste")}</th><th>{t("Media")}</th><th>{t("Medido")}</th></tr></thead>
           <tbody>
-            {[...history.periods].reverse().map((period) => <tr key={period.period} className={period.covered_hours ? "" : "empty"}>
+            {[...history.periods].reverse().map((period) => <tr key={period.period} className={period.covered_hours ? "" : "energy-history-unmeasured"}>
               <td>{energyPeriodLabel(period.period, history.group, true)}</td>
               <td>{period.kwh.toLocaleString(locale, { maximumFractionDigits: 2 })}</td>
               <td>{money(period.cost)}</td>
@@ -5031,7 +5032,7 @@ function ModelsView({
     Boolean(model.loaded) || runningNames.has(String(model.name))
   );
   const isActiveOllama = (model: Record<string, unknown>) => isOllamaLoaded(model) || Boolean(model.assistant);
-  const isActiveHuggingFace = (model: { loaded?: boolean; assistant?: boolean }) => Boolean(model.loaded || model.assistant);
+  const isActiveHuggingFace = (model: { loaded?: boolean; assistant?: boolean; comfyui_default?: string }) => Boolean(model.loaded || model.assistant || model.comfyui_default);
   const matchesLocalFilter = (source: "ollama" | "huggingface", model: Record<string, unknown>, filter: LocalModelFilter = localFilter) => {
     const sizeBytes = Number(model.size ?? 0);
     const searchable = JSON.stringify(model).toLowerCase();
@@ -5447,6 +5448,8 @@ function ModelsView({
                   badges={<>
                     {(model.loaded_by ?? []).map((runtime) => <span className={`badge runtime ${runtime === "Quick" ? "quick" : ""}`} key={runtime}>{runtime}</span>)}
                     {model.assistant && <span className="badge assistant"><Bot size={11} />{" "}{t("Chatbot")}</span>}
+                    {model.comfyui_default && <span className="badge assistant" title={t("Modelo elegido en Motores para el chat y la API de MyDGX")}>{model.comfyui_default === "video" ? t("Vídeo por defecto") : t("Imagen por defecto")}</span>}
+                    {model.comfyui_default && !model.loaded && <span className="badge" title={t("MyDGX lo precarga en ComfyUI cuando hay memoria libre; si no, se carga con la primera generación")}>{t("En espera · no está en memoria")}</span>}
                     {model.persistent && <span className="badge">{t("Default")}</span>}
                     <UncensoredBadge name={model.repo_id} flagged={model.uncensored} />
                     {model.health && !(incomplete && model.health.status === "healthy") ? <ModelHealthBadge health={model.health} /> : incomplete && <span className="badge warning">{t("Incompleto")}</span>}
@@ -7360,7 +7363,7 @@ function ComfyUIModelsPanel({ kind, notify }: { kind: "image" | "video"; notify:
     <Card className="engine-card comfyui-image-models">
       <small>{copy.help}</small>
       {preloading && <small><RefreshCw className="spin" size={11} />{" "}{t("Precargando los modelos en uso de ComfyUI…")}</small>}
-      {data.selected !== data.active && <small className="engine-protection warning"><TriangleAlert size={12} />{" "}{t("El modelo guardado no está completo; mientras tanto se usa {name}.", { name: data.models.find((model) => model.id === data.active)?.name ?? data.active })}</small>}
+      {data.selected !== data.active && <small className="privacy-purge-warning"><TriangleAlert size={12} />{" "}{t("El modelo guardado no está completo; mientras tanto se usa {name}.", { name: data.models.find((model) => model.id === data.active)?.name ?? data.active })}</small>}
       <div className="comfyui-image-model-list">
         {data.models.map((model) => {
           const active = model.id === data.active;
@@ -11472,6 +11475,95 @@ function VoiceLibraryCard({ notify }: { notify: (message: string, error?: boolea
   </Card>;
 }
 
+type PurgeCategory = "mydgx_logs" | "app_logs" | "db_logs" | "generated" | "openwebui_chats" | "journal" | "docker_logs";
+type PurgePreview = {
+  confirm: string;
+  categories: Record<PurgeCategory, { available: boolean; items: number | null; bytes: number | null; chats?: number }>;
+};
+type PurgeResult = { results: Partial<Record<PurgeCategory, { error?: string; bytes?: number }>>; failed: PurgeCategory[] };
+
+function purgeCategoryCopy(): Array<{ id: PurgeCategory; title: string; text: string }> {
+  return [
+    { id: "mydgx_logs", title: t("Logs de MyDGX, del gateway y de los modelos"), text: t("logs/*.log del panel, el gateway (LiteLLM), Ollama, ComfyUI, Whisper, Open WebUI y cada modelo de llama.cpp o vLLM, con sus prompts y tiempos. Los que están en uso se vacían sin cortar el proceso.") },
+    { id: "app_logs", title: t("Logs de las apps de perfil"), text: t("La carpeta logs/ de cada app (tts-lab, ragkit, Artifex…), incluidos los logs de sus motores.") },
+    { id: "db_logs", title: t("Registros de la base de datos"), text: t("Logs del sistema, notificaciones y eventos y resultados de trabajos terminados. La auditoría se conserva y anota esta purga.") },
+    { id: "generated", title: t("Contenido generado y temporales"), text: t("Vídeos del Laboratorio IA, salidas, subidas y temporales de ComfyUI y su historial de prompts, y la caché de audio e imagen de Open WebUI. Los workflows guardados en ComfyUI no se tocan.") },
+    { id: "openwebui_chats", title: t("Conversaciones de Open WebUI"), text: t("Todos los chats de todos los usuarios, los archivos subidos a ellos (salvo los de una base de conocimiento) y las copias webui.before-*.db y webui.db.bak-* que también los contienen.") },
+    { id: "journal", title: t("Diario del sistema (journald) completo"), text: t("journald no puede borrar solo lo de MyDGX: se vacía entero, incluidos los registros del kernel y de acceso al sistema.") },
+    { id: "docker_logs", title: t("Logs de los contenedores Docker"), text: t("Los *-json.log de SearXNG, Whisper, TTS, Docling y demás contenedores.") },
+  ];
+}
+
+function PrivacyPurgeCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [preview, setPreview] = useState<PurgePreview | null>(null);
+  const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState<PurgeCategory[]>([]);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => api<PurgePreview>("/api/system/purge").then(setPreview).catch((error) => notify((error as Error).message, true)), [notify]);
+
+  function toggleOpen() {
+    if (!open) void load();
+    setSelected([]);
+    setOpen(!open);
+  }
+
+  async function purge() {
+    if (!preview || !selected.length) return;
+    const titles = purgeCategoryCopy().filter((item) => selected.includes(item.id)).map((item) => `• ${item.title}`).join("\n");
+    if (!await confirmDialog(t("Se borrará de forma permanente:\n{titles}\n\nNo se puede deshacer. ¿Purgar?", { titles }), {
+      tone: "danger",
+      confirmLabel: t("Purgar"),
+      title: t("Purgar logs y temporales"),
+    })) return;
+    setBusy(true);
+    try {
+      const result = await api<PurgeResult>("/api/system/purge", { method: "POST", body: JSON.stringify({ categories: selected, confirm: preview.confirm }) });
+      const freed = Object.values(result.results).reduce((total, item) => total + (item?.bytes ?? 0), 0);
+      if (result.failed.length) {
+        const copy = purgeCategoryCopy();
+        notify(t("Purga incompleta: {names}", { names: result.failed.map((id) => `${copy.find((item) => item.id === id)?.title ?? id}: ${translateServerText(result.results[id]?.error ?? "")}`).join(" · ") }), true);
+      } else {
+        notify(t("Purga terminada; {size} liberados en archivos", { size: bytes(freed) }));
+      }
+      setSelected([]);
+      void load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Card className="server-settings privacy-purge-card">
+    <div className="card-kicker"><Trash2 size={16} />{" "}{t("Purgar logs y temporales")}</div>
+    <div className="privacy-purge-intro">
+      <p>{t("Borra logs, conversaciones, prompts y archivos generados. Eliges cada categoría antes de borrar; los modelos y ajustes no se tocan.")}</p>
+      <button className={open ? "button secondary" : "button danger"} type="button" disabled={busy} onClick={toggleOpen}>{open ? t("Cancelar") : t("Purgar…")}</button>
+    </div>
+    {open && <div className="privacy-purge-list">
+      {!preview ? <small><RefreshCw size={12} className="spin" />{" "}{t("Calculando lo que hay guardado…")}</small> : purgeCategoryCopy().map((item) => {
+        const info = preview.categories[item.id];
+        const amount = [
+          item.id === "openwebui_chats" && info.chats != null ? t("{count} chats", { count: info.chats }) : info.items != null ? t("{count} elementos", { count: info.items }) : "",
+          info.bytes != null ? bytes(info.bytes) : "",
+        ].filter(Boolean).join(" · ");
+        return <label key={item.id} className={`checkbox privacy-purge-item${info.available ? "" : " disabled"}`}>
+          <input type="checkbox" disabled={!info.available || busy} checked={selected.includes(item.id)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} />
+          <span>
+            <strong>{item.title}{amount && <small>{amount}</small>}</strong>
+            <small>{item.text}</small>
+            {!info.available && <small className="privacy-purge-warning"><TriangleAlert size={12} />{" "}{item.id === "openwebui_chats" ? t("Open WebUI no está instalado o no se puede leer su base de datos.") : t("Falta el permiso del sistema. Vuelve a instalar los servicios de MyDGX con --repair --interactive.")}</small>}
+          </span>
+        </label>;
+      })}
+      <div className="privacy-purge-actions">
+        <small>{t("Lo que no se toca: modelos, perfiles, ajustes, benchmarks, la auditoría y los workflows de ComfyUI.")}</small>
+        <button className="button danger" type="button" disabled={busy || !selected.length} onClick={() => void purge()}>{busy ? <RefreshCw size={15} className="spin" /> : <Trash2 size={15} />}{" "}{busy ? t("Purgando…") : t("Purgar seleccionados ({count})", { count: selected.length })}</button>
+      </div>
+    </div>}
+  </Card>;
+}
+
 function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) => void }) {
   const [status, setStatus] = useState<ClockCapStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -11777,6 +11869,7 @@ function SettingsView({ config, themePreference, setThemePreference, notify }: {
         </div>
       </Card>
       <EnergySettingsCard notify={notify} />
+      <PrivacyPurgeCard notify={notify} />
       <ClockCapCard notify={notify} />
       <VoiceLibraryCard notify={notify} />
       <ServerSettingsCard notify={notify} />
@@ -12149,7 +12242,8 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
     ? models.ollama.filter((model) => Boolean(model.assistant) && !model.loaded && !ollamaRunning.has(String(model.name))).length
       + models.huggingface.filter((model) => model.assistant && !model.loaded).length
     : 0;
-  const activeModelTotal = loadedModelTotal + standbyAssistantTotal;
+  const standbyComfyTotal = models ? models.huggingface.filter((model) => model.comfyui_default && !model.assistant && !model.loaded).length : 0;
+  const activeModelTotal = loadedModelTotal + standbyAssistantTotal + standbyComfyTotal;
   const hasActiveModels = loadedModelTotal > 0 || (models?.running.length ?? 0) > 0;
   const navCounts: Partial<Record<View, { value: number; title: string }>> = {
     profiles: {
@@ -12164,6 +12258,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
       title: [
         t(loadedModelTotal === 1 ? "{count} modelo cargado" : "{count} modelos cargados", { count: loadedModelTotal }),
         standbyAssistantTotal ? t("chatbot en espera, se carga al usarlo") : "",
+        standbyComfyTotal ? t("imagen/vídeo de ComfyUI en espera, se cargan al generar") : "",
       ].filter(Boolean).join(" · "),
     },
     benchmarks: { value: pendingBenchmarks, title: t(pendingBenchmarks === 1 ? "{count} benchmark pendiente" : "{count} benchmarks pendientes", { count: pendingBenchmarks }) },

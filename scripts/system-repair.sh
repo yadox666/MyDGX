@@ -36,6 +36,29 @@ if [[ "$MODE" == "--drop-caches" ]]; then
   exit 0
 fi
 
+# journald cannot drop one unit's entries: the purge rotates and vacuums the whole journal.
+if [[ "$MODE" == "--purge-journal" ]]; then
+  [[ "$EUID" -eq 0 ]] || fail "Purgar el diario del sistema requiere root."
+  journalctl --rotate
+  journalctl --vacuum-time=1s
+  exit 0
+fi
+
+# Containers keep writing to the same file, so it is emptied in place instead of deleted.
+if [[ "$MODE" == "--purge-docker-logs" ]]; then
+  [[ "$EUID" -eq 0 ]] || fail "Purgar los logs de Docker requiere root."
+  [[ -d /var/lib/docker/containers ]] || exit 0
+  find /var/lib/docker/containers -mindepth 2 -maxdepth 2 -type f -name '*-json.log*' -print0 |
+    while IFS= read -r -d '' log_file; do
+      if [[ "$log_file" == *-json.log ]]; then
+        truncate -s 0 -- "$log_file"
+      else
+        rm -f -- "$log_file"
+      fi
+    done
+  exit 0
+fi
+
 [[ "$MODE" == "--check" || "$MODE" == "--repair" || "$MODE" == "--boot" ]] ||
   fail "Modo no permitido: $MODE"
 [[ "$LLAMA_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Revisión llama.cpp inválida."

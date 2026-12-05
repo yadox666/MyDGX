@@ -7696,6 +7696,49 @@ class ProfileApiTests(unittest.TestCase):
                     [("qwen", "user", "*", "read")],
                 )
 
+    def test_open_webui_model_names_follow_the_gateway_until_an_admin_edits_them(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.openwebui_fixture(root)
+            database = root / "data" / "webui.db"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE user (id TEXT PRIMARY KEY, role TEXT, created_at BIGINT);
+                    CREATE TABLE model (
+                        id TEXT PRIMARY KEY, user_id TEXT, base_model_id TEXT, name TEXT, params JSON, meta JSON,
+                        version_id TEXT, is_active BOOLEAN, updated_at BIGINT, created_at BIGINT
+                    );
+                    CREATE TABLE access_grant (
+                        id TEXT PRIMARY KEY, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL,
+                        principal_type TEXT NOT NULL, principal_id TEXT NOT NULL, permission TEXT NOT NULL,
+                        created_at BIGINT NOT NULL,
+                        UNIQUE(resource_type, resource_id, principal_type, principal_id, permission)
+                    );
+                    INSERT INTO user VALUES ('admin', 'admin', 1);
+                    INSERT INTO model(id, user_id, name, params, meta, is_active)
+                        VALUES ('comfyui-video', 'admin', 'ltx-2.5', '{}', '{"profile_image_url": null, "description": null}', 1);
+                    """
+                )
+                connection.commit()
+
+            main_module.share_openwebui_models({"comfyui-image": "z-image-turbo"}, root)
+            renamed = main_module.share_openwebui_models(
+                {"comfyui-image": "qwen-image-uncensored", "comfyui-video": "minimax-h3-10eros"}, root,
+            )
+            self.assertEqual(sorted(renamed), ["comfyui-image", "comfyui-video"])
+            with closing(sqlite3.connect(database)) as connection:
+                connection.execute(
+                    "UPDATE model SET name='Vídeo', meta='{\"description\": \"elegido por el admin\"}' WHERE id='comfyui-video'"
+                )
+                connection.commit()
+            self.assertEqual(main_module.share_openwebui_models({"comfyui-video": "wan-2.2"}, root), [])
+            with closing(sqlite3.connect(database)) as connection:
+                names = dict(connection.execute("SELECT id, name FROM model").fetchall())
+                grants = connection.execute("SELECT resource_id FROM access_grant").fetchall()
+            self.assertEqual(names, {"comfyui-image": "qwen-image-uncensored", "comfyui-video": "Vídeo"})
+            self.assertEqual(grants, [("comfyui-image",)])
+
     def test_spark_language_keeps_what_an_open_webui_admin_chose(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -8075,15 +8118,15 @@ class ProfileApiTests(unittest.TestCase):
                 patch.object(main_module, "save_managed_models"), \
                 patch.object(main_module, "save_desired_profile_ids"), \
                 patch.object(main_module.db, "log"), \
-                patch.dict(main_module._runtime_profile_apps, {"haru-profile": "haru"}, clear=True), \
+                patch.dict(main_module._runtime_profile_apps, {"tts-lab-profile": "tts-lab"}, clear=True), \
                 patch.dict(main_module._profile_app_state, {}, clear=True):
             asyncio.run(main_module.stop_profile_process(preserve_desired=True, keep_apps=True))
             action.assert_not_called()
             self.assertEqual(main_module._runtime_profile_apps, {})
 
-            main_module._runtime_profile_apps["haru-profile"] = "haru"
+            main_module._runtime_profile_apps["tts-lab-profile"] = "tts-lab"
             asyncio.run(main_module.stop_profile_process(preserve_desired=True))
-            action.assert_awaited_once_with("haru", "stop")
+            action.assert_awaited_once_with("tts-lab", "stop")
 
     def test_profile_app_starts_as_user_unit_outside_the_panel_service(self) -> None:
         calls: list[tuple[str, ...]] = []
@@ -8097,7 +8140,7 @@ class ProfileApiTests(unittest.TestCase):
             return 0, "inactive" if args[0] == "show" else ""
 
         with tempfile.TemporaryDirectory() as directory:
-            app_dir = Path(directory) / "haru"
+            app_dir = Path(directory) / "tts-lab"
             app_dir.mkdir()
             with patch.object(main_module, "ROOT", Path(directory)), \
                     patch.object(main_module, "profile_app_dir", return_value=app_dir), \
@@ -8105,14 +8148,14 @@ class ProfileApiTests(unittest.TestCase):
                     patch.object(main_module, "profile_app_systemctl", side_effect=fake_systemctl), \
                     patch.object(main_module, "profile_app_environment", return_value={"MYDGX_APP_PORT": "8998"}), \
                     patch.object(main_module.asyncio, "create_subprocess_exec", side_effect=fake_exec):
-                self.assertEqual(asyncio.run(main_module.run_profile_app_action("haru", "start")), 0)
-                self.assertEqual(asyncio.run(main_module.run_profile_app_action("haru", "status")), 0)
+                self.assertEqual(asyncio.run(main_module.run_profile_app_action("tts-lab", "start")), 0)
+                self.assertEqual(asyncio.run(main_module.run_profile_app_action("tts-lab", "status")), 0)
         run = next(call for call in calls if call[0] == "systemd-run")
-        self.assertIn("--unit=mydgx-app-haru.service", run)
+        self.assertIn("--unit=mydgx-app-tts-lab.service", run)
         self.assertIn("--property=RemainAfterExit=yes", run)
         self.assertIn("--setenv=MYDGX_APP_PORT=8998", run)
         self.assertEqual(run[-3:], ("/bin/bash", str(app_dir / "start.sh"), "start"))
-        self.assertIn(("systemctl", "stop", "mydgx-app-haru.service"), calls)
+        self.assertIn(("systemctl", "stop", "mydgx-app-tts-lab.service"), calls)
         self.assertEqual(calls[-1], ("/bin/bash", str(app_dir / "start.sh"), "status"))
 
     def test_profile_app_start_waits_for_a_unit_still_loading(self) -> None:
@@ -8129,7 +8172,7 @@ class ProfileApiTests(unittest.TestCase):
                 patch.object(main_module.asyncio, "sleep", AsyncMock()), \
                 patch.object(main_module.asyncio, "create_subprocess_exec", exec_mock):
             code = asyncio.run(main_module.run_profile_app_unit(
-                "haru", Path(directory), "start", Path("/run/user/1001/bus"), Path(directory) / "haru.log",
+                "tts-lab", Path(directory), "start", Path("/run/user/1001/bus"), Path(directory) / "tts-lab.log",
             ))
         self.assertEqual(code, 0)
         exec_mock.assert_not_called()
@@ -9851,8 +9894,9 @@ class ComfyUIImageModelTests(unittest.TestCase):
         with patch("backend.main.execute_managed_comfyui", execute), \
                 patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
                 patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 30 * 1024**3}):
-            result = asyncio.run(main_module.preload_comfyui_model("image"))
+            result, retry = asyncio.run(main_module.preload_comfyui_model("image"))
         self.assertIn("cargado en memoria", result)
+        self.assertFalse(retry)
         args, kwargs = execute.call_args
         self.assertEqual(args[0], "image-generation")
         self.assertEqual((kwargs["width"], kwargs["height"], kwargs["persist_output"]), (256, 256, False))
@@ -9863,20 +9907,93 @@ class ComfyUIImageModelTests(unittest.TestCase):
         with patch("backend.main.execute_managed_comfyui", execute), \
                 patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
                 patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 10 * 1024**3}):
-            result = asyncio.run(main_module.preload_comfyui_model("image"))
-        self.assertIn("no se precarga", result)
+            result, retry = asyncio.run(main_module.preload_comfyui_model("image"))
+        self.assertIn("en espera", result)
+        self.assertTrue(retry)
         execute.assert_not_called()
 
         weights = main_module.comfyui_choice_weight_files("image", main_module.comfyui_image_choice("z-image-turbo"))
         with patch("backend.main.execute_managed_comfyui", execute), \
                 patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=weights)):
             report = asyncio.run(main_module.comfyui_models_report_with_memory("image"))
-            result = asyncio.run(main_module.preload_comfyui_model("image"))
+            result, retry = asyncio.run(main_module.preload_comfyui_model("image"))
         self.assertIn("ya estaba en memoria", result)
+        self.assertFalse(retry)
         execute.assert_not_called()
         loaded = {item["id"]: item["loaded"] for item in report["models"]}
         self.assertTrue(loaded["z-image-turbo"])
         self.assertFalse(loaded["qwen-image-turbo"])
+
+    def test_boot_preload_runs_beside_the_benchmark_scheduler_and_retries_until_memory_frees(self) -> None:
+        process = {"kind": "comfyui", "pid": 4242, "started_at": 1700.9}
+        preload = AsyncMock(side_effect=[False, True])
+        observed: list[str] = []
+
+        async def tick(_seconds: float) -> None:
+            observed.append(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY))
+            if len(observed) == 3:
+                raise asyncio.CancelledError
+
+        scheduler = MagicMock(done=MagicMock(return_value=False))
+        with patch.object(main_module, "_benchmark_background_tasks", {scheduler}), \
+                patch("backend.main.asyncio.sleep", side_effect=tick), \
+                patch("backend.main.benchmark_is_active", return_value=False), \
+                patch("backend.main.memory_runtime_processes", return_value=[process]), \
+                patch("backend.main.comfyui_answers", new=AsyncMock(return_value=True)), \
+                patch("backend.main.preload_comfyui_defaults", preload):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(main_module.comfyui_preload_watcher())
+            self.assertEqual(preload.await_count, 2)
+            self.assertNotEqual(observed[1], "4242:1700")
+            self.assertEqual(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY), "4242:1700")
+
+            preload.reset_mock()
+            observed.clear()
+            with patch("backend.main.benchmark_is_active", return_value=True):
+                main_module.save_preference(main_module.COMFYUI_PRELOAD_KEY, "")
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(main_module.comfyui_preload_watcher())
+            preload.assert_not_awaited()
+
+    def test_a_manual_release_keeps_comfyui_empty_until_it_restarts(self) -> None:
+        process = {"kind": "comfyui", "pid": 77, "started_at": 12.0}
+
+        async def release() -> None:
+            main_module._comfyui_freed_at = time.time()
+
+        with patch("backend.main.release_comfyui_models", side_effect=release), \
+                patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value={"model.safetensors"})), \
+                patch("backend.main.memory_runtime_processes", return_value=[process]):
+            result = asyncio.run(main_module.release_comfyui_memory())
+        self.assertTrue(result["released"])
+        self.assertEqual(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY), "77:12")
+
+    def test_the_active_image_and_video_models_are_marked_on_their_main_repository(self) -> None:
+        self.assertEqual(main_module.comfyui_default_repos(), {})
+        for kind in ("image", "video"):
+            catalog = main_module.comfyui_model_catalog(kind)
+            for item in main_module.comfyui_model_choice(kind, catalog["default"])["files"]:
+                target = main_module.comfyui_file_target(item)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"weights")
+        repos = main_module.comfyui_default_repos()
+        self.assertEqual(sorted(repos.values()), ["image", "video"])
+        for kind, kind_repo in ((value, key) for key, value in repos.items()):
+            files = main_module.selected_comfyui_model_choice(kind)["files"]
+            diffusion = next(item for item in files if item["folder"] == "diffusion_models")
+            self.assertEqual(kind_repo, diffusion["repo"].casefold())
+
+    def test_downloads_and_videos_cut_by_a_restart_are_closed(self) -> None:
+        jobs = {kind: db.create_job(kind, "target") for kind in ("comfyui.download", "profile.download", "multimodal.video", "system.update")}
+        for job_id in jobs.values():
+            db.update_job(job_id, "running", 0, "descargando 1/4")
+        main_module.close_jobs_interrupted_by_restart()
+        status = {kind: db.rows("SELECT status,message FROM jobs WHERE id=?", (job_id,))[0] for kind, job_id in jobs.items()}
+        self.assertEqual(status["comfyui.download"]["status"], "failed")
+        self.assertIn("puede reanudarse", status["comfyui.download"]["message"])
+        self.assertEqual(status["profile.download"]["status"], "failed")
+        self.assertEqual(status["multimodal.video"]["status"], "failed")
+        self.assertEqual(status["system.update"]["status"], "running")
 
     def test_every_catalog_workflow_is_a_valid_recipe_workflow(self) -> None:
         catalog = main_module.comfyui_image_catalog()
@@ -9945,11 +10062,11 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(catalog["default"], "ltx-2.5")
         self.assertEqual(
             {choice["id"] for choice in catalog["models"]},
-            {"ltx-2.5", "ltx-2.5-uncensored", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
+            {"ltx-2.5", "minimax-h3-10eros", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
         )
         report = main_module.comfyui_models_report("video")
         self.assertEqual(
-            {model["id"] for model in report["models"] if model["uncensored"]}, {"ltx-2.5-uncensored"},
+            {model["id"] for model in report["models"] if model["uncensored"]}, {"minimax-h3-10eros"},
         )
         report = main_module.comfyui_models_report("image")
         self.assertEqual(
@@ -9992,6 +10109,14 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(wan["12"]["inputs"]["noise_seed"], 5)
         self.assertEqual((wan["11"]["inputs"]["width"], wan["11"]["inputs"]["length"]), (832, 49))
         self.assertEqual((wan["12"]["inputs"]["end_at_step"], wan["13"]["inputs"]["start_at_step"]), (2, 2))
+        h3 = main_module.comfyui_workflow(
+            "video-generation", "a lighthouse at dusk", seed=9, width=256, height=256, frames=9,
+            spec={"workflow": "minimax-h3-10eros-t2v-api.json"},
+        )
+        self.assertEqual(h3["6"]["inputs"]["prompt"], "a lighthouse at dusk")
+        self.assertEqual(h3["8"]["inputs"]["noise_seed"], 9)
+        self.assertEqual([h3["7"]["inputs"][key] for key in ("width", "height", "length")], [256, 256, 9])
+        self.assertEqual(h3["10"]["inputs"]["steps"], 8)
 
     def test_comfyui_video_follows_the_installed_choice(self) -> None:
         self.install_video("wan2.1-1.3b")
@@ -10077,6 +10202,43 @@ class ComfyUIRecipeTests(unittest.TestCase):
         unchanged = main_module.comfyui_workflow("image-generation", "otro", seed=1, spec=spec)
         self.assertEqual(unchanged["13"]["class_type"], "SaveImage")
         self.assertEqual(unchanged["6"]["inputs"]["width"], 1024)
+
+    def test_ephemeral_videos_leave_no_blank_asset_and_chat_videos_stay_in_comfyui(self) -> None:
+        output = {"filename": "clip_00001_.mp4", "subfolder": "video", "type": "output"}
+
+        def run(**kwargs: Any) -> tuple[list[httpx.Request], int]:
+            requests: list[httpx.Request] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                requests.append(request)
+                if request.url.path == "/prompt":
+                    return httpx.Response(200, json={"prompt_id": "prompt-1234"})
+                if request.url.path == "/history/prompt-1234":
+                    return httpx.Response(200, json={"prompt-1234": {"outputs": {"9": {"images": [output]}}}})
+                if request.url.path == "/view":
+                    return httpx.Response(200, content=b"mp4", headers={"content-type": "video/mp4"})
+                return httpx.Response(200, json={})
+
+            real_client = httpx.AsyncClient
+            with (
+                patch.object(main_module.httpx, "AsyncClient",
+                             side_effect=lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)),
+                patch.object(main_module, "delete_managed_comfyui_output") as delete,
+            ):
+                result = asyncio.run(main_module.execute_managed_comfyui(
+                    "video-generation", "olas", 5, "http://comfy:8188", persist_output=False,
+                    spec={"workflow": "ltx-2.5-distilled-t2v-api.json"}, **kwargs,
+                ))
+            self.assertEqual(result["data_base64"], base64.b64encode(b"mp4").decode())
+            return requests, delete.call_count
+
+        ephemeral, deleted = run()
+        self.assertEqual(deleted, 1)
+        forget = [r for r in ephemeral if r.method == "POST" and r.url.path == "/history"]
+        self.assertEqual([json.loads(r.content) for r in forget], [{"delete": ["prompt-1234"]}])
+        kept, deleted = run(keep_comfyui_output=True)
+        self.assertEqual(deleted, 0)
+        self.assertFalse([r for r in kept if r.url.path == "/history"])
 
     def test_klein_recipe_keeps_its_fixed_sampler_steps(self) -> None:
         recipe = self.image_recipe()
@@ -10479,6 +10641,73 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(title.json()["choices"][0]["message"]["content"], "{}")
         self.assertEqual(empty.status_code, 400)
         self.assertFalse(supports_endpoint(model, "/v1/chat/completions"))
+
+    def test_chatting_with_the_comfyui_video_model_plays_the_clip_in_the_reply(self) -> None:
+        model = {
+            "id": "comfyui-video",
+            "name": "ComfyUI · LTX-2.5",
+            "engine": "comfyui",
+            "model_ref": "ltx-2.5",
+            "model_alias": "comfyui-video",
+            "api_protocol": "comfyui",
+            "task": "video-generation",
+        }
+
+        async def generate(
+            request: Any, *, persist_output: bool = True, keep_comfyui_output: bool = False,
+        ) -> dict[str, Any]:
+            self.assertFalse(persist_output)
+            self.assertTrue(keep_comfyui_output)
+            await asyncio.sleep(0.05)
+            return {"content_type": "video/mp4", "data_base64": "AAAAIGZ0eXA="}
+
+        generate_mock = AsyncMock(side_effect=generate)
+        with (
+            patch(
+                "backend.gateway.loaded_routes",
+                new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-video": model})),
+            ),
+            patch("backend.gateway.execute_multimodal_request", new=generate_mock),
+            patch("backend.gateway.CHAT_VIDEO_KEEPALIVE_SECONDS", 0.01),
+            TestClient(gateway_app) as gateway,
+        ):
+            streamed = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-video", "stream": True,
+                "messages": [{"role": "user", "content": "Un gato corriendo por la playa"}],
+            })
+            plain = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-video", "messages": [{"role": "user", "content": "Olas al atardecer"}],
+            })
+            title = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-video",
+                "messages": [{"role": "user", "content": "### Task:\nGenerate a concise title for the chat."}],
+            })
+            generate_mock.side_effect = HTTPException(status_code=503, detail="ComfyUI no completó el workflow")
+            failed = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-video", "stream": True, "messages": [{"role": "user", "content": "Lluvia"}],
+            })
+        self.assertEqual(streamed.status_code, 200)
+        self.assertIn(": generando", streamed.text)
+        events = [json.loads(line[6:]) for line in streamed.text.splitlines() if line.startswith("data: {")]
+        content = "".join(event["choices"][0]["delta"].get("content", "") for event in events)
+        self.assertTrue(content.startswith("Generando el vídeo con ComfyUI · LTX-2.5…"))
+        # Each tag on its own line, so markdown keeps the element as one HTML block that Open WebUI plays.
+        block = "\n<video>\ndata:video/mp4;base64,AAAAIGZ0eXA=\n</video>\n"
+        self.assertTrue(content.endswith("\n" + block))
+        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertTrue(streamed.text.rstrip().endswith("data: [DONE]"))
+        self.assertEqual(plain.json()["choices"][0]["message"]["content"], block)
+        self.assertEqual(
+            [call.args[0].prompt for call in generate_mock.await_args_list[:2]],
+            ["Un gato corriendo por la playa", "Olas al atardecer"],
+        )
+        self.assertEqual(title.json()["choices"][0]["message"]["content"], "{}")
+        failed_events = [json.loads(line[6:]) for line in failed.text.splitlines() if line.startswith("data: {")]
+        self.assertEqual(
+            failed_events[1]["choices"][0]["delta"]["content"],
+            "No se pudo generar el vídeo: ComfyUI no completó el workflow",
+        )
+        self.assertTrue(failed.text.rstrip().endswith("data: [DONE]"))
 
     def test_chatting_with_privacy_filter_returns_the_text_with_placeholders(self) -> None:
         model = {
@@ -13232,6 +13461,170 @@ class DeployScriptFirstRunTests(unittest.TestCase):
         for component in ("ComfyUI", "SearXNG", "Docling", "Open WebUI", "Whisper"):
             self.assertRegex(script, rf"optional_failed \"?{component}")
         self.assertIn('deploy_mode="repair"', script)
+
+
+class PrivacyPurgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.original_db = db.path
+        db.path = self.root / "data" / "mydgx.db"
+        db.path.parent.mkdir()
+        db.initialize()
+        self.webui = self.root / "open-webui"
+        self.comfy = self.root / "comfyui" / "ComfyUI"
+        self.patches = [
+            patch.object(main_module, "ROOT", self.root / "panel"),
+            patch.object(main_module, "OPENWEBUI_ROOT", self.webui),
+            patch.object(main_module.settings, "database_path", str(db.path)),
+            patch("backend.main.managed_comfyui_source", return_value=self.comfy),
+            patch("backend.main.discover_profile_apps", return_value=["tts-lab"]),
+            patch("backend.main.profile_app_dir", return_value=self.root / "tts-lab"),
+            patch("backend.main.Path.home", return_value=self.root / "home"),
+            patch("backend.main.privileged_purge_allowed", return_value=False),
+            patch("backend.main.journal_disk_bytes", return_value=None),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self) -> None:
+        for item in reversed(self.patches):
+            item.stop()
+        db.path = self.original_db
+        self.directory.cleanup()
+
+    def write(self, path: Path, text: str = "x" * 10) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def make_webui(self) -> None:
+        data = self.webui / "data"
+        data.mkdir(parents=True)
+        attachment = self.write(data / "uploads" / "chat.pdf", "pdf")
+        knowledge = self.write(data / "uploads" / "manual.pdf", "manual")
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE chat (id TEXT PRIMARY KEY, chat TEXT);
+                CREATE TABLE chat_message (id TEXT, chat_id TEXT, content TEXT);
+                CREATE TABLE chat_file (id TEXT, chat_id TEXT, file_id TEXT);
+                CREATE TABLE knowledge_file (id TEXT, knowledge_id TEXT, file_id TEXT);
+                CREATE TABLE file (id TEXT PRIMARY KEY, path TEXT);
+                CREATE TABLE user (id TEXT PRIMARY KEY);
+                INSERT INTO chat VALUES ('c1', 'mi prompt privado');
+                INSERT INTO chat_message VALUES ('m1', 'c1', 'mi prompt privado');
+                INSERT INTO user VALUES ('u1');
+                """
+            )
+            connection.executemany("INSERT INTO file VALUES (?,?)", [("f1", str(attachment)), ("f2", str(knowledge))])
+            connection.executemany("INSERT INTO chat_file VALUES (?,?,?)", [("a", "c1", "f1"), ("b", "c1", "f2")])
+            connection.execute("INSERT INTO knowledge_file VALUES ('k', 'kb', 'f2')")
+            connection.commit()
+        self.write(data / "webui.before-chat-defaults-20261125.db")
+        self.write(data / "cache" / "image" / "generations" / "x.png")
+
+    def test_purge_requires_the_confirmation_phrase_and_never_deletes_the_audit_trail(self) -> None:
+        db.audit("profile.start", "perfil", True)
+        db.log("info", "test", "prompt", "mi prompt privado")
+        client = TestClient(main_module.app)
+        refused = client.post("/api/system/purge", json={"categories": ["db_logs"], "confirm": "purgar"})
+        self.assertEqual(refused.status_code, 400)
+        preview = client.get("/api/system/purge").json()
+        response = client.post("/api/system/purge", json={"categories": ["db_logs"], "confirm": preview["confirm"]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["failed"], [])
+        actions = [row["action"] for row in db.rows("SELECT action FROM audit_events ORDER BY id")]
+        self.assertEqual(actions, ["profile.start", "privacy.purge"])
+        messages = " ".join(row["message"] for row in db.rows("SELECT message FROM system_logs"))
+        self.assertNotIn("mi prompt privado", messages)
+
+    def test_database_purge_keeps_running_jobs_and_job_rows(self) -> None:
+        now = main_module.utc_now()
+        for job_id, status in (("done", "completed"), ("live", "running")):
+            db.execute(
+                "INSERT INTO jobs(id, kind, target, status, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                (job_id, "benchmark", "m", status, now, now),
+            )
+            db.execute("INSERT INTO job_events(job_id, status, message, created_at) VALUES(?,?,?,?)", (job_id, status, "prompt", now))
+            db.execute("INSERT INTO job_results(job_id, result_json, created_at) VALUES(?,?,?)", (job_id, "{}", now))
+        result = main_module.purge_database_logs()
+        self.assertEqual(result["tables"]["job_events"], 1)
+        self.assertEqual([row["job_id"] for row in db.rows("SELECT job_id FROM job_events")], ["live"])
+        self.assertEqual([row["job_id"] for row in db.rows("SELECT job_id FROM job_results")], ["live"])
+        self.assertEqual(len(db.rows("SELECT id FROM jobs")), 2)
+
+    def test_log_purge_empties_open_logs_removes_rotated_ones_and_skips_symlinks(self) -> None:
+        live = self.write(self.root / "panel" / "logs" / "apps" / "model.log", "prompt: hola")
+        rotated = self.write(self.root / "panel" / "logs" / "gateway.log.1")
+        outside = self.write(self.root / "secret.log", "no tocar")
+        (self.root / "panel" / "logs" / "link.log").symlink_to(outside)
+        app_log = self.write(self.root / "tts-lab" / "logs" / "vllm.log")
+        notes = self.write(self.root / "tts-lab" / "logs" / "notes.txt")
+        preview = main_module.purge_preview()["categories"]
+        self.assertEqual(preview["mydgx_logs"]["items"], 2)
+        self.assertFalse(preview["journal"]["available"])
+        main_module.purge_logs("mydgx_logs")
+        main_module.purge_logs("app_logs")
+        self.assertEqual(live.read_text(), "")
+        self.assertFalse(rotated.exists())
+        self.assertEqual(outside.read_text(), "no tocar")
+        self.assertEqual(app_log.read_text(), "")
+        self.assertTrue(notes.exists())
+
+    def test_generated_purge_clears_outputs_and_comfyui_history_but_keeps_workflows(self) -> None:
+        output = self.write(self.comfy / "output" / "video" / "clip.mp4")
+        workflow = self.write(self.comfy / "user" / "default" / "workflows" / "mio.json")
+        artifact = self.write(db.path.parent / "artifacts" / "lab.mp4")
+        cache = self.write(self.webui / "data" / "cache" / "audio" / "speech.mp3")
+        seen: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(json.loads(request.content))
+            return httpx.Response(200)
+
+        real_client = httpx.AsyncClient
+        with patch("backend.main.httpx.AsyncClient", side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs)):
+            result = asyncio.run(main_module.purge_generated())
+        self.assertEqual(result["files"], 3)
+        self.assertTrue(result["comfyui_history"])
+        self.assertEqual(seen, [{"clear": True}])
+        self.assertFalse(output.exists() or artifact.exists() or cache.exists())
+        self.assertFalse((self.comfy / "output" / "video").exists())
+        self.assertTrue((self.comfy / "output").is_dir())
+        self.assertTrue(workflow.exists())
+
+    def test_openwebui_purge_removes_chats_their_files_and_backups_but_keeps_knowledge(self) -> None:
+        self.make_webui()
+        data = self.webui / "data"
+        preview = main_module.purge_preview()["categories"]["openwebui_chats"]
+        self.assertEqual((preview["chats"], preview["items"]), (1, 3))
+        result = main_module.purge_openwebui_chats()
+        self.assertEqual((result["chats"], result["files"]), (1, 2))
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM chat_message").fetchone()[0], 0)
+            self.assertEqual([row[0] for row in connection.execute("SELECT id FROM file")], ["f2"])
+            self.assertEqual(connection.execute("SELECT count(*) FROM user").fetchone()[0], 1)
+            self.assertNotIn(b"mi prompt privado", (data / "webui.db").read_bytes())
+        self.assertFalse((data / "uploads" / "chat.pdf").exists())
+        self.assertTrue((data / "uploads" / "manual.pdf").exists())
+        self.assertEqual(list(data.glob("webui.before-*")), [])
+
+    def test_privileged_purges_only_call_the_repair_script_modes_allowed_by_sudoers(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with patch("backend.main.run_command", return_value=ok) as run:
+            main_module.purge_privileged("journal")
+            main_module.purge_privileged("docker_logs")
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["sudo", "-n", str(main_module.SYSTEM_REPAIR_SCRIPT), "--purge-journal"],
+                ["sudo", "-n", str(main_module.SYSTEM_REPAIR_SCRIPT), "--purge-docker-logs"],
+            ],
+        )
+        sudoers = (Path(__file__).resolve().parents[1] / "scripts" / "install-systemd.sh").read_text()
+        self.assertIn("mydgx-system-repair --purge-journal", sudoers)
+        self.assertIn("mydgx-system-repair --purge-docker-logs", sudoers)
 
 
 if __name__ == "__main__":

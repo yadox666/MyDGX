@@ -20,6 +20,7 @@ import os
 import pickletools
 import pwd
 import signal
+import stat
 import re
 import shlex
 import shutil
@@ -1951,10 +1952,33 @@ def apply_openwebui_language(language: str, root: Path | None = None) -> dict[st
 OPENWEBUI_MODEL_SHARE_INTERVAL_SECONDS = 30
 
 
+def openwebui_entry_follows_gateway(name: str, params: Any, meta: Any) -> bool:
+    """Whether an Open WebUI model entry is still the one MyDGX wrote, so its name may follow the gateway.
+
+    New entries remember the name MyDGX gave them; older ones were written with empty params and meta.
+    Open WebUI rewrites meta with its own fields set to null, so only filled-in values count as an edit.
+    An entry an admin edited in Open WebUI no longer matches and keeps its name.
+    """
+    try:
+        meta_value = json.loads(meta or "{}")
+        params_value = json.loads(params or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(meta_value, dict) or not isinstance(params_value, dict):
+        return False
+    filled = {key: value for key, value in meta_value.items() if value not in (None, "", [], {})}
+    if any(value not in (None, "", [], {}) for value in params_value.values()):
+        return False
+    if "mydgx_name" in filled:
+        return filled == {"mydgx_name": name}
+    return not filled
+
+
 def share_openwebui_models(models: dict[str, str], root: Path | None = None) -> list[str]:
     """Open WebUI hides models without an entry from non-admin users; each new gateway model gets a public one.
 
-    Models that already have an entry are left alone, so an admin can still make one private.
+    Access on existing entries is left alone, so an admin can still make one private. Their name follows the
+    gateway (for example after another ComfyUI model is chosen) until an admin edits the entry.
     """
     database = (root or OPENWEBUI_ROOT) / "data" / "webui.db"
     if not models or not database.is_file() or database.is_symlink():
@@ -1967,16 +1991,26 @@ def share_openwebui_models(models: dict[str, str], root: Path | None = None) -> 
         if owner is None:
             return []
         placeholders = ",".join("?" * len(models))
-        known = {row[0] for row in connection.execute(f"SELECT id FROM model WHERE id IN ({placeholders})", list(models))}
+        known = {
+            row[0]: row[1:]
+            for row in connection.execute(f"SELECT id, name, params, meta FROM model WHERE id IN ({placeholders})", list(models))
+        }
         now = int(time.time())
         shared = []
         for model_id, name in models.items():
             if model_id in known:
+                current, params, meta = known[model_id]
+                if current != name and openwebui_entry_follows_gateway(current, params, meta):
+                    connection.execute(
+                        "UPDATE model SET name=?, meta=?, updated_at=? WHERE id=?",
+                        (name, json.dumps({"mydgx_name": name}), now, model_id),
+                    )
+                    shared.append(model_id)
                 continue
             connection.execute(
                 "INSERT INTO model(id, user_id, base_model_id, name, params, meta, is_active, updated_at, created_at) "
-                "VALUES(?, ?, NULL, ?, '{}', '{}', 1, ?, ?)",
-                (model_id, owner[0], name, now, now),
+                "VALUES(?, ?, NULL, ?, '{}', ?, 1, ?, ?)",
+                (model_id, owner[0], name, json.dumps({"mydgx_name": name}), now, now),
             )
             connection.execute(
                 "INSERT OR IGNORE INTO access_grant"
@@ -7048,36 +7082,19 @@ async def boot_restore_runtime(legacy_profile: dict[str, Any] | None) -> None:
         benchmark_task.add_done_callback(_benchmark_background_tasks.discard)
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    db.initialize()
-    try:
-        if repaired_paths := repair_profile_blob_paths():
-            db.audit("profile.repair_paths", "startup", True, f"{repaired_paths} ruta(s) de blob")
-    except Exception as exc:
-        db.audit("profile.repair_paths", "startup", False, type(exc).__name__)
+def close_jobs_interrupted_by_restart() -> None:
+    """Downloads and videos run inside this process, so a restart leaves their jobs without a worker."""
     stale_download_jobs = db.rows(
         """
         SELECT id,status,cancel_requested FROM jobs
         WHERE kind IN (
             'huggingface.download','huggingface.files.download',
-            'huggingface.integrity','ollama.pull','ollama.update','models.import'
+            'huggingface.integrity','ollama.pull','ollama.update','models.import',
+            'comfyui.download','profile.download'
         )
           AND status IN ('queued','running','cancelling')
         """
     )
-    with suppress(OSError):
-        for leftover in [
-            *huggingface_cache_dir().glob(".mydgx-import-*"),
-            *(Path(settings.hf_home).expanduser() / "mydgx-imports").glob("*.zip"),
-        ]:
-            if leftover.is_dir():
-                shutil.rmtree(leftover, ignore_errors=True)
-            else:
-                leftover.unlink(missing_ok=True)
-    with suppress(OSError):
-        if removed_partials := sweep_orphan_hf_partials():
-            db.audit("huggingface.cleanup", "startup", True, f"{removed_partials} partial(s)")
     for stale in stale_download_jobs:
         cancelled = bool(stale.get("cancel_requested")) or stale["status"] == "cancelling"
         db.update_job(
@@ -7090,6 +7107,34 @@ async def lifespan(_: FastAPI):
                 else "Descarga interrumpida al reiniciar MyDGX; puede reanudarse"
             ),
         )
+    stale_video_jobs = db.rows(
+        "SELECT id FROM jobs WHERE kind='multimodal.video' AND status IN ('queued','running','cancelling')"
+    )
+    for stale in stale_video_jobs:
+        db.update_job(stale["id"], "failed", 0, "Vídeo interrumpido al reiniciar MyDGX; vuelve a lanzarlo")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.initialize()
+    try:
+        if repaired_paths := repair_profile_blob_paths():
+            db.audit("profile.repair_paths", "startup", True, f"{repaired_paths} ruta(s) de blob")
+    except Exception as exc:
+        db.audit("profile.repair_paths", "startup", False, type(exc).__name__)
+    with suppress(OSError):
+        for leftover in [
+            *huggingface_cache_dir().glob(".mydgx-import-*"),
+            *(Path(settings.hf_home).expanduser() / "mydgx-imports").glob("*.zip"),
+        ]:
+            if leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)
+            else:
+                leftover.unlink(missing_ok=True)
+    with suppress(OSError):
+        if removed_partials := sweep_orphan_hf_partials():
+            db.audit("huggingface.cleanup", "startup", True, f"{removed_partials} partial(s)")
+    close_jobs_interrupted_by_restart()
     stale_suites = db.rows(
         """
         SELECT id,job_id FROM benchmark_suites
@@ -9724,6 +9769,7 @@ async def models() -> dict[str, Any]:
     )
     tts_loaded = str((tts or {}).get("loaded") or "")
     comfyui_tasks = comfyui_repo_tasks()
+    comfyui_defaults = await asyncio.to_thread(comfyui_default_repos)
     assistant_hf_repo = ""
     if assistant_reference and assistant_reference.startswith("profile:"):
         assistant_profile = assistant_profile_model(assistant_reference)
@@ -9749,6 +9795,7 @@ async def models() -> dict[str, Any]:
         model["assistant"] = bool(
             assistant_hf_repo and model["repo_id"].casefold() == assistant_hf_repo
         )
+        model["comfyui_default"] = comfyui_defaults.get(model["repo_id"].casefold(), "")
     if tts_loaded and not any(model["repo_id"].casefold() == tts_loaded.casefold() for model in huggingface):
         runtime_models.append({
             "name": tts_loaded.rsplit("/", 1)[-1],
@@ -11613,6 +11660,8 @@ async def release_comfyui_memory() -> dict[str, Any]:
     before = await comfyui_loaded_model_files()
     await release_comfyui_models()
     released = _comfyui_freed_at >= time.time() - 5
+    if released:
+        await mark_comfyui_process_preloaded()
     db.audit("model.comfyui.release", ",".join(sorted(before))[:500], released)
     if not released:
         raise HTTPException(status_code=502, detail="ComfyUI no respondió a la petición de liberar memoria")
@@ -11670,6 +11719,8 @@ async def set_comfyui_model(kind: str, choice_id: str) -> dict[str, Any]:
     if previous != choice["id"]:
         # The previous model would otherwise stay resident in unified memory until ComfyUI needs the space.
         await release_comfyui_models()
+        # Pending until the preload completes, so the watcher retries it if memory is short now.
+        save_preference(COMFYUI_PRELOAD_KEY, "")
         schedule_comfyui_preload(f"cambio de modelo de {COMFYUI_PRELOAD_KIND_NAMES[kind]}")
     db.audit(f"comfyui.{kind}_model", choice["id"], True, previous)
     return await comfyui_models_report_with_memory(kind)
@@ -11712,22 +11763,25 @@ async def comfyui_models_report_with_memory(kind: str) -> dict[str, Any]:
     return report
 
 
-async def preload_comfyui_model(kind: str) -> str:
-    """Run the active model once on a tiny graph so ComfyUI keeps its weights in memory."""
+async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
+    """Run the active model once on a tiny graph so ComfyUI keeps its weights in memory.
+
+    Returns the outcome and whether it is worth trying again later (only when memory is short).
+    """
     choice = await asyncio.to_thread(selected_comfyui_model_choice, kind)
     name = str(choice.get("name") or choice["id"])
     if not await asyncio.to_thread(comfyui_model_choice_installed, kind, choice):
-        return f"{name}: no está descargado"
+        return f"{name}: no está descargado", False
     weights = comfyui_choice_weight_files(kind, choice)
     if weights and weights <= await comfyui_loaded_model_files():
-        return f"{name}: ya estaba en memoria"
+        return f"{name}: ya estaba en memoria", False
     available = (await asyncio.to_thread(meminfo_bytes)).get("MemAvailable", 0)
     required = int(float(choice.get("size_gb") or 0) * 1.1 * 1024**3) + COMFYUI_PRELOAD_RESERVE_BYTES
     if available < required:
         return (
-            f"{name}: no se precarga, necesita ~{required / 1024**3:.0f} GiB libres "
-            f"y hay {available / 1024**3:.0f} GiB; se cargará al generar"
-        )
+            f"{name}: en espera, necesita ~{required / 1024**3:.0f} GiB libres "
+            f"y hay {available / 1024**3:.0f} GiB; se precargará cuando haya sitio o al generar"
+        ), True
     model = managed_comfyui_model(COMFYUI_MODEL_KINDS[kind][2])
     task, inputs = COMFYUI_PRELOAD_INPUTS[kind]
     await execute_managed_comfyui(
@@ -11735,29 +11789,47 @@ async def preload_comfyui_model(kind: str) -> str:
         model_endpoint(model) or settings.comfyui_url,
         seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
     )
-    return f"{name}: cargado en memoria"
+    return f"{name}: cargado en memoria", False
 
 
-async def preload_comfyui_defaults(reason: str) -> None:
+_comfyui_preload_waiting: set[str] = set()
+
+
+async def preload_comfyui_defaults(reason: str) -> bool:
+    """Preload the active image and video models; False while one still waits for memory."""
     global _comfyui_preload_lock
     _comfyui_preload_lock = _comfyui_preload_lock or asyncio.Lock()
+    settled = True
     async with _comfyui_preload_lock:
         for kind in COMFYUI_PRELOAD_INPUTS:
+            label = COMFYUI_PRELOAD_KIND_NAMES[kind]
             try:
-                result = await preload_comfyui_model(kind)
-                db.log("info", "comfyui", "comfyui.preload", f"Precarga por {reason}: {result}")
+                result, retry = await preload_comfyui_model(kind)
+                level, action, message = "info", "comfyui.preload", f"Precarga de {label} ({reason}): {result}"
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
-                db.log(
-                    "warning", "comfyui", "comfyui.preload_failed",
-                    f"Precarga de {COMFYUI_PRELOAD_KIND_NAMES[kind]} por {reason}: {redact_log_text(str(detail), 300)}",
-                )
+                retry = False
+                level, action = "warning", "comfyui.preload_failed"
+                message = f"Precarga de {label} ({reason}): {redact_log_text(str(detail), 300)}"
+            settled = settled and not retry
+            # A model waiting for memory is checked again every few seconds; its log line is written once.
+            if not retry or kind not in _comfyui_preload_waiting:
+                db.log(level, "comfyui", action, message)
+            if retry:
+                _comfyui_preload_waiting.add(kind)
+            else:
+                _comfyui_preload_waiting.discard(kind)
+    return settled
 
 
 def schedule_comfyui_preload(reason: str) -> None:
     if not managed_comfyui_enabled():
         return
-    task = asyncio.create_task(preload_comfyui_defaults(reason))
+    async def preload() -> None:
+        if await preload_comfyui_defaults(reason):
+            await mark_comfyui_process_preloaded()
+
+    task = asyncio.create_task(preload())
     _comfyui_preload_tasks.add(task)
     task.add_done_callback(_comfyui_preload_tasks.discard)
 
@@ -11772,25 +11844,37 @@ async def comfyui_answers() -> bool:
     return True
 
 
+def comfyui_process_identity(processes: list[dict[str, Any]]) -> str:
+    comfyui = next((item for item in processes if item["kind"] == "comfyui"), None)
+    return f"{comfyui['pid']}:{int(comfyui['started_at'])}" if comfyui else ""
+
+
+async def mark_comfyui_process_preloaded() -> None:
+    """The watcher leaves this ComfyUI process alone until it restarts or the model changes."""
+    if identity := comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes)):
+        save_preference(COMFYUI_PRELOAD_KEY, identity)
+
+
+def benchmark_work_running() -> bool:
+    return benchmark_is_active() or bool(_benchmark_suite_task and not _benchmark_suite_task.done())
+
+
 async def comfyui_preload_watcher() -> None:
-    """Preload the active image and video models once per ComfyUI process.
+    """Preload the active image and video models for each ComfyUI process, retrying while memory is short.
 
     A manual free keeps memory empty until ComfyUI restarts, and profiles restored at boot load first.
     """
     while True:
         await asyncio.sleep(COMFYUI_PRELOAD_INTERVAL_SECONDS)
         try:
-            if not managed_comfyui_enabled() or _boot_restore["state"] == "restoring" or _benchmark_background_tasks:
+            # The benchmark scheduler lives as long as the service, so only a benchmark actually running counts.
+            if not managed_comfyui_enabled() or _boot_restore["state"] == "restoring" or benchmark_work_running():
                 continue
-            processes = await asyncio.to_thread(memory_runtime_processes)
-            comfyui = next((item for item in processes if item["kind"] == "comfyui"), None)
-            if not comfyui:
+            identity = comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes))
+            if not identity or preference_value(COMFYUI_PRELOAD_KEY) == identity or not await comfyui_answers():
                 continue
-            identity = f"{comfyui['pid']}:{int(comfyui['started_at'])}"
-            if preference_value(COMFYUI_PRELOAD_KEY) == identity or not await comfyui_answers():
-                continue
-            save_preference(COMFYUI_PRELOAD_KEY, identity)
-            await preload_comfyui_defaults("arranque de ComfyUI")
+            if await preload_comfyui_defaults("arranque de ComfyUI"):
+                save_preference(COMFYUI_PRELOAD_KEY, identity)
         except Exception as exc:
             with suppress(Exception):
                 db.log("error", "comfyui", "comfyui.preload_watcher_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
@@ -18007,6 +18091,19 @@ def comfyui_repo_tasks() -> dict[str, str]:
     return tasks
 
 
+def comfyui_default_repos() -> dict[str, str]:
+    """Repository holding the diffusion model of the active image and video choices, by kind."""
+    repos: dict[str, str] = {}
+    if not managed_comfyui_enabled():
+        return repos
+    for kind in COMFYUI_PRELOAD_KIND_NAMES:
+        files = selected_comfyui_model_choice(kind).get("files") or []
+        main = next((item for item in files if item.get("folder") == "diffusion_models"), files[0] if files else None)
+        if main and (repo := str(main.get("repo") or "").casefold()):
+            repos.setdefault(repo, kind)
+    return repos
+
+
 def comfyui_model_choice(kind: str, choice_id: str) -> dict[str, Any] | None:
     return next((item for item in comfyui_model_catalog(kind)["models"] if item["id"] == choice_id), None)
 
@@ -18346,6 +18443,12 @@ async def fetch_comfyui_view(
     return b"".join(chunks), content_type
 
 
+async def forget_comfyui_prompt(client: httpx.AsyncClient, base_url: str, prompt_id: str) -> None:
+    """ComfyUI lists every history entry as an asset, and one whose file was deleted shows up blank."""
+    with suppress(httpx.HTTPError):
+        await client.post(f"{base_url.rstrip('/')}/history", json={"delete": [prompt_id]})
+
+
 async def execute_managed_comfyui(
     task: str,
     prompt: str,
@@ -18358,6 +18461,7 @@ async def execute_managed_comfyui(
     steps: int | None = None,
     frames: int | None = None,
     persist_output: bool = True,
+    keep_comfyui_output: bool = False,
     spec: dict[str, Any] | None = None,
     fresh_execution: bool = False,
 ) -> dict[str, Any]:
@@ -18420,8 +18524,9 @@ async def execute_managed_comfyui(
                     settings.multimodal_max_upload_mb * 1024 * 1024,
                 )
             finally:
-                if task == "video-generation" and not persist_output:
+                if task == "video-generation" and not persist_output and not keep_comfyui_output:
                     await asyncio.to_thread(delete_managed_comfyui_output, output_file)
+                    await forget_comfyui_prompt(client, base_url, prompt_id)
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="ComfyUI no completó el workflow") from exc
     suffix = Path(str(output_file["filename"])).suffix.lower()
@@ -18601,6 +18706,7 @@ async def execute_managed_comfyui_edit(
                 output_file,
                 maximum,
             )
+            await forget_comfyui_prompt(client, base_url, prompt_id)
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="ComfyUI no completó la edición") from exc
     finally:
@@ -18736,7 +18842,9 @@ async def multimodal_capabilities() -> dict[str, Any]:
     }
 
 
-async def execute_multimodal_request(payload: MultimodalRunRequest) -> dict[str, Any]:
+async def execute_multimodal_request(
+    payload: MultimodalRunRequest, *, persist_output: bool = True, keep_comfyui_output: bool = False,
+) -> dict[str, Any]:
     model = active_model_by_alias(payload.model)
     task = str(model.get("task") or "chat")
     if task != payload.task:
@@ -18753,6 +18861,8 @@ async def execute_multimodal_request(payload: MultimodalRunRequest) -> dict[str,
             float(model.get("timeout_seconds") or 600),
             model_endpoint(model) or settings.comfyui_url,
             spec=model.get("comfyui"),
+            persist_output=persist_output,
+            keep_comfyui_output=keep_comfyui_output,
         )
     if protocol == "tts-lab" and task != "tts":
         raise HTTPException(status_code=409, detail="El adaptador tts-lab solo admite síntesis de voz")
@@ -29498,6 +29608,303 @@ def cpu_cap_observation(root: Path | None = None) -> dict[str, int | bool | None
     if seen == 0:
         return {"policies": 0, "capped": None}
     return {"policies": seen, "capped": capped == seen}
+
+
+PURGE_CONFIRM = "PURGAR REGISTROS"
+PURGE_CATEGORIES = ("mydgx_logs", "app_logs", "db_logs", "generated", "openwebui_chats", "journal", "docker_logs")
+PURGE_PRIVILEGED_MODES = {"journal": "--purge-journal", "docker_logs": "--purge-docker-logs"}
+PURGE_FINISHED_JOBS = "SELECT id FROM jobs WHERE status NOT IN ('queued','running','cancelling','restoring')"
+# Child tables first: chat_message, chat_file and chatidtag point at chat.
+OPENWEBUI_CHAT_TABLES = ("chat_message", "chat_file", "chatidtag", "chat_view_state", "shared_chat", "chat")
+ROTATED_LOG = re.compile(r"\.log(\.\d+)?(\.gz)?$")
+_purge_lock = asyncio.Lock()
+
+
+class PurgePayload(BaseModel):
+    categories: list[Literal[
+        "mydgx_logs", "app_logs", "db_logs", "generated", "openwebui_chats", "journal", "docker_logs",
+    ]] = Field(min_length=1, max_length=len(PURGE_CATEGORIES))
+    confirm: str = Field(max_length=40)
+
+
+def purge_owned_files(directory: Path) -> list[Path]:
+    """Regular files under a directory owned by the MyDGX user; symbolic links are never followed."""
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    uid = os.getuid()
+    found: list[Path] = []
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        dirs[:] = [name for name in dirs if not (Path(root) / name).is_symlink()]
+        for name in files:
+            path = Path(root) / name
+            with suppress(OSError):
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == uid:
+                    found.append(path)
+    return found
+
+
+def purge_size(paths: list[Path]) -> int:
+    total = 0
+    for path in paths:
+        with suppress(OSError):
+            total += path.lstat().st_size
+    return total
+
+
+def purge_log_directories(category: str) -> list[Path]:
+    if category == "mydgx_logs":
+        return [ROOT / "logs", Path.home() / ".local" / "share" / "mydgx" / "logs"]
+    return [directory / "logs" for name in discover_profile_apps() if (directory := profile_app_dir(name))]
+
+
+def purge_log_files(category: str) -> list[Path]:
+    return [
+        path for directory in purge_log_directories(category)
+        for path in purge_owned_files(directory) if ROTATED_LOG.search(path.name)
+    ]
+
+
+def purge_generated_directories() -> list[Path]:
+    source = managed_comfyui_source()
+    return [
+        Path(settings.database_path).expanduser().resolve().parent / "artifacts",
+        source / "output", source / "input", source / "temp",
+        OPENWEBUI_ROOT / "data" / "cache" / "audio", OPENWEBUI_ROOT / "data" / "cache" / "image",
+    ]
+
+
+def openwebui_chat_backups() -> list[Path]:
+    data = OPENWEBUI_ROOT / "data"
+    return [
+        path for path in [*data.glob("webui.before-*.db"), *data.glob("webui.db.bak-*")]
+        if path.is_file() and not path.is_symlink()
+    ]
+
+
+def openwebui_chat_attachments(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[str, Path]]:
+    """Files uploaded into chats; files that also belong to a knowledge base stay."""
+    if not {"chat_file", "file"} <= tables:
+        return []
+    knowledge = "AND file_id NOT IN (SELECT file_id FROM knowledge_file)" if "knowledge_file" in tables else ""
+    uploads = (OPENWEBUI_ROOT / "data" / "uploads").resolve()
+    attachments = []
+    for file_id, path in connection.execute(
+        f"SELECT id, path FROM file WHERE id IN (SELECT file_id FROM chat_file WHERE 1=1 {knowledge})"
+    ):
+        candidate = Path(str(path or "")).expanduser()
+        with suppress(OSError, ValueError):
+            if candidate.resolve().parent == uploads or uploads in candidate.resolve().parents:
+                attachments.append((str(file_id), candidate))
+                continue
+        attachments.append((str(file_id), Path()))
+    return attachments
+
+
+def openwebui_chat_preview() -> dict[str, Any]:
+    database = OPENWEBUI_ROOT / "data" / "webui.db"
+    backups = openwebui_chat_backups()
+    if not database.is_file() or database.is_symlink():
+        return {"available": bool(backups), "items": len(backups), "bytes": purge_size(backups), "chats": 0}
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=10)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        chats = connection.execute("SELECT count(*) FROM chat").fetchone()[0] if "chat" in tables else 0
+        attachments = openwebui_chat_attachments(connection, tables)
+    files = [path for _, path in attachments if path != Path() and path.is_file()]
+    return {
+        "available": True,
+        "items": chats + len(files) + len(backups),
+        "bytes": purge_size(files) + purge_size(backups),
+        "chats": chats,
+    }
+
+
+def privileged_purge_allowed(mode: str) -> bool:
+    if not SYSTEM_REPAIR_SCRIPT.is_file() or not shutil.which("sudo"):
+        return False
+    return run_command(["sudo", "-n", "-l", str(SYSTEM_REPAIR_SCRIPT), mode], 10).returncode == 0
+
+
+def journal_disk_bytes() -> int | None:
+    if not shutil.which("journalctl"):
+        return None
+    match = re.search(r"take up ([\d.]+)([KMGT]?)", run_command(["journalctl", "--disk-usage"], 10).stdout)
+    if not match:
+        return None
+    return int(float(match.group(1)) * 1024 ** "BKMGT".index(match.group(2) or "B"))
+
+
+def purge_preview() -> dict[str, Any]:
+    finished = f"job_id IN ({PURGE_FINISHED_JOBS})"
+    db_items = sum(
+        int(db.rows(f"SELECT count(*) AS n FROM {table}{where}")[0]["n"])
+        for table, where in (
+            ("system_logs", ""), ("notifications", ""),
+            ("job_events", f" WHERE {finished}"), ("job_results", f" WHERE {finished}"),
+        )
+    )
+    generated = [path for directory in purge_generated_directories() for path in purge_owned_files(directory)]
+    categories: dict[str, dict[str, Any]] = {}
+    for category in ("mydgx_logs", "app_logs"):
+        files = purge_log_files(category)
+        categories[category] = {"available": True, "items": len(files), "bytes": purge_size(files)}
+    categories["db_logs"] = {"available": True, "items": db_items, "bytes": None}
+    categories["generated"] = {"available": True, "items": len(generated), "bytes": purge_size(generated)}
+    try:
+        categories["openwebui_chats"] = openwebui_chat_preview()
+    except sqlite3.Error:
+        categories["openwebui_chats"] = {"available": False, "items": 0, "bytes": None, "chats": 0}
+    for category, mode in PURGE_PRIVILEGED_MODES.items():
+        categories[category] = {
+            "available": privileged_purge_allowed(mode),
+            "items": None,
+            "bytes": journal_disk_bytes() if category == "journal" else None,
+        }
+    return {"confirm": PURGE_CONFIRM, "categories": categories}
+
+
+def purge_logs(category: str) -> dict[str, Any]:
+    emptied = removed = 0
+    freed = 0
+    for path in purge_log_files(category):
+        with suppress(OSError):
+            size = path.lstat().st_size
+            if path.name.endswith(".log"):
+                # Running processes keep the file open; emptying it in place keeps their handle valid.
+                os.truncate(path, 0)
+                emptied += 1
+            else:
+                path.unlink()
+                removed += 1
+            freed += size
+    return {"files": emptied + removed, "bytes": freed}
+
+
+def purge_database_logs() -> dict[str, Any]:
+    finished = f"job_id IN ({PURGE_FINISHED_JOBS})"
+    counts = {}
+    with closing(db.connect()) as connection:
+        for table, where in (
+            ("system_logs", ""), ("notifications", ""),
+            ("job_events", f" WHERE {finished}"), ("job_results", f" WHERE {finished}"),
+        ):
+            counts[table] = connection.execute(f"DELETE FROM {table}{where}").rowcount
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # Deleted rows stay in free pages until the file is rewritten.
+        connection.execute("VACUUM")
+    return {"rows": sum(counts.values()), "tables": counts}
+
+
+def purge_directory_contents(directory: Path) -> tuple[int, int]:
+    files = purge_owned_files(directory)
+    freed = purge_size(files)
+    for path in files:
+        with suppress(OSError):
+            path.unlink()
+    for root, dirs, _ in os.walk(directory, topdown=False, followlinks=False):
+        for name in dirs:
+            with suppress(OSError):
+                (Path(root) / name).rmdir()
+    return len(files), freed
+
+
+async def purge_generated() -> dict[str, Any]:
+    files = freed = 0
+    for directory in purge_generated_directories():
+        count, size = await asyncio.to_thread(purge_directory_contents, directory)
+        files, freed = files + count, freed + size
+    history = False
+    endpoint = settings.comfyui_url.rstrip("/")
+    if local_benchmark_endpoint(endpoint):
+        with suppress(httpx.HTTPError):
+            async with httpx.AsyncClient(timeout=10) as client:
+                (await client.post(f"{endpoint}/history", json={"clear": True})).raise_for_status()
+                history = True
+    return {"files": files, "bytes": freed, "comfyui_history": history}
+
+
+def purge_openwebui_chats() -> dict[str, Any]:
+    database = OPENWEBUI_ROOT / "data" / "webui.db"
+    chats = files = freed = 0
+    vacuumed = False
+    if database.is_file() and not database.is_symlink():
+        with closing(sqlite3.connect(database, timeout=30)) as connection:
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            attachments = openwebui_chat_attachments(connection, tables)
+            chats = connection.execute("SELECT count(*) FROM chat").fetchone()[0] if "chat" in tables else 0
+            for table in OPENWEBUI_CHAT_TABLES:
+                if table in tables:
+                    connection.execute(f"DELETE FROM {table}")
+            if attachments:
+                connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _ in attachments])
+            connection.commit()
+            for _, path in attachments:
+                if path != Path() and path.is_file() and not path.is_symlink():
+                    with suppress(OSError):
+                        freed += path.stat().st_size
+                        path.unlink()
+                        files += 1
+            with suppress(sqlite3.Error):
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                connection.execute("VACUUM")
+                vacuumed = True
+    for backup in openwebui_chat_backups():
+        with suppress(OSError):
+            freed += backup.stat().st_size
+            backup.unlink()
+            files += 1
+    return {"chats": chats, "files": files, "bytes": freed, "vacuumed": vacuumed}
+
+
+def purge_privileged(category: str) -> dict[str, Any]:
+    result = run_command(["sudo", "-n", str(SYSTEM_REPAIR_SCRIPT), PURGE_PRIVILEGED_MODES[category]], 300)
+    if result.returncode != 0:
+        raise RuntimeError(redact_log_text((result.stderr or result.stdout or "sin detalle").strip(), 300))
+    return {"done": True}
+
+
+async def run_purge(categories: list[str]) -> dict[str, Any]:
+    results: dict[str, Any] = {}
+    for category in PURGE_CATEGORIES:
+        if category not in categories:
+            continue
+        try:
+            if category in {"mydgx_logs", "app_logs"}:
+                results[category] = await asyncio.to_thread(purge_logs, category)
+            elif category == "db_logs":
+                results[category] = await asyncio.to_thread(purge_database_logs)
+            elif category == "generated":
+                results[category] = await purge_generated()
+            elif category == "openwebui_chats":
+                results[category] = await asyncio.to_thread(purge_openwebui_chats)
+            else:
+                results[category] = await asyncio.to_thread(purge_privileged, category)
+        except Exception as exc:
+            results[category] = {"error": redact_log_text(f"{type(exc).__name__}: {exc}", 300)}
+    return results
+
+
+@app.get("/api/system/purge", dependencies=secure)
+async def get_purge_preview() -> dict[str, Any]:
+    return await asyncio.to_thread(purge_preview)
+
+
+@app.post("/api/system/purge", dependencies=secure)
+async def purge_logs_and_temporary_files(payload: PurgePayload, request: Request) -> dict[str, Any]:
+    """Delete logs, chats and generated files by category. The audit trail is kept and records the purge."""
+    if not hmac.compare_digest(payload.confirm, PURGE_CONFIRM):
+        raise HTTPException(status_code=400, detail="La confirmación de la purga no es válida")
+    if _purge_lock.locked():
+        raise HTTPException(status_code=409, detail="Ya hay una purga en marcha")
+    async with _purge_lock:
+        results = await run_purge(list(dict.fromkeys(payload.categories)))
+    failed = sorted(category for category, result in results.items() if "error" in result)
+    db.audit(
+        "privacy.purge", ",".join(results), not failed,
+        f"{request_origin(request)} fallos={','.join(failed)}" if failed else request_origin(request),
+    )
+    return {"results": results, "failed": failed}
 
 
 def clock_cap_installed() -> bool:

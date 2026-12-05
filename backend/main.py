@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     trusted_hosts: str = ""
     profile_apps_root: str = ""
     profile_apps: str = ""
-    mydgx_recipes_url: str = "https://raw.githubusercontent.com/yadox666/MyDGX/main/config/recipes.json"
+    mydgx_recipes_url: str = "https://raw.githubusercontent.com/yadox666/mydgx-benchmarks/main/recipes/recipes.json"
     database_path: str = str(ROOT / "data" / "mydgx.db")
     metrics_interval_seconds: int = 5
     metrics_retention_hours: int = 168

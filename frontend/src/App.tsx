@@ -529,6 +529,8 @@ type Models = {
     reasoning?: ReasoningMode;
     speculative?: { spec_type: string; draft_filename: string };
     health?: ModelHealth | null;
+    category?: string;
+    specialties?: string[];
   }>;
 };
 
@@ -1639,6 +1641,7 @@ function unsupportedQuickStartReason(category: string) {
   if (category === t("Voz / audio")) return t("Modelo de voz: lo cargan el servicio TTS, Whisper o el Laboratorio IA cuando lo usan; no se enciende como modelo de chat");
   if (category === t("Imagen") || category === t("Vídeo")) return t("Modelo de imagen o vídeo: ComfyUI lo carga al generar y desde aquí puedes liberarlo; no se enciende como modelo de chat");
   if (category === t("Embeddings")) return t("Modelo de embeddings: lo cargan los servicios que lo usan; no se enciende como modelo de chat");
+  if (category === t("Privacidad")) return t("Filtro de privacidad: marca datos personales en un texto; no se enciende como modelo de chat");
   return t("Solo tiene pesos safetensors o PyTorch: Encender usa llama.cpp y necesita un GGUF. Descarga una versión GGUF o crea un perfil con un motor compatible");
 }
 
@@ -2350,7 +2353,7 @@ function GatedAccessNotice({ repoId, mode, access }: { repoId: string; mode?: st
 type HfInspection = {
   repo_id: string;
   description: string;
-  description_source: "huggingface_readme" | "generated_public_metadata" | "";
+  description_source: "huggingface_readme" | "generated_public_metadata" | "curated" | "";
   description_revision: string;
   description_fetched_at?: string | null;
   download_limit_bytes: number;
@@ -2784,6 +2787,12 @@ const MODEL_CATEGORIES = {
 type ModelCategoryKey = keyof typeof MODEL_CATEGORIES;
 const MODEL_CATEGORY_KEYS = Object.keys(MODEL_CATEGORIES) as ModelCategoryKey[];
 
+function installedCategoryKey(source: string, model: { category?: string }): ModelCategoryKey {
+  const declared = source === "huggingface" ? model.category || "" : "";
+  if (declared && declared in MODEL_CATEGORIES) return declared as ModelCategoryKey;
+  return localModelCategoryKey(localModelCategoryHint(source as "ollama" | "huggingface", model as Record<string, unknown>));
+}
+
 function localModelCategoryKey(searchable: string): ModelCategoryKey {
   const text = searchable.toLowerCase();
   if (/(audio|voice|speech|whisper|tts|asr|wav2vec|bark|vocos|vocoder|snac|encodec|chatterbox|kokoro|xtts|parler|\d+khz)/.test(text)) return "audio";
@@ -2906,10 +2915,23 @@ function benchmarkSpecialtyEvidence(run: { source_id: string; filename?: string;
   return [run.source_id, run.filename, run.architecture, info?.name, info?.base_model, info?.pipeline_tag, ...(info?.tags ?? [])].filter(Boolean).join(" ");
 }
 
-function resolvedModelSpecialties(assignments: Record<string, string[]>, source: string, sourceId: string, evidence: string): string[] {
+function sameSpecialties(left: string[] | undefined, right: string[]) {
+  return Boolean(left) && left!.length === right.length && left!.every((item, index) => item === right[index]);
+}
+
+function displaySpecialties(assignments: Record<string, string[]>, source: string, sourceId: string, evidence: string, suggested?: string[]): string[] {
   const key = modelSpecialtyKey(source, sourceId);
   const saved = key ? assignments[key] : undefined;
-  return saved?.length ? saved : inferModelSpecialties(evidence);
+  const inferred = inferModelSpecialties(evidence);
+  if (suggested) {
+    const automatic = !saved?.length || sameSpecialties(saved, inferred) || sameSpecialties(saved, suggested);
+    return automatic ? suggested : saved!;
+  }
+  return saved?.length ? saved : inferred;
+}
+
+function resolvedModelSpecialties(assignments: Record<string, string[]>, source: string, sourceId: string, evidence: string): string[] {
+  return displaySpecialties(assignments, source, sourceId, evidence);
 }
 
 type SpecialtyStore = {
@@ -2998,7 +3020,7 @@ function SpecialtyBadges({ ids }: { ids: string[] }) {
 }
 
 function ModelSpecialtyField({
-  source, sourceId, evidence, compact = false, draft, onDraft,
+  source, sourceId, evidence, compact = false, draft, onDraft, suggested,
 }: {
   source: string;
   sourceId: string;
@@ -3006,28 +3028,31 @@ function ModelSpecialtyField({
   compact?: boolean;
   draft?: string[] | null;
   onDraft?: (value: string[]) => void;
+  suggested?: string[];
 }) {
   const { assignments, loaded, save } = useModelSpecialties();
   const key = modelSpecialtyKey(source, sourceId);
-  const inferred = inferModelSpecialties(evidence);
+  const inferred = suggested?.length ? suggested : inferModelSpecialties(evidence);
   const inferredKey = inferred.join("|");
   const saved = key ? assignments[key] : undefined;
   const savedKey = saved?.join("|") ?? "";
-  const known = saved ?? (inferred.length ? inferred : null);
+  const shown = displaySpecialties(assignments, source, sourceId, evidence, suggested);
+  const shownKey = shown.join("|");
+  const known = shown.length ? shown : null;
   const [editing, setEditing] = useState(false);
-  const [choice, setChoice] = useState<string[]>(saved ?? inferred);
+  const [choice, setChoice] = useState<string[]>(shown);
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState("");
   const controlled = Boolean(onDraft);
-  const selected = controlled ? (draft ?? saved ?? inferred) : choice;
+  const selected = controlled ? (draft ?? shown) : choice;
 
   useEffect(() => {
-    if (!controlled && !editing) setChoice(saved ?? inferred);
-  }, [controlled, editing, savedKey, inferredKey]);
+    if (!controlled && !editing) setChoice(shown);
+  }, [controlled, editing, shownKey]);
 
-  const originLabel = saved
+  const originLabel = saved && shownKey !== (suggested || []).join("|")
     ? (savedKey === inferredKey && inferred.length ? t("Detectado por el nombre") : t("Elegido por ti"))
-    : (inferred.length ? t("Detectado por el nombre") : "");
+    : (suggested?.length ? t("Según la ficha del modelo") : (inferred.length ? t("Detectado por el nombre") : ""));
 
   if (!key || (!loaded && !inferred.length && !controlled)) return null;
   if (!controlled && known && !editing) {
@@ -3104,6 +3129,7 @@ const LOCAL_MODEL_SECTIONS = [
   { key: "image", sourceLabel: t("Imagen"), title: t("Generación de imagen"), managed: true },
   { key: "video", sourceLabel: t("Vídeo"), title: t("Generación de vídeo"), managed: true },
   { key: "audio", sourceLabel: t("Voz / audio"), title: t("Voz y audio"), managed: true },
+  { key: "privacy", sourceLabel: t("Privacidad"), title: t("Privacidad"), managed: false },
   { key: "ocr", sourceLabel: t("OCR"), title: t("OCR de documentos"), managed: true },
 ] as const;
 
@@ -3137,7 +3163,7 @@ function HuggingFaceIcon({ size = 26 }: { size?: number }) {
 }
 
 function LocalModelCard({
-  source, name, path, loaded, assistant, badges, specs, meta, size, total, estimated, memory, actions, extra, categoryHint, category: fixedCategory, benchmark,
+  source, name, path, loaded, assistant, badges, specs, meta, size, total, estimated, memory, actions, extra, categoryHint, category: fixedCategory, categoryKey, suggestedSpecialties, benchmark,
 }: {
   source: "ollama" | "huggingface" | "runtime" | "service";
   name: string;
@@ -3155,15 +3181,18 @@ function LocalModelCard({
   extra?: ReactNode;
   categoryHint: string;
   category?: { label: string; icon: typeof Gauge; color: string };
+  categoryKey?: ModelCategoryKey;
+  suggestedSpecialties?: string[];
   benchmark?: ModelBenchmarkView;
 }) {
   const [benchmarkKey, setBenchmarkKey] = useState("");
   const { assignments: specialtyAssignments } = useModelSpecialties();
   const specialtySource = source === "ollama" || (source === "runtime" && !(path || "").includes("/")) ? "ollama" : "huggingface";
-  const specialtyIds = !fixedCategory && ["text", "code", "vision"].includes(localModelCategoryKey(categoryHint))
-    ? resolvedModelSpecialties(specialtyAssignments, specialtySource, path || name, categoryHint)
+  const resolvedCategoryKey = categoryKey ?? localModelCategoryKey(categoryHint);
+  const specialtyIds = !fixedCategory && ["text", "code", "vision"].includes(resolvedCategoryKey)
+    ? displaySpecialties(specialtyAssignments, specialtySource, path || name, categoryHint, suggestedSpecialties)
     : [];
-  const category = fixedCategory ?? localModelCategory(categoryHint);
+  const category = fixedCategory ?? MODEL_CATEGORIES[resolvedCategoryKey];
   const CategoryIcon = category.icon;
   const visible = specs.filter((spec) => spec.value !== undefined && spec.value !== null && String(spec.value).trim() !== "");
   const result = benchmark?.results.find((item) => benchmarkResultKey(item.run) === benchmarkKey) ?? benchmark?.results[0];
@@ -3212,11 +3241,12 @@ function LocalModelCard({
       {visible.map((spec) => <span key={spec.label}><dt>{spec.label}</dt><dd title={spec.title || String(spec.value)}>{spec.value}</dd></span>)}
     </dl>}
     {extra}
-    {!fixedCategory && ["text", "code", "vision"].includes(localModelCategoryKey(categoryHint)) && <ModelSpecialtyField
+    {!fixedCategory && ["text", "code", "vision"].includes(resolvedCategoryKey) && <ModelSpecialtyField
       compact
       source={source === "ollama" || (source === "runtime" && !(path || "").includes("/")) ? "ollama" : "huggingface"}
       sourceId={path || name}
       evidence={categoryHint}
+      suggested={suggestedSpecialties}
     />}
     {actions && <div className="lc-actions">{actions}</div>}
   </Card>;
@@ -4870,8 +4900,8 @@ type CommunityCatalogEntry = {
 const COMMUNITY_CATALOG_URL = "https://yadox666.github.io/mydgx-benchmarks/data/index.json";
 
 const CATALOG_SPECIALTY_OVERRIDES: Record<string, ModelSpecialtyId[]> = {
-  "huggingface:mmp2055/qwen3.5-35b-a3b-uncensored-bughunter-v8": ["general"],
-  "huggingface:mmp2055/qwen3.8-27b-uncensored-bughunter-v7": ["general"],
+  "huggingface:mmp2055/qwen3.5-35b-a3b-uncensored-bughunter-v8": ["cyber"],
+  "huggingface:mmp2055/qwen3.8-27b-uncensored-bughunter-v7": ["cyber"],
   "huggingface:mradermacher/bimo-7b-cyberagent-gguf": ["cyber"],
   "huggingface:orcarouter/orcacyber-nano-1.0": ["cyber"],
   "huggingface:alicankiraz0/qwen3-14b-baronllm-v2-q4_0-gguf": ["cyber"],
@@ -4905,8 +4935,8 @@ function localSpecialtyCatalogEntries(models: Models | null, assignments: Record
       || model.formats.includes("GGUF");
     if (!chatty) continue;
     const evidence = [model.repo_id, ...(model.quantizations || []), ...(model.tasks || []), model.pipeline_tag].filter(Boolean).join(" ");
-    const key = modelSpecialtyKey("huggingface", model.repo_id);
-    const specialties = (key && assignments[key]?.length) ? assignments[key] : inferModelSpecialties(evidence);
+    if (["image", "video", "audio", "embeddings", "privacy"].includes(model.category || "")) continue;
+    const specialties = displaySpecialties(assignments, "huggingface", model.repo_id, evidence, model.specialties);
     if (!specialties.length) continue;
     const vision = (model.tasks ?? []).includes("vision");
     const quant = model.quantizations[0] || "";
@@ -5915,23 +5945,24 @@ function ModelsView({
   const matchesLocalFilter = (source: "ollama" | "huggingface", model: Record<string, unknown>, filter: LocalModelFilter = localFilter) => {
     const sizeBytes = Number(model.size ?? 0);
     const searchable = JSON.stringify(model).toLowerCase();
-    const category = localModelCategory(localModelCategoryHint(source, model)).label;
+    const categoryKey = installedCategoryKey(source, model);
+    const category = MODEL_CATEGORIES[categoryKey].label;
     const vision = [t("Visión"), t("Imagen"), t("Vídeo")].includes(category);
     const audio = category === t("Voz / audio");
     const embeddings = category === t("Embeddings");
+    const privacy = category === t("Privacidad");
     if (localQuery.trim() && !searchable.includes(localQuery.trim().toLowerCase())) return false;
     if (specialtyFilter) {
       const id = String(source === "ollama" ? model.name : model.repo_id);
       const hint = localModelCategoryHint(source, model);
-      const categoryKey = localModelCategoryKey(hint);
       const specialties = ["text", "code", "vision"].includes(categoryKey)
-        ? resolvedModelSpecialties(specialtyAssignments, source, id, hint)
+        ? displaySpecialties(specialtyAssignments, source, id, hint, source === "huggingface" ? (model.specialties as string[] | undefined) : undefined)
         : [];
       if (!specialties.includes(specialtyFilter)) return false;
     }
     if (filter === "all") return true;
     if (filter === "loaded") return source === "ollama" ? isOllamaLoaded(model) : Boolean(model.loaded);
-    if (filter === "text") return !vision && !audio && !embeddings;
+    if (filter === "text") return !vision && !audio && !embeddings && !privacy;
     if (filter === "vision") return vision;
     if (filter === "audio") return audio;
     if (filter === "embeddings") return embeddings;
@@ -5955,7 +5986,7 @@ function ModelsView({
     return ["all", "loaded", "audio"].includes(localFilter);
   };
   const localCategoryLabel = (source: "ollama" | "huggingface", model: Record<string, unknown>) =>
-    localModelCategory(localModelCategoryHint(source, model)).label;
+    MODEL_CATEGORIES[installedCategoryKey(source, model)].label;
   const runtimeCategoryLabel = (model: Models["runtime_models"][number]) =>
     localModelCategory(`${model.name} ${model.model_id} ${model.engine} ${model.runtime}`).label;
   const serviceModels = models?.service_models ?? [];
@@ -5966,15 +5997,14 @@ function ModelsView({
     return localFilter === "all" || (localFilter === "loaded" && model.running);
   };
   const specialtyCounts = MODEL_SPECIALTIES.reduce<Record<string, number>>((counts, item) => ({ ...counts, [item.id]: 0 }), {});
-  const countSpecialties = (source: string, id: string, evidence: string) => {
-    const categoryKey = localModelCategoryKey(evidence);
+  const countSpecialties = (source: string, id: string, evidence: string, suggested?: string[], categoryKey = localModelCategoryKey(evidence)) => {
     if (!["text", "code", "vision"].includes(categoryKey)) return;
-    for (const specialty of resolvedModelSpecialties(specialtyAssignments, source, id, evidence)) {
+    for (const specialty of displaySpecialties(specialtyAssignments, source, id, evidence, suggested)) {
       if (specialty in specialtyCounts) specialtyCounts[specialty] += 1;
     }
   };
   for (const model of models?.ollama ?? []) countSpecialties("ollama", String(model.name), localModelCategoryHint("ollama", model));
-  for (const model of models?.huggingface ?? []) countSpecialties("huggingface", model.repo_id, localModelCategoryHint("huggingface", model as unknown as Record<string, unknown>));
+  for (const model of models?.huggingface ?? []) countSpecialties("huggingface", model.repo_id, localModelCategoryHint("huggingface", model as unknown as Record<string, unknown>), model.specialties, installedCategoryKey("huggingface", model));
   for (const model of models?.runtime_models ?? []) {
     const hint = `${model.name} ${model.model_id} ${model.engine}`;
     countSpecialties(model.model_id.includes("/") ? "huggingface" : "ollama", model.model_id || model.name, hint);
@@ -6398,7 +6428,7 @@ function ModelsView({
               const unsupportedReason = cardOnly
                 ? t("Sin pesos: solo se descargó la ficha (README).{value}", { value: variantHint || t(" Descarga los pesos para poder usarlo.") })
                 : runnable ? undefined
-                : `${unsupportedQuickStartReason(localModelCategory(localModelCategoryHint("huggingface", model as unknown as Record<string, unknown>)).label)}.${variantHint}`;
+                : `${unsupportedQuickStartReason(MODEL_CATEGORIES[installedCategoryKey("huggingface", model)].label)}.${variantHint}`;
               return (
                 <LocalModelCard
                   key={model.repo_id}
@@ -6423,6 +6453,8 @@ function ModelsView({
                     {model.manual_settings && <span className="badge" title={t("Tiene ajustes manuales que mandan sobre la ficha y la cabecera GGUF")}><SlidersHorizontal size={11} />{" "}{t("Manual")}</span>}
                   </>}
                   categoryHint={localModelCategoryHint("huggingface", model as unknown as Record<string, unknown>)}
+                  categoryKey={installedCategoryKey("huggingface", model)}
+                  suggestedSpecialties={model.specialties}
                   meta={t("{snapshot_count} snapshot{snapshotPlural} · {file_count} archivo{filePlural}{shardSuffix}", { snapshot_count: model.snapshot_count, snapshotPlural: model.snapshot_count === 1 ? "" : "s", file_count: model.file_count, filePlural: model.file_count === 1 ? "" : "s", shardSuffix: model.shard_count ? t(" · {shard_count} shards", { shard_count: model.shard_count }) : "" })}
                   specs={[
                     { label: t("Parámetros"), value: parametersFromName(model.repo_id) },
@@ -6814,7 +6846,9 @@ function ModelsView({
             <div>
               <strong>{t("Descripción del modelo")}</strong>
               <small>
-                {inspection.description_source === "generated_public_metadata"
+                {inspection.description_source === "curated"
+                  ? t("Ficha redactada por MyDGX a partir del modelo, el autor y la ficha pública")
+                  : inspection.description_source === "generated_public_metadata"
                   ? t("Generada con datos públicos y conservada en la base de datos")
                   : t("Ficha de Hugging Face conservada en la base de datos")}
                 {inspection.description_revision ? t(" · revisión {slice}", { slice: inspection.description_revision.slice(0, 12) }) : ""}
@@ -8109,7 +8143,10 @@ function MemoryModePanel({ notify, onChange }: { notify: (message: string, error
       ...(stopProfiles ? profiles.map((profile) => t("perfil {name}", { name: profile.name })) : []),
       ...active.filter((service) => chosen.has(service.id)).map((service) => service.name),
     ];
-    if (!await confirmDialog(t("Se detendrán: {value} y se descargarán los modelos de Ollama. Podrás devolverlo todo con «Restaurar». ¿Continuar?", { value: names.join(", ") || t("ningún servicio") }), { tone: "danger", confirmLabel: t("Liberar memoria") })) return;
+    const gatewayWarning = chosen.has("gateway")
+      ? ` ${t("Gateway API suele hacer falta para usar los modelos por API: al detenerlo, los clientes dejan de llegar a los modelos hasta que lo arranques otra vez.")}`
+      : "";
+    if (!await confirmDialog(t("Se detendrán: {value} y se descargarán los modelos de Ollama. Podrás devolverlo todo con «Restaurar». ¿Continuar?", { value: names.join(", ") || t("ningún servicio") }) + gatewayWarning, { tone: "danger", confirmLabel: t("Liberar memoria") })) return;
     void run("release", "/api/memory-mode/release", {
       services: [...chosen].filter((id) => active.some((service) => service.id === id)),
       release_ollama: true,
@@ -8120,7 +8157,10 @@ function MemoryModePanel({ notify, onChange }: { notify: (message: string, error
   }
   async function toggleService(service: OptionalService) {
     const action = service.active ? "stop" : "start";
-    if (action === "stop" && !await confirmDialog(t("¿Detener {name}? {impact}", { name: service.name, impact: service.impact }), { tone: "danger", confirmLabel: t("Detener") })) return;
+    const stopMessage = service.id === "gateway"
+      ? t("¿Detener Gateway API? Suele hacer falta para usar los modelos por API. Si lo detienes, los clientes dejan de llegar a los modelos hasta que lo arranques otra vez.")
+      : t("¿Detener {name}? {impact}", { name: service.name, impact: service.impact });
+    if (action === "stop" && !await confirmDialog(stopMessage, { tone: "danger", confirmLabel: t("Detener") })) return;
     void run(service.id, `/api/memory-mode/services/${encodeURIComponent(service.id)}`, { action, confirm: `${action} ${service.id}` },
       () => (action === "stop" ? t("{name} detenido", { name: service.name }) : t("{name} arrancado", { name: service.name })));
   }
@@ -11234,6 +11274,23 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
       .filter((item) => !item.suite_completed && isRunnable(item))
       .map((item) => benchmarkModelKey(item.name)),
   ).size;
+  const suiteCardToggles = [
+    { id: "text", label: t("Texto"), icon: MessageSquare, color: "#68b929", match: (modality: string) => modality === "text-generation" },
+    { id: "vision", label: t("Visión"), icon: Eye, color: "#e09a2b", match: (modality: string) => modality === "vision" },
+    { id: "image", label: t("Imagen"), icon: ImageIcon, color: "#c05bd6", match: (modality: string) => modality === "image-generation" },
+    { id: "video", label: t("Vídeo"), icon: Film, color: "#9b66db", match: (modality: string) => modality === "video-generation" },
+    { id: "voice", label: t("Voz"), icon: Mic, color: "#3e8fdc", match: (modality: string) => modality === "automatic-speech-recognition" || modality === "text-to-speech" },
+    { id: "retrieval", label: t("Embeddings y rerank"), icon: Layers, color: "#2fb3a3", match: (modality: string) => modality === "embeddings" || modality === "reranking" },
+    { id: "uncensored", label: t("Sin censura"), icon: LockOpen, color: "#8a63d2", match: (modality: string) => modality.startsWith("uncensored-") },
+    { id: "tools", label: t("Herramientas"), icon: Wrench, color: "#d4703a", match: (modality: string) => modality === "tool-calling" },
+    { id: "cyber", label: t("Ciberseguridad"), icon: ShieldCheck, color: "#d64561", match: (modality: string) => modality === "cyber" },
+  ].flatMap((toggle) => {
+    const items = visibleCandidates.filter((item) => toggle.match(item.modality));
+    if (!items.length) return [];
+    const runnable = items.filter(isRunnable);
+    const selected = runnable.filter((item) => selectedCandidateKeys.has(item.candidate_key)).length;
+    return [{ ...toggle, items, runnable, selected, allOn: runnable.length > 0 && selected === runnable.length }];
+  });
   const suiteKindLabel = (kind: BenchmarkSuiteKind, items: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem>) => (
     kind === "tool-calling" ? t("Herramientas")
       : kind === "cyber" ? t("Ciber · FAITH")
@@ -11314,6 +11371,13 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         title={t("Benchmarks")}
         action={<button className="icon-button" onClick={() => void load()} aria-label={t("Actualizar benchmarks")}><RefreshCw size={16} /></button>}
       />
+
+      <div className="benchmark-summary-grid">
+        <Card><small>{t("Runs históricos")}</small><strong>{data.runs.length}</strong><span>{t("Locales e importados")}</span></Card>
+        <Card><small>{t("Runs válidos")}</small><strong>{validRuns.length}</strong><span>{t("Incluidos en comparativas")}</span></Card>
+        <Card><small>{t("Artefactos medidos")}</small><strong>{new Set(data.runs.map((run) => run.artifact_hash)).size}</strong><span>{t("Digest exacto")}</span></Card>
+        <Card><small>{t("Protocolo activo")}</small><strong>v{data.protocols.find((protocol) => protocol.active)?.version ?? "—"}</strong><span>{data.score_algorithm}</span></Card>
+      </div>
 
       <Card className="benchmark-explainer">
         <div className="bx-hero">
@@ -11476,8 +11540,24 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
                 )}>{t("Pendientes")}{pendingVisibleModels > 0 ? <b>{pendingVisibleModels}</b> : null}</button>
                 <button type="button" title={t("Estándar de todos los modelos; conserva herramientas y ciber")} onClick={() => updateSuiteSelection(
                   visibleStandard, visibleStandard,
-                )}>{t("Seleccionar todo")}</button>
+                )}>{t("Todos")}</button>
                 <button type="button" onClick={() => updateSuiteSelection(visibleCandidates, [])}>{t("Ninguno")}</button>
+                {suiteCardToggles.length > 0 && <span className="suite-kind-break" aria-hidden="true" />}
+                {suiteCardToggles.map((toggle) => {
+                  const Icon = toggle.icon;
+                  return <button
+                    key={toggle.id}
+                    type="button"
+                    className={`suite-kind${toggle.allOn ? " is-on" : toggle.selected ? " is-partial" : ""}`}
+                    aria-pressed={toggle.allOn}
+                    disabled={!toggle.runnable.length}
+                    style={{ "--category": toggle.color } as CSSProperties}
+                    title={toggle.allOn
+                      ? t("Quitar {label} de la selección visible", { label: toggle.label })
+                      : t("Marcar {label} en los modelos visibles", { label: toggle.label })}
+                    onClick={() => updateSuiteSelection(toggle.items, toggle.allOn ? [] : toggle.runnable)}
+                  ><Icon size={13} />{toggle.label}</button>;
+                })}
               </div>
             </div>
             </>}
@@ -11669,13 +11749,6 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         </div>)}
       </Card>}
 
-      <div className="benchmark-summary-grid">
-        <Card><small>{t("Runs históricos")}</small><strong>{data.runs.length}</strong><span>{t("Locales e importados")}</span></Card>
-        <Card><small>{t("Runs válidos")}</small><strong>{validRuns.length}</strong><span>{t("Incluidos en comparativas")}</span></Card>
-        <Card><small>{t("Artefactos medidos")}</small><strong>{new Set(data.runs.map((run) => run.artifact_hash)).size}</strong><span>{t("Digest exacto")}</span></Card>
-        <Card><small>{t("Protocolo activo")}</small><strong>v{data.protocols.find((protocol) => protocol.active)?.version ?? "—"}</strong><span>{data.score_algorithm}</span></Card>
-      </div>
-
       <div className="benchmark-category-tabs" role="tablist" aria-label={t("Categorías de benchmark")}>
         {BENCHMARK_CATEGORIES.map((category) => {
           const Icon = category.icon;
@@ -11847,6 +11920,12 @@ type ModelVaultModel = {
   repo_id: string;
   size: number;
   formats: string[];
+  quantizations?: string[];
+  tasks?: string[];
+  pipeline_tag?: string;
+  model_type?: string;
+  file_count?: number;
+  downloaded_at?: string;
   partial_downloads: number;
   incomplete_shards: number;
   revision: string;
@@ -11867,7 +11946,7 @@ type ComponentRequirement = "docker" | "systemd" | "helper";
 type InstallableComponent = {
   id: string;
   name: string;
-  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "benchmark";
+  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "benchmark" | "agent";
   status: "missing" | "outdated" | "installed";
   installed_version: string;
   pinned_version: string;
@@ -11889,6 +11968,7 @@ const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> =
   voice: Volume2,
   security: KeyRound,
   benchmark: Wrench,
+  agent: Terminal,
 };
 
 function shortComponentVersion(value: string): string {
@@ -11923,6 +12003,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
     "tool-eval-bench": t("Benchmark de uso de herramientas para los modelos de chat locales: elección de herramienta, parámetros, cadenas de pasos, recuperación de errores y resistencia a inyecciones."),
     faith: t("FAITH de Cisco: mide el conocimiento de ciberseguridad de los modelos de chat locales con CyberMetric, CTIBench y SecBench, sin conexión."),
+    "example-skills": t("Copia los skills de ejemplo tal como están: opencode y default-skills en OpenCode, claude-code y default-skills en Claude Code. No los añade al catálogo ni a la bandeja."),
   };
   const requirementLabels: Record<ComponentRequirement, string> = {
     docker: t("Docker con acceso para el usuario de MyDGX"),
@@ -11934,14 +12015,15 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
   async function install(component: InstallableComponent) {
     const action = component.status === "missing" ? t("Instalar") : t("Actualizar");
     const message = [
-      t("{action} {name} con la versión fijada en esta versión de MyDGX ({version}).", { action, name: component.name, version: shortComponentVersion(component.pinned_version) }),
+      t("{action} {name} con la versión fijada en esta versión de MyDGX ({version}).", { action, name: t(component.name), version: shortComponentVersion(component.pinned_version) }),
       ["comfyui", "docling", "whisper", "tts"].includes(component.id) ? t("La descarga ocupa varios GB y puede tardar bastante.") : "",
+      component.id === "example-skills" ? t("Si ya había una copia, se sustituye por los archivos de esta versión. El resto de skills de la sesión no se toca.") : "",
       ["searxng", "docling", "comfyui"].includes(component.id) ? t("Open WebUI se reiniciará para conectarlo.") : "",
     ].filter(Boolean).join("\n\n");
     if (!await confirmDialog(message, { confirmLabel: action })) return;
     try {
       await api(`/api/components/${component.id}/install`, { method: "POST", body: JSON.stringify({ confirm: `INSTALAR ${component.id.toUpperCase()}` }) });
-      notify(t("Instalación de {name} iniciada", { name: component.name }));
+      notify(t("Instalación de {name} iniciada", { name: t(component.name) }));
       load();
     } catch (error) {
       notify((error as Error).message, true);
@@ -11969,7 +12051,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     {activeJob && <Card className="components-job">
       <RefreshCw className="spin" size={16} />
       <div>
-        <strong>{t("Instalando {name}", { name: report?.components.find((item) => item.id === activeJob.target)?.name ?? activeJob.target })}</strong>
+        <strong>{t("Instalando {name}", { name: t(report?.components.find((item) => item.id === activeJob.target)?.name ?? activeJob.target) })}</strong>
         <small>{activeJob.message}</small>
       </div>
       <div className="components-job-bar"><span style={{ width: `${Math.max(2, activeJob.progress)}%` }} /></div>
@@ -11983,7 +12065,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
           <div className="component-card-head">
             <span className="component-icon"><Icon size={18} /></span>
             <div>
-              <strong>{component.name}</strong>
+              <strong>{t(component.name)}</strong>
               <b className={`component-status ${component.status}`}>
                 {component.status === "installed" ? (component.version_checked ? t("Al día") : t("Instalado")) : component.status === "outdated" ? t("Por actualizar") : t("Sin instalar")}
               </b>
@@ -12020,6 +12102,7 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
   const [vaultMount, setVaultMount] = useState("");
   const [vaultSelected, setVaultSelected] = useState<string[]>([]);
   const [vaultConfirm, setVaultConfirm] = useState("");
+  const [vaultQuery, setVaultQuery] = useState("");
   const [vaultBusy, setVaultBusy] = useState<"export" | "import" | "">("");
   const passphraseProblem = !includeSecrets ? ""
     : passphrase.length < BACKUP_MIN_PASSPHRASE ? t("Mínimo {count} caracteres", { count: BACKUP_MIN_PASSPHRASE })
@@ -12144,6 +12227,13 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
   ];
   const excluded = [...(includeSecrets ? [] : [t("Secretos (.env)")]), t("Modelos"), t("Entornos de motores"), t("Logs")];
   const example = latest?.name ?? t("mydgx-backup-AAAAMMDDTHHMMSSZ.tar.gz");
+  const vaultNeedle = vaultQuery.trim().toLowerCase();
+  const vaultVisible = (vault?.models ?? []).filter((model) => {
+    if (!vaultNeedle) return true;
+    return [model.repo_id, ...(model.formats || []), ...(model.quantizations || []), ...(model.tasks || []), model.model_type, model.pipeline_tag]
+      .filter(Boolean).join(" ").toLowerCase().includes(vaultNeedle);
+  });
+  const vaultSelectedBytes = (vault?.models ?? []).filter((model) => vaultSelected.includes(model.repo_id)).reduce((sum, model) => sum + model.size, 0);
 
   return <div className="backup-panel">
     <Card className="backup-hero">
@@ -12216,65 +12306,97 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
       {!vault
         ? <p className="muted">{t("Cargando volúmenes y modelos…")}</p>
         : <>
-          <div className="backup-contents" style={{ marginTop: 12 }}>
-            <label className="wide">{t("Volumen destino / origen")}
+          <div className="vault-body">
+            <label className="vault-mount">{t("Volumen destino / origen")}
               <select value={vaultMount} onChange={(event) => setVaultMount(event.target.value)} disabled={!!vaultBusy}>
                 {vault.targets.length === 0 && <option value="">{t("No hay volúmenes montados en /media, /mnt o /run/media")}</option>}
                 {vault.targets.map((target) => (
                   <option value={target.mountpoint} key={target.mountpoint}>
-                    {target.mountpoint} · {bytes(target.free)} {t("libres")}{target.has_vault ? ` · vault ${target.vault_models}` : ""}
+                    {target.mountpoint} · {bytes(target.free)} {t("libres")} / {bytes(target.total)}{target.has_vault ? ` · vault ${target.vault_models}` : ""}
                   </option>
                 ))}
               </select>
             </label>
-          </div>
-          <div className="backup-excluded" style={{ marginTop: 10 }}>
-            <Folder size={15} />
-            <span>{vault.vault_dirname}</span>
-            <b>{t("{count} modelos locales", { count: vault.models.length })}</b>
-            <b>{bytes(vault.total_bytes)}</b>
-            <button type="button" className="button secondary compact" onClick={() => setVaultSelected(vault.models.map((item) => item.repo_id))}>{t("Todos")}</button>
-            <button type="button" className="button secondary compact" onClick={() => setVaultSelected([])}>{t("Ninguno")}</button>
-            <button type="button" className="button secondary compact" onClick={() => loadVault()}><RefreshCw size={13} /> {t("Actualizar")}</button>
-          </div>
-          <ul className="backup-list" style={{ maxHeight: 280, overflow: "auto", marginTop: 10 }}>
-            {vault.models.map((model) => {
-              const checked = vaultSelected.includes(model.repo_id);
-              return <li key={model.repo_id}>
-                <label style={{ display: "flex", alignItems: "center", gap: 10, width: "100%" }}>
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={!!vaultBusy}
-                    onChange={() => setVaultSelected((current) => checked ? current.filter((id) => id !== model.repo_id) : [...current, model.repo_id])}
-                  />
-                  <div className="backup-file">
-                    <strong title={model.repo_id}>{model.repo_id}</strong>
-                    <small>{(model.formats || []).join(" · ") || t("pesos")}{(model.partial_downloads || model.incomplete_shards) ? ` · ${t("incompleto")}` : ""}</small>
-                  </div>
-                  <span className="backup-size">{bytes(model.size)}</span>
-                </label>
-              </li>;
-            })}
-          </ul>
-          <div className="backup-passphrase" style={{ marginTop: 12 }}>
-            <input
-              value={vaultConfirm}
-              disabled={!!vaultBusy}
-              placeholder={t("Confirmación: COPIAR MODELOS o RESTAURAR MODELOS")}
-              onChange={(event) => setVaultConfirm(event.target.value)}
-            />
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="button primary" disabled={!!vaultBusy || !vaultMount} onClick={() => void runVault("export")}>
-                {vaultBusy === "export" ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}
-                {vaultBusy === "export" ? t("Copiando…") : t("Copiar al volumen")}
-              </button>
-              <button className="button secondary" disabled={!!vaultBusy || !vaultMount} onClick={() => void runVault("import")}>
-                {vaultBusy === "import" ? <RefreshCw className="spin" size={15} /> : <History size={15} />}{" "}
-                {vaultBusy === "import" ? t("Restaurando…") : t("Restaurar desde el volumen")}
-              </button>
+            <div className="vault-toolbar">
+              <div className="vault-summary">
+                <span><Folder size={16} /></span>
+                <div>
+                  <strong>{vault.vault_dirname}</strong>
+                  <small>
+                    {t("{count} modelos locales", { count: vault.models.length })} · {bytes(vault.total_bytes)}
+                    {" · "}{t("{count} seleccionados · {size}", { count: vaultSelected.length, size: bytes(vaultSelectedBytes) })}
+                  </small>
+                </div>
+              </div>
+              <div className="vault-toolbar-actions">
+                <input value={vaultQuery} onChange={(event) => setVaultQuery(event.target.value)} placeholder={t("Buscar modelo")} aria-label={t("Buscar modelo")} />
+                <button type="button" className="button secondary compact" onClick={() => setVaultSelected(vault.models.map((item) => item.repo_id))}>{t("Todos")}</button>
+                <button type="button" className="button secondary compact" onClick={() => setVaultSelected([])}>{t("Ninguno")}</button>
+                <button type="button" className="button secondary compact" onClick={() => loadVault()}><RefreshCw size={13} /> {t("Actualizar")}</button>
+              </div>
             </div>
-            <small>{t("Exporta caches HF (layout hub) + perfiles/ajustes relacionados. No copia secretos. En otro Spark: monta el disco y pulsa Restaurar.")}</small>
+            <ul className="vault-list">
+              {vaultVisible.map((model) => {
+                const checked = vaultSelected.includes(model.repo_id);
+                const incomplete = Boolean(model.partial_downloads || model.incomplete_shards);
+                const parameters = parametersFromName(model.repo_id);
+                const downloaded = model.downloaded_at ? new Date(model.downloaded_at) : null;
+                const tags = [
+                  ...(model.formats || []),
+                  ...(model.quantizations || []).slice(0, 4),
+                  parameters,
+                  model.model_type,
+                  ...(model.tasks || []).slice(0, 3),
+                ].filter(Boolean);
+                return <li key={model.repo_id}>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!!vaultBusy}
+                      onChange={() => setVaultSelected((current) => checked ? current.filter((id) => id !== model.repo_id) : [...current, model.repo_id])}
+                    />
+                    <div className="vault-model">
+                      <strong title={model.repo_id}>{huggingFaceModelName(model.repo_id)}</strong>
+                      <small className="vault-repo" title={model.repo_id}>{model.repo_id}</small>
+                      <div className="vault-tags">
+                        {tags.map((tag) => <span key={tag}>{tag}</span>)}
+                        {incomplete && <span className="warn">{t("incompleto")}</span>}
+                        {!tags.length && !incomplete && <span>{t("pesos")}</span>}
+                      </div>
+                    </div>
+                    <div className="vault-disk">
+                      <b>{bytes(model.size)}</b>
+                      <small>
+                        {model.file_count ? t("{count} archivos", { count: model.file_count }) : t("En disco")}
+                        {downloaded && !Number.isNaN(downloaded.getTime()) ? ` · ${downloaded.toLocaleDateString(locale)}` : ""}
+                      </small>
+                    </div>
+                  </label>
+                </li>;
+              })}
+              {!vaultVisible.length && <li className="vault-empty">{t("Ningún modelo con ese filtro")}</li>}
+            </ul>
+            <div className="vault-confirm">
+              <div className="vault-confirm-row">
+                <input
+                  value={vaultConfirm}
+                  disabled={!!vaultBusy}
+                  placeholder={t("Confirmación: COPIAR MODELOS o RESTAURAR MODELOS")}
+                  aria-label={t("Confirmación: COPIAR MODELOS o RESTAURAR MODELOS")}
+                  onChange={(event) => setVaultConfirm(event.target.value)}
+                />
+                <button className="button primary" disabled={!!vaultBusy || !vaultMount} onClick={() => void runVault("export")}>
+                  {vaultBusy === "export" ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}
+                  {vaultBusy === "export" ? t("Copiando…") : t("Copiar al volumen")}
+                </button>
+                <button className="button secondary" disabled={!!vaultBusy || !vaultMount} onClick={() => void runVault("import")}>
+                  {vaultBusy === "import" ? <RefreshCw className="spin" size={15} /> : <History size={15} />}{" "}
+                  {vaultBusy === "import" ? t("Restaurando…") : t("Restaurar desde el volumen")}
+                </button>
+              </div>
+              <small>{t("Copia el repositorio completo, también los pesos enlazados, la carpeta dflash y los repos aparte que use (drafter, mmproj). Restaurar vuelve a dejar esos modelos, perfiles y ajustes como en la copia. No copia secretos.")}</small>
+            </div>
           </div>
         </>}
     </Card>
@@ -12579,7 +12701,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   focusLlama?: boolean;
   onFocusLlamaConsumed?: () => void;
 }) {
-  const [systemTab, setSystemTab] = useState<"overview" | "health" | "components" | "backups">(initialTab);
+  const [systemTab, setSystemTab] = useState<"overview" | "health" | "components" | "updates" | "backups">(initialTab);
   const [healthCenter, setHealthCenter] = useState<HealthCenter | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [services, setServices] = useState<Array<Record<string, unknown>>>([]);
@@ -12749,10 +12871,114 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
           {healthCenter && (healthCenter.summary.critical + healthCenter.summary.warning) > 0 && <b className={`tab-count ${healthCenter.summary.critical ? "critical" : "warning"}`}>{healthCenter.summary.critical + healthCenter.summary.warning}</b>}
         </button>
         <button className={systemTab === "components" ? "active" : ""} onClick={() => setSystemTab("components")}><PackageCheck size={14} />{" "}{t("Componentes")}</button>
+        <button className={systemTab === "updates" ? "active" : ""} onClick={() => setSystemTab("updates")}><Download size={14} />{" "}{t("Actualizaciones")}</button>
         <button className={systemTab === "backups" ? "active" : ""} onClick={() => setSystemTab("backups")}><DatabaseBackup size={14} />{" "}{t("Copia de seguridad")}</button>
       </div>
       {systemTab === "backups"
         ? <BackupsPanel notify={notify} />
+        : systemTab === "updates"
+        ? <>
+        <Card className="updates-card">
+          <div className="card-kicker"><PackageCheck size={16} />{" "}{t("Actualizaciones")}</div>
+          <div className="updates-overview">
+            <div className="update-total">
+              <strong>{updates?.supported ? updates.packages.length : "—"}</strong>
+              <span>{updates?.supported ? t("paquetes disponibles") : t("APT no disponible")}</span>
+            </div>
+            <div className="update-stats">
+              <span className={(updates?.summary.security ?? 0) > 0 ? "warning" : ""}><strong>{updates?.summary.security ?? 0}</strong><small>{t("Seguridad")}</small></span>
+              <span><strong>{updates?.summary.kernel ?? 0}</strong><small>{t("Kernel")}</small></span>
+              <span><strong>{updates?.summary.nvidia ?? 0}</strong><small>{t("NVIDIA/CUDA")}</small></span>
+              <span><strong>{updates?.summary.containers ?? 0}</strong><small>{t("Contenedores")}</small></span>
+            </div>
+            <div className="update-actions">
+              {updates?.reboot_required && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Hay un reinicio pendiente")}</span>}
+              <small>{updates?.checked_at ? t("Comprobado {date}", { date: new Date(updates.checked_at).toLocaleString(locale) }) : t("Comprobando APT…")}</small>
+              <button className="button primary" disabled={!config?.system_updates_enabled || !updates?.packages.length || maintenanceActive} onClick={applyUpdates}>{maintenanceActive ? t("Mantenimiento en curso") : t("Actualizar sistema")}</button>
+              {!config?.system_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
+            </div>
+          </div>
+          {updates?.message && <div className="update-message">{updates.message}</div>}
+          {updates?.packages.length ? (
+            <div className="update-packages">
+              {updates.packages.map((item) => (
+                <div className="update-package" key={item.name}>
+                  <span>
+                    <strong>{item.name}</strong>
+                    <small>{updateCategoryLabels[item.category]} · {item.architecture} · {item.repository}</small>
+                  </span>
+                  {item.security && <span className="badge warning">{t("Seguridad")}</span>}
+                  <code>{item.current_version || "—"} <span>→</span> {item.candidate_version}</code>
+                </div>
+              ))}
+            </div>
+          ) : updates?.supported ? <p className="updates-empty"><CheckCircle2 size={17} />{" "}{t("El sistema está actualizado.")}</p> : null}
+        </Card>
+        <Card className="updates-card">
+          <div className="card-kicker"><Cpu size={16} />{" "}{t("Firmware")}</div>
+          <div className="updates-overview">
+            <div className="update-total">
+              <strong>{firmware?.supported ? firmware.updates.length : "—"}</strong>
+              <span>{firmware?.supported ? t("actualizaciones de firmware") : t("fwupd no disponible")}</span>
+            </div>
+            <div className="update-actions">
+              {firmware?.reboot_pending && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Firmware preparado; reinicia para aplicarlo")}</span>}
+              <small>{firmwareChecking ? t("Comprobando firmware…") : firmware?.checked_at ? t("Comprobado {date}", { date: new Date(firmware.checked_at).toLocaleString(locale) }) : ""}</small>
+              <button className="button secondary" disabled={firmwareChecking} onClick={() => loadFirmware(true)}>{t("Buscar firmware")}</button>
+              <button className="button primary" disabled={!config?.firmware_updates_enabled || !firmware?.updates.length || maintenanceActive} onClick={applyFirmware}>{maintenanceActive ? t("Mantenimiento en curso") : t("Instalar firmware")}</button>
+              {!config?.firmware_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
+            </div>
+          </div>
+          {firmware?.message && <div className="update-message">{firmware.message}</div>}
+          <div className="update-packages">
+            {firmware?.updates.map((item) => (
+              <div className="update-package" key={item.device_id}>
+                <span>
+                  <strong>{item.name}</strong>
+                  <small>{[item.vendor, item.summary].filter(Boolean).join(" · ")}</small>
+                  {item.description && <small className="firmware-notes">{item.description}</small>}
+                </span>
+                {item.needs_reboot && <span className="badge warning">{t("Requiere reinicio")}</span>}
+                <code>{item.current_version || "—"} <span>→</span> {item.new_version}</code>
+              </div>
+            ))}
+            {firmware?.connectx && (
+              <div className="update-package">
+                <span>
+                  <strong>{firmware.connectx.name}</strong>
+                  <small>{
+                    firmware.connectx.state === "cable_required" ? t("Sin cable QSFP conectado: NVIDIA la actualiza al arrancar cuando detecta el cable") :
+                    firmware.connectx.state === "pending" ? t("Se actualizará en el próximo arranque con el cable QSFP conectado") :
+                    firmware.connectx.state === "current" ? t("Firmware al día") : t("Versión en uso no detectada")
+                  }</small>
+                </span>
+                {firmware.connectx.state === "pending" && <span className="badge warning">{t("Pendiente")}</span>}
+                <code>{firmware.connectx.running_version || "—"} <span>→</span> {firmware.connectx.package_version}</code>
+              </div>
+            )}
+          </div>
+          {firmware?.supported && !firmware.updates.length && <p className="updates-empty"><CheckCircle2 size={17} />{" "}{t("No hay firmware pendiente en fwupd.")}</p>}
+        </Card>
+        <details className="installed-versions">
+          <summary>
+            <SectionHeading eyebrow={t("SOFTWARE")} title={t("Versiones instaladas")} />
+            <ChevronRight size={18} className="chevron" />
+          </summary>
+          <Card className="version-list">
+            {versions?.components.map((component) => (
+              <div key={component.name}>
+                <StatusDot online={component.available} />
+                <span><strong>{component.name}</strong><small>{component.category ? `${component.category} · ` : ""}{component.detail}</small></span>
+                <code>{component.version ?? t("No detectado")}</code>
+              </div>
+            ))}
+            {versions?.packages.map((item) => (
+              <div key={item.name}><StatusDot online /><span><strong>{item.name}</strong><small>{t("Paquete DGX OS")}</small></span><code>{item.version}</code></div>
+            ))}
+          </Card>
+        </details>
+        {jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind)) && <Card className="notice"><Terminal /><span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span></Card>}
+        </>
         : systemTab === "components"
         ? <ComponentsPanel jobs={jobs} notify={notify} />
         : systemTab === "health"
@@ -12955,102 +13181,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
             </button>
           </div>
         </Card>
-        <Card className="updates-card">
-          <div className="card-kicker"><PackageCheck size={16} />{" "}{t("Actualizaciones")}</div>
-          <div className="updates-overview">
-            <div className="update-total">
-              <strong>{updates?.supported ? updates.packages.length : "—"}</strong>
-              <span>{updates?.supported ? t("paquetes disponibles") : t("APT no disponible")}</span>
-            </div>
-            <div className="update-stats">
-              <span className={(updates?.summary.security ?? 0) > 0 ? "warning" : ""}><strong>{updates?.summary.security ?? 0}</strong><small>{t("Seguridad")}</small></span>
-              <span><strong>{updates?.summary.kernel ?? 0}</strong><small>{t("Kernel")}</small></span>
-              <span><strong>{updates?.summary.nvidia ?? 0}</strong><small>{t("NVIDIA/CUDA")}</small></span>
-              <span><strong>{updates?.summary.containers ?? 0}</strong><small>{t("Contenedores")}</small></span>
-            </div>
-            <div className="update-actions">
-              {updates?.reboot_required && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Hay un reinicio pendiente")}</span>}
-              <small>{updates?.checked_at ? t("Comprobado {date}", { date: new Date(updates.checked_at).toLocaleString(locale) }) : t("Comprobando APT…")}</small>
-              <button className="button primary" disabled={!config?.system_updates_enabled || !updates?.packages.length || maintenanceActive} onClick={applyUpdates}>{maintenanceActive ? t("Mantenimiento en curso") : t("Actualizar sistema")}</button>
-              {!config?.system_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
-            </div>
-          </div>
-          {updates?.message && <div className="update-message">{updates.message}</div>}
-          {updates?.packages.length ? (
-            <div className="update-packages">
-              {updates.packages.map((item) => (
-                <div className="update-package" key={item.name}>
-                  <span>
-                    <strong>{item.name}</strong>
-                    <small>{updateCategoryLabels[item.category]} · {item.architecture} · {item.repository}</small>
-                  </span>
-                  {item.security && <span className="badge warning">{t("Seguridad")}</span>}
-                  <code>{item.current_version || "—"} <span>→</span> {item.candidate_version}</code>
-                </div>
-              ))}
-            </div>
-          ) : updates?.supported ? <p className="updates-empty"><CheckCircle2 size={17} />{" "}{t("El sistema está actualizado.")}</p> : null}
-        </Card>
-        <Card className="updates-card">
-          <div className="card-kicker"><Cpu size={16} />{" "}{t("Firmware")}</div>
-          <div className="updates-overview">
-            <div className="update-total">
-              <strong>{firmware?.supported ? firmware.updates.length : "—"}</strong>
-              <span>{firmware?.supported ? t("actualizaciones de firmware") : t("fwupd no disponible")}</span>
-            </div>
-            <div className="update-actions">
-              {firmware?.reboot_pending && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Firmware preparado; reinicia para aplicarlo")}</span>}
-              <small>{firmwareChecking ? t("Comprobando firmware…") : firmware?.checked_at ? t("Comprobado {date}", { date: new Date(firmware.checked_at).toLocaleString(locale) }) : ""}</small>
-              <button className="button secondary" disabled={firmwareChecking} onClick={() => loadFirmware(true)}>{t("Buscar firmware")}</button>
-              <button className="button primary" disabled={!config?.firmware_updates_enabled || !firmware?.updates.length || maintenanceActive} onClick={applyFirmware}>{maintenanceActive ? t("Mantenimiento en curso") : t("Instalar firmware")}</button>
-              {!config?.firmware_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
-            </div>
-          </div>
-          {firmware?.message && <div className="update-message">{firmware.message}</div>}
-          <div className="update-packages">
-            {firmware?.updates.map((item) => (
-              <div className="update-package" key={item.device_id}>
-                <span>
-                  <strong>{item.name}</strong>
-                  <small>{[item.vendor, item.summary].filter(Boolean).join(" · ")}</small>
-                  {item.description && <small className="firmware-notes">{item.description}</small>}
-                </span>
-                {item.needs_reboot && <span className="badge warning">{t("Requiere reinicio")}</span>}
-                <code>{item.current_version || "—"} <span>→</span> {item.new_version}</code>
-              </div>
-            ))}
-            {firmware?.connectx && (
-              <div className="update-package">
-                <span>
-                  <strong>{firmware.connectx.name}</strong>
-                  <small>{
-                    firmware.connectx.state === "cable_required" ? t("Sin cable QSFP conectado: NVIDIA la actualiza al arrancar cuando detecta el cable") :
-                    firmware.connectx.state === "pending" ? t("Se actualizará en el próximo arranque con el cable QSFP conectado") :
-                    firmware.connectx.state === "current" ? t("Firmware al día") : t("Versión en uso no detectada")
-                  }</small>
-                </span>
-                {firmware.connectx.state === "pending" && <span className="badge warning">{t("Pendiente")}</span>}
-                <code>{firmware.connectx.running_version || "—"} <span>→</span> {firmware.connectx.package_version}</code>
-              </div>
-            )}
-          </div>
-          {firmware?.supported && !firmware.updates.length && <p className="updates-empty"><CheckCircle2 size={17} />{" "}{t("No hay firmware pendiente en fwupd.")}</p>}
-        </Card>
       </div>
-      <SectionHeading eyebrow={t("SOFTWARE")} title={t("Versiones instaladas")} />
-      <Card className="version-list">
-        {versions?.components.map((component) => (
-          <div key={component.name}>
-            <StatusDot online={component.available} />
-            <span><strong>{component.name}</strong><small>{component.category ? `${component.category} · ` : ""}{component.detail}</small></span>
-            <code>{component.version ?? t("No detectado")}</code>
-          </div>
-        ))}
-        {versions?.packages.map((item) => (
-          <div key={item.name}><StatusDot online /><span><strong>{item.name}</strong><small>{t("Paquete DGX OS")}</small></span><code>{item.version}</code></div>
-        ))}
-      </Card>
-      {jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind)) && <Card className="notice"><Terminal /><span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span></Card>}
       </>}
     </div>
   );
@@ -13256,8 +13387,8 @@ function LogsView({ notify, notifications, onReadNotifications, onOpenHealth, on
 }
 
 type EnvSetting = { key: string; type: "bool" | "int" | "str"; value: boolean | number | string; default: boolean | number | string | null; min: number | null; max: number | null; restart: boolean; confirm?: string | null };
-type EnvSettings = { env_file: boolean; hf_token_configured: boolean; settings: EnvSetting[] };
-type EnvSettingsUpdate = EnvSettings & { updated: string[]; restart_required: string[]; hf_user?: string };
+type EnvSettings = { env_file: boolean; hf_token_configured: boolean; github_token_configured: boolean; settings: EnvSetting[] };
+type EnvSettingsUpdate = EnvSettings & { updated: string[]; restart_required: string[]; hf_user?: string; github_user?: string };
 
 function envSettingGroups(): Array<{ title: string; items: Record<string, { label: string; hint: string }> }> {
   return [
@@ -13297,7 +13428,9 @@ function ServerSettingsCard({ notify }: { notify: (message: string, error?: bool
   const [draft, setDraft] = useState<Record<string, boolean | number | string>>({});
   const [token, setToken] = useState("");
   const [tokenStatus, setTokenStatus] = useState("");
-  const [busy, setBusy] = useState<"" | "save" | "token" | "verify" | "clear">("");
+  const [githubToken, setGithubToken] = useState("");
+  const [githubStatus, setGithubStatus] = useState("");
+  const [busy, setBusy] = useState<"" | "save" | "token" | "verify" | "clear" | "github" | "github-verify" | "github-clear">("");
   const [typedConfirmations, setTypedConfirmations] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
@@ -13368,6 +13501,36 @@ function ServerSettingsCard({ notify }: { notify: (message: string, error?: bool
     notify(t("Token de Hugging Face eliminado; solo se podrán descargar modelos públicos"));
   }
 
+  async function saveGithubToken(event: FormEvent) {
+    event.preventDefault();
+    if (!githubToken.trim()) return;
+    const result = await submit({ github_token: githubToken.trim() }, "github");
+    if (!result) return;
+    setGithubToken("");
+    setGithubStatus(result.github_user ? t("Válido · cuenta {user}", { user: result.github_user }) : t("Válido"));
+    notify(t("Token de GitHub guardado en .env"));
+  }
+
+  async function clearGithubToken() {
+    if (!await confirmDialog(t("¿Quitar el token de GitHub? El catálogo dejará de publicarse en GitHub Pages."), { tone: "danger", confirmLabel: t("Quitar token") })) return;
+    const result = await submit({ clear_github_token: true }, "github-clear");
+    if (!result) return;
+    setGithubStatus("");
+    notify(t("Token de GitHub eliminado de .env"));
+  }
+
+  async function verifyGithubToken() {
+    setBusy("github-verify");
+    try {
+      const result = await api<{ configured: boolean; valid: boolean; user: string }>("/api/settings/github-token/verify", { method: "POST" });
+      setGithubStatus(!result.configured ? t("Sin token") : result.user ? t("Válido · cuenta {user}", { user: result.user }) : t("Válido"));
+    } catch (error) {
+      setGithubStatus((error as Error).message);
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function verifyToken() {
     setBusy("verify");
     try {
@@ -13391,6 +13554,15 @@ function ServerSettingsCard({ notify }: { notify: (message: string, error?: bool
         <button className="button primary" type="submit" disabled={!token.trim() || Boolean(busy)}>{busy === "token" ? t("Comprobando…") : t("Guardar token")}</button>
         <button className="button secondary" type="button" disabled={!env?.hf_token_configured || Boolean(busy)} onClick={() => void verifyToken()}>{busy === "verify" ? t("Comprobando…") : t("Comprobar")}</button>
         <button className="button danger" type="button" disabled={!env?.hf_token_configured || Boolean(busy)} onClick={() => void clearToken()}>{t("Quitar")}</button>
+      </div>
+    </form>
+    <form className="server-settings-token" onSubmit={saveGithubToken}>
+      <div><KeyRound size={16} /><span><strong>{t("Token de GitHub")}</strong><small>{env?.github_token_configured ? t("Configurado · no se muestra nunca") : t("Sin token · GitHub Pages no se actualiza")}{githubStatus ? ` · ${githubStatus}` : ""}</small></span></div>
+      <div className="inline-form">
+        <input type="password" value={githubToken} onChange={(event) => setGithubToken(event.target.value)} placeholder={env?.github_token_configured ? t("Nuevo token github_pat_…") : "github_pat_…"} autoComplete="off" spellCheck={false} aria-label={t("Token de GitHub")} />
+        <button className="button primary" type="submit" disabled={!githubToken.trim() || Boolean(busy)}>{busy === "github" ? t("Comprobando…") : t("Guardar token")}</button>
+        <button className="button secondary" type="button" disabled={!env?.github_token_configured || Boolean(busy)} onClick={() => void verifyGithubToken()}>{busy === "github-verify" ? t("Comprobando…") : t("Comprobar")}</button>
+        <button className="button danger" type="button" disabled={!env?.github_token_configured || Boolean(busy)} onClick={() => void clearGithubToken()}>{t("Quitar")}</button>
       </div>
     </form>
     {env && <form className="server-settings-form" onSubmit={saveValues}>

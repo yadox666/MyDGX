@@ -45,7 +45,7 @@ MAX_FILES = 80
 MAX_SKILLS = 600
 MAX_DEPTH = 8
 ALLOWED_SUFFIXES = {".md", ".txt", ".py", ".sh", ".json", ".yml", ".yaml", ".toml"}
-CATEGORIES = ("general", "coding", "cyber", "writing", "video", "research", "design")
+CATEGORIES = ("general", "coding", "cyber", "writing", "seo", "video", "research", "design")
 KEEP_DOT = {".claude", ".agents", ".codex"}
 DOC_NAMES = {
     "readme.md", "contributing.md", "changelog.md", "license.md", "agents.md", "claude.md",
@@ -56,6 +56,7 @@ FOLDER_CATEGORY = {
     "academic": "research", "product": "research", "strategy": "research",
     "design": "design", "spatial-computing": "design",
     "marketing": "writing", "sales": "writing", "paid-media": "writing", "support": "writing",
+    "seo": "seo",
     "security": "cyber", "offensive": "cyber", "integrations": "coding",
 }
 AGENTS = ("opencode", "claude")
@@ -112,8 +113,19 @@ def _load() -> dict[str, Any]:
     if not isinstance(payload, dict) or not isinstance(payload.get("skills"), list):
         raise SkillError("El catálogo de skills está dañado")
     kept = [skill for skill in payload["skills"] if skill.get("id") not in RETIRED_SKILLS]
-    if len(kept) != len(payload["skills"]):
-        payload["skills"] = kept
+    changed = len(kept) != len(payload["skills"])
+    payload["skills"] = kept
+    for skill in payload["skills"]:
+        if not isinstance(skill, dict):
+            continue
+        skill_id = str(skill.get("id") or "")
+        description = str(skill.get("description") or "")
+        if not _looks_like_seo(skill_id, description):
+            continue
+        if skill.get("categories") != ["seo"]:
+            skill["categories"] = ["seo"]
+            changed = True
+    if changed:
         _save(payload)
     return payload
 
@@ -506,11 +518,24 @@ def _hidden(name: str) -> bool:
     return any(part.startswith(".") and part not in KEEP_DOT for part in Path(name).parts)
 
 
+def _looks_like_seo(skill_id: str, description: str = "") -> bool:
+    blob = skill_id.lower()
+    if "seo" in blob or blob in {"schema", "link-building", "site-architecture"}:
+        return True
+    if any(word in blob for word in ("serp", "backlink", "json-ld", "sitemap")):
+        return True
+    text = description.lower()
+    return "search engine optimization" in text or "technical seo" in text or "schema markup" in text
+
+
 def _guess_category(skill_id: str, path: str) -> str:
     if Path(path).name.lower() == "design.md":
         return "design"
-    for part in Path(path).parts:
-        category = FOLDER_CATEGORY.get(part.lower())
+    parts = [part.lower() for part in Path(path).parts]
+    if "seo" in parts or _looks_like_seo(skill_id):
+        return "seo"
+    for part in parts:
+        category = FOLDER_CATEGORY.get(part)
         if category:
             return category
     blob = skill_id.lower()
@@ -1375,8 +1400,14 @@ def import_url(url: str, fetch: Callable[[str], bytes] | None = None) -> list[st
         return _archive_skills(members, origin="url", source_url=clean, collection=collection)
     if clean.endswith("/SKILL.md") or clean.endswith(".md"):
         text = fetch(clean).decode("utf-8")
-        skill = _skill_from_files({"SKILL.md": text}, origin="url", source_url=clean)
-        label = _pretty_name(Path(parsed.path).name) or "Importación"
+        folder = Path(parsed.path).stem or "skill"
+        if folder.lower() in {"skill", "skill.md"}:
+            folder = Path(parsed.path).parent.name or folder
+        skill = _skill_from_files(
+            {"SKILL.md": text}, origin="url", source_url=clean, folder=folder,
+            category=_guess_category(folder, Path(parsed.path).as_posix() or "SKILL.md"),
+        )
+        label = _pretty_name(folder) or "Importación"
         return _add_skills([skill], collection={"label": label, "repository": "", "author": skill.get("author", "")})
     raise SkillError("La URL tiene que ser un repositorio de GitHub, un ZIP o un SKILL.md")
 

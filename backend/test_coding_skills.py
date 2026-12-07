@@ -136,6 +136,15 @@ class CodingSkillTests(unittest.TestCase):
         self.assertEqual(stolen["security"]["status"], "fail")
         self.assertTrue(any(item["id"] == "credential-theft" for item in stolen["security"]["findings"]))
 
+    def test_seo_skills_use_the_seo_category(self) -> None:
+        self.assertEqual(skills._guess_category("seo-audit", "marketing/seo-audit/SKILL.md"), "seo")
+        self.assertEqual(skills._guess_category("link-building", "SKILL.md"), "seo")
+        markdown = SKILL.replace("name: demo-skill", "name: seo-specialist").replace(
+            "Keeps a character sheet for a story.", "Expert search engine optimization strategist.",
+        )
+        skills.import_zip(skill_zip("seo-specialist", markdown))
+        self.assertEqual(skills.get_skill("seo-specialist")["categories"], ["seo"])
+
     def test_a_zip_cannot_escape_or_carry_a_private_key(self) -> None:
         slipped = io.BytesIO()
         with zipfile.ZipFile(slipped, "w") as archive:

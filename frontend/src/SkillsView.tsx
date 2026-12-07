@@ -404,6 +404,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   coding: "Código",
   cyber: "Ciber",
   writing: "Redacción",
+  seo: "SEO",
   video: "Vídeo",
   research: "Investigación",
   design: "Diseño",
@@ -411,6 +412,10 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 function skillBytes(skill: SkillSummary) {
   return skill.files.reduce((sum, file) => sum + (file.size || 0), 0);
+}
+
+function shortRepo(url: string) {
+  return url.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "");
 }
 
 function formatBytes(value: number) {
@@ -702,7 +707,13 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   }
 
   const current = skills.find((skill) => skill.id === selected);
-  const counts = Object.fromEntries(categories.map((name) => [name, skills.filter((skill) => skill.categories.includes(name)).length]));
+  const categoryTabs = useMemo(() => {
+    const extra = Object.keys(CATEGORY_LABELS).filter(
+      (name) => !categories.includes(name) && skills.some((skill) => skill.categories.includes(name)),
+    );
+    return [...categories, ...extra];
+  }, [categories, skills]);
+  const counts = Object.fromEntries(categoryTabs.map((name) => [name, skills.filter((skill) => skill.categories.includes(name)).length]));
   const liveSecurity = useMemo(() => {
     const text = `${descriptionDraft}\n${draft}`;
     if (draft || descriptionDraft) return scanSkillText(text);
@@ -782,7 +793,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
       </label>
       <div className="category-filters" role="toolbar" aria-label={t("Filtrar por categoría")}>
         <button type="button" className={category ? "" : "active"} aria-pressed={!category} onClick={() => setCategory("")}>{t("Todas")}<b>{skills.length}</b></button>
-        {categories.map((name) => (
+        {categoryTabs.map((name) => (
           <button
             type="button"
             key={name}
@@ -804,13 +815,15 @@ export default function SkillsView({ notify }: { notify: (message: string, error
             const Icon = kind === "github" ? Github : kind === "zip" ? FileArchive : FileText;
             const source = kind === "default"
               ? t("Siempre en OpenCode y Claude Code")
-              : group.repository || (kind === "zip" ? t("ZIP") : t("Archivo"));
+              : group.repository
+                ? <span className="skill-repo">{shortRepo(group.repository)}</span>
+                : (kind === "zip" ? t("ZIP") : t("Archivo"));
             return <section className={kind === "default" ? "skill-group is-default" : "skill-group"} key={group.id}>
               <button type="button" className="skill-group-toggle" aria-expanded={open} onClick={() => toggleGroup(group.id)}>
                 <ChevronRight size={16} className="chevron" />
                 <Icon size={16} />
                 <span>
-                  <strong>{group.id === "default" ? t("Por defecto") : group.id === "catalog" ? t("Catálogo") : group.label}</strong>
+                  <strong className={kind === "github" ? "skill-repo" : undefined}>{group.id === "default" ? t("Por defecto") : group.id === "catalog" ? t("Catálogo") : group.label}</strong>
                   <small>{group.author ? `${group.author} · ` : ""}{source}</small>
                 </span>
                 <b>{group.skills.length}</b>
@@ -861,7 +874,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
                   {current.collection === "default" ? t("Por defecto") : current.collection === "catalog" ? t("Catálogo") : current.collection_label || t("Importación")}
                   {current.author ? ` · ${current.author}` : ""}
                   {current.repository ? " · " : ""}
-                  {current.repository && <a href={current.repository} target="_blank" rel="noreferrer">{current.repository.replace(/^https:\/\/github\.com\//, "")}</a>}
+                  {current.repository && <a className="skill-repo" href={current.repository} target="_blank" rel="noreferrer">{shortRepo(current.repository)}</a>}
                 </small>
                 {(securityOpen || liveSecurity.status !== "pass") && (
                   <ul className={`skill-security-findings ${liveSecurity.status}`}>
@@ -899,7 +912,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
               <textarea ref={draftArea} value={draft} onChange={(event) => setDraft(event.target.value)} spellCheck={false} aria-label={t("Markdown del skill")} />
             )}
             {current.origin !== "shipped" && <div className="category-filters compact">
-              {categories.map((name) => (
+              {categoryTabs.map((name) => (
                 <button type="button" key={name} className={flags.categories.includes(name) ? "active" : ""} onClick={() => toggleCategory(name)}>
                   {t(CATEGORY_LABELS[name] || name)}
                 </button>

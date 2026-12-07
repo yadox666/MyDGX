@@ -102,6 +102,7 @@ const CATEGORY_LABELS = {
     coding: _('Código'),
     cyber: _('Ciber'),
     writing: _('Redacción'),
+    seo: _('SEO'),
     video: _('Vídeo'),
     research: _('Investigación'),
     design: _('Diseño'),

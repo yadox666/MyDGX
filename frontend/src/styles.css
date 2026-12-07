@@ -2734,6 +2734,8 @@ button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
 .skill-group-toggle span { min-width: 0; display: grid; gap: 2px; }
 .skill-group-toggle strong, .skill-group-toggle small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .skill-group-toggle small { color: var(--text-secondary); font-size: calc(12px * var(--font-scale)); }
+.skill-repo { color: var(--accent-strong); font-weight: 700; }
+.skill-group-toggle .skill-repo { color: var(--accent-strong); }
 .skill-group-toggle b { min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--surface-soft); font-size: calc(12px * var(--font-scale)); text-align: center; }
 .skill-row { display: flex; flex-direction: column; gap: 6px; margin-left: 18px; padding: 10px 12px; text-align: left; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); cursor: pointer; }
 .skill-row.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface)); }
@@ -2750,7 +2752,8 @@ button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
 .skill-editor-bar h2 { margin: 0; overflow-wrap: anywhere; }
 .skill-size { padding: 4px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-strong); font-size: calc(12px * var(--font-scale)); font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .skill-editor-bar small { color: var(--text-secondary); word-break: break-all; }
-.skill-editor-bar a { color: var(--accent-strong); }
+.skill-editor-bar a.skill-repo { color: var(--accent-strong); font-weight: 700; text-decoration: none; }
+.skill-editor-bar a.skill-repo:hover { text-decoration: underline; }
 .skill-lead-field { display: flex; flex-direction: column; gap: 6px; }
 .skill-lead-field > span { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }
 .skill-lead { margin: 0; padding: 16px 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); color: var(--text-secondary); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }

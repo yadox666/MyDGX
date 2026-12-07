@@ -11012,7 +11012,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
             "revision": "e" * 40, "filename": "ltx-fine.safetensors", "sha256": "f" * 64, "steps": None,
         }, {"id": "user-orphan", "name": "Orphan", "base": "gone", "repo": "a/c", "filename": "o.safetensors"}]))
         bases = {item["id"]: item["steps"] for item in main_module.comfyui_models_report("video")["bases"]}
-        self.assertEqual(bases, {"ltx-2.5": None, "minimax-h3-10eros": 8})
+        self.assertEqual(bases, {"ltx-2.5": None, "minimax-h3-10eros": 8, "minimax-h3-10eros-ref2va": 8})
         ids = {item["id"] for item in main_module.comfyui_model_catalog("video")["models"]}
         self.assertIn("user-ltx-fine-12345678", ids)
         self.assertNotIn("user-orphan", ids)
@@ -11026,11 +11026,12 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(catalog["default"], "ltx-2.5")
         self.assertEqual(
             {choice["id"] for choice in catalog["models"]},
-            {"ltx-2.5", "minimax-h3-10eros", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
+            {"ltx-2.5", "minimax-h3-10eros", "minimax-h3-10eros-ref2va", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
         )
         report = main_module.comfyui_models_report("video")
         self.assertEqual(
-            {model["id"] for model in report["models"] if model["uncensored"]}, {"minimax-h3-10eros"},
+            {model["id"] for model in report["models"] if model["uncensored"]},
+            {"minimax-h3-10eros", "minimax-h3-10eros-ref2va"},
         )
         report = main_module.comfyui_models_report("image")
         self.assertEqual(
@@ -11081,6 +11082,34 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(h3["8"]["inputs"]["noise_seed"], 9)
         self.assertEqual([h3["7"]["inputs"][key] for key in ("width", "height", "length")], [256, 256, 9])
         self.assertEqual(h3["10"]["inputs"]["steps"], 8)
+        ref = main_module.comfyui_workflow(
+            "video-generation", "the same woman walks in", seed=4, width=544, height=960, frames=124,
+            spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
+            image_name="character.png",
+        )
+        self.assertEqual(ref["6"]["class_type"], "MiniMaxH3ReferenceToVideo")
+        self.assertEqual(ref["6"]["inputs"]["ref_images.ref_image_0"], ["17", 0])
+        self.assertNotIn("ref_images.ref_image_1", ref["6"]["inputs"])
+        self.assertNotIn("18", ref)
+        self.assertIn("<Picture 1>", ref["6"]["inputs"]["prompt"])
+        self.assertNotIn("<Picture 2>", ref["6"]["inputs"]["prompt"])
+        self.assertEqual(ref["17"]["inputs"]["image"], "character.png")
+        both = main_module.comfyui_workflow(
+            "video-generation", "the same woman walks in",
+            spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
+            image_name="character.png", scene_name="place.png",
+        )
+        self.assertEqual(both["6"]["inputs"]["ref_images.ref_image_1"], ["18", 0])
+        self.assertEqual(both["18"]["inputs"]["image"], "place.png")
+        self.assertIn("<Picture 2>", both["6"]["inputs"]["prompt"])
+        self.assertEqual([ref["6"]["inputs"][key] for key in ("width", "height", "length")], [544, 960, 124])
+        self.assertEqual(ref["12"]["inputs"]["latent_image"], ["6", 1])
+        text_only = main_module.comfyui_workflow(
+            "video-generation", "a lighthouse at dusk",
+            spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json"},
+        )
+        self.assertNotIn("<Picture 1>", text_only["6"]["inputs"]["prompt"])
+        self.assertNotIn("ref_images.ref_image_0", text_only["6"]["inputs"])
 
     def test_comfyui_video_follows_the_installed_choice(self) -> None:
         self.install_video("wan2.1-1.3b")
@@ -11721,6 +11750,66 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(remote.status_code, 400)
         self.assertEqual(remote.json()["error"]["code"], "image_url_unsupported")
         self.assertEqual((requests[2].prompt, requests[2].data_url), ("Olas", ""))
+        self.assertEqual(requests[0].scene_data_url, "")
+
+    def test_ref2va_chat_uses_the_first_photo_as_the_person_and_the_second_as_the_place(self) -> None:
+        ref = {
+            "id": "comfyui-video", "name": "ComfyUI · MiniMax H3 Ref2VA", "engine": "comfyui",
+            "model_ref": "minimax-h3-10eros-ref2va", "model_alias": "comfyui-video",
+            "api_protocol": "comfyui", "task": "video-generation",
+            "comfyui": {
+                "workflow": "minimax-h3-10eros-ref2va-t2v-api.json",
+                "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json",
+            },
+        }
+        current = {
+            "id": "comfyui-video", "name": "ComfyUI · MiniMax H3", "engine": "comfyui",
+            "model_ref": "minimax-h3-10eros", "model_alias": "comfyui-video",
+            "api_protocol": "comfyui", "task": "video-generation",
+            "comfyui": {"workflow": "minimax-h3-10eros-t2v-api.json", "image_workflow": "minimax-h3-10eros-i2v-api.json"},
+        }
+        person = "data:image/png;base64,iVBORw0KGgo="
+        place = "data:image/jpeg;base64,/9j/4AAQ"
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "camina hacia la ventana"},
+            {"type": "image_url", "image_url": {"url": person}},
+            {"type": "image_url", "image_url": {"url": place}},
+        ]}]
+        generate_mock = AsyncMock(return_value={"content_type": "video/mp4", "data_base64": "AAAA"})
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-video": ref}))),
+            patch("backend.gateway.execute_multimodal_request", new=generate_mock),
+            TestClient(gateway_app) as gateway,
+        ):
+            answered = gateway.post("/v1/chat/completions", json={"model": "comfyui-video", "messages": messages})
+        self.assertEqual(answered.status_code, 200, answered.text[:300])
+        request = generate_mock.await_args.args[0]
+        self.assertEqual((request.data_url, request.scene_data_url), (person, place))
+        generate_mock.reset_mock()
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-video": current}))),
+            patch("backend.gateway.execute_multimodal_request", new=generate_mock),
+            TestClient(gateway_app) as gateway,
+        ):
+            current_answer = gateway.post("/v1/chat/completions", json={"model": "comfyui-video", "messages": messages})
+        self.assertEqual(current_answer.status_code, 200, current_answer.text[:300])
+        current_request = generate_mock.await_args.args[0]
+        self.assertEqual((current_request.data_url, current_request.scene_data_url), (place, ""))
+        earlier = "data:image/png;base64,b2xk"
+        packed = {"messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": earlier}}]},
+            {"role": "assistant", "content": "data:video/mp4;base64," + ("A" * 40)},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": person}},
+                {"type": "image_url", "image_url": {"url": place}},
+            ]},
+        ]}
+        gateway_module.compact_chat_media(packed)
+        kept = json.dumps(packed["messages"][2])
+        self.assertIn(person, kept)
+        self.assertIn(place, kept)
+        self.assertNotIn(earlier, json.dumps(packed))
+        self.assertNotIn("data:video/mp4", json.dumps(packed))
 
     def test_video_chat_follow_up_drops_earlier_clips_that_exceed_the_request_limit(self) -> None:
         video = {

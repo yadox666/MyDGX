@@ -68,7 +68,8 @@ ComfyUI:
   used. Image editing always uses FLUX.1 Schnell;
 - video through `comfyui-video`, with the model chosen in **Profiles → Video
   profile**: LTX-2.5 Distilled by default, or MiniMax H3 · 10Eros-Max
-  (uncensored), Wan 2.2 T2V A14B and Wan 2.1 T2V 1.3B. LTX-2.5 and MiniMax H3
+  (uncensored), MiniMax H3 · 10Eros-Max Ref2VA (uncensored; the first photo is
+  the person and the second is the place), Wan 2.2 T2V A14B and Wan 2.1 T2V 1.3B. LTX-2.5 and MiniMax H3
   can also animate an image: the `image` field (PNG, JPEG or WebP data URL) on
   `/v1/videos/generations`, or an image attached in the Open WebUI chat;
 - models added by users: **Add model** in those profiles, or **Add to image or

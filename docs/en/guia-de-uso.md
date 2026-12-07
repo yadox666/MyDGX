@@ -636,6 +636,15 @@ benchmarks, metrics, notifications and audit), the `config` folder, the
 `data/*.json` state files and the Open WebUI data (users, chats and
 attachments, without its cache), plus a `manifest.json` listing its contents.
 
+#### Model vault (removable volume)
+
+Besides the configuration archive, the same tab offers a **model vault**: mount
+a large disk (USB/Thunderbolt/NAS under `/media`, `/mnt` or `/run/media`), pick
+installed Hugging Face repositories and confirm with `COPIAR MODELOS`. MyDGX
+writes `{mount}/mydgx-model-vault/` with HF hub folders per model, related
+profiles/settings, `manifest.json` and `README.txt`. On another Spark, mount the
+volume and confirm `RESTAURAR MODELOS`. Secrets and `.env` are never copied.
+
 By default it does not include secrets: it leaves out `.env` and any `*.env`
 file (`*.env.example` files are included). If you tick *Include encrypted
 secrets* and choose a passphrase of at least 12 characters, the backup adds

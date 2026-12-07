@@ -68,6 +68,7 @@ from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend import recovery as backup_recovery
+from backend import model_vault
 from backend import vllm_runtime
 from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_payload, translate_text
 
@@ -19900,6 +19901,12 @@ def apply_comfyui_spec_inputs(
         for key, value in (("width", width), ("height", height), ("length", frames)):
             if value is not None and key in node["inputs"]:
                 node["inputs"][key] = int(value)
+    for node in workflow.values():
+        if node.get("class_type") != "MiniMaxH3ReferenceToVideo":
+            continue
+        for key, value in (("width", width), ("height", height), ("length", frames)):
+            if value is not None and key in node["inputs"]:
+                node["inputs"][key] = int(value)
     if steps is not None:
         for node in comfyui_titled_nodes(workflow, "steps"):
             if "steps" in node["inputs"]:
@@ -19980,6 +19987,47 @@ def jpeg_exif_orientation(segment: bytes) -> int:
     return 1
 
 
+def apply_comfyui_scene_reference(workflow: dict[str, Any], scene_name: str) -> None:
+    """The second reference is the place. Without one, that LoadImage is removed so ComfyUI does not open an empty file."""
+    scene_ids = {
+        node_id for node_id, node in workflow.items()
+        if isinstance(node, dict) and (node.get("_meta") or {}).get("title") == "MyDGX Scene"
+    }
+    if scene_name and scene_ids:
+        workflow[next(iter(scene_ids))]["inputs"]["image"] = scene_name
+    else:
+        for node_id in scene_ids:
+            workflow.pop(node_id, None)
+        for node in workflow.values():
+            inputs = node.get("inputs") or {}
+            for key, value in list(inputs.items()):
+                if isinstance(value, list) and value and value[0] in scene_ids:
+                    inputs.pop(key)
+    note = (
+        " Keep the person and clothes from <Picture 1>. Keep the place from <Picture 2>."
+        if scene_name and scene_ids
+        else " Keep the person and clothes from <Picture 1>."
+    )
+    for node in workflow.values():
+        if node.get("class_type") != "MiniMaxH3ReferenceToVideo":
+            continue
+        text = str(node["inputs"].get("prompt") or "")
+        if "<Picture 1>" in text:
+            continue
+        node["inputs"]["prompt"] = text.rstrip() + note
+
+
+def comfyui_image_workflow_accepts_scene(filename: str) -> bool:
+    try:
+        workflow = json.loads(comfyui_workflow_bytes(filename))
+    except (OSError, ValueError):
+        return False
+    return any(
+        isinstance(node, dict) and (node.get("_meta") or {}).get("title") == "MyDGX Scene"
+        for node in (workflow.values() if isinstance(workflow, dict) else [])
+    )
+
+
 def comfyui_workflow(
     task: str,
     prompt: str,
@@ -19994,6 +20042,7 @@ def comfyui_workflow(
     fresh_execution: bool = False,
     allow_nudity: bool = False,
     image_name: str = "",
+    scene_name: str = "",
     image_portrait: bool = False,
 ) -> dict[str, Any]:
     if image_name and not (spec or {}).get("image_workflow"):
@@ -20012,6 +20061,7 @@ def comfyui_workflow(
         )
         if image_name:
             comfyui_titled_nodes(workflow, "image")[0]["inputs"]["image"] = image_name
+            apply_comfyui_scene_reference(workflow, scene_name)
             if image_portrait:
                 portrait_comfyui_canvas(workflow)
         if allow_nudity:
@@ -20174,6 +20224,7 @@ async def execute_managed_comfyui(
     fresh_execution: bool = False,
     allow_nudity: bool = False,
     image: tuple[str, bytes] | None = None,
+    scene: tuple[str, bytes] | None = None,
 ) -> dict[str, Any]:
     portrait = False
     if image:
@@ -20186,7 +20237,7 @@ async def execute_managed_comfyui(
         size = image_dimensions(image[1], image[0])
         portrait = bool(size and size[1] > size[0] * 1.1)
 
-    def build(image_name: str = "") -> dict[str, Any]:
+    def build(image_name: str = "", scene_name: str = "") -> dict[str, Any]:
         return comfyui_workflow(
             task,
             prompt,
@@ -20200,6 +20251,7 @@ async def execute_managed_comfyui(
             fresh_execution=fresh_execution,
             allow_nudity=allow_nudity,
             image_name=image_name,
+            scene_name=scene_name,
             image_portrait=portrait,
         )
 
@@ -20212,7 +20264,13 @@ async def execute_managed_comfyui(
             if image:
                 image_name, record = await upload_comfyui_input(client, base_url, image[1], image[0], "mydgx-animate")
                 uploaded.append(record)
-                workflow = build(image_name)
+                scene_name = ""
+                if scene:
+                    if scene[0] not in COMFYUI_INPUT_SUFFIXES or not scene[1]:
+                        raise HTTPException(status_code=415, detail="Formato de imagen no permitido; usa PNG, JPEG o WebP")
+                    scene_name, scene_record = await upload_comfyui_input(client, base_url, scene[1], scene[0], "mydgx-scene")
+                    uploaded.append(scene_record)
+                workflow = build(image_name, scene_name)
             queued = await client.post(
                 f"{base_url}/prompt",
                 json={"prompt": workflow, "client_id": client_id},
@@ -20527,6 +20585,7 @@ class MultimodalRunRequest(BaseModel):
     ]
     prompt: str = Field(default="", max_length=32_000)
     data_url: str = Field(default="", max_length=100_000_000)
+    scene_data_url: str = Field(default="", max_length=100_000_000)
     documents: list[str] = Field(default_factory=list, max_length=100)
     voice: str = Field(default="alloy", pattern=r"^[A-Za-z0-9._-]+$", max_length=80)
     response_format: Literal["json", "b64_json", "url", "mp3", "wav", "flac", "opus", "aac"] = "json"
@@ -20604,9 +20663,14 @@ async def execute_multimodal_request(
         if task not in {"image-generation", "video-generation"}:
             raise HTTPException(status_code=409, detail="El adaptador ComfyUI solo admite imagen y vídeo")
         image = None
+        scene = None
+        maximum = settings.multimodal_max_upload_mb * 1024 * 1024
         if payload.data_url:
-            mime, content = decode_media_data_url(payload.data_url, settings.multimodal_max_upload_mb * 1024 * 1024)
+            mime, content = decode_media_data_url(payload.data_url, maximum)
             image = (mime, content)
+        if payload.scene_data_url:
+            mime, content = decode_media_data_url(payload.scene_data_url, maximum)
+            scene = (mime, content)
         return await execute_managed_comfyui(
             task,
             payload.prompt,
@@ -20616,6 +20680,7 @@ async def execute_multimodal_request(
             persist_output=persist_output,
             keep_comfyui_output=keep_comfyui_output,
             image=image,
+            scene=scene,
         )
     if protocol == "tts-lab" and task != "tts":
         raise HTTPException(status_code=409, detail="El adaptador tts-lab solo admite síntesis de voz")
@@ -32461,6 +32526,236 @@ async def delete_system_backup(name: str) -> dict[str, bool]:
     path.unlink()
     db.audit("system.backup.delete", name, True)
     return {"deleted": True}
+
+
+class ModelVaultExportRequest(BaseModel):
+    mountpoint: str = Field(min_length=2, max_length=400)
+    repo_ids: list[str] = Field(default_factory=list, max_length=500)
+    confirm: str = Field(min_length=3, max_length=40)
+
+
+class ModelVaultImportRequest(BaseModel):
+    mountpoint: str = Field(min_length=2, max_length=400)
+    repo_ids: list[str] = Field(default_factory=list, max_length=500)
+    merge_configs: bool = True
+    confirm: str = Field(min_length=3, max_length=40)
+
+
+def _active_model_vault_job() -> str | None:
+    rows = db.rows(
+        """
+        SELECT id FROM jobs
+        WHERE kind IN ('model.vault.export','model.vault.import')
+          AND status IN ('queued','running')
+        ORDER BY created_at DESC LIMIT 1
+        """
+    )
+    return str(rows[0]["id"]) if rows else None
+
+
+@app.get("/api/system/model-vault", dependencies=secure)
+async def model_vault_status() -> dict[str, Any]:
+    partitions = await asyncio.to_thread(storage_partitions)
+    targets = await asyncio.to_thread(model_vault.list_vault_targets, partitions)
+    models = await asyncio.to_thread(local_hf_models)
+    inventory = model_vault.inventory_models(models)
+    return {
+        "targets": targets,
+        "models": inventory,
+        "total_bytes": sum(int(item["size"]) for item in inventory),
+        "confirm_export": model_vault.EXPORT_CONFIRM,
+        "confirm_import": model_vault.IMPORT_CONFIRM,
+        "vault_dirname": model_vault.VAULT_DIRNAME,
+        "active_job_id": _active_model_vault_job(),
+    }
+
+
+def _vault_export_payload(repo_ids: list[str]) -> dict[str, Any]:
+    models = local_hf_models()
+    profiles: list[dict[str, Any]] = []
+    for row in db.rows("SELECT * FROM profiles ORDER BY name"):
+        profile = dict(row)
+        model_list = profile_models(profile)
+        if not model_list:
+            continue
+        primary = dict(model_list[0])
+        primary.update({
+            "id": profile.get("id"),
+            "name": profile.get("name"),
+            "additional_models_json": json.dumps([
+                {key: item.get(key) for key in item if key not in {"id"} or item.get(key) is not None}
+                for item in model_list[1:]
+            ]),
+        })
+        profiles.append(primary)
+    specialties = model_specialty_assignments()
+    overrides = all_model_overrides()
+    settings = {
+        key.removeprefix("huggingface:"): value
+        for key, value in overrides.items()
+        if key.startswith("huggingface:")
+    }
+    pins = [dict(row) for row in db.rows("SELECT repo_id,filename,revision,pinned_at FROM hf_file_pins")]
+    recipes = vllm_runtime.vllm_recipe_catalog()
+    return {
+        "models": models,
+        "profiles": profiles,
+        "specialties": specialties,
+        "settings": settings,
+        "pins": pins,
+        "recipes": recipes,
+        "repo_ids": repo_ids or [str(item.get("repo_id") or "") for item in models],
+    }
+
+
+async def run_model_vault_export(job_id: str, mountpoint: str, repo_ids: list[str]) -> None:
+    db.update_job(job_id, "running", 0, "Preparando copia de modelos al volumen")
+
+    def progress(percent: float, detail: str) -> None:
+        db.update_job(job_id, "running", max(0.0, min(99.5, float(percent))), detail)
+
+    try:
+        payload = await asyncio.to_thread(_vault_export_payload, repo_ids)
+        manifest = await asyncio.to_thread(
+            model_vault.export_vault,
+            mountpoint=mountpoint,
+            repo_ids=list(payload["repo_ids"]),
+            hub_dir=huggingface_cache_dir(),
+            local_models=payload["models"],
+            profiles=payload["profiles"],
+            specialties=payload["specialties"],
+            model_settings=payload["settings"],
+            hf_pins=payload["pins"],
+            vllm_recipes=payload["recipes"],
+            progress=progress,
+        )
+        db.update_job(
+            job_id,
+            "completed",
+            100,
+            f"Vault listo · {len(manifest.get('models') or [])} modelos · {manifest.get('vault_path')}",
+        )
+        db.audit("model.vault.export", mountpoint, True, f"{len(manifest.get('models') or [])} models")
+    except Exception as exc:
+        message = redact_log_text(str(exc), 400) or type(exc).__name__
+        db.update_job(job_id, "failed", 0, message)
+        db.audit("model.vault.export", mountpoint, False, type(exc).__name__)
+        notify_safely("model.vault.export_failed", "Vault de modelos", message, target=mountpoint)
+
+
+def _merge_vault_configs(configs: dict[str, Any]) -> dict[str, int]:
+    merged = {"specialties": 0, "settings": 0, "pins": 0}
+    specialties_payload = configs.get("specialties.json") if isinstance(configs.get("specialties.json"), dict) else {}
+    assignments = specialties_payload.get("assignments") if isinstance(specialties_payload.get("assignments"), dict) else {}
+    if assignments:
+        current = model_specialty_assignments()
+        for key, value in assignments.items():
+            if key not in current and isinstance(value, list):
+                current[key] = normalize_model_specialties(item for item in value if isinstance(item, str))
+                merged["specialties"] += 1
+        save_model_specialty_assignments(current)
+    settings_payload = configs.get("model_settings.json") if isinstance(configs.get("model_settings.json"), dict) else {}
+    models = settings_payload.get("models") if isinstance(settings_payload.get("models"), dict) else {}
+    if models:
+        overrides = all_model_overrides()
+        for model_id, values in models.items():
+            if not isinstance(model_id, str) or not isinstance(values, dict):
+                continue
+            identity = f"huggingface:{model_id}".casefold()
+            if identity in overrides:
+                continue
+            overrides[identity] = values
+            merged["settings"] += 1
+        db.execute(
+            """
+            INSERT INTO preferences(key,value,updated_at) VALUES(?,?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+            """,
+            (MODEL_OVERRIDES_KEY, json.dumps(overrides, sort_keys=True), utc_now()),
+        )
+    pins_payload = configs.get("hf_file_pins.json") if isinstance(configs.get("hf_file_pins.json"), dict) else {}
+    pins = pins_payload.get("pins") if isinstance(pins_payload.get("pins"), list) else []
+    for row in pins:
+        if not isinstance(row, dict):
+            continue
+        repo = str(row.get("repo_id") or "")
+        filename = str(row.get("filename") or "")
+        revision = str(row.get("revision") or "")
+        if not repo or not filename or not revision:
+            continue
+        record_hf_pins(repo, revision, [filename], replace=False)
+        merged["pins"] += 1
+    return merged
+
+
+async def run_model_vault_import(job_id: str, mountpoint: str, repo_ids: list[str], merge_configs: bool) -> None:
+    db.update_job(job_id, "running", 0, "Restaurando modelos desde el volumen")
+
+    def progress(percent: float, detail: str) -> None:
+        db.update_job(job_id, "running", max(0.0, min(99.5, float(percent))), detail)
+
+    try:
+        result = await asyncio.to_thread(
+            model_vault.import_vault,
+            mountpoint=mountpoint,
+            repo_ids=repo_ids or None,
+            hub_dir=huggingface_cache_dir(),
+            progress=progress,
+        )
+        merged = {}
+        if merge_configs:
+            merged = await asyncio.to_thread(_merge_vault_configs, result.get("configs") or {})
+        db.update_job(
+            job_id,
+            "completed",
+            100,
+            f"Restaurados {len(result.get('restored') or [])} modelos"
+            + (f" · configs {merged}" if merged else ""),
+        )
+        db.audit("model.vault.import", mountpoint, True, f"{len(result.get('restored') or [])} models")
+    except Exception as exc:
+        message = redact_log_text(str(exc), 400) or type(exc).__name__
+        db.update_job(job_id, "failed", 0, message)
+        db.audit("model.vault.import", mountpoint, False, type(exc).__name__)
+        notify_safely("model.vault.import_failed", "Vault de modelos", message, target=mountpoint)
+
+
+@app.post("/api/system/model-vault/export", dependencies=secure)
+async def export_model_vault(payload: ModelVaultExportRequest, background: BackgroundTasks) -> dict[str, Any]:
+    if payload.confirm.strip() != model_vault.EXPORT_CONFIRM:
+        raise HTTPException(status_code=400, detail=f'Escribe exactamente "{model_vault.EXPORT_CONFIRM}" para confirmar')
+    if not model_vault.is_allowed_mount(payload.mountpoint):
+        raise HTTPException(status_code=400, detail="Punto de montaje no permitido")
+    if existing := _active_model_vault_job():
+        return {"job_id": existing, "deduplicated": True}
+    for repo in payload.repo_ids:
+        if not model_vault.REPO_RE.fullmatch(repo):
+            raise HTTPException(status_code=400, detail=f"Repositorio inválido: {repo}")
+    job_id = db.create_job("model.vault.export", payload.mountpoint)
+    background.add_task(run_model_vault_export, job_id, payload.mountpoint, payload.repo_ids)
+    return {"job_id": job_id, "deduplicated": False}
+
+
+@app.post("/api/system/model-vault/import", dependencies=secure)
+async def import_model_vault(payload: ModelVaultImportRequest, background: BackgroundTasks) -> dict[str, Any]:
+    if payload.confirm.strip() != model_vault.IMPORT_CONFIRM:
+        raise HTTPException(status_code=400, detail=f'Escribe exactamente "{model_vault.IMPORT_CONFIRM}" para confirmar')
+    if not model_vault.is_allowed_mount(payload.mountpoint):
+        raise HTTPException(status_code=400, detail="Punto de montaje no permitido")
+    try:
+        await asyncio.to_thread(model_vault.read_vault_manifest, payload.mountpoint)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if existing := _active_model_vault_job():
+        return {"job_id": existing, "deduplicated": True}
+    for repo in payload.repo_ids:
+        if not model_vault.REPO_RE.fullmatch(repo):
+            raise HTTPException(status_code=400, detail=f"Repositorio inválido: {repo}")
+    job_id = db.create_job("model.vault.import", payload.mountpoint)
+    background.add_task(run_model_vault_import, job_id, payload.mountpoint, payload.repo_ids, payload.merge_configs)
+    return {"job_id": job_id, "deduplicated": False}
 
 
 @app.get("/api/system/health-center/report", dependencies=secure)

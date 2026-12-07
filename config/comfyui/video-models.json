@@ -101,6 +101,52 @@
       "image_workflow": "minimax-h3-10eros-i2v-api.json"
     },
     {
+      "id": "minimax-h3-10eros-ref2va",
+      "name": "MiniMax H3 · 10Eros-Max Ref2VA",
+      "workflow": "minimax-h3-10eros-ref2va-t2v-api.json",
+      "family": ["minimax-h3", "minimax_h3", "minimaxh3", "ref2va"],
+      "license": "MiniMax H3 Community (excluye UE, Reino Unido, EE. UU. y Corea del Sur sin licencia aparte); codificador: solo uso personal",
+      "uncensored": true,
+      "size_gb": 52.1,
+      "seconds": 190,
+      "output": { "width": 960, "height": 544, "frames": 124, "fps": 24 },
+      "description": {
+        "es": "La variante de referencia del mismo 10Eros-Max v1.0, sin sustituir al turbo de primer fotograma. La primera imagen adjunta es el personaje y la ropa (<Picture 1>); la segunda es el lugar (<Picture 2>). Mismos codificador y VAE, turbo de 8 pasos. La licencia de MiniMax H3 excluye la UE, el Reino Unido, EE. UU. y Corea del Sur salvo licencia aparte; el codificador es solo para uso personal. Solo contenido legal entre adultos y sin personas reales sin su consentimiento.",
+        "en": "The reference variant of the same 10Eros-Max v1.0. It does not replace the first-frame turbo. The first attached image is the person and clothes (<Picture 1>); the second is the place (<Picture 2>). Same text encoder and VAEs, 8-step turbo. The MiniMax H3 license excludes the EU, the UK, the US and South Korea without a separate license; the text encoder is for personal use only. Legal adult content only, and no real people without their consent."
+      },
+      "files": [
+        {
+          "repo": "TenStrip/10Eros-Max",
+          "revision": "e2411fbe43e7a4629e271aba9aad68fe3a5c0137",
+          "filename": "10Eros_Max_8stepTurbo_v1.0_ref2va-native_int8_mseclip_local_HQ.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "cecff1b142b38bb7c0e8996dcfe6b30add83ae6233f003b5916d911dcdd8f0e2"
+        },
+        {
+          "repo": "linjian257/qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257",
+          "revision": "19a1c202af96b9c3d51dd346ecd0168c2720b0d3",
+          "filename": "qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257.safetensors",
+          "folder": "text_encoders",
+          "sha256": "e385249aa3a219cc6b3addb00c444d00e39d28e6e6edbea92b79719d5fe46f13"
+        },
+        {
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "filename": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+          "folder": "vae",
+          "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e"
+        },
+        {
+          "repo": "Comfy-Org/MiniMax-H3",
+          "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+          "filename": "vae/minimax_h3_audio_vae_fp32.safetensors",
+          "folder": "vae",
+          "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
+        }
+      ],
+      "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"
+    },
+    {
       "id": "wan2.2-t2v-a14b",
       "name": "Wan 2.2 T2V A14B",
       "workflow": "wan2.2-t2v-a14b-4step-api.json",

@@ -2128,6 +2128,8 @@ function jobLabel(kind: string): string {
     "huggingface.download": t("Descargando repositorio Hugging Face"),
     "huggingface.files.download": t("Descargando archivos Hugging Face"),
     "huggingface.integrity": t("Verificando modelo Hugging Face"),
+    "model.vault.export": t("Copiando modelos al volumen"),
+    "model.vault.import": t("Restaurando modelos desde el volumen"),
     "multimodal.video": t("Generando vídeo"),
     "benchmark.run": t("Ejecutando benchmark"),
     "benchmark.suite": t("Suite de benchmarks"),
@@ -11826,6 +11828,35 @@ function HealthFindingCard({ finding, onOpenLlamaUpdate }: { finding: HealthFind
 }
 
 type SystemBackup = { name: string; size: number; created_at: string; secrets?: boolean; openwebui?: boolean; reason?: string };
+type ModelVaultTarget = {
+  mountpoint: string;
+  device?: string;
+  filesystem?: string;
+  total: number;
+  used: number;
+  free: number;
+  vault_path: string;
+  has_vault: boolean;
+  vault_models: number;
+  vault_created_at?: string | null;
+};
+type ModelVaultModel = {
+  repo_id: string;
+  size: number;
+  formats: string[];
+  partial_downloads: number;
+  incomplete_shards: number;
+  revision: string;
+};
+type ModelVaultStatus = {
+  targets: ModelVaultTarget[];
+  models: ModelVaultModel[];
+  total_bytes: number;
+  confirm_export: string;
+  confirm_import: string;
+  vault_dirname: string;
+  active_job_id?: string | null;
+};
 
 const BACKUP_MIN_PASSPHRASE = 12;
 
@@ -11982,6 +12013,11 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
   const [includeSecrets, setIncludeSecrets] = useState(false);
   const [passphrase, setPassphrase] = useState("");
   const [passphraseRepeat, setPassphraseRepeat] = useState("");
+  const [vault, setVault] = useState<ModelVaultStatus | null>(null);
+  const [vaultMount, setVaultMount] = useState("");
+  const [vaultSelected, setVaultSelected] = useState<string[]>([]);
+  const [vaultConfirm, setVaultConfirm] = useState("");
+  const [vaultBusy, setVaultBusy] = useState<"export" | "import" | "">("");
   const passphraseProblem = !includeSecrets ? ""
     : passphrase.length < BACKUP_MIN_PASSPHRASE ? t("Mínimo {count} caracteres", { count: BACKUP_MIN_PASSPHRASE })
       : passphrase !== passphraseRepeat ? t("Las frases de paso no coinciden") : "";
@@ -11991,7 +12027,17 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
       .then((data) => setBackups(data.backups))
       .catch((error: Error) => { notify(error.message, true); setBackups([]); });
   }, [notify]);
+  const loadVault = useCallback(() => {
+    api<ModelVaultStatus>("/api/system/model-vault")
+      .then((data) => {
+        setVault(data);
+        setVaultMount((current) => current || data.targets[0]?.mountpoint || "");
+        setVaultSelected((current) => current.length ? current : data.models.map((item) => item.repo_id));
+      })
+      .catch((error: Error) => { notify(error.message, true); setVault({ targets: [], models: [], total_bytes: 0, confirm_export: "COPIAR MODELOS", confirm_import: "RESTAURAR MODELOS", vault_dirname: "mydgx-model-vault" }); });
+  }, [notify]);
   useEffect(load, [load]);
+  useEffect(loadVault, [loadVault]);
 
   async function download(name: string) {
     setDownloading(name);
@@ -12037,6 +12083,51 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
       load();
     } catch (error) {
       notify((error as Error).message, true);
+    }
+  }
+
+  async function runVault(action: "export" | "import") {
+    if (!vault || !vaultMount) {
+      notify(t("Conecta y monta un volumen extraíble primero"), true);
+      return;
+    }
+    const expected = action === "export" ? vault.confirm_export : vault.confirm_import;
+    if (vaultConfirm.trim() !== expected) {
+      notify(t('Escribe exactamente "{value}" para confirmar', { value: expected }), true);
+      return;
+    }
+    if (action === "export" && vaultSelected.length === 0) {
+      notify(t("Selecciona al menos un modelo"), true);
+      return;
+    }
+    const selectedBytes = vault.models.filter((item) => vaultSelected.includes(item.repo_id)).reduce((sum, item) => sum + item.size, 0);
+    const target = vault.targets.find((item) => item.mountpoint === vaultMount);
+    if (action === "export" && target && target.free < selectedBytes + 1_000_000_000) {
+      notify(t("No hay espacio libre suficiente en {mount}", { mount: vaultMount }), true);
+      return;
+    }
+    setVaultBusy(action);
+    try {
+      const result = await api<{ job_id: string; deduplicated?: boolean }>(`/api/system/model-vault/${action}`, {
+        method: "POST",
+        body: JSON.stringify({
+          mountpoint: vaultMount,
+          repo_ids: vaultSelected,
+          confirm: expected,
+          ...(action === "import" ? { merge_configs: true } : {}),
+        }),
+      });
+      setVaultConfirm("");
+      notify(result.deduplicated
+        ? t("Ya hay una copia de modelos en curso")
+        : action === "export"
+          ? t("Copiando modelos al volumen…")
+          : t("Restaurando modelos desde el volumen…"));
+      loadVault();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setVaultBusy("");
     }
   }
 
@@ -12109,6 +12200,80 @@ function BackupsPanel({ notify }: { notify: (message: string, error?: boolean) =
         <li><span>{t("Restaura: pide la frase de paso y que escribas RESTAURAR; antes guarda el estado actual para poder deshacerlo")}</span><code>./start.sh --recover {example}</code></li>
       </ol>
       <p>{t("Para MyDGX y sus servicios, restaura base de datos, Open WebUI y secretos, vuelve a arrancar y lista los modelos y motores que faltan por descargar o instalar.")}</p>
+    </Card>
+
+    <Card className="backup-restore">
+      <header>
+        <span><HardDrive size={17} /></span>
+        <div>
+          <strong>{t("Vault de modelos (volumen extraíble)")}</strong>
+          <small>{t("Copia repositorios Hugging Face y configuraciones a un disco grande, por carpetas, para reutilizarlos en este u otro Spark.")}</small>
+        </div>
+      </header>
+      {!vault
+        ? <p className="muted">{t("Cargando volúmenes y modelos…")}</p>
+        : <>
+          <div className="backup-contents" style={{ marginTop: 12 }}>
+            <label className="wide">{t("Volumen destino / origen")}
+              <select value={vaultMount} onChange={(event) => setVaultMount(event.target.value)} disabled={!!vaultBusy}>
+                {vault.targets.length === 0 && <option value="">{t("No hay volúmenes montados en /media, /mnt o /run/media")}</option>}
+                {vault.targets.map((target) => (
+                  <option value={target.mountpoint} key={target.mountpoint}>
+                    {target.mountpoint} · {bytes(target.free)} {t("libres")}{target.has_vault ? ` · vault ${target.vault_models}` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="backup-excluded" style={{ marginTop: 10 }}>
+            <Folder size={15} />
+            <span>{vault.vault_dirname}</span>
+            <b>{t("{count} modelos locales", { count: vault.models.length })}</b>
+            <b>{bytes(vault.total_bytes)}</b>
+            <button type="button" className="button secondary compact" onClick={() => setVaultSelected(vault.models.map((item) => item.repo_id))}>{t("Todos")}</button>
+            <button type="button" className="button secondary compact" onClick={() => setVaultSelected([])}>{t("Ninguno")}</button>
+            <button type="button" className="button secondary compact" onClick={() => loadVault()}><RefreshCw size={13} /> {t("Actualizar")}</button>
+          </div>
+          <ul className="backup-list" style={{ maxHeight: 280, overflow: "auto", marginTop: 10 }}>
+            {vault.models.map((model) => {
+              const checked = vaultSelected.includes(model.repo_id);
+              return <li key={model.repo_id}>
+                <label style={{ display: "flex", alignItems: "center", gap: 10, width: "100%" }}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!!vaultBusy}
+                    onChange={() => setVaultSelected((current) => checked ? current.filter((id) => id !== model.repo_id) : [...current, model.repo_id])}
+                  />
+                  <div className="backup-file">
+                    <strong title={model.repo_id}>{model.repo_id}</strong>
+                    <small>{(model.formats || []).join(" · ") || t("pesos")}{(model.partial_downloads || model.incomplete_shards) ? ` · ${t("incompleto")}` : ""}</small>
+                  </div>
+                  <span className="backup-size">{bytes(model.size)}</span>
+                </label>
+              </li>;
+            })}
+          </ul>
+          <div className="backup-passphrase" style={{ marginTop: 12 }}>
+            <input
+              value={vaultConfirm}
+              disabled={!!vaultBusy}
+              placeholder={t("Confirmación: COPIAR MODELOS o RESTAURAR MODELOS")}
+              onChange={(event) => setVaultConfirm(event.target.value)}
+            />
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button className="button primary" disabled={!!vaultBusy || !vaultMount} onClick={() => void runVault("export")}>
+                {vaultBusy === "export" ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}
+                {vaultBusy === "export" ? t("Copiando…") : t("Copiar al volumen")}
+              </button>
+              <button className="button secondary" disabled={!!vaultBusy || !vaultMount} onClick={() => void runVault("import")}>
+                {vaultBusy === "import" ? <RefreshCw className="spin" size={15} /> : <History size={15} />}{" "}
+                {vaultBusy === "import" ? t("Restaurando…") : t("Restaurar desde el volumen")}
+              </button>
+            </div>
+            <small>{t("Exporta caches HF (layout hub) + perfiles/ajustes relacionados. No copia secretos. En otro Spark: monta el disco y pulsa Restaurar.")}</small>
+          </div>
+        </>}
     </Card>
 
     <Card className="backup-stored">

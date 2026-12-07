@@ -68,7 +68,8 @@ administrado:
   FLUX.1 Schnell. La edición de imágenes usa siempre FLUX.1 Schnell;
 - vídeo mediante `comfyui-video`, con el modelo elegido en **Perfiles → Perfil
   de vídeo**: LTX-2.5 Distilled por defecto, o MiniMax H3 · 10Eros-Max (sin
-  censura), Wan 2.2 T2V A14B y Wan 2.1 T2V 1.3B. LTX-2.5 y MiniMax H3 también
+  censura), MiniMax H3 · 10Eros-Max Ref2VA (sin censura; la primera foto es el
+  personaje y la segunda el lugar), Wan 2.2 T2V A14B y Wan 2.1 T2V 1.3B. LTX-2.5 y MiniMax H3 también
   animan una imagen: campo `image` (data URL PNG, JPEG o WebP) en
   `/v1/videos/generations`, o una imagen adjunta en el chat de Open WebUI;
 - modelos añadidos por el usuario: **Añadir modelo** en esos perfiles, o

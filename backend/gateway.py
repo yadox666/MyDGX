@@ -47,6 +47,7 @@ from backend.main import (
     execute_managed_comfyui_edit,
     execute_multimodal_request,
     gateway_model_full_name,
+    comfyui_image_workflow_accepts_scene,
     execute_video_job,
     gateway_runtime_config,
     grounding_config,
@@ -1444,19 +1445,24 @@ def chat_image_prompt(payload: dict[str, Any]) -> tuple[str, bool]:
     return "", False
 
 
-def chat_image_attachment(payload: dict[str, Any]) -> str:
-    """Data URL of the last image attached to the last user message, as Open WebUI sends uploads."""
+def chat_image_attachments(payload: dict[str, Any]) -> list[str]:
+    """Image URLs on the last user message, in the order Open WebUI attached them."""
     for message in reversed(payload.get("messages") or []):
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
         content = message.get("content")
-        images = [
+        return [
             str((part.get("image_url") or {}).get("url") or "")
             for part in (content if isinstance(content, list) else [])
             if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), dict)
         ]
-        return images[-1] if images else ""
-    return ""
+    return []
+
+
+def chat_image_attachment(payload: dict[str, Any]) -> str:
+    """Data URL of the last image attached to the last user message, as Open WebUI sends uploads."""
+    images = chat_image_attachments(payload)
+    return images[-1] if images else ""
 
 
 def chat_completion_response(payload: dict[str, Any], model_alias: str, content: str) -> Response:
@@ -1554,13 +1560,19 @@ async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: di
     prompt, background_task = chat_image_prompt(payload)
     if background_task:
         return chat_completion_response(payload, alias, "{}")
-    image = chat_image_attachment(payload)
-    if image and not image.startswith("data:"):
+    images = [item for item in chat_image_attachments(payload) if item]
+    if any(not item.startswith("data:") for item in images):
         return openai_error("Adjunta la imagen al mensaje; no se descargan imágenes por URL", 400, "image_url_unsupported")
+    workflow = str((model.get("comfyui") or {}).get("image_workflow") or "")
+    if images and workflow and comfyui_image_workflow_accepts_scene(workflow):
+        image, scene = images[0], images[1] if len(images) > 1 else ""
+    else:
+        image, scene = (images[-1] if images else ""), ""
     if not prompt and not image:
         return openai_error("Describe en el mensaje el vídeo que quieres", 400, "prompt_required")
     request = MultimodalRunRequest(
-        model=alias, task="video-generation", prompt=prompt or CHAT_ANIMATE_PROMPT, data_url=image,
+        model=alias, task="video-generation", prompt=prompt or CHAT_ANIMATE_PROMPT,
+        data_url=image, scene_data_url=scene,
     )
     if payload.get("stream"):
         return StreamingResponse(
@@ -1903,16 +1915,22 @@ _DATA_URL_RE = re.compile(
 )
 
 
-def _scrub_data_urls(value: str, keep: str) -> str:
-    if keep and keep in value:
-        token = "\u0000mydgx-keep\u0000"
-        value = value.replace(keep, token, 1)
-        value = _DATA_URL_RE.sub("[media]", value)
-        return value.replace(token, keep, 1)
-    return _DATA_URL_RE.sub("[media]", value)
+def _scrub_data_urls(value: str, keep: tuple[str, ...]) -> str:
+    held = [item for item in keep if item and item in value]
+    if not held:
+        return _DATA_URL_RE.sub("[media]", value)
+    tokens = []
+    for index, item in enumerate(held):
+        token = f"\u0000mydgx-keep-{index}\u0000"
+        value = value.replace(item, token, 1)
+        tokens.append((token, item))
+    value = _DATA_URL_RE.sub("[media]", value)
+    for token, item in tokens:
+        value = value.replace(token, item, 1)
+    return value
 
 
-def _scrub_node(node: Any, keep: str) -> None:
+def _scrub_node(node: Any, keep: tuple[str, ...]) -> None:
     if isinstance(node, dict):
         for key, value in list(node.items()):
             if isinstance(value, str):
@@ -1927,43 +1945,42 @@ def _scrub_node(node: Any, keep: str) -> None:
                 _scrub_node(value, keep)
 
 
-def last_user_image_data_url(messages: list[Any]) -> str:
+def last_user_image_data_urls(messages: list[Any]) -> tuple[str, ...]:
     last_user = None
     for message in messages:
         if isinstance(message, dict) and message.get("role") == "user":
             last_user = message
     if not isinstance(last_user, dict):
-        return ""
+        return ()
     content = last_user.get("content")
     if not isinstance(content, list):
-        return ""
-    urls = [
-        str((part.get("image_url") or {}).get("url") or "")
-        for part in content
+        return ()
+    return tuple(
+        url for part in content
         if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), dict)
-    ]
-    return urls[-1] if urls and urls[-1].startswith("data:") else ""
+        if (url := str((part.get("image_url") or {}).get("url") or "")).startswith("data:image/")
+    )
 
 
 def compact_chat_media(payload: dict[str, Any]) -> None:
-    """Drop data URLs from earlier turns. The last image on the last user message stays."""
+    """Drop data URLs from earlier turns. Images on the last user message stay."""
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return
-    keep = last_user_image_data_url(messages)
+    keep = last_user_image_data_urls(messages)
     last_index = None
     for index, message in enumerate(messages):
         if isinstance(message, dict) and message.get("role") == "user":
             last_index = index
     for index, message in enumerate(messages):
-        _scrub_node(message, keep if index == last_index else "")
+        _scrub_node(message, keep if index == last_index else ())
     for key, value in list(payload.items()):
         if key == "messages":
             continue
         if isinstance(value, str):
-            payload[key] = _scrub_data_urls(value, "")
+            payload[key] = _scrub_data_urls(value, ())
         else:
-            _scrub_node(value, "")
+            _scrub_node(value, ())
 
 
 async def proxy_openai_request(request: Request, endpoint: str) -> Response:

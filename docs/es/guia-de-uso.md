@@ -644,6 +644,21 @@ benchmarks, métricas, notificaciones y auditoría), la carpeta `config`, los
 archivos de estado `data/*.json` y los datos de Open WebUI (usuarios, chats y
 adjuntos, sin su caché), junto con un `manifest.json` que lista su contenido.
 
+#### Vault de modelos (volumen extraíble)
+
+Además del `.tar.gz` de configuración, la misma pestaña ofrece un **vault de
+modelos**: monta un disco grande (USB/Thunderbolt/NAS en `/media`, `/mnt` o
+`/run/media`), elige repositorios Hugging Face instalados y confirma con
+`COPIAR MODELOS`. MyDGX escribe `{montaje}/mydgx-model-vault/` con:
+
+- `huggingface/hub/models--…` (layout de caché HF, una carpeta por modelo)
+- `configs/` (perfiles relacionados, ajustes, especialidades, pins y recetas vLLM)
+- `manifest.json` y `README.txt`
+
+En otro Spark: monta el mismo volumen y confirma `RESTAURAR MODELOS`. No copia
+secretos ni `.env`. La operación corre como trabajo (`model.vault.export` /
+`model.vault.import`) y exige espacio libre suficiente.
+
 Por defecto no incluye secretos: deja fuera `.env` y cualquier archivo `*.env`
 (los `*.env.example` sí entran). Si marcas *Incluir secretos cifrados* y eliges
 una frase de paso de al menos 12 caracteres, la copia añade `secrets.enc` con el

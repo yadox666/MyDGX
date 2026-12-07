@@ -1,0 +1,105 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "10Eros_Max_8stepTurbo_v1.0_ref2va-native_int8_mseclip_local_HQ.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": { "title": "Load Diffusion Model" }
+  },
+  "2": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "Load CLIP" }
+  },
+  "3": {
+    "inputs": { "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors" },
+    "class_type": "VAELoader",
+    "_meta": { "title": "Load Video VAE" }
+  },
+  "4": {
+    "inputs": { "vae_name": "minimax_h3_audio_vae_fp32.safetensors" },
+    "class_type": "VAELoader",
+    "_meta": { "title": "Load Audio VAE" }
+  },
+  "5": {
+    "inputs": { "model": ["1", 0], "shift_video": 12.0, "shift_audio": 3.0 },
+    "class_type": "MiniMaxH3SigmaShift",
+    "_meta": { "title": "Sigma Shift" }
+  },
+  "6": {
+    "inputs": {
+      "prompt": "",
+      "width": 960,
+      "height": 544,
+      "length": 124,
+      "ref_image_size": "match",
+      "clip": ["2", 0],
+      "vae": ["3", 0],
+      "audio_vae": ["4", 0]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": { "title": "MyDGX Prompt" }
+  },
+  "8": {
+    "inputs": { "noise_seed": 0 },
+    "class_type": "RandomNoise",
+    "_meta": { "title": "MyDGX Seed" }
+  },
+  "9": {
+    "inputs": { "sampler_name": "euler" },
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "Sampler" }
+  },
+  "10": {
+    "inputs": { "scheduler": "simple", "steps": 8, "denoise": 1.0, "model": ["5", 0] },
+    "class_type": "BasicScheduler",
+    "_meta": { "title": "MyDGX Steps" }
+  },
+  "11": {
+    "inputs": { "model": ["5", 0], "conditioning": ["6", 0] },
+    "class_type": "BasicGuider",
+    "_meta": { "title": "Guider" }
+  },
+  "12": {
+    "inputs": {
+      "noise": ["8", 0],
+      "guider": ["11", 0],
+      "sampler": ["9", 0],
+      "sigmas": ["10", 0],
+      "latent_image": ["6", 1]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": { "title": "Sampler Pass" }
+  },
+  "13": {
+    "inputs": { "samples": ["12", 0], "vae": ["3", 0] },
+    "class_type": "VAEDecode",
+    "_meta": { "title": "Decode Video" }
+  },
+  "14": {
+    "inputs": { "samples": ["12", 0], "vae": ["4", 0] },
+    "class_type": "VAEDecodeAudio",
+    "_meta": { "title": "Decode Audio" }
+  },
+  "15": {
+    "inputs": { "fps": 24, "images": ["13", 0], "audio": ["14", 0] },
+    "class_type": "CreateVideo",
+    "_meta": { "title": "Create Video" }
+  },
+  "16": {
+    "inputs": {
+      "filename_prefix": "video/MyDGX-MiniMax-H3-R2V",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video": ["15", 0]
+    },
+    "class_type": "SaveVideo",
+    "_meta": { "title": "Save Video" }
+  }
+}

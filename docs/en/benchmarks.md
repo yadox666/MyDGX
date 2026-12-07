@@ -370,6 +370,8 @@ downloads are not measured until the model is loaded in a profile.
 
 The **Complete pending benchmarks** panel runs all local artifacts
 that do not yet have a valid run with the current protocol and algorithm.
+The number next to **Benchmarks** in the sidebar is that pending count, not
+jobs currently running (a running suite pulses on the same badge).
 The inventory includes:
 
 - models installed in Ollama;

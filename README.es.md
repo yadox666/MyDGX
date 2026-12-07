@@ -42,11 +42,13 @@ MyDGX reúne en una sola interfaz las tareas habituales de un equipo de IA local
 - benchmarks reproducibles con cola automática para modelos nuevos y un
   [ranking de modelos probados en el Spark](docs/es/modelos-probados.md);
 - chat local, Open WebUI y laboratorio multimodal;
+- catálogo de skills para OpenCode y Claude Code, con skills por defecto siempre cargados;
 - asistente MyDGX local con documentación, telemetría en vivo y acciones confirmadas;
 - catálogo OpenAI compatible para todos los modelos del perfil activo;
 - comprobación de DGX OS, CUDA, kernel, drivers, llama.cpp, paquetes y servicios;
+- pestaña **Actualizaciones** en Sistema para paquetes APT, firmware y versiones instaladas;
 - actualizaciones controladas con verificación posterior de integridad;
-- logs técnicos, trabajos y auditoría persistentes;
+- logs técnicos, notificaciones y auditoría persistentes;
 - modos día y noche, diseño responsive e identidad automática del fabricante;
 - prueba de aceptación por SSH para [comprobar un DGX Spark antes de comprarlo](docs/es/comprobar-spark.md),
   nuevo o de segunda mano.
@@ -136,8 +138,12 @@ del Spark (`GPU 4% · RAM 29%`); un clic abre el menú.
    tus perfiles y una Terminal SSH ya configurada. Se abren en una dirección
    local del Mac (`http://127.0.0.1:…`) a través del túnel.
 5. **Agentes de código.** Lanza Claude Code u OpenCode contra tus modelos
-   locales. Si ningún modelo publicado admite tool calling con al menos 32k de
-   contexto, el submenú explica qué falta en lugar de fallar.
+   locales. Un selector lista los skills del catálogo por repositorio; los
+   skills por defecto se cargan siempre y no salen en esa lista. Un alias de
+   proyecto reutiliza `~/opencode/projects/<alias>` o
+   `~/claude-code/projects/<alias>`. Si ningún modelo publicado admite tool
+   calling con al menos 32k de contexto, el submenú explica qué falta en lugar
+   de fallar.
 6. **Preferencias.** Perfiles de conexión, claves, copias de seguridad,
    despliegue y actualizaciones de la app.
 
@@ -169,6 +175,7 @@ idioma de la cabecera o desde *Configuración*.
 - [Chat](#chat)
 - [Modelos](#modelos)
 - [Perfiles](#perfiles-multimodelo)
+- [Skills](#skills)
 - [Benchmarks](#benchmarks)
 - [Almacenamiento](#almacenamiento)
 - [Motores](#motores)
@@ -186,7 +193,9 @@ Siempre visible junto al menú. Identifica el equipo y resume lo que está carga
 - fabricante, modelo y sistema operativo detectados (DGX Spark, GB10, DGX OS);
 - perfiles activos con sus modelos y acceso directo a la app web del perfil;
 - barra de memoria unificada con el reparto por modelo y el total usado;
-- contadores de modelos y perfiles cargados junto a cada entrada del menú.
+- contadores de modelos y perfiles cargados junto a cada entrada del menú;
+- en Benchmarks, el número son tests **sin realizar**, no la suite en curso
+  (esa parpadea en el mismo recuento).
 
 ### Resumen
 
@@ -417,6 +426,23 @@ Antes de arrancar, MyDGX:
 
 El perfil activado se convierte en el predeterminado para el próximo arranque.
 
+### Skills
+
+Instrucciones para OpenCode y Claude Code. Cada skill es una carpeta `SKILL.md`,
+editada en markdown.
+
+- importación desde un ZIP o una URL de GitHub; búsqueda por nombre, autor,
+  repositorio y categoría;
+- **Por defecto** es el primer grupo, con fondo gris: `opencode` (solo
+  OpenCode), `claude-code` (solo Claude Code) y `default-skills` (los dos). Se
+  cargan siempre y no salen en el selector de la bandeja. En la página no se
+  editan ni se borran;
+- **Sistema → Componentes → Skills de ejemplo** copia esas tres carpetas tal
+  cual a `~/opencode/.opencode/skills` y `~/claude-code/.claude/skills`. No las
+  añade al catálogo.
+
+Detalle en la [Guía de uso](docs/es/guia-de-uso.md#skills).
+
 ### Benchmarks
 
 ![Benchmarks](docs/screenshots/benchmarks-darkmode.png)
@@ -517,6 +543,8 @@ sus stacks CUDA o Python.
 - **modo memoria**: elige qué parar (perfiles llama.cpp, ComfyUI, Whisper, TTS,
   Open WebUI, SearXNG, gateway, modelos de Ollama), muestra cuánto libera cada
   uno y vacía la caché de páginas para hacer sitio a un modelo grande;
+- detener **Gateway API** pide confirmación: suele hacer falta para usar los
+  modelos por API; el mismo aviso sale si lo marcas en *Liberar seleccionados*;
 - *Restaurar* vuelve a arrancar exactamente lo que se paró.
 
 Detalle en la [Guía de uso](docs/es/guia-de-uso.md#motores).
@@ -543,7 +571,7 @@ Preferencias del navegador y del gateway.
 
 - apariencia automática, día o noche, e idioma (automático, español o inglés);
 - clave de acceso MyDGX, guardada solo en `sessionStorage`;
-- estado de las integraciones (token de Hugging Face, actualizaciones, servicios);
+- estado de las integraciones (token de Hugging Face, token de GitHub para el catálogo de benchmarks, actualizaciones, servicios);
 - **Gateway OpenAI del perfil activo**: arranque automático, búsqueda web con
   SearXNG para OpenCode y Claude Code, interfaz de escucha, puerto, timeout,
   tamaño máximo de petición y modelos publicados con su alias.
@@ -552,16 +580,20 @@ Preferencias del navegador y del gateway.
 
 ![Sistema y servicios](docs/screenshots/sistema-darkmode.png)
 
-La página Sistema diferencia claramente DGX OS, Ubuntu, Debian y otros sistemas,
-y muestra comprobaciones con estados correcto, aviso u opcional.
+La página Sistema diferencia claramente DGX OS, Ubuntu, Debian y otros sistemas.
+Pestañas: **Plataforma**, **Health Center**, **Componentes**, **Actualizaciones**
+y **Copia de seguridad**. Recargar el navegador deja la pestaña en la que
+estabas.
 
-- comprobaciones agrupadas: base, DGX OS, GPU, contenedores, seguridad y
-  servicios;
-- versiones de kernel, driver NVIDIA, CUDA, llama.cpp, Ollama, Docker, Python y
-  paquetes relevantes;
-- integridad de la instalación, servicios systemd y actualizaciones APT
-  controladas;
-- tras una actualización comprueba APT, DKMS, NVIDIA Container Toolkit y la
+- **Plataforma**: comprobaciones agrupadas, identidad, integridad y llama.cpp;
+  reparar sigue aquí;
+- **Componentes**: piezas opcionales fijadas en esta versión de MyDGX, incluidos
+  los skills de ejemplo;
+- **Actualizaciones**: paquetes APT (cinco tarjetas con título: total,
+  seguridad, kernel, NVIDIA/CUDA, contenedores), firmware (fwupd y ConnectX-7) y
+  **Versiones instaladas**, cerrada hasta que la abres (chevron, «Cerrada. Pulsa
+  para ver…», recuento);
+- tras una actualización APT comprueba APT, DKMS, NVIDIA Container Toolkit y la
   necesidad de recompilar llama.cpp, y ofrece una reparación guiada.
 
 ### Logs
@@ -570,8 +602,9 @@ y muestra comprobaciones con estados correcto, aviso u opcional.
 
 Diagnóstico y auditoría persistentes.
 
-- totales de eventos, avisos y errores de las últimas 24 horas y retención
-  configurada;
+- cinco cifras arriba: notificaciones, eventos de las últimas 24 horas, warnings,
+  errores y retención;
+- **Notificaciones** como bloque con título propio y, debajo, **Logs**;
 - filtros por nivel, categoría y texto, y modo *En directo*;
 - cada evento muestra acción, entidad y categoría (perfiles, benchmarks,
   runtime, HTTP…);

@@ -17,6 +17,7 @@ The full endpoint reference is in [API](api.md).
 | **Engine** | Runtime that serves models. Some are system services (Ollama, ComfyUI, Whisper, SearXNG) and others are launched by MyDGX per profile (llama-server). |
 | **Memory mode** | Temporary pause of optional services to make room for a large model, with later restoration. |
 | **Job** | Long-running operation (download, verification, startup, benchmark, update) with progress, cancellation, and result. |
+| **Skill** | Instructions for OpenCode or Claude Code (`SKILL.md`). The **Default** ones (`opencode`, `claude-code`, `default-skills`) are always copied and are not chosen in the tray. |
 
 The GB10 memory is unified (CPU and GPU share the 128 GB). That is why MyDGX
 calculates how much memory each profile needs before loading it and blocks
@@ -508,7 +509,8 @@ with `SKILL.md`. It is edited as markdown and shown as HTML.
   session. `default-skills` is installed for both. `opencode` is installed
   only for OpenCode and `claude-code` only for Claude Code. None of them is
   listed. On the Skills page they are the first group, Default, on a gray
-  background.
+  background. They cannot be edited or deleted there. The page lists them with
+  `GET /api/coding-skills?shipped=true`; the tray does not request those three.
 - A project alias creates `~/opencode/projects/<alias>` or
   `~/claude-code/projects/<alias>` and the session starts there. The same alias
   opens that directory again.
@@ -535,6 +537,10 @@ with `SKILL.md`. It is edited as markdown and shown as HTML.
     SearXNG), unloads the Ollama models, and drops the page cache to
     free memory;
   - optionally also stops the profiles;
+  - stopping **Gateway API** asks for confirmation: it is usually required to
+    use the models over the API; if you stop it, clients stop reaching the
+    models until you start it again. The same warning appears if you include it
+    in *Release selected*;
   - *Restore* starts again exactly what was stopped;
   - does not act while a benchmark suite is running or a profile is starting.
 
@@ -649,18 +655,29 @@ The **Platform** tab retains:
 - Managed services. Starting, stopping, or restarting requires
   `ENABLE_SERVICE_CONTROL=true` and confirmation.
 
+The **Components** tab, after Health Center, installs or updates what this MyDGX
+version pins: Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat,
+tool-eval-bench, FAITH, and **Example skills**. That last card copies
+`opencode`, `claude-code`, and `default-skills` unchanged into
+`~/opencode/.opencode/skills` and `~/claude-code/.claude/skills`. It does not add
+them to the catalog or the tray. It replaces an existing copy of those folders
+and asks for the phrase `INSTALAR EXAMPLE-SKILLS`.
+
 The **Updates** tab, after Components, holds:
 
-- APT packages. Installing them requires `ENABLE_SYSTEM_UPDATES=true` and the
+- APT packages, with five titled cards (total, security, kernel, NVIDIA/CUDA,
+  containers). Installing them requires `ENABLE_SYSTEM_UPDATES=true` and the
   confirmation `ACTUALIZAR MYDGX`.
-- Firmware: what fwupd has pending (EC, UEFI, SSD…) and the ConnectX-7 status.
-  MyDGX checks every 6 hours and posts a notification when a new version
-  appears. Installing requires `ENABLE_FIRMWARE_UPDATES=true`, confirmation, and
-  no running jobs; MyDGX never restarts the machine on its own. The ConnectX-7
-  is updated by the NVIDIA service at boot, only with a QSFP cable connected.
-  Check the NVIDIA OTA status in DGX Dashboard.
-- Installed versions (driver, CUDA, kernel, and runtimes), collapsed until
-  opened.
+- Firmware: what fwupd has pending (EC, UEFI, SSD…) and the ConnectX-7 status in
+  its own card. MyDGX checks every 6 hours and posts a notification when a new
+  version appears. Installing requires `ENABLE_FIRMWARE_UPDATES=true`,
+  confirmation, and no running jobs; MyDGX never restarts the machine on its own.
+  The ConnectX-7 is updated by the NVIDIA service at boot, only with a QSFP cable
+  connected. Check the NVIDIA OTA status in DGX Dashboard.
+- **Installed versions** (driver, CUDA, kernel, and runtimes): a closed box with
+  a chevron, the text “Closed. Click to see the driver, CUDA, kernel, and the
+  rest.”, and the count on the right. Reloading the browser keeps this tab if
+  you were on it.
 
 ### Backup
 
@@ -731,6 +748,9 @@ Options: `--skip-secrets` restores without the secrets and keeps the current
 
 ## Logs
 
-Persistent diagnostics, filterable by level, category, and text, with pagination.
-Secrets and authorization headers are redacted before being saved. The
-audit log (`GET /api/audit`) records each action with its result.
+Persistent diagnostics. At the top, five figures: notifications, events in the
+last 24 hours, warnings, errors, and retention. Below that, **Notifications**
+(title outside the card) and, separately, **Logs**, filterable by level,
+category, and text, with pagination. Secrets and authorization headers are
+redacted before being saved. The audit log (`GET /api/audit`) records each
+action with its result.

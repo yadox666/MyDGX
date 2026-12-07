@@ -374,7 +374,9 @@ descargas HF no se miden hasta que el modelo se carga en un perfil.
 
 El panel **Completar benchmarks pendientes** ejecuta todos los artefactos
 locales que todavía no tienen un run válido con el protocolo y algoritmo
-actuales. El inventario incluye:
+actuales. El número junto a **Benchmarks** en el menú es ese recuento
+pendiente, no los trabajos en curso (una suite en marcha parpadea en el mismo
+recuento). El inventario incluye:
 
 - modelos instalados en Ollama;
 - modelos llama.cpp de texto o visión presentes en perfiles y cuyos archivos

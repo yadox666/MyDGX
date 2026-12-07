@@ -17,6 +17,7 @@ hay detrás. La referencia completa de endpoints está en [API](api.md).
 | **Motor** | Runtime que sirve modelos. Algunos son servicios del sistema (Ollama, ComfyUI, Whisper, SearXNG) y otros los lanza MyDGX por perfil (llama-server). |
 | **Modo memoria** | Pausa temporal de servicios opcionales para dejar sitio a un modelo grande, con restauración posterior. |
 | **Trabajo** | Operación larga (descarga, verificación, arranque, benchmark, actualización) con progreso, cancelación y resultado. |
+| **Skill** | Instrucciones para OpenCode o Claude Code (`SKILL.md`). Los de **Por defecto** (`opencode`, `claude-code`, `default-skills`) se copian siempre y no se eligen en la bandeja. |
 
 La memoria del GB10 es unificada (CPU y GPU comparten los 128 GB). Por eso MyDGX
 calcula cuánta memoria necesita cada perfil antes de cargarlo y bloquea las
@@ -513,6 +514,8 @@ con `SKILL.md`. Se edita en markdown y se ve convertido a HTML.
   copian solo en esa sesión. `default-skills` va en las dos. `opencode` solo
   va a OpenCode y `claude-code` solo a Claude Code. Ninguno se elige.
   En Skills aparecen los primeros, en el grupo Por defecto, con fondo gris.
+  En esa página no se editan ni se borran. El listado de la página usa
+  `GET /api/coding-skills?shipped=true`; la bandeja no pide esos tres.
 - Un alias de proyecto crea `~/opencode/projects/<alias>` o
   `~/claude-code/projects/<alias>` y la sesión arranca ahí. El mismo alias
   reabre ese directorio.
@@ -538,6 +541,10 @@ con `SKILL.md`. Se edita en markdown y se ve convertido a HTML.
     SearXNG), descarga los modelos de Ollama y vacía la caché de páginas para
     liberar memoria;
   - opcionalmente detiene también los perfiles;
+  - detener **Gateway API** pide confirmación: suele hacer falta para usar los
+    modelos por API; si lo paras, los clientes dejan de llegar hasta que lo
+    arranques otra vez. El mismo aviso sale si lo marcas en *Liberar
+    seleccionados*;
   - *Restaurar* vuelve a arrancar exactamente lo que se paró;
   - no actúa mientras hay una suite de benchmarks o un perfil arrancando.
 
@@ -655,18 +662,30 @@ La pestaña **Plataforma** mantiene:
 - Servicios administrados. Arrancar, parar o reiniciar requiere
   `ENABLE_SERVICE_CONTROL=true` y confirmación.
 
+La pestaña **Componentes**, después de Health Center, instala o actualiza lo que
+esta versión de MyDGX trae fijado: Open WebUI, SearXNG, Docling, ComfyUI,
+Whisper, TTS, Hashcat, tool-eval-bench, FAITH y **Skills de ejemplo**. Esa última
+copia `opencode`, `claude-code` y `default-skills` tal cual a
+`~/opencode/.opencode/skills` y `~/claude-code/.claude/skills`. No los añade al
+catálogo ni a la bandeja. Sustituye una copia anterior de esas carpetas y pide
+la frase `INSTALAR EXAMPLE-SKILLS`.
+
 La pestaña **Actualizaciones**, después de Componentes, reúne:
 
-- Paquetes APT. Instalarlos requiere `ENABLE_SYSTEM_UPDATES=true` y la
+- Paquetes APT, con cinco tarjetas (total, seguridad, kernel, NVIDIA/CUDA,
+  contenedores). Instalarlos requiere `ENABLE_SYSTEM_UPDATES=true` y la
   confirmación `ACTUALIZAR MYDGX`.
-- Firmware: lo pendiente en fwupd (EC, UEFI, SSD…) y el estado de la ConnectX-7.
-  MyDGX lo revisa cada 6 horas y avisa en Notificaciones cuando aparece una
-  versión nueva. Instalar exige `ENABLE_FIRMWARE_UPDATES=true`, confirmación y
-  que no haya trabajos en curso; MyDGX no reinicia el equipo por su cuenta. La
-  ConnectX-7 la actualiza el servicio de NVIDIA al arrancar, solo con un cable
-  QSFP conectado. El estado OTA de NVIDIA se consulta en DGX Dashboard.
-- Versiones instaladas (driver, CUDA, kernel y runtimes), cerradas hasta que
-  se abren.
+- Firmware: lo pendiente en fwupd (EC, UEFI, SSD…) y el estado de la ConnectX-7
+  en su propia caja. MyDGX lo revisa cada 6 horas y avisa en Notificaciones
+  cuando aparece una versión nueva. Instalar exige `ENABLE_FIRMWARE_UPDATES=true`,
+  confirmación y que no haya trabajos en curso; MyDGX no reinicia el equipo por
+  su cuenta. La ConnectX-7 la actualiza el servicio de NVIDIA al arrancar, solo
+  con un cable QSFP conectado. El estado OTA de NVIDIA se consulta en DGX
+  Dashboard.
+- **Versiones instaladas** (driver, CUDA, kernel y runtimes): caja cerrada con
+  chevron, el texto «Cerrada. Pulsa para ver driver, CUDA, kernel y el resto.» y
+  el recuento a la derecha. Recargar el navegador deja esta pestaña si estabas
+  en ella.
 
 ### Copia de seguridad
 
@@ -744,6 +763,8 @@ Opciones: `--skip-secrets` restaura sin los secretos y deja el `.env` actual;
 
 ## Logs
 
-Diagnóstico persistente, filtrable por nivel, categoría y texto, con paginación.
-Los secretos y cabeceras de autorización se redactan antes de guardarse. La
-auditoría (`GET /api/audit`) registra cada acción con su resultado.
+Diagnóstico persistente. Arriba, cinco cifras: notificaciones, eventos de las
+últimas 24 h, warnings, errores y retención. Debajo, **Notificaciones** (título
+fuera de la caja) y, separado, **Logs**, filtrable por nivel, categoría y texto,
+con paginación. Los secretos y cabeceras de autorización se redactan antes de
+guardarse. La auditoría (`GET /api/audit`) registra cada acción con su resultado.

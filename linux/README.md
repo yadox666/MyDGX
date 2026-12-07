@@ -16,6 +16,10 @@ language other than Spanish).
 The [main README](../README.md#mydgx-tray-your-spark-from-the-menu-bar) explains each block of the
 menu; it is the same on macOS and GNOME.
 
+Opening OpenCode or Claude Code shows a picker of catalog skills grouped by
+repository. Default skills always load and stay off that list. A project alias
+creates `~/opencode/projects/<alias>` or `~/claude-code/projects/<alias>`.
+
 ## Installation
 
 ```bash

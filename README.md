@@ -42,11 +42,13 @@ MyDGX brings the everyday tasks of a local AI machine together in a single inter
 - reproducible benchmarks with an automatic queue for new models and a
   [ranking of models tested on the Spark](docs/en/modelos-probados.md);
 - local chat, Open WebUI and a multimodal lab;
+- a skills catalog for OpenCode and Claude Code, with always-on default skills;
 - local MyDGX assistant with documentation, live telemetry and confirmed actions;
 - OpenAI-compatible catalog for every model in the active profile;
 - checks for DGX OS, CUDA, kernel, drivers, llama.cpp, packages and services;
+- a System **Updates** tab for APT packages, firmware and installed versions;
 - controlled updates with post-update integrity verification;
-- persistent technical logs, jobs and audit trail;
+- persistent technical logs, notifications and an audit trail;
 - day and night modes, responsive design and automatic vendor identity;
 - SSH acceptance test to [check a DGX Spark before buying it](docs/en/comprobar-spark.md),
   new or second-hand.
@@ -136,8 +138,11 @@ usage (`GPU 4% · RAM 29%`); one click opens the menu.
    your profiles and a ready-to-use SSH Terminal. They open at a local
    address on the Mac (`http://127.0.0.1:…`) through the tunnel.
 5. **Coding agents.** Launch Claude Code or OpenCode against your local
-   models. If no published model supports tool calling with at least 32k of
-   context, the submenu explains what is missing instead of failing.
+   models. A picker lists catalog skills by repository; default skills always
+   load and stay off that list. A project alias reuses
+   `~/opencode/projects/<alias>` or `~/claude-code/projects/<alias>`. If no
+   published model supports tool calling with at least 32k of context, the
+   submenu explains what is missing instead of failing.
 6. **Settings.** Connection profiles, keys, backups,
    deployment and app updates.
 
@@ -169,6 +174,7 @@ language button in the header or from *Settings*.
 - [Chat](#chat)
 - [Models](#models)
 - [Profiles](#multi-model-profiles)
+- [Skills](#skills)
 - [Benchmarks](#benchmarks)
 - [Storage](#storage)
 - [Engines](#engines)
@@ -186,7 +192,9 @@ Always visible next to the menu. It identifies the machine and summarizes what i
 - detected vendor, model and operating system (DGX Spark, GB10, DGX OS);
 - active profiles with their models and a shortcut to the profile's web app;
 - unified memory bar with the per-model breakdown and total used;
-- counters of loaded models and profiles next to each menu entry.
+- counters of loaded models and profiles next to each menu entry;
+- on Benchmarks, the number is tests **not yet run**, not the suite in
+  progress (that one pulses on the same badge).
 
 ### Overview
 
@@ -417,6 +425,23 @@ Before starting, MyDGX:
 
 The activated profile becomes the default for the next startup.
 
+### Skills
+
+Instructions for OpenCode and Claude Code. Each skill is a `SKILL.md` folder,
+edited as markdown.
+
+- import from a ZIP or a GitHub URL; search by name, author, repository and
+  category;
+- **Default** is the first group, on a gray background: `opencode` (OpenCode
+  only), `claude-code` (Claude Code only) and `default-skills` (both). They
+  always load and are not listed in the tray picker. They cannot be edited or
+  deleted from the page;
+- **System → Components → Example skills** copies those three folders as they
+  are into `~/opencode/.opencode/skills` and `~/claude-code/.claude/skills`. It
+  does not add them to the catalog.
+
+Details in the [User guide](docs/en/guia-de-uso.md#skills).
+
 ### Benchmarks
 
 ![Benchmarks](docs/screenshots/benchmarks-darkmode.png)
@@ -517,6 +542,9 @@ their CUDA or Python stacks.
 - **memory mode**: choose what to stop (llama.cpp profiles, ComfyUI, Whisper, TTS,
   Open WebUI, SearXNG, gateway, Ollama models), shows how much each one frees
   and drops the page cache to make room for a large model;
+- stopping **Gateway API** asks for confirmation: it is usually required to use
+  the models over the API; the same warning appears if you include it in
+  *Release selected*;
 - *Restore* starts again exactly what was stopped.
 
 Details in the [User guide](docs/en/guia-de-uso.md#engines).
@@ -543,7 +571,7 @@ Browser and gateway preferences.
 
 - automatic, day or night appearance, and language (automatic, Spanish or English);
 - MyDGX access key, stored only in `sessionStorage`;
-- integration status (Hugging Face token, updates, services);
+- integration status (Hugging Face token, GitHub token for the benchmark catalog, updates, services);
 - **Active profile's OpenAI Gateway**: autostart, web search with
   SearXNG for OpenCode and Claude Code, listen interface, port, timeout,
   maximum request size and published models with their alias.
@@ -552,16 +580,19 @@ Browser and gateway preferences.
 
 ![System and services](docs/screenshots/sistema-darkmode.png)
 
-The System page clearly distinguishes DGX OS, Ubuntu, Debian and other systems,
-and shows checks with pass, warning or optional states.
+The System page clearly distinguishes DGX OS, Ubuntu, Debian and other systems.
+Tabs: **Platform**, **Health Center**, **Components**, **Updates** and
+**Backup**. Reloading the browser keeps the tab you were on.
 
-- grouped checks: base, DGX OS, GPU, containers, security and
-  services;
-- versions of the kernel, NVIDIA driver, CUDA, llama.cpp, Ollama, Docker, Python and
-  relevant packages;
-- installation integrity, systemd services and controlled APT
-  updates;
-- after an update it checks APT, DKMS, NVIDIA Container Toolkit and whether
+- **Platform**: grouped checks, identity, integrity and llama.cpp; repair stays
+  here;
+- **Components**: optional pieces pinned in this MyDGX version, including
+  example skills;
+- **Updates**: APT packages (five titled cards: total, security, kernel,
+  NVIDIA/CUDA, containers), firmware (fwupd and ConnectX-7) and **Installed
+  versions**, collapsed until you open it (chevron, “Closed. Click to see…”,
+  count);
+- after an APT update it checks APT, DKMS, NVIDIA Container Toolkit and whether
   llama.cpp needs rebuilding, and offers a guided repair.
 
 ### Logs
@@ -570,8 +601,9 @@ and shows checks with pass, warning or optional states.
 
 Persistent diagnostics and audit trail.
 
-- totals of events, warnings and errors in the last 24 hours and the configured
-  retention;
+- five figures at the top: notifications, events in the last 24 hours, warnings,
+  errors and retention;
+- **Notifications** as its own titled block, then **Logs** below;
 - filters by level, category and text, and *Live* mode;
 - each event shows action, entity and category (profiles, benchmarks,
   runtime, HTTP…);

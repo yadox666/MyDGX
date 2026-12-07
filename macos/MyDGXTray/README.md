@@ -17,6 +17,11 @@ configuración: [MyDGX Tray para GNOME](../../linux/README.es.md)
 El [README principal](../../README.es.md#mydgx-tray-tu-spark-desde-la-barra-de-menús)
 explica cada bloque del menú.
 
+Al abrir OpenCode o Claude Code, un diálogo lista los skills del catálogo
+agrupados por repositorio. Los skills por defecto se cargan siempre y no salen
+en esa lista. Un alias de proyecto crea `~/opencode/projects/<alias>` o
+`~/claude-code/projects/<alias>`.
+
 ### Preferencias y perfiles
 
 ![Preferencias y gestión de perfiles](../../docs/images/mydgx-preferences.svg)

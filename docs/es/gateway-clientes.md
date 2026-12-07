@@ -91,24 +91,32 @@ modo de permisos lo conserva.
 
 La instalación también conecta la generación de imágenes de Open WebUI al
 gateway como `comfyui-image`, de modo que el botón de imagen del chat usa el
-modelo elegido en **Motores → Modelo de imagen** (Z-Image-Turbo por defecto). En
+modelo elegido en **Perfiles → Perfil de imagen** (Z-Image-Turbo por defecto). En
 una instalación existente, el deployment desactiva una sola vez la antigua
 conexión directa a ComfyUI, sin borrarla, y marca `MYDGX_IMAGE_DEFAULTS`; las
 conexiones de imagen que hayas añadido tú se conservan.
 El instalador también activa el botón nativo de vídeo de Open WebUI y lo conecta
 a `comfyui-video` mediante el gateway local. **LTX-2.5 Distilled** queda seleccionado
-por defecto; el modelo elegido en **Motores → Modelo de vídeo** sigue siendo el que
+por defecto; el modelo elegido en **Perfiles → Perfil de vídeo** sigue siendo el que
 se utiliza. Como estos trabajos pueden tardar varios minutos, Open WebUI espera hasta
 30 minutos. Se conservan las conexiones de vídeo creadas por un administrador y todos
 los usuarios locales estándar reciben permiso para usar esta conexión local. No hace
 falta ninguna clave de API externa.
 
 Los dos modelos aparecen también en el selector de modelos del chat, con el nombre
-del modelo elegido en Motores. Si eliges el de imagen y escribes, la respuesta es la
+del modelo elegido en los perfiles de imagen y vídeo. Si eliges el de imagen y escribes, la respuesta es la
 imagen. Si eliges el de vídeo, la respuesta avisa de que lo está generando y, al
 terminar, muestra el vídeo en el mensaje; mientras tanto, el gateway mantiene la
 conexión abierta. El vídeo solo queda en la conversación, no se guarda en MyDGX ni
 en la carpeta de salida de ComfyUI.
+
+Con **LTX-2.5 Distilled** o **MiniMax H3** (y los modelos de usuario basados en
+ellos) también puedes adjuntar una imagen al mensaje y pedir que la anime: la
+imagen es el primer fotograma y el texto describe el movimiento. Si no escribes
+nada, se aplica un movimiento suave con un ligero acercamiento de cámara. Una
+imagen vertical da un vídeo vertical. Se usa la última imagen del último
+mensaje, que llega a ComfyUI como archivo temporal y se borra al terminar. Los
+demás modelos de vídeo responden que no animan imágenes.
 
 La conexión OpenAPI **MyDGX Laboratorio IA** sigue disponible como herramienta
 opcional para que un agente inicie un trabajo, consulte su progreso y recupere el

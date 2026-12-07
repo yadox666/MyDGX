@@ -247,16 +247,54 @@ status, memory plan and, if it has one, the associated app.
   *Models*. Default does not count toward the limit of four loaded; each chat
   or vision model started in Quick takes one of those four slots.
 
+### Image and video profiles
+
+At the top of the list, under *Image and video*, are the **Image profile** and
+the **Video profile**. They are static ComfyUI profiles: they cannot be edited
+or deleted and do not count toward the limit of four loaded. Each one lists its
+models with their size, time per image or clip and license:
+
+- **Use** chooses the model that answers as `comfyui-image` or `comfyui-video`
+  in the gateway, Open WebUI and the AI Lab. The choice is stored in the
+  database and kept after the DGX restarts or shuts down; when ComfyUI starts,
+  MyDGX preloads it if it fits in memory.
+- **Download** fetches the pinned files of a catalog model.
+- **Free memory** unloads all of ComfyUI's models.
+- **Add model** opens the dialog to bring a model from Hugging Face. It also
+  opens from *Models*, on the details of an image or video repository (**Add to
+  image or video profile**) or with the list button of an image or video model
+  that is already downloaded. You choose:
+  - a single safetensors file of the repository with a published SHA-256;
+    models split into several files or in diffusers format are not supported;
+  - the **base family**: Z-Image, Qwen-Image, MOSS-Image, FLUX 3, LTX-2.5 or
+    MiniMax H3. MyDGX suggests it from the repository's `base_model` and tags.
+    It uses that family's workflow, text encoder and VAE and only swaps the
+    diffusion model. If the family is not the original model's, ComfyUI will
+    fail to load it. Wan 2.2 cannot be a base because it uses two diffusion
+    models;
+  - the name, whether it is uncensored and, in families with a step scheduler,
+    the steps: turbo models use few and an undistilled one usually needs
+    20-30.
+
+  The file is downloaded pinned to its revision and SHA-256 into the Hugging
+  Face cache, shows up in *Models* and is linked into ComfyUI. Added models
+  carry the *Added* tag and can be removed with the bin when they are not in
+  use: their ComfyUI link is deleted and the copy stays in *Models*. Ollama
+  cannot generate images or video on Linux, so these models only come from
+  Hugging Face.
+
 ### Recipes
 
-A recipe is a profile measured on a DGX Spark and published on GitHub, in
-`config/recipes.json`. The page shows it with a blue *RECIPE* badge.
+A recipe is a profile measured on a DGX Spark. The public catalog lives in
+[mydgx-benchmarks](https://yadox666.github.io/mydgx-benchmarks/#recipes)
+(`recipes/recipes.json`). MyDGX no longer publishes that list. The page shows
+it with a blue *RECIPE* badge.
 
 - **Find recipes** lives in two places: as a tab in *Models*, next to
   *Explore Hugging Face*, and as a button next to *New profile*. Both read the
   current catalog from GitHub, and *Refresh from GitHub* reads it again on the
   spot. Without a connection they show the copy bundled with your MyDGX
-  version.
+  version, when that copy exists.
 - Each recipe has categories with the same badges as models: Text, Code,
   Vision, Embeddings, Image, Video and Voice / audio. The badges at the top
   filter the list by category. *Profiles* cards also show the categories of
@@ -297,9 +335,10 @@ When the catalog withdraws a recipe (the `retired` list), MyDGX deletes its
 profile at startup if it is neither loaded nor edited; downloaded models are
 kept. A withdrawn recipe you edited stays as a plain profile.
 
-New installations get the recipes from the local copy at startup. Change the
-catalog URL with `MYDGX_RECIPES_URL`; only `raw.githubusercontent.com` is
-accepted.
+Change the catalog URL with `MYDGX_RECIPES_URL`; only `raw.githubusercontent.com`
+is accepted. The default points at `yadox666/mydgx-benchmarks`. If GitHub does
+not answer, MyDGX uses `config/recipes.json` when that file is present in the
+installation.
 
 #### Image and video recipes
 
@@ -537,9 +576,10 @@ minutes even while the panel is closed.
 Important findings also reach *Notifications* as a single summarised alert.
 Critical findings notify immediately; warnings notify once they have stayed
 active for two minutes. A finding alerts again only if it gets worse or
-reappears after six hours. Memory saturation and model load failures are not
-duplicated, since they already have their own notification. The alert includes
-a button that opens the Health Center.
+reappears after six hours. Memory saturation, model load failures, and an
+outdated llama.cpp binary are not duplicated, since they already have their own
+notification. The alert includes a button that opens the Health Center (or
+System, when llama.cpp needs a manual update).
 Appearances, severity changes, and resolutions are recorded in *Logs*;
 resolutions remain visible for seven days. A reading the machine cannot obtain
 is shown as unknown, never as zero. Reading the journal depends on the
@@ -562,6 +602,19 @@ The **Platform** tab retains:
 - Platform, operating system, and installed versions: driver, CUDA, kernel, and
   runtimes.
 - Integrity of the kernel, DKMS, NVIDIA packages, and llama.cpp.
+- **llama.cpp engine**: if Health Center detects that the binary cannot load a
+  newer GGUF (unknown tokenizer or architecture), it notifies and proposes an
+  update. The update is manual from this card (with progress) and does not mark
+  the model as defective. Requires `ENABLE_SYSTEM_UPDATES=true` and the
+  confirmation `ACTUALIZAR LLAMA`.
+- **Managed vLLM**: in Profiles, engine `vllm` + *Managed (Docker)* runtime.
+  MyDGX starts a container from the recipe catalog (`config/vllm-recipes.json`:
+  Cyber-Frost NVFP4, Cyber-Frost NVFP4 + DFlash2, Qwen4 NVFP4, Nemotron NVFP4…),
+  publishes it on the gateway, and attributes CPU/GPU/RAM to the profile.
+  Stopping the profile stops the container. Weights can be installed first from
+  **Models → Hugging Face** (safetensors snapshot; Cyber-Frost also queues the
+  DFlash2 companion) or pulled by the container on start. An external endpoint
+  remains available if you already run vLLM yourself.
 - Managed services. Starting, stopping, or restarting requires
   `ENABLE_SERVICE_CONTROL=true` and confirmation.
 - APT updates and runtime repair. They require

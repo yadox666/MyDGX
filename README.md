@@ -475,6 +475,13 @@ isolated and with versioned tests per task type.
 
 Details in [Benchmarks](docs/en/benchmarks.md).
 
+The public catalog of those measurements lives in its own repository,
+[mydgx-benchmarks](https://github.com/yadox666/mydgx-benchmarks), and is
+published at [yadox666.github.io/mydgx-benchmarks](https://yadox666.github.io/mydgx-benchmarks/).
+Each card is the latest sanitized run of a model: score, speed, peak memory
+and, when it applies, cybersecurity, tool use and censorship. Sexual probe
+media is not included. That tree is not part of this repository.
+
 > **Which model should I use?** See the
 > **[ranking of supported and tested models on DGX Spark](docs/en/modelos-probados.md#text-model-ranking)**:
 > 47 text, voice, image and vision results measured on a real Spark, with
@@ -1071,6 +1078,7 @@ Full model in [Security](docs/en/seguridad.md).
 - [Model security: download checks, SUSPICIOUS mark and pinned templates](docs/en/seguridad-modelos.md)
 - [MyDGX assistant and its API](docs/en/asistente-mydgx.md)
 - [Reproducible benchmarks and API](docs/en/benchmarks.md)
+- [Community benchmark catalog](https://github.com/yadox666/mydgx-benchmarks) · [site](https://yadox666.github.io/mydgx-benchmarks/)
 - [OpenAI Gateway clients](docs/en/gateway-clientes.md)
 - [Gateway design decisions](docs/en/decisiones-gateway.md)
 - [Multimodal AI Lab](docs/en/laboratorio-ia.md)

@@ -202,6 +202,10 @@ export class TrayModel {
         this._configText = null;
         this._isRefreshing = false;
         this._lastConnectionState = null;
+        this._lastNotifiedConnectionState = null;
+        this._degradedSince = 0;
+        this._consecutiveDegradedPolls = 0;
+        this._expectSlowAPI = false;
         this._lastProfileJobPhase = null;
         this._observedProfileJobID = null;
         this._selectedEndpoints = new Map();
@@ -634,6 +638,10 @@ export class TrayModel {
         this.poweredOff = false;
         this.undeployed = false;
         this._lastConnectionState = null;
+        this._lastNotifiedConnectionState = null;
+        this._degradedSince = 0;
+        this._consecutiveDegradedPolls = 0;
+        this._expectSlowAPI = false;
         this.tunnelStateKnown = false;
         this._client?.abort();
         this._client = null;
@@ -709,10 +717,11 @@ export class TrayModel {
 
     async _clientFor(connection) {
         const key = await this._apiKey(connection);
-        const identity = JSON.stringify([Config.baseURL(connection), key, connection.caCertificatePath]);
+        const timeoutSeconds = this._expectSlowAPI ? 30 : 15;
+        const identity = JSON.stringify([Config.baseURL(connection), key, connection.caCertificatePath, timeoutSeconds]);
         if (!this._client || this._clientKey !== identity) {
             this._client?.abort();
-            this._client = new MyDGXClient(connection, key);
+            this._client = new MyDGXClient(connection, key, {timeoutSeconds});
             this._clientKey = identity;
         }
         return this._client;
@@ -769,11 +778,13 @@ export class TrayModel {
             }
             const suite = overview.benchmark_suite;
             if (isSuiteActive(suite)) {
+                this._expectSlowAPI = true;
                 this.statusMessage = suite.status === 'restoring'
                     ? _('Restaurando estado · Benchmarks')
                     : fmt(_('Ejecutando benchmarks · %d%%'), Math.round(suite.progress ?? 0));
                 this._setActivity(`${_('Suite de benchmarks')} · ${suite.message ?? ''}`);
             } else {
+                this._expectSlowAPI = false;
                 const route = this._activeTunnelEndpoints.get(connection.id)?.isPublic ? _('Internet') : _('LAN');
                 this.statusMessage = fmt(_('Conectado a %s · %s'), overview.host?.hostname ?? connection.alias, route);
                 if (this.machineActivity?.startsWith(_('Suite de benchmarks')))
@@ -804,8 +815,10 @@ export class TrayModel {
             this._notifyConnectionState(State.DISCONNECTED);
             return;
         }
-        if (error?.timeout && !(await this._sshIsUnavailable())) {
+        // GPU-heavy work often drops or stalls the API while SSH still answers; treat that as busy, not offline.
+        if ((error?.timeout || error?.transient) && !(await this._sshIsUnavailable())) {
             this.apiReachable = false;
+            this._expectSlowAPI = true;
             if (await this._remoteMemoryIsSaturated()) {
                 this.statusMessage = _('Spark saturado (memoria)');
                 this.lastError = _('El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI.');
@@ -2099,30 +2112,64 @@ export class TrayModel {
 
     _notifyConnectionState(state) {
         const previous = this._lastConnectionState;
-        if (previous === state)
-            return;
-        this._lastConnectionState = state;
         const alias = this.connection.alias;
+        if (previous === state) {
+            if (state !== State.CONNECTED) {
+                this._consecutiveDegradedPolls += 1;
+                this._announceDegradedIfSustained(state, alias);
+            }
+            return;
+        }
+        this._lastConnectionState = state;
         if (state === State.POWERED_OFF)
             Config.forgetSessionHostKeys(this.connection);
         if (previous === null) {
+            this._degradedSince = 0;
+            this._consecutiveDegradedPolls = 0;
             if (state === State.UNDEPLOYED) {
+                this._lastNotifiedConnectionState = state;
                 this._notify(_('MyDGX no desplegado'),
                     fmt(_('El túnel con %s funciona, pero la API MyDGX no responde.'), alias));
             } else if (state === State.POWERED_OFF) {
+                this._lastNotifiedConnectionState = state;
                 this._notify(_('Equipo apagado'), fmt(_('%s no responde por API ni SSH.'), alias));
             }
             return;
         }
+        if (state === State.CONNECTED) {
+            const shouldAnnounce = this._lastNotifiedConnectionState
+                && this._lastNotifiedConnectionState !== State.CONNECTED;
+            this._degradedSince = 0;
+            this._consecutiveDegradedPolls = 0;
+            if (!shouldAnnounce)
+                return;
+            this._lastNotifiedConnectionState = State.CONNECTED;
+            this._notify(_('Conexión restablecida'), fmt(_('MyDGX vuelve a responder en %s.'), alias));
+            return;
+        }
+        // Status text already shows the problem; wait out brief GPU/API stalls before notifying.
+        this._degradedSince = GLib.get_monotonic_time();
+        this._consecutiveDegradedPolls = 1;
+        this._announceDegradedIfSustained(state, alias);
+    }
+
+    _announceDegradedIfSustained(state, alias) {
+        if (this._lastNotifiedConnectionState === state)
+            return;
+        const sustained = this._consecutiveDegradedPolls >= 3
+            || (GLib.get_monotonic_time() - this._degradedSince) >= 45 * 1e6;
+        if (!sustained)
+            return;
+        this._lastNotifiedConnectionState = state;
         const messages = {
-            [State.CONNECTED]: [_('Conexión restablecida'), _('MyDGX vuelve a responder en %s.')],
             [State.DISCONNECTED]: [_('Equipo desconectado'), _('Se perdió o detuvo la conexión con %s.')],
             [State.UNDEPLOYED]: [_('MyDGX no desplegado'), _('El túnel con %s funciona, pero la API MyDGX no responde.')],
             [State.POWERED_OFF]: [_('Equipo apagado'), _('%s ha dejado de responder por API y SSH.')],
             [State.SATURATED]: [_('Spark saturado'), _('%s se está quedando sin memoria; para un modelo o cancela el trabajo de ComfyUI.')],
             [State.UNRESPONSIVE]: [_('MyDGX tarda en responder'), _('%s responde por SSH, pero la API de MyDGX no contesta a tiempo.')],
         };
-        const [title, body] = messages[state];
-        this._notify(title, fmt(body, alias));
+        const [title, body] = messages[state] ?? [];
+        if (title)
+            this._notify(title, fmt(body, alias));
     }
 }

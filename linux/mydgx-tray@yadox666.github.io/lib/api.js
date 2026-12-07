@@ -13,16 +13,33 @@ const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
 export class ApiError extends Error {
-    constructor(message, {status = 0, timeout = false, tls = false} = {}) {
+    constructor(message, {status = 0, timeout = false, transient = false, tls = false} = {}) {
         super(message);
         this.status = status;
         this.timeout = timeout;
+        this.transient = transient || timeout;
         this.tls = tls;
     }
 }
 
 function isTimeout(error) {
     return error instanceof GLib.Error && error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT);
+}
+
+function matchesIOError(error, name) {
+    const code = Gio.IOErrorEnum[name];
+    return code !== undefined && error.matches(Gio.IOErrorEnum, code);
+}
+
+function isTransient(error) {
+    if (!(error instanceof GLib.Error))
+        return false;
+    return isTimeout(error)
+        || matchesIOError(error, 'CONNECTION_CLOSED')
+        || matchesIOError(error, 'BROKEN_PIPE')
+        || matchesIOError(error, 'CONNECTION_REFUSED')
+        || matchesIOError(error, 'HOST_UNREACHABLE')
+        || matchesIOError(error, 'NETWORK_UNREACHABLE');
 }
 
 function isTLSFailure(error) {
@@ -47,10 +64,11 @@ function detailMessage(text, status) {
 }
 
 export class MyDGXClient {
-    constructor(connection, apiKey) {
+    constructor(connection, apiKey, {timeoutSeconds = 15} = {}) {
         this._base = baseURL(connection);
         this._apiKey = apiKey;
-        this._session = new Soup.Session({timeout: 15, user_agent: USER_AGENT});
+        this._timeoutSeconds = timeoutSeconds;
+        this._session = new Soup.Session({timeout: timeoutSeconds, user_agent: USER_AGENT});
         // Plain http (through the SSH tunnel) has no TLS to pin, so a stale CA path must not block it.
         const ca = this._base.startsWith('https:') ? expandHome(connection.caCertificatePath ?? '') : '';
         if (ca) {
@@ -81,7 +99,11 @@ export class MyDGXClient {
         try {
             bytes = await this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
         } catch (error) {
-            throw new ApiError(error.message, {timeout: isTimeout(error), tls: isTLSFailure(error)});
+            throw new ApiError(error.message, {
+                timeout: isTimeout(error),
+                transient: isTransient(error),
+                tls: isTLSFailure(error),
+            });
         }
         const text = decoder.decode(bytes.get_data() ?? new Uint8Array());
         const status = message.get_status();

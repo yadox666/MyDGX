@@ -87,22 +87,29 @@ already chosen a permission mode keeps it.
 
 The installation also connects Open WebUI's image generation to the gateway as
 `comfyui-image`, so the chat's image button uses the model chosen in
-**Engines → Image model** (Z-Image-Turbo by default). On an existing
+**Profiles → Image profile** (Z-Image-Turbo by default). On an existing
 installation, the deployment disables the old direct ComfyUI connection once,
 without deleting it, and marks `MYDGX_IMAGE_DEFAULTS`; image connections you
 added yourself are kept.
 The installer also enables Open WebUI's native video button and connects it to
 `comfyui-video` through the local gateway. **LTX-2.5 Distilled** is selected by
-default; the model chosen in **Engines → Video model** remains authoritative. Video
+default; the model chosen in **Profiles → Video profile** remains authoritative. Video
 jobs can take several minutes, so Open WebUI waits for up to 30 minutes. Existing
 video connections created by an administrator are preserved, and all standard local
 users receive permission to use this local connection. No external API key is needed.
 
 Both models also appear in the chat's model selector, named after the model chosen in
-Engines. If you pick the image model and write, the reply is the image. If you pick
+the image and video profiles. If you pick the image model and write, the reply is the image. If you pick
 the video model, the reply says it is generating and, when done, plays the video in
 the message; meanwhile the gateway keeps the connection open. The video only stays in
 the conversation; it is not saved in MyDGX or in ComfyUI's output folder.
+
+With **LTX-2.5 Distilled** or **MiniMax H3** (and user models based on them) you can
+also attach an image to the message and ask for it to be animated: the image is the
+first frame and the text describes the motion. With no text, a subtle motion with a
+slow camera push-in is applied. A portrait image gives a portrait video. The last
+image of the last message is used; it reaches ComfyUI as a temporary file that is
+deleted afterwards. Other video models reply that they don't animate images.
 
 The **MyDGX Laboratorio IA** OpenAPI connection remains available as an optional
 agent tool for starting a job, checking its progress and retrieving its result. It

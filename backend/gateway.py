@@ -1379,7 +1379,7 @@ async def resolve_route(requested: str, endpoint: str) -> tuple[str, dict[str, A
 _managed_video_tasks: dict[str, asyncio.Task[None]] = {}
 
 
-def start_managed_video(model: dict[str, Any], prompt: str) -> str:
+def start_managed_video(model: dict[str, Any], prompt: str, image: str = "") -> str:
     alias = str(model.get("model_alias") or model["model_ref"])
     job_id = db.create_job("multimodal.video", alias)
     task = asyncio.create_task(execute_video_job(
@@ -1388,6 +1388,7 @@ def start_managed_video(model: dict[str, Any], prompt: str) -> str:
             model=alias,
             task="video-generation",
             prompt=prompt,
+            data_url=image,
         ),
     ))
     _managed_video_tasks[job_id] = task
@@ -1443,6 +1444,21 @@ def chat_image_prompt(payload: dict[str, Any]) -> tuple[str, bool]:
     return "", False
 
 
+def chat_image_attachment(payload: dict[str, Any]) -> str:
+    """Data URL of the last image attached to the last user message, as Open WebUI sends uploads."""
+    for message in reversed(payload.get("messages") or []):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        images = [
+            str((part.get("image_url") or {}).get("url") or "")
+            for part in (content if isinstance(content, list) else [])
+            if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), dict)
+        ]
+        return images[-1] if images else ""
+    return ""
+
+
 def chat_completion_response(payload: dict[str, Any], model_alias: str, content: str) -> Response:
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -1487,6 +1503,7 @@ async def managed_comfyui_chat_response(model: dict[str, Any], payload: dict[str
 
 
 CHAT_VIDEO_KEEPALIVE_SECONDS = 15
+CHAT_ANIMATE_PROMPT = "Bring the image to life with natural, subtle motion and a slow camera push-in."
 
 
 def chat_video_content(result: dict[str, Any]) -> str | None:
@@ -1511,7 +1528,8 @@ async def managed_comfyui_video_chat_stream(model: dict[str, Any], request: Mult
         }) + "\n\n").encode()
 
     name = str(model.get("name") or alias)
-    yield chunk({"role": "assistant", "content": f"Generando el vídeo con {name}…\n\n"})
+    action = "Animando la imagen" if request.data_url else "Generando el vídeo"
+    yield chunk({"role": "assistant", "content": f"{action} con {name}…\n\n"})
     generation = asyncio.create_task(execute_multimodal_request(request, persist_output=False, keep_comfyui_output=True))
     try:
         # A clip takes minutes; comment lines keep the connection and any proxy in between open.
@@ -1536,9 +1554,14 @@ async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: di
     prompt, background_task = chat_image_prompt(payload)
     if background_task:
         return chat_completion_response(payload, alias, "{}")
-    if not prompt:
+    image = chat_image_attachment(payload)
+    if image and not image.startswith("data:"):
+        return openai_error("Adjunta la imagen al mensaje; no se descargan imágenes por URL", 400, "image_url_unsupported")
+    if not prompt and not image:
         return openai_error("Describe en el mensaje el vídeo que quieres", 400, "prompt_required")
-    request = MultimodalRunRequest(model=alias, task="video-generation", prompt=prompt)
+    request = MultimodalRunRequest(
+        model=alias, task="video-generation", prompt=prompt or CHAT_ANIMATE_PROMPT, data_url=image,
+    )
     if payload.get("stream"):
         return StreamingResponse(
             managed_comfyui_video_chat_stream(model, request), media_type="text/event-stream", headers=NO_BUFFERING,
@@ -1637,10 +1660,19 @@ async def managed_comfyui_response(
     if chat_films_video(model, endpoint):
         return await managed_comfyui_video_chat_response(model, payload)
     prompt = payload.get("prompt")
+    image = payload.get("image") if endpoint == "/v1/videos/generations" else None
+    if image is not None and not (isinstance(image, str) and image.startswith("data:image/")):
+        return openai_error("El campo image debe ser una imagen en data URL (PNG, JPEG o WebP)", 400, "invalid_image")
+    if image and prompt is None:
+        prompt = CHAT_ANIMATE_PROMPT
     if not isinstance(prompt, str) or not prompt.strip():
         return openai_error("El campo prompt es obligatorio", 400, "prompt_required")
     if endpoint == "/v1/videos/generations":
-        job_id = start_managed_video(model, prompt)
+        if image and not (model.get("comfyui") or {}).get("image_workflow"):
+            return openai_error(
+                "Este modelo de vídeo no anima imágenes; elige LTX-2.5 o MiniMax H3 en Perfiles", 400, "capability_not_supported",
+            )
+        job_id = start_managed_video(model, prompt, image or "")
         return JSONResponse(status_code=202, content=managed_video_payload(job_id))
     if endpoint != "/v1/images/generations":
         return openai_error(
@@ -1863,20 +1895,92 @@ def apply_grounding_prompt(model: dict[str, Any], endpoint: str, payload: dict[s
     return False
 
 
+# Open WebUI resends the whole thread. A MiniMax reply embeds the mp4 as a data URL, so the
+# next turn exceeds max_request_mb even though video chat reads only the last user message.
+CHAT_MEDIA_BODY_MAX_BYTES = 256 * 1024 * 1024
+_DATA_URL_RE = re.compile(
+    r"data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+"
+)
+
+
+def _scrub_data_urls(value: str, keep: str) -> str:
+    if keep and keep in value:
+        token = "\u0000mydgx-keep\u0000"
+        value = value.replace(keep, token, 1)
+        value = _DATA_URL_RE.sub("[media]", value)
+        return value.replace(token, keep, 1)
+    return _DATA_URL_RE.sub("[media]", value)
+
+
+def _scrub_node(node: Any, keep: str) -> None:
+    if isinstance(node, dict):
+        for key, value in list(node.items()):
+            if isinstance(value, str):
+                node[key] = _scrub_data_urls(value, keep)
+            else:
+                _scrub_node(value, keep)
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            if isinstance(value, str):
+                node[index] = _scrub_data_urls(value, keep)
+            else:
+                _scrub_node(value, keep)
+
+
+def last_user_image_data_url(messages: list[Any]) -> str:
+    last_user = None
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "user":
+            last_user = message
+    if not isinstance(last_user, dict):
+        return ""
+    content = last_user.get("content")
+    if not isinstance(content, list):
+        return ""
+    urls = [
+        str((part.get("image_url") or {}).get("url") or "")
+        for part in content
+        if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), dict)
+    ]
+    return urls[-1] if urls and urls[-1].startswith("data:") else ""
+
+
+def compact_chat_media(payload: dict[str, Any]) -> None:
+    """Drop data URLs from earlier turns. The last image on the last user message stays."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return
+    keep = last_user_image_data_url(messages)
+    last_index = None
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) and message.get("role") == "user":
+            last_index = index
+    for index, message in enumerate(messages):
+        _scrub_node(message, keep if index == last_index else "")
+    for key, value in list(payload.items()):
+        if key == "messages":
+            continue
+        if isinstance(value, str):
+            payload[key] = _scrub_data_urls(value, "")
+        else:
+            _scrub_node(value, "")
+
+
 async def proxy_openai_request(request: Request, endpoint: str) -> Response:
     if paused := benchmark_pause_response():
         return paused
     config = gateway_runtime_config()
     content_length = request.headers.get("content-length")
-    maximum = int(config["max_request_mb"]) * 1024 * 1024
+    configured = int(config["max_request_mb"]) * 1024 * 1024
+    ceiling = max(configured, CHAT_MEDIA_BODY_MAX_BYTES) if endpoint == "/v1/chat/completions" else configured
     if content_length:
         try:
-            if int(content_length) > maximum:
+            if int(content_length) > ceiling:
                 return openai_error("Solicitud demasiado grande", 413, "request_too_large")
         except ValueError:
             return openai_error("Content-Length inválido", 400, "invalid_content_length")
     body = await request.body()
-    if len(body) > maximum:
+    if len(body) > ceiling:
         return openai_error("Solicitud demasiado grande", 413, "request_too_large")
     try:
         payload = json.loads(body)
@@ -1884,11 +1988,22 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
         return openai_error("El cuerpo debe ser JSON válido", 400, "invalid_json")
     if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
         return openai_error("El campo model es obligatorio", 400, "model_required")
+    oversized = len(body) > configured
+    if oversized and endpoint == "/v1/chat/completions":
+        compact_chat_media(payload)
     route = await resolve_route(payload["model"], endpoint)
     if isinstance(route, JSONResponse):
         return route
     requested, model = route
     note_model(request, requested, model)
+    if oversized:
+        protocol = str(model.get("api_protocol") or "")
+        encoded = json.dumps(payload, ensure_ascii=False).encode()
+        keeps_upload = b"data:" in encoded and b";base64," in encoded
+        image_allowance = max(configured, int(settings.multimodal_max_upload_mb) * 2 * 1024 * 1024)
+        limit = image_allowance if protocol == "comfyui" and keeps_upload else configured
+        if protocol != "comfyui" or len(encoded) > limit:
+            return openai_error("Solicitud demasiado grande", 413, "request_too_large")
     if chat_redacts_text(model, endpoint):
         return await redaction_chat_response(model, payload)
     protocol = str(model.get("api_protocol") or "openai")

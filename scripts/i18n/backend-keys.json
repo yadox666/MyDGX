@@ -1372,7 +1372,7 @@
   "Metodología",
   "Solo se publican puntuaciones agregadas; ninguna respuesta del modelo sale del equipo.",
   "velocidad, latencia, estabilidad y fiabilidad medidas por MyDGX.",
-  "69 escenarios estándar, temperatura 0, semilla 42.",
+  "15 escenarios (short), temperatura 0, semilla 42.",
   "{0} preguntas fijas por semilla, temperatura 0, sin juez externo.",
   "El benchmark de ciberseguridad exige un endpoint loopback",
   "FAITH no está instalado en la revisión fijada",

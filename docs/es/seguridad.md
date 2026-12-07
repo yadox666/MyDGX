@@ -129,7 +129,7 @@ que la app no hereda el endurecimiento de `mydgx.service`, como `PrivateTmp`.
   fijadas al `uv.lock` de esa revisión. FAITH por commit, con dependencias
   fijadas, datasets en revisiones fijas y shims que bloquean su `sudo kill -9` a
   los procesos de la GPU. Open WebUI por versión, SearXNG por digest de imagen,
-  ComfyUI por commit y llama.cpp b12669 por commit verificado.
+  ComfyUI por commit y llama.cpp b13034 por commit verificado.
 
 ## Servicios multimodales
 

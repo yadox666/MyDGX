@@ -155,6 +155,12 @@ final class AppModel: ObservableObject {
         atPath: ConfigurationStore.fileURL.path
     )
     private var lastConnectionState: ConnectionState?
+    /// Last state that actually produced a user notification; avoids flap spam under GPU load.
+    private var lastNotifiedConnectionState: ConnectionState?
+    private var degradedSince: Date?
+    private var consecutiveDegradedPolls = 0
+    /// Benchmarks / heavy ComfyUI work: give the API longer before calling it unresponsive.
+    private var expectSlowAPI = false
     private var lastProfileJobPhase: ProfileJobPhase?
     private var observedProfileJobID: String?
     private var selectedSSHEndpoints: [String: SSHEndpoint] = [:]
@@ -526,7 +532,7 @@ final class AppModel: ObservableObject {
         profiles = []
         runtime = nil
         apiReachable = false
-        lastConnectionState = nil
+        clearConnectionStateTracking()
         let route = onLAN(target) ? String(localized: "en la red local") : String(localized: "por internet")
         statusMessage = String(localized: "\(target.alias) seleccionado (\(route))")
         AppNotifications.send(
@@ -585,8 +591,9 @@ final class AppModel: ObservableObject {
         tunnelStateKnown = true
         do {
             let client = try MyDGXClient(configuration: configuration)
-            async let overviewRequest = client.overview()
-            async let profilesRequest = client.profiles()
+            let apiTimeout: TimeInterval = expectSlowAPI ? 30 : 15
+            async let overviewRequest = client.overview(timeoutInterval: apiTimeout)
+            async let profilesRequest = client.profiles(timeoutInterval: apiTimeout)
             let (newOverview, profileResponse) = try await (overviewRequest, profilesRequest)
             await waitWhileMenuIsOpen()
             apiReachable = true
@@ -608,11 +615,13 @@ final class AppModel: ObservableObject {
                 notifyProfilePhase(.profileLoaded, profile: loadedProfile)
             }
             if let suite = newOverview.benchmarkSuite, suite.isActive {
+                expectSlowAPI = true
                 statusMessage = suite.status == "restoring"
                     ? String(localized: "Restaurando estado · Benchmarks")
                     : String(localized: "Ejecutando benchmarks · \(Int(suite.progress.rounded()))%")
                 machineActivity = "\(String(localized: "Suite de benchmarks")) · \(suite.message)"
             } else {
+                expectSlowAPI = false
                 let route = activeTunnelEndpoints[configuration.activeConnectionID]?.isPublic == true
                     ? String(localized: "Internet")
                     : String(localized: "LAN")
@@ -640,8 +649,10 @@ final class AppModel: ObservableObject {
                 notifyConnectionState(.disconnected)
                 return
             }
-            if (error as? URLError)?.code == .timedOut, !(await sshIsUnavailable()) {
+            // GPU-heavy work often drops or stalls the API while SSH still answers; treat that as busy, not offline.
+            if Self.isTransientAPIFailure(error), !(await sshIsUnavailable()) {
                 apiReachable = false
+                expectSlowAPI = true
                 if await remoteMemoryIsSaturated() {
                     statusMessage = String(localized: "Spark saturado (memoria)")
                     lastError = String(localized: "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI.")
@@ -716,6 +727,28 @@ final class AppModel: ObservableObject {
             .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
             .serverCertificateNotYetValid, .secureConnectionFailed, .cancelled,
         ].contains(code)
+    }
+
+    /// Timeouts and brief tunnel/API drops while the machine is still up (common under heavy GPU load).
+    private static func isTransientAPIFailure(_ error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        return [
+            .timedOut,
+            .networkConnectionLost,
+            .cannotConnectToHost,
+            .notConnectedToInternet,
+            .dnsLookupFailed,
+            .cannotFindHost,
+            .resourceUnavailable,
+        ].contains(code)
+    }
+
+    private func clearConnectionStateTracking() {
+        lastConnectionState = nil
+        lastNotifiedConnectionState = nil
+        degradedSince = nil
+        consecutiveDegradedPolls = 0
+        expectSlowAPI = false
     }
 
     private func refreshConnectionAvailability() async {
@@ -838,7 +871,7 @@ final class AppModel: ObservableObject {
         profiles = []
         runtime = nil
         apiReachable = false
-        lastConnectionState = nil
+        clearConnectionStateTracking()
         Task {
             await discardStaleTunnel(previous)
             requestRefresh()
@@ -856,7 +889,7 @@ final class AppModel: ObservableObject {
             overview = nil
             profiles = []
             runtime = nil
-            lastConnectionState = nil
+            clearConnectionStateTracking()
             connectionIssue = nil
             tunnelStateKnown = false
             requestRefresh()
@@ -891,7 +924,7 @@ final class AppModel: ObservableObject {
             profiles = []
             runtime = nil
             apiReachable = false
-            lastConnectionState = nil
+            clearConnectionStateTracking()
             tunnelStateKnown = false
             nextAutomaticReconnectAt = .distantPast
             requestRefresh()
@@ -1146,7 +1179,7 @@ final class AppModel: ObservableObject {
         profiles = []
         runtime = nil
         apiReachable = false
-        lastConnectionState = nil
+        clearConnectionStateTracking()
     }
 
     func setupDeploymentSource(for profile: ConnectionProfile) throws -> String {
@@ -1980,9 +2013,16 @@ final class AppModel: ObservableObject {
 
     private func notifyConnectionState(_ state: ConnectionState) {
         let previous = lastConnectionState
-        guard previous != state else { return }
-        lastConnectionState = state
         let alias = configuration.activeConnection.alias
+        if previous == state {
+            // Still degraded: the grace window may have elapsed since the first failure.
+            if state != .connected {
+                consecutiveDegradedPolls += 1
+                announceDegradedConnectionIfSustained(state, alias: alias)
+            }
+            return
+        }
+        lastConnectionState = state
         if state == .poweredOff, configuration.activeConnection.kind == .axforge {
             try? FileManager.default.removeItem(
                 at: SupportLayout.sessionKnownHosts(
@@ -1992,12 +2032,16 @@ final class AppModel: ObservableObject {
         }
 
         if previous == nil {
+            degradedSince = nil
+            consecutiveDegradedPolls = 0
             if state == .undeployed {
+                lastNotifiedConnectionState = state
                 AppNotifications.send(
                     title: String(localized: "MyDGX no desplegado"),
                     body: String(localized: "El túnel con \(alias) funciona, pero la API MyDGX no responde.")
                 )
             } else if state == .poweredOff {
+                lastNotifiedConnectionState = state
                 AppNotifications.send(
                     title: String(localized: "Equipo apagado"),
                     body: String(localized: "\(alias) no responde por API ni SSH.")
@@ -2006,12 +2050,35 @@ final class AppModel: ObservableObject {
             return
         }
 
-        switch state {
-        case .connected:
+        if state == .connected {
+            let shouldAnnounceRestore = lastNotifiedConnectionState != nil
+                && lastNotifiedConnectionState != .connected
+            degradedSince = nil
+            consecutiveDegradedPolls = 0
+            guard shouldAnnounceRestore else { return }
+            lastNotifiedConnectionState = .connected
             AppNotifications.send(
                 title: String(localized: "Conexión restablecida"),
                 body: String(localized: "MyDGX vuelve a responder en \(alias).")
             )
+            return
+        }
+
+        // Status text already shows the problem; wait out brief GPU/API stalls before notifying.
+        degradedSince = Date()
+        consecutiveDegradedPolls = 1
+        announceDegradedConnectionIfSustained(state, alias: alias)
+    }
+
+    private func announceDegradedConnectionIfSustained(_ state: ConnectionState, alias: String) {
+        guard lastNotifiedConnectionState != state else { return }
+        let sustained = consecutiveDegradedPolls >= 3
+            || Date().timeIntervalSince(degradedSince ?? .distantPast) >= 45
+        guard sustained else { return }
+        lastNotifiedConnectionState = state
+        switch state {
+        case .connected:
+            break
         case .disconnected:
             AppNotifications.send(
                 title: String(localized: "Equipo desconectado"),

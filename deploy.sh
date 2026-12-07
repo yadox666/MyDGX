@@ -10,7 +10,7 @@ ARTIFEX_ROOT="${ARTIFEX_ROOT:-$(dirname "$ROOT")/ARTIFEX}"
 CONNECTION_HELPER="$ARTIFEX_ROOT/gpu/scripts/gpu_connection.py"
 AXFORGE_ENV="${MYDGX_AXFORGE_ENV:-$ARTIFEX_ROOT/.env}"
 REMOTE_DIR="${MYDGX_REMOTE_DIR:-MyDGX-Dashboard}"
-LLAMA_CPP_REF="${MYDGX_LLAMA_CPP_REF:-b12669}"
+LLAMA_CPP_REF="${MYDGX_LLAMA_CPP_REF:-b13034}"
 FORCE_LLAMA_BUILD="${MYDGX_FORCE_LLAMA_CPP_BUILD:-0}"
 INSTALL_OLLAMA="${MYDGX_INSTALL_OLLAMA:-1}"
 OLLAMA_VERSION="${MYDGX_OLLAMA_VERSION:-}"
@@ -901,6 +901,7 @@ rsync -az --delete \
   --exclude='logs/' \
   --exclude='macos/MyDGXTray/.build/' \
   --exclude='macos/MyDGXTray/dist/' \
+  --exclude='community-benchmarks/' \
   -e "$rsync_ssh" \
   "$ROOT/" "$ssh_user@$host:$REMOTE_STAGE/"
 

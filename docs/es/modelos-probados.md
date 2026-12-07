@@ -150,7 +150,7 @@ una prueba manual en el mismo Spark y no son comparables con el ranking.
 
 | Modelo | Prueba manual | Tamaño | Parámetros | Cuantización | Requisitos |
 |---|---|:-:|---|:-:|---|
-| **[Inkling 2 Mini](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)** 🧠 👁️<br><sub>Agentes y programación; razona, usa herramientas y ve imágenes</sub> | 23,7 tok/s generando 700 tokens; pasa chat, herramientas, API de Anthropic, API Responses y visión a través del gateway | 27,8 GB | 26,4B · 3,4B activos (capas centrales ×3) | `Q8_0` | llama.cpp b12669 o posterior |
+| **[Inkling 2 Mini](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF)** 🧠 👁️<br><sub>Agentes y programación; razona, usa herramientas y ve imágenes</sub> | 23,7 tok/s generando 700 tokens; pasa chat, herramientas, API de Anthropic, API Responses y visión a través del gateway | 27,8 GB | 26,4B · 3,4B activos (capas centrales ×3) | `Q8_0` | llama.cpp b13034 o posterior |
 
 <sub>Inkling 2 Mini repite sus capas centrales tres veces por token, así que lee
 unos 5,4B de pesos por token: por eso no va más rápido que un MoE de 3B activos.
@@ -231,8 +231,9 @@ guardar un token en *Configuración* antes de descargarlo.</sub>
 - **Equipo:** NVIDIA DGX Spark con GB10 y 128 GB de memoria unificada (273 GB/s).
 - **Motores:** llama.cpp compilado para GB10 (sm_121) para los GGUF, Ollama para
   sus modelos, ComfyUI para imagen y los servicios locales de voz de MyDGX.
-  MyDGX usa llama.cpp **b12669** desde el 24 de noviembre de 2026; las medidas
-  anteriores se hicieron con v1.0.0. Qwen3.8-27B ya está medido con b12669, y
+  MyDGX usa llama.cpp **b13034** desde el 6 de diciembre de 2026 (pre-tokenizer
+  Qwen4); las medidas anteriores se hicieron con b12669 o v1.0.0. Qwen3.8-27B se
+  midió con b12669, y
   el resto se vuelve a medir automáticamente cuando se carga.
   Nemotron 3.5 Super VL NVFP4 se sirvió con vLLM 0.33 del contenedor NGC de
   NVIDIA `nvcr.io/nvidia/vllm:26.11-py3`, con la receta para DGX Spark de su

@@ -61,12 +61,24 @@ These profiles usually point to external local engines such as Whisper, Riva, NI
 or a compatible server. MyDGX includes a native adapter for its managed
 ComfyUI:
 
-- image through `comfyui-image`, with the model chosen in **Engines → Image
-  model**: Z-Image-Turbo by default, or Qwen-Image 2.1 Turbo, Qwen-Image 2.1
+- image through `comfyui-image`, with the model chosen in **Profiles → Image
+  profile**: Z-Image-Turbo by default, or Qwen-Image 2.1 Turbo, Qwen-Image 2.1
   Uncensored Omni (uncensored), MOSS-Image, FLUX 3 Klein and FLUX.1 Schnell FP8. Each one downloads from there with its
   pinned, verified files. If the chosen one is incomplete, FLUX.1 Schnell is
   used. Image editing always uses FLUX.1 Schnell;
-- Wan 2.1 T2V 1.3B for video through `comfyui-video`;
+- video through `comfyui-video`, with the model chosen in **Profiles → Video
+  profile**: LTX-2.5 Distilled by default, or MiniMax H3 · 10Eros-Max
+  (uncensored), Wan 2.2 T2V A14B and Wan 2.1 T2V 1.3B. LTX-2.5 and MiniMax H3
+  can also animate an image: the `image` field (PNG, JPEG or WebP data URL) on
+  `/v1/videos/generations`, or an image attached in the Open WebUI chat;
+- models added by users: **Add model** in those profiles, or **Add to image or
+  video profile** on a Hugging Face model's details in *Models*. You pick a
+  safetensors file from the repository and the base family (Z-Image,
+  Qwen-Image, MOSS-Image, FLUX 3, LTX-2.5 or MiniMax H3); MyDGX uses that
+  family's workflow, text encoder and VAE and only swaps the diffusion model.
+  The file is downloaded pinned to its revision and SHA-256 and also shows up in
+  *Models*. Ollama cannot generate images or video on Linux, so these models
+  only come from Hugging Face;
 - versioned workflows in `config/comfyui/`;
 - GB10-specific measures that disable pinned memory and cudaMalloc.
 

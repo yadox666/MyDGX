@@ -5,6 +5,7 @@
       "id": "ltx-2.5",
       "name": "LTX-2.5 Distilled",
       "workflow": "ltx-2.5-distilled-t2v-api.json",
+      "family": ["ltx-2", "ltx2", "ltx-video", "ltxv"],
       "license": "LTX-2 Community",
       "gated": true,
       "size_gb": 39.7,
@@ -50,12 +51,14 @@
           "folder": "latent_upscale_models",
           "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8"
         }
-      ]
+      ],
+      "image_workflow": "ltx-2.5-distilled-i2v-api.json"
     },
     {
       "id": "minimax-h3-10eros",
       "name": "MiniMax H3 · 10Eros-Max v1.0",
       "workflow": "minimax-h3-10eros-t2v-api.json",
+      "family": ["minimax-h3", "minimax_h3", "minimaxh3"],
       "license": "MiniMax H3 Community (excluye UE, Reino Unido, EE. UU. y Corea del Sur sin licencia aparte); codificador: solo uso personal",
       "uncensored": true,
       "size_gb": 52.1,
@@ -94,7 +97,8 @@
           "folder": "vae",
           "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
         }
-      ]
+      ],
+      "image_workflow": "minimax-h3-10eros-i2v-api.json"
     },
     {
       "id": "wan2.2-t2v-a14b",

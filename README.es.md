@@ -475,6 +475,13 @@ aislado y con pruebas versionadas por tipo de tarea.
 
 Detalle en [Benchmarks](docs/es/benchmarks.md).
 
+El catálogo público de esas medidas vive en su propio repositorio,
+[mydgx-benchmarks](https://github.com/yadox666/mydgx-benchmarks), y se publica en
+[yadox666.github.io/mydgx-benchmarks](https://yadox666.github.io/mydgx-benchmarks/).
+Cada ficha es el último run sanitizado de un modelo: score, velocidad, memoria
+pico y, cuando aplica, ciberseguridad, uso de herramientas y censura. No incluye
+el media de las sondas sexuales. Ese árbol no forma parte de este repositorio.
+
 > **¿Qué modelo uso?** Consulta el
 > **[ranking de modelos soportados y probados en DGX Spark](docs/es/modelos-probados.md#ranking-de-modelos-de-texto)**:
 > 47 resultados de texto, voz, imagen y visión medidos en un Spark real, con
@@ -1073,6 +1080,7 @@ Modelo completo en [Seguridad](docs/es/seguridad.md).
 - [Seguridad de los modelos: revisión de descargas, marca SOSPECHOSO y plantillas fijadas](docs/es/seguridad-modelos.md)
 - [Asistente MyDGX y su API](docs/es/asistente-mydgx.md)
 - [Benchmarks reproducibles y API](docs/es/benchmarks.md)
+- [Catálogo comunitario de benchmarks](https://github.com/yadox666/mydgx-benchmarks) · [sitio](https://yadox666.github.io/mydgx-benchmarks/)
 - [Clientes del Gateway OpenAI](docs/es/gateway-clientes.md)
 - [Decisiones de diseño del gateway](docs/es/decisiones-gateway.md)
 - [Laboratorio IA multimodal](docs/es/laboratorio-ia.md)

@@ -4,12 +4,14 @@ set -euo pipefail
 export PATH="/usr/local/cuda-13.0/bin:/usr/local/cuda-13/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 MODE="${1:---check}"
+# Built-in target for --update-llama; keep in sync with backend LLAMA_CPP_TARGET_REF.
+LLAMA_UPDATE_REF="${MYDGX_LLAMA_UPDATE_REF:-b13034}"
 CONFIG_FILE="/etc/mydgx/repair.env"
 configured_ref=""
 if [[ -r "$CONFIG_FILE" ]]; then
   configured_ref="$(sed -nE 's/^MYDGX_LLAMA_CPP_REF=([A-Za-z0-9._\/-]+)$/\1/p' "$CONFIG_FILE")"
 fi
-LLAMA_REF="${MYDGX_LLAMA_CPP_REF:-${configured_ref:-b12669}}"
+LLAMA_REF="${MYDGX_LLAMA_CPP_REF:-${configured_ref:-$LLAMA_UPDATE_REF}}"
 FORCE_LLAMA_BUILD="${MYDGX_FORCE_LLAMA_CPP_BUILD:-0}"
 CUDA_ARCH="${MYDGX_CUDA_ARCH:-121}"
 STATE_DIR="/var/lib/mydgx"
@@ -28,6 +30,18 @@ fail() {
   printf 'mydgx-repair: ERROR: %s\n' "$*" >&2
   exit 1
 }
+
+if [[ "$MODE" == "--update-llama" ]]; then
+  [[ "$EUID" -eq 0 ]] || fail "Actualizar llama.cpp requiere root."
+  LLAMA_REF="$LLAMA_UPDATE_REF"
+  FORCE_LLAMA_BUILD=1
+  install -d -m 0755 "$(dirname "$CONFIG_FILE")"
+  printf 'MYDGX_LLAMA_CPP_REF=%s\n' "$LLAMA_REF" >"$CONFIG_FILE.new"
+  chmod 0644 "$CONFIG_FILE.new"
+  mv -f "$CONFIG_FILE.new" "$CONFIG_FILE"
+  rm -f "$LLAMA_REF_STATE"
+  MODE="--repair"
+fi
 
 if [[ "$MODE" == "--drop-caches" ]]; then
   [[ "$EUID" -eq 0 ]] || fail "Vaciar la caché de páginas requiere root."
@@ -59,7 +73,7 @@ if [[ "$MODE" == "--purge-docker-logs" ]]; then
   exit 0
 fi
 
-[[ "$MODE" == "--check" || "$MODE" == "--repair" || "$MODE" == "--boot" ]] ||
+[[ "$MODE" == "--check" || "$MODE" == "--repair" || "$MODE" == "--boot" || "$MODE" == "--update-llama" ]] ||
   fail "Modo no permitido: $MODE"
 [[ "$LLAMA_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Revisión llama.cpp inválida."
 [[ "$FORCE_LLAMA_BUILD" =~ ^[01]$ ]] || fail "MYDGX_FORCE_LLAMA_CPP_BUILD debe valer 0 o 1."
@@ -193,6 +207,7 @@ if [[ "$MODE" != "--check" &&
   [[ -f "$LLAMA_REF_STATE" ]] && installed_ref="$(cat "$LLAMA_REF_STATE")"
   if [[ "$installed_ref" != "$LLAMA_REF" ]]; then
     case "$LLAMA_REF" in
+      b13034) expected_commit="04a0341f21138bd25e19bc04ecfd4df38dd0866f" ;;
       b12669) expected_commit="30ec35ae2e27f1eca486af02b9d3d53fa7a26950" ;;
       v1.0.0) expected_commit="b1b770d90d94cad9e9ea5b993bdbc383a522fb28" ;;
       b10679) expected_commit="50f068ffffc3e0e4c9c2e4139281c6075224f429" ;;

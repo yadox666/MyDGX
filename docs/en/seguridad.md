@@ -127,7 +127,7 @@ user's systemd (same user, no extra privileges), so the app does not inherit the
   to that revision's `uv.lock`. FAITH by commit, with pinned dependencies,
   datasets at fixed revisions and shims that block its `sudo kill -9` of GPU
   processes. Open WebUI by version, SearXNG by image digest,
-  ComfyUI by commit and llama.cpp b12669 by verified commit.
+  ComfyUI by commit and llama.cpp b13034 by verified commit.
 
 ## Multimodal services
 

@@ -16,16 +16,16 @@ final class MyDGXClient {
         session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
     }
 
-    func overview() async throws -> OverviewResponse {
-        try await request(path: "/api/overview")
+    func overview(timeoutInterval: TimeInterval = 15) async throws -> OverviewResponse {
+        try await request(path: "/api/overview", timeoutInterval: timeoutInterval)
     }
 
-    func profiles() async throws -> ProfilesResponse {
-        try await request(path: "/api/profiles")
+    func profiles(timeoutInterval: TimeInterval = 15) async throws -> ProfilesResponse {
+        try await request(path: "/api/profiles", timeoutInterval: timeoutInterval)
     }
 
-    func health() async throws {
-        let _: HealthResponse = try await request(path: "/api/health")
+    func health(timeoutInterval: TimeInterval = 15) async throws {
+        let _: HealthResponse = try await request(path: "/api/health", timeoutInterval: timeoutInterval)
     }
 
     func activate(profileID: String) async throws {
@@ -79,7 +79,8 @@ final class MyDGXClient {
     private func request<T: Decodable>(
         path: String,
         method: String = "GET",
-        body: Data? = nil
+        body: Data? = nil,
+        timeoutInterval: TimeInterval = 15
     ) async throws -> T {
         guard let baseURL = configuration.baseURL,
               let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
@@ -87,7 +88,7 @@ final class MyDGXClient {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 15
+        request.timeoutInterval = timeoutInterval
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("MyDGXTray", forHTTPHeaderField: "User-Agent")
         if let body {

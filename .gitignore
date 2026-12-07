@@ -43,3 +43,6 @@ outreach/
 .idea/
 .vscode/
 .cursor/
+
+# Catálogo público: repositorio aparte (yadox666/mydgx-benchmarks)
+community-benchmarks/

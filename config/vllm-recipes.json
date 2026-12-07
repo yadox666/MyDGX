@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "default_image": "vllm/vllm-openai:qwen4",
+  "recipes": [
+    {
+      "id": "cyber-frost-35b-nvfp4",
+      "name": "Cyber-Frost 35B NVFP4",
+      "description": {
+        "es": "Qwen4 MoE afinado a ciberseguridad en NVFP4 ModelOpt. Instalable desde Hugging Face (~47 GB). Para más velocidad en Spark usa la receta con DFlash2.",
+        "en": "Cyber-tuned Qwen4 MoE in ModelOpt NVFP4. Installable from Hugging Face (~47 GB). For more Spark throughput use the DFlash2 recipe."
+      },
+      "model_repo": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+      "served_model_name": "Cyber-Frost-35B-NVFP4",
+      "image": "vllm/vllm-openai:qwen4",
+      "task": "vision",
+      "port": 8001,
+      "estimated_memory_mb": 52000,
+      "gpu_memory_utilization": 0.85,
+      "max_model_len": 131072,
+      "max_num_seqs": 8,
+      "kv_cache_dtype": "fp8",
+      "trust_remote_code": true,
+      "tokenizer_mode": "qwen4",
+      "enable_prefix_caching": true,
+      "enable_auto_tool_choice": true,
+      "tool_call_parser": "qwen4",
+      "reasoning_parser": "qwen4",
+      "shm_size": "16g",
+      "companion_repos": ["Blackfrost-AI/Cyber-Frost-35B-DFlash2"],
+      "hf_install": {
+        "primary": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+        "notes": {
+          "es": "Descarga el snapshot completo desde Modelos → Hugging Face. El repo ya incluye dflash2/; el companion standalone es opcional si usas la receta con especulación.",
+          "en": "Download the full snapshot from Models → Hugging Face. The repo already bundles dflash2/; the standalone companion is optional when using the speculative recipe."
+        }
+      },
+      "extra_args": []
+    },
+    {
+      "id": "cyber-frost-35b-nvfp4-dflash2",
+      "name": "Cyber-Frost 35B NVFP4 + DFlash2",
+      "description": {
+        "es": "Misma base NVFP4 con decodificación especulativa DFlash2 (block-8). Mejor receta vLLM para Spark: instala el target (~47 GB) y el drafter (~754 MB) desde Hugging Face.",
+        "en": "Same NVFP4 target with DFlash2 speculative decoding (block-8). Best vLLM Spark recipe: install the target (~47 GB) and drafter (~754 MB) from Hugging Face."
+      },
+      "model_repo": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+      "served_model_name": "Cyber-Frost-35B-NVFP4",
+      "image": "vllm/vllm-openai:qwen4",
+      "task": "vision",
+      "port": 8003,
+      "estimated_memory_mb": 54000,
+      "gpu_memory_utilization": 0.85,
+      "max_model_len": 131072,
+      "max_num_seqs": 8,
+      "kv_cache_dtype": "fp8",
+      "trust_remote_code": true,
+      "tokenizer_mode": "qwen4",
+      "enable_prefix_caching": true,
+      "enable_auto_tool_choice": true,
+      "tool_call_parser": "qwen4",
+      "reasoning_parser": "qwen4",
+      "shm_size": "16g",
+      "companion_repos": ["Blackfrost-AI/Cyber-Frost-35B-DFlash2"],
+      "speculative": {
+        "method": "dflash",
+        "draft_model": "Blackfrost-AI/Cyber-Frost-35B-DFlash2",
+        "num_speculative_tokens": 8,
+        "kv_cache_dtype": "bf16"
+      },
+      "hf_install": {
+        "primary": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+        "companions": ["Blackfrost-AI/Cyber-Frost-35B-DFlash2"],
+        "notes": {
+          "es": "Desde Modelos → Hugging Face descarga Cyber-Frost-35B-NVFP4 (incluye dflash2/) y, si quieres el drafter como repo aparte, también Cyber-Frost-35B-DFlash2. Luego crea un perfil vLLM Gestionado con esta receta.",
+          "en": "From Models → Hugging Face download Cyber-Frost-35B-NVFP4 (bundles dflash2/) and optionally Cyber-Frost-35B-DFlash2 as a standalone drafter. Then create a managed vLLM profile with this recipe."
+        }
+      },
+      "extra_args": []
+    },
+    {
+      "id": "qwen4-35b-a3b-nvfp4",
+      "name": "Qwen4-35B-A3B NVFP4",
+      "description": {
+        "es": "Plantilla genérica Qwen4 35B MoE NVFP4 con parsers nativos de herramientas y razonamiento.",
+        "en": "Generic Qwen4 35B MoE NVFP4 template with native tool and reasoning parsers."
+      },
+      "model_repo": "Qwen/Qwen4-35B-A3B-NVFP4",
+      "served_model_name": "Qwen4-35B-A3B-NVFP4",
+      "image": "vllm/vllm-openai:qwen4",
+      "task": "vision",
+      "port": 8002,
+      "estimated_memory_mb": 48000,
+      "gpu_memory_utilization": 0.85,
+      "max_model_len": 131072,
+      "max_num_seqs": 8,
+      "kv_cache_dtype": "fp8",
+      "trust_remote_code": true,
+      "tokenizer_mode": "qwen4",
+      "enable_prefix_caching": true,
+      "enable_auto_tool_choice": true,
+      "tool_call_parser": "qwen4",
+      "reasoning_parser": "qwen4",
+      "shm_size": "16g",
+      "extra_args": []
+    },
+    {
+      "id": "nemotron-35-super-vl-nvfp4",
+      "name": "Nemotron 3.5 Super VL NVFP4",
+      "description": {
+        "es": "Nemotron Super VL 120B-A12B en NVFP4 con la imagen NGC de vLLM usada en las mediciones MyDGX.",
+        "en": "Nemotron Super VL 120B-A12B in NVFP4 with the NGC vLLM image used in MyDGX measurements."
+      },
+      "model_repo": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
+      "served_model_name": "nemotron-3.5-super-vl-nvfp4",
+      "image": "nvcr.io/nvidia/vllm:26.11-py3",
+      "task": "vision",
+      "port": 8000,
+      "estimated_memory_mb": 78000,
+      "gpu_memory_utilization": 0.9,
+      "max_model_len": 131072,
+      "max_num_seqs": 4,
+      "kv_cache_dtype": "fp8",
+      "trust_remote_code": true,
+      "tokenizer_mode": "",
+      "enable_prefix_caching": true,
+      "enable_auto_tool_choice": true,
+      "tool_call_parser": "",
+      "reasoning_parser": "",
+      "shm_size": "16g",
+      "extra_args": []
+    }
+  ]
+}

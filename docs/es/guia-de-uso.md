@@ -247,16 +247,54 @@ de descarga, plan de memoria y, si tiene, la app asociada.
   *Modelos*. Default no cuenta para el límite de cuatro cargados; cada modelo de
   chat o visión encendido en Quick ocupa una de esas cuatro plazas.
 
+### Perfiles de imagen y vídeo
+
+Arriba de la lista, en *Imagen y vídeo*, están el **Perfil de imagen** y el
+**Perfil de vídeo**. Son perfiles estáticos de ComfyUI: no se editan ni se
+borran y no cuentan para el límite de cuatro cargados. Cada uno lista sus
+modelos con su tamaño, tiempo por imagen o clip y licencia:
+
+- **Usar** elige el modelo que responde como `comfyui-image` o
+  `comfyui-video` en el gateway, Open WebUI y el Laboratorio IA. La elección se
+  guarda en la base de datos y se mantiene tras reiniciar o apagar el DGX; al
+  arrancar ComfyUI, MyDGX lo precarga si cabe en memoria.
+- **Descargar** baja los archivos fijados de un modelo del catálogo.
+- **Liberar memoria** descarga de ComfyUI todos sus modelos.
+- **Añadir modelo** abre el diálogo para traer un modelo de Hugging Face. También
+  se abre desde *Modelos*, en la ficha de un repositorio de imagen o vídeo
+  (**Añadir a perfil de imagen o vídeo**) o con el botón de lista de un modelo
+  de imagen o vídeo ya descargado. Se elige:
+  - un archivo safetensors único del repositorio con SHA-256 publicado; los
+    modelos en varios archivos o en formato diffusers no se admiten;
+  - la **familia base**: Z-Image, Qwen-Image, MOSS-Image, FLUX 3, LTX-2.5 o
+    MiniMax H3. MyDGX la sugiere a partir de `base_model` y las etiquetas del
+    repositorio. Se usa el workflow, el codificador de texto y el VAE de esa
+    familia, y solo cambia el modelo de difusión. Si la familia no es la del
+    modelo original, ComfyUI fallará al cargarlo. Wan 2.2 no sirve de base
+    porque usa dos modelos de difusión;
+  - el nombre, si es sin censura y, en las familias con programador de pasos,
+    los pasos: los turbo usan pocos y un modelo sin destilar suele necesitar
+    20-30.
+
+  El archivo se descarga fijado a su revisión y SHA-256 en la caché de Hugging
+  Face, aparece en *Modelos* y se enlaza en ComfyUI. Los modelos añadidos llevan
+  la etiqueta *Añadido* y se pueden quitar con la papelera si no están en uso:
+  se borra su enlace en ComfyUI y la copia sigue en *Modelos*. Ollama no genera
+  imágenes ni vídeo en Linux, así que estos modelos solo llegan desde Hugging
+  Face.
+
 ### Recetas
 
-Una receta es un perfil medido en un DGX Spark y publicado en GitHub, en
-`config/recipes.json`. En la página se muestra con un badge azul *RECIPE*.
+Una receta es un perfil medido en un DGX Spark. El catálogo público está en
+[mydgx-benchmarks](https://yadox666.github.io/mydgx-benchmarks/#recipes)
+(`recipes/recipes.json`). MyDGX ya no publica esa lista. En la página se
+muestra con un badge azul *RECIPE*.
 
 - **Buscar recetas** está en dos sitios: como pestaña en *Modelos*, junto a
   *Explorar Hugging Face*, y como botón junto a *Nuevo perfil*. Ambos leen el
   catálogo actual de GitHub, y *Actualizar desde GitHub* lo vuelve a leer en
   el momento.
-  Si no hay conexión, muestran la copia incluida en tu versión de MyDGX.
+  Si no hay conexión, muestran la copia incluida en tu versión de MyDGX, si esa copia existe.
 - Cada receta tiene categorías con los mismos badges que los modelos: Texto,
   Código, Visión, Embeddings, Imagen, Vídeo y Voz / audio. Los badges de
   arriba filtran la lista por categoría. Las tarjetas de *Perfiles* muestran
@@ -298,9 +336,10 @@ Cuando el catálogo retira una receta (lista `retired`), MyDGX borra al arrancar
 su perfil si no está cargado ni editado; los modelos descargados se conservan.
 Una receta retirada que hayas editado se queda como perfil normal.
 
-Las instalaciones nuevas reciben las recetas de la copia local al arrancar.
 La URL del catálogo se cambia con `MYDGX_RECIPES_URL` y solo se acepta
-`raw.githubusercontent.com`.
+`raw.githubusercontent.com`. Por defecto apunta a
+`yadox666/mydgx-benchmarks`. Si GitHub no responde, MyDGX usa
+`config/recipes.json` cuando ese archivo está en la instalación.
 
 #### Recetas de imagen y vídeo
 
@@ -545,9 +584,10 @@ plano cada cinco minutos aunque el panel esté cerrado.
 Los hallazgos importantes llegan además a *Notificaciones* como un único aviso
 resumido. Los críticos se notifican al momento; las advertencias, si siguen
 activas dos minutos. Cada hallazgo vuelve a avisar solo si empeora o si
-reaparece pasadas seis horas. La memoria saturada y los fallos al cargar modelos
-no se duplican, porque ya tienen su propia notificación. El aviso incluye un
-botón para abrir el Health Center.
+reaparece pasadas seis horas. La memoria saturada, los fallos al cargar modelos y
+un llama.cpp demasiado antiguo no se duplican, porque ya tienen su propia
+notificación. El aviso incluye un botón para abrir el Health Center (o Sistema,
+si hay que actualizar llama.cpp).
 Las apariciones, cambios de severidad y resoluciones se registran en *Logs*; las
 resoluciones permanecen visibles siete días. Una lectura que el equipo no puede
 obtener se muestra como desconocida, nunca como cero. Leer el journal depende de
@@ -570,6 +610,19 @@ La pestaña **Plataforma** mantiene:
 - Plataforma, sistema operativo y versiones instaladas: driver, CUDA, kernel y
   runtimes.
 - Integridad de kernel, DKMS, paquetes NVIDIA y llama.cpp.
+- **Motor llama.cpp**: si Health Center detecta que el binario no reconoce un
+  GGUF reciente (tokenizador o arquitectura desconocidos), avisa y propone
+  actualizar. La actualización es manual desde esta tarjeta (progreso incluido);
+  no marca el modelo como defectuoso. Requiere `ENABLE_SYSTEM_UPDATES=true` y la
+  confirmación `ACTUALIZAR LLAMA`.
+- **vLLM gestionado**: en Perfiles, motor `vllm` + runtime *Gestionado (Docker)*.
+  MyDGX arranca un contenedor con la receta (`config/vllm-recipes.json`: Cyber-Frost
+  NVFP4, Cyber-Frost NVFP4 + DFlash2, Qwen4 NVFP4, Nemotron NVFP4…), lo publica en
+  el gateway y atribuye CPU/GPU/RAM al perfil. Detener el perfil detiene el
+  contenedor. Los pesos se pueden instalar antes desde **Modelos → Hugging Face**
+  (snapshot safetensors; en Cyber-Frost también se encola el companion DFlash2) o
+  dejar que el contenedor los baje al arrancar. Sigue siendo posible usar un
+  endpoint externo si ya tienes vLLM en marcha.
 - Servicios administrados. Arrancar, parar o reiniciar requiere
   `ENABLE_SERVICE_CONTROL=true` y confirmación.
 - Actualizaciones APT y reparación del runtime. Requieren

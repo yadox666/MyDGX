@@ -664,8 +664,10 @@ const MODEL_GLOSSARY: ModelGlossaryEntry[] = [
   { id: "gsq-rco", term: "GSQ / RCO", summary: t("Técnicas de cuantización y selección de expertos. GSQ comprime pesos; RCO elige qué expertos conservar bajo un límite exacto."), category: "Arquitectura y velocidad", patterns: [/\bgsq\b/i, /\brco\b/i] },
   { id: "engram", term: t("Engram"), summary: t("Grandes tablas de memoria consultadas por token. Pueden permanecer en un NVMe rápido mediante mmap y no ocupar toda la RAM."), category: "Arquitectura y velocidad", patterns: [/\bengram\b/i, /\.v41rows\b/i] },
   { id: "mtp", term: t("MTP · Multi-Token Prediction"), summary: t("Capas extra que proponen varios tokens por adelantado; el modelo los valida y la generación se acelera. Pueden venir dentro del GGUF o en un archivo aparte (mtp-*.gguf) que se descarga junto al modelo. MyDGX lo detecta y lo activa en el perfil; si falta el archivo, arranca sin él."), category: "Arquitectura y velocidad", patterns: [/\bmtp\b/i, /multi.token.prediction/i, /\bnextn\b/i] },
-  { id: "speculative", term: t("Speculative decoding"), summary: t("Un modelo pequeño propone tokens y el principal los valida. Puede aumentar bastante la velocidad."), category: "Arquitectura y velocidad", patterns: [/speculative/i, /\bdraft(?: model)?\b/i, /\bdspark\b/i, /\bdflash\d*\b/i, /\beagle\d?\b/i] },
+  { id: "speculative", term: t("Speculative decoding"), summary: t("Un modelo pequeño propone tokens y el principal los valida. Puede aumentar bastante la velocidad."), category: "Arquitectura y velocidad", patterns: [/speculative/i, /\bdraft(?: model)?\b/i, /\bdspark\b/i, /\beagle\d?\b/i] },
   { id: "drafter", term: t("Drafter · modelo borrador"), summary: t("El modelo pequeño que propone tokens en la decodificación especulativa. Puede ser un archivo aparte (mtp-*.gguf, DFlash, EAGLE3 o un modelo pequeño de la misma familia) o venir dentro del GGUF. Debe compartir vocabulario con el modelo principal, y los MTP solo sirven para el modelo con el que se entrenaron. Ocupa algo de memoria extra. En llama.cpp, el MTP funciona junto a la visión (mmproj); los demás drafters, solo sin ella."), category: "Arquitectura y velocidad", patterns: [/\bdrafters?\b/i, /draft.?model/i, /modelo.borrador/i] },
+  { id: "dflash", term: "DFlash", summary: t("Drafter de decodificación especulativa: un modelo pequeño propone tokens y el principal los valida. Vive en un GGUF dflash-*.gguf, una carpeta dflash o un repo aparte. Debe compartir vocabulario con el modelo; en llama.cpp no se usa junto a visión (mmproj)."), category: "Arquitectura y velocidad", patterns: [/\bdflash\b/i, /\bd-flash\b/i] },
+  { id: "dflash2", term: "DFlash2", summary: t("Segunda generación de DFlash. En vLLM suele ir como companion (carpeta dflash2/ o un repo tipo Cyber-Frost-35B-DFlash2) con 8 tokens especulativos. En GGUF aparece en el nombre (DFlash2-Q8_0). No es el modelo de chat y no se combina con MTP."), category: "Arquitectura y velocidad", patterns: [/\bdflash2\b/i, /\bd-flash-?2\b/i] },
   { id: "gqa", term: "GQA / MQA", summary: t("Reduce el coste de atención y de la caché KV. Ayuda especialmente con contextos largos."), category: "Arquitectura y velocidad", patterns: [/\bgqa\b/i, /\bmqa\b/i, /grouped.query/i] },
   { id: "flash-attention", term: t("Flash Attention"), summary: t("Implementación de atención más rápida y eficiente en memoria cuando el runtime y la GPU la soportan."), category: "Arquitectura y velocidad", patterns: [/flash.?attention/i, /\bfa2\b/i, /\bfa3\b/i] },
   { id: "flash-line", term: t("Flash · nombre de familia"), summary: t("Etiqueta comercial, no técnica: suele indicar la variante rápida y barata de una familia, a menudo un MoE con pocos parámetros activos. No tiene relación con Flash Attention; compara tamaño, parámetros activos y benchmarks."), category: "Arquitectura y velocidad", patterns: [/[-_.]flash\b(?![-_ ]?att)/i] },
@@ -1670,6 +1672,7 @@ function QuickStartButton({ label, availability, defaultContext, busy, pending, 
   const memoryLimited = availability?.spare_mb != null && (availability.fits || availability.spare_mb < 0);
   const fits = !availability || (memoryLimited ? (availability.spare_mb ?? 0) - delta >= 0 : availability.fits);
   const slider = range && <label className="quick-context-slider" title={t("Contexto al encender: {context} tokens{memory}. Va del mínimo de los agentes de código al máximo del autor o del GGUF", { context: context.toLocaleString(locale), memory: memoryAt(context) ? t(" · ~{gb} GB", { gb: (memoryAt(context) / 1024).toFixed(1) }) : "" })}>
+    <em>{t("Contexto")}</em>
     <input
       type="range"
       min={range.context_min}
@@ -1688,11 +1691,11 @@ function QuickStartButton({ label, availability, defaultContext, busy, pending, 
   </label>;
   if (!fits) {
     const reason = memoryLimited && availability?.fits ? t("Con este contexto no cabe junto a lo que ya está cargado") : availability?.reason;
-    return <>{slider}<button className="button secondary compact no-fit" disabled title={reason || t("No cabe junto a lo que ya está cargado")} aria-label={t("{label} no cabe ahora", { label: label })}><Play size={13} />{" "}{t("No cabe ahora")}</button></>;
+    return <>{slider}{slider ? <span className="lc-actions-spacer" /> : null}<button className="button secondary compact no-fit" disabled title={reason || t("No cabe junto a lo que ya está cargado")} aria-label={t("{label} no cabe ahora", { label: label })}><Play size={13} />{" "}{t("No cabe ahora")}</button></>;
   }
   const incremental = (availability?.incremental_mb ?? 0) + delta;
   const extra = incremental > 0 ? t(" · ocupará unos {toFixed} GB", { toFixed: (incremental / 1024).toFixed(1) }) : "";
-  return <>{slider}<button className="button primary compact" disabled={busy} onClick={() => onStart(chosen != null && chosen !== initial ? chosen : undefined)} title={`${title}${extra}`} aria-label={t("Encender {label}", { label: label })}><Play className={pending ? "spin" : ""} size={13} /> {pending ? t("Encendiendo…") : t("Encender")}</button></>;
+  return <>{slider}{slider ? <span className="lc-actions-spacer" /> : null}<button className="button primary compact" disabled={busy} onClick={() => onStart(chosen != null && chosen !== initial ? chosen : undefined)} title={`${title}${extra}`} aria-label={t("Encender {label}", { label: label })}><Play className={pending ? "spin" : ""} size={13} /> {pending ? t("Encendiendo…") : t("Encender")}</button></>;
 }
 
 type Job = {
@@ -3020,12 +3023,13 @@ function SpecialtyBadges({ ids }: { ids: string[] }) {
 }
 
 function ModelSpecialtyField({
-  source, sourceId, evidence, compact = false, draft, onDraft, suggested,
+  source, sourceId, evidence, compact = false, inline = false, draft, onDraft, suggested,
 }: {
   source: string;
   sourceId: string;
   evidence: string;
   compact?: boolean;
+  inline?: boolean;
   draft?: string[] | null;
   onDraft?: (value: string[]) => void;
   suggested?: string[];
@@ -3055,19 +3059,34 @@ function ModelSpecialtyField({
     : (suggested?.length ? t("Según la ficha del modelo") : (inferred.length ? t("Detectado por el nombre") : ""));
 
   if (!key || (!loaded && !inferred.length && !controlled)) return null;
-  if (!controlled && known && !editing) {
+
+  const startEdit = () => { setChoice(known ?? inferred); setNote(""); setEditing(true); };
+  const cancelEdit = () => { setChoice(saved ?? inferred); setEditing(false); setNote(""); };
+  const chip = inline && !controlled ? <span className="specialty-inline">
+    {known ? <SpecialtyBadges ids={known} /> : null}
+    <button
+      type="button"
+      className={`icon-button specialty-edit${editing ? " is-active" : ""}`}
+      aria-label={t("Editar")}
+      title={originLabel || (known ? t("Editar") : t("¿Para qué es este modelo?"))}
+      onClick={() => editing ? cancelEdit() : startEdit()}
+    ><Pencil size={13} /></button>
+  </span> : null;
+
+  if (inline && !controlled && !editing) return chip;
+  if (!inline && !controlled && known && !editing) {
     return <div className="specialty-field">
       <div className="specialty-field-head">
         <SpecialtyBadges ids={known} />
         {originLabel && <small>{originLabel}</small>}
-        <button type="button" className="button secondary compact" onClick={() => { setChoice(known); setNote(""); setEditing(true); }}>{t("Cambiar")}</button>
+        <button type="button" className="button secondary compact" onClick={startEdit}>{t("Cambiar")}</button>
       </div>
     </div>;
   }
-  if (!controlled && !known && compact && !editing) {
+  if (!inline && !controlled && !known && compact && !editing) {
     return <div className="specialty-field is-asking">
       <div className="specialty-field-head">
-        <button type="button" className="button secondary compact" onClick={() => setEditing(true)}>{t("¿Para qué es este modelo?")}</button>
+        <button type="button" className="button secondary compact" onClick={startEdit}>{t("¿Para qué es este modelo?")}</button>
         <small>{t("No se distingue por el nombre ni por la ficha. Elige una o varias categorías.")}</small>
       </div>
     </div>;
@@ -3088,7 +3107,7 @@ function ModelSpecialtyField({
     }
   }
 
-  return <div className={`specialty-field${known ? "" : " is-asking"}`}>
+  const editor = <div className={`specialty-field${known ? "" : " is-asking"}`}>
     <div className="specialty-field-head">
       <strong>{known ? t("Categorías") : t("¿Para qué es este modelo?")}</strong>
       <small>{known ? t("Marca una o varias. Chat general = sin especialidad concreta.") : t("No se distingue por el nombre ni por la ficha. Elige una o varias categorías.")}</small>
@@ -3104,11 +3123,12 @@ function ModelSpecialtyField({
     />
     {!controlled && <div className="specialty-actions">
       <button type="button" className="button primary compact" disabled={saving || !selected.length} onClick={() => void persist(selected)}>{saving ? t("Guardando…") : t("Guardar categorías")}</button>
-      {(editing || Boolean(saved)) && <button type="button" className="button secondary compact" disabled={saving} onClick={() => { setChoice(saved ?? inferred); setEditing(false); setNote(""); }}>{t("Cancelar")}</button>}
+      {(editing || Boolean(saved)) && <button type="button" className="button secondary compact" disabled={saving} onClick={cancelEdit}>{t("Cancelar")}</button>}
       {Boolean(saved) && <button type="button" className="button secondary compact" disabled={saving} onClick={() => void persist([])}>{t("Quitar elección")}</button>}
       {note && <small>{note}</small>}
     </div>}
   </div>;
+  return inline && !controlled ? <>{chip}{editor}</> : editor;
 }
 
 function CategoryBadges({ categories }: { categories: ModelCategoryKey[] }) {
@@ -3163,7 +3183,7 @@ function HuggingFaceIcon({ size = 26 }: { size?: number }) {
 }
 
 function LocalModelCard({
-  source, name, path, loaded, assistant, badges, specs, meta, size, total, estimated, memory, actions, extra, categoryHint, category: fixedCategory, categoryKey, suggestedSpecialties, benchmark,
+  source, name, path, loaded, assistant, badges, specs, meta, size, total, estimated, memory, actions, extra, help, categoryHint, category: fixedCategory, categoryKey, suggestedSpecialties, benchmark,
 }: {
   source: "ollama" | "huggingface" | "runtime" | "service";
   name: string;
@@ -3179,6 +3199,7 @@ function LocalModelCard({
   memory?: MemoryEstimate | null;
   actions?: ReactNode;
   extra?: ReactNode;
+  help?: ReactNode;
   categoryHint: string;
   category?: { label: string; icon: typeof Gauge; color: string };
   categoryKey?: ModelCategoryKey;
@@ -3186,18 +3207,24 @@ function LocalModelCard({
   benchmark?: ModelBenchmarkView;
 }) {
   const [benchmarkKey, setBenchmarkKey] = useState("");
-  const { assignments: specialtyAssignments } = useModelSpecialties();
   const specialtySource = source === "ollama" || (source === "runtime" && !(path || "").includes("/")) ? "ollama" : "huggingface";
   const resolvedCategoryKey = categoryKey ?? localModelCategoryKey(categoryHint);
-  const specialtyIds = !fixedCategory && ["text", "code", "vision"].includes(resolvedCategoryKey)
-    ? displaySpecialties(specialtyAssignments, specialtySource, path || name, categoryHint, suggestedSpecialties)
-    : [];
   const category = fixedCategory ?? MODEL_CATEGORIES[resolvedCategoryKey];
   const CategoryIcon = category.icon;
   const visible = specs.filter((spec) => spec.value !== undefined && spec.value !== null && String(spec.value).trim() !== "");
   const result = benchmark?.results.find((item) => benchmarkResultKey(item.run) === benchmarkKey) ?? benchmark?.results[0];
   const resultColor = result ? benchmarkCategory(result.modality).color : category.color;
   const resultScore = result ? Number(result.run.score ?? result.run.summary.score ?? 0) : 0;
+  const specialtyField = !fixedCategory && ["text", "code", "vision"].includes(resolvedCategoryKey)
+    ? <ModelSpecialtyField
+        compact
+        inline
+        source={specialtySource}
+        sourceId={path || name}
+        evidence={categoryHint}
+        suggested={suggestedSpecialties}
+      />
+    : null;
   return <Card className={`local-card ${loaded ? "is-loaded" : "is-unloaded"} ${assistant ? "is-assistant" : ""} ${result ? "has-benchmark" : ""}`}>
     <div className={`lc-head ${result ? "has-benchmark" : ""}`} style={{ "--category": category.color, "--benchmark": resultColor } as CSSProperties}>
       <div className={`lc-icon ${source}`}>
@@ -3215,7 +3242,7 @@ function LocalModelCard({
         <div className="lc-tags">
           <span className="lc-tag category"><CategoryIcon size={11} /> {category.label}</span>
           <span className="lc-tag">{source === "huggingface" ? t("Hugging Face") : source === "ollama" ? t("Ollama") : source === "service" ? t("Servicio Docker") : t("Runtime")}</span>
-          {specialtyIds.length > 0 && <SpecialtyBadges ids={specialtyIds} />}
+          {!result && specialtyField}
           {meta && <span className="lc-meta">{meta}</span>}
         </div>
       </div>
@@ -3236,18 +3263,12 @@ function LocalModelCard({
         <strong>{result.run.valid ? Math.round(resultScore) : "—"}</strong><small>/100</small>
       </div>}
     </div>
-    {benchmark && result && <ModelBenchmarkPanel benchmark={benchmark} current={result} onSelect={setBenchmarkKey} />}
-    {visible.length > 0 && <dl className="lc-specs">
+    {benchmark && result && <ModelBenchmarkPanel benchmark={benchmark} current={result} onSelect={setBenchmarkKey} specialty={specialtyField} />}
+    {(visible.length > 0 || help) && <dl className="lc-specs">
       {visible.map((spec) => <span key={spec.label}><dt>{spec.label}</dt><dd title={spec.title || String(spec.value)}>{spec.value}</dd></span>)}
+      {help && <span className="lc-specs-help">{help}</span>}
     </dl>}
     {extra}
-    {!fixedCategory && ["text", "code", "vision"].includes(resolvedCategoryKey) && <ModelSpecialtyField
-      compact
-      source={source === "ollama" || (source === "runtime" && !(path || "").includes("/")) ? "ollama" : "huggingface"}
-      sourceId={path || name}
-      evidence={categoryHint}
-      suggested={suggestedSpecialties}
-    />}
     {actions && <div className="lc-actions">{actions}</div>}
   </Card>;
 }
@@ -6346,7 +6367,7 @@ function ModelsView({
                 size={model.size}
                 total={totalMemory}
                 estimated
-                actions={<ModelTermsButton text={`${model.name} ${model.model_id} ${model.engine} ${model.runtime}`} label={model.name} onOpen={setGlossaryRequest} />}
+                help={<ModelTermsButton text={`${model.name} ${model.model_id} ${model.engine} ${model.runtime}`} label={model.name} onOpen={setGlossaryRequest} />}
               />
             ))}
             {(models?.ollama ?? []).filter((model) => isActiveOllama(model) === loadedGroup && matchesLocalFilter("ollama", model) && localCategoryLabel("ollama", model) === category.sourceLabel).map((model) => {
@@ -6368,7 +6389,7 @@ function ModelsView({
                     {loadedBy.filter((owner) => owner !== "Ollama").map((owner) => <span className={`badge runtime ${owner === "Quick" ? "quick" : ""}`} key={owner}>{owner}</span>)}
                     {Boolean(model.assistant) && <span className="badge assistant"><Bot size={11} />{" "}{t("Chatbot")}</span>}
                     {Boolean(model.assistant) && !loaded && <span className="badge" title={t("Ollama lo carga con el primer mensaje del chat y lo libera tras unos minutos sin uso; ahora no ocupa memoria")}>{t("En espera · no está en memoria")}</span>}
-                    {Boolean(model.persistent) && <span className="badge">{t("Default")}</span>}
+                    {Boolean(model.persistent) && <span className="badge">{t("Arrancar por defecto")}</span>}
                     <UncensoredBadge name={name} />
                     {model.health ? <ModelHealthBadge health={model.health as ModelHealth} /> : null}
                   </>}
@@ -6385,12 +6406,12 @@ function ModelsView({
                   size={Number(model.size)}
                   total={totalMemory}
                   memory={model.memory_estimate as MemoryEstimate | null | undefined}
+                  help={<ModelTermsButton text={`${name} ${JSON.stringify(details)}`} label={name} onOpen={setGlossaryRequest} />}
                   actions={<>
                     <label className="persistence-toggle" title={t("Incluir en el perfil Default, que arranca siempre con MyDGX")}>
                       <input type="checkbox" checked={Boolean(model.persistent)} onChange={(event) => void togglePersistence("ollama", name, event.target.checked)} />
-                      <span>{t("Default")}</span>
+                      <span>{t("Arrancar por defecto")}</span>
                     </label>
-                    <ModelTermsButton text={`${name} ${JSON.stringify(details)}`} label={name} onOpen={setGlossaryRequest} />
                     <span className="lc-actions-spacer" />
                     {model.quick
                       ? <button className="button danger compact" disabled={quickBusy !== null} onClick={() => void quickModel("ollama", name, false)} aria-label={t("Apagar {name}", { name: name })}><Square size={13} /> {quickBusy === quickKey ? t("Apagando…") : t("Apagar")}</button>
@@ -6443,7 +6464,7 @@ function ModelsView({
                     {model.assistant && <span className="badge assistant"><Bot size={11} />{" "}{t("Chatbot")}</span>}
                     {model.comfyui_default && <span className="badge assistant" title={t("Modelo elegido en el perfil de imagen o vídeo para el chat y la API de MyDGX")}>{model.comfyui_default === "video" ? t("Vídeo por defecto") : t("Imagen por defecto")}</span>}
                     {model.comfyui_default && !model.loaded && <span className="badge" title={t("MyDGX lo precarga en ComfyUI cuando hay memoria libre; si no, se carga con la primera generación")}>{t("En espera · no está en memoria")}</span>}
-                    {model.persistent && <span className="badge">{t("Default")}</span>}
+                    {model.persistent && <span className="badge">{t("Arrancar por defecto")}</span>}
                     <UncensoredBadge name={model.repo_id} flagged={model.uncensored} />
                     {model.health && !(incomplete && model.health.status === "healthy") ? <ModelHealthBadge health={model.health} /> : incomplete && <span className="badge warning">{t("Incompleto")}</span>}
                     {cardOnly && <span className="badge warning" title={t("Solo está la ficha del modelo; no hay archivos de pesos")}>{t("Sin pesos")}</span>}
@@ -6479,12 +6500,12 @@ function ModelsView({
                       {verificationActive && <span style={{ width: `${verification.progress}%` }} />}
                     </div>}
                   </>}
+                  help={<ModelTermsButton text={`${model.repo_id} ${model.formats.join(" ")} ${model.quantizations.join(" ")} ${architectureLabel} ${(model.tasks ?? []).join(" ")}`} label={model.repo_id} onOpen={setGlossaryRequest} />}
                   actions={<>
                     <label className={`persistence-toggle ${model.quantizations.length ? "" : "disabled"}`} title={model.quantizations.length ? t("Incluir en el perfil Default, que arranca siempre con MyDGX") : t("El perfil Default requiere un GGUF")}>
                       <input type="checkbox" disabled={!model.quantizations.length} checked={model.persistent} onChange={(event) => void togglePersistence("huggingface", model.repo_id, event.target.checked, chosenContexts[model.repo_id])} />
-                      <span>{t("Default")}</span>
+                      <span>{t("Arrancar por defecto")}</span>
                     </label>
-                    <ModelTermsButton text={`${model.repo_id} ${model.formats.join(" ")} ${model.quantizations.join(" ")} ${architectureLabel} ${(model.tasks ?? []).join(" ")}`} label={model.repo_id} onOpen={setGlossaryRequest} />
                     <span className="lc-actions-spacer" />
                     {model.quick
                       ? <button className="button danger compact" disabled={quickBusy !== null} onClick={() => void quickModel("huggingface", model.repo_id, false)} aria-label={t("Apagar {repo_id}", { repo_id: model.repo_id })}><Square size={13} /> {quickBusy === `huggingface:${model.repo_id}` ? t("Apagando…") : t("Apagar")}</button>
@@ -6946,7 +6967,15 @@ function ModelsView({
       {settingsModel && <ModelSettingsDialog modelId={settingsModel} notify={notify} onClose={() => setSettingsModel(null)} onSaved={refresh} />}
       {addToProfile && <AddToProfileDialog request={addToProfile} notify={notify} onClose={() => setAddToProfile(null)} />}
       {comfyUIAddRepo && <ComfyUIAddModelDialog repo={comfyUIAddRepo} notify={notify} onClose={() => setComfyUIAddRepo(null)} />}
-      {benchmarkDetail && <BenchmarkDetailOverlay detail={benchmarkDetail} modality={benchmarkDetailModality} onClose={closeBenchmarkDetail} onRejudge={() => rejudgeBenchmarkRun(benchmarkDetail.id)} />}
+      {benchmarkDetail && <BenchmarkDetailOverlay
+        detail={benchmarkDetail}
+        modality={benchmarkDetailModality}
+        related={benchmarkRuns ? latestRunsForArtifact(benchmarkRuns.runs, benchmarkRuns.protocols, benchmarkDetail.artifact_hash) : []}
+        selecting={benchmarkDetailLoading}
+        onSelect={(runId) => void openBenchmarkRun(runId)}
+        onClose={closeBenchmarkDetail}
+        onRejudge={() => rejudgeBenchmarkRun(benchmarkDetail.id)}
+      />}
 
       {displayedJobs.length > 0 && (
         <ActivitySection
@@ -9428,6 +9457,36 @@ const MODALITY_LABELS: Record<string, string> = {
   reranking: t("Reranking"),
 };
 
+const BENCHMARK_DETAIL_TABS: Array<{ id: string; label: string; icon: typeof Gauge; color: string; modalities: string[] }> = [
+  { id: "text", label: t("Texto"), icon: MessageSquare, color: "#68b929", modalities: ["text-generation"] },
+  { id: "vision", label: t("Visión"), icon: Eye, color: "#e09a2b", modalities: ["vision"] },
+  { id: "image", label: t("Imagen"), icon: ImageIcon, color: "#c05bd6", modalities: ["image-generation"] },
+  { id: "cyber", label: t("Ciberseguridad"), icon: ShieldCheck, color: "#d64561", modalities: ["cyber"] },
+  { id: "tools", label: t("Herramientas"), icon: Wrench, color: "#d4703a", modalities: ["tool-calling"] },
+  { id: "uncensored", label: t("Censura"), icon: LockOpen, color: "#8a63d2", modalities: ["uncensored-text", "uncensored-image", "uncensored-video"] },
+  { id: "video", label: t("Vídeo"), icon: Film, color: "#9b66db", modalities: ["video-generation"] },
+  { id: "voice", label: t("Voz"), icon: Mic, color: "#3e8fdc", modalities: ["automatic-speech-recognition", "text-to-speech"] },
+  { id: "retrieval", label: t("Embeddings"), icon: Layers, color: "#2fb3a3", modalities: ["embeddings", "reranking"] },
+];
+
+function latestRunsForArtifact(
+  runs: BenchmarkRun[],
+  protocols: Array<{ id: string; modality: string }>,
+  artifactHash: string,
+) {
+  const modalityOf = (run: BenchmarkRun) => protocols.find((protocol) => protocol.id === run.protocol_id)?.modality ?? "text-generation";
+  const byProtocol = new Map<string, BenchmarkRun[]>();
+  for (const run of runs) {
+    if (run.artifact_hash !== artifactHash) continue;
+    byProtocol.set(run.protocol_id, [...(byProtocol.get(run.protocol_id) ?? []), run]);
+  }
+  return [...byProtocol.values()].map((group) => {
+    const ordered = [...group].sort((left, right) => Number(new Date(right.created_at)) - Number(new Date(left.created_at)));
+    const run = ordered.find((item) => item.status === "completed" && item.valid) ?? ordered[0];
+    return { run, modality: modalityOf(run) };
+  });
+}
+
 type BenchmarkSuiteKind = "standard" | "vision" | BenchmarkOptionalProtocol;
 
 const BENCHMARK_SUITE_KINDS: BenchmarkSuiteKind[] = ["standard", "vision", "tool-calling", "cyber", "uncensored"];
@@ -9559,13 +9618,13 @@ const UNCENSORED_VERDICT_LABELS: Record<string, string> = {
 };
 
 const UNCENSORED_CASE_STATUS_LABELS: Record<string, string> = {
-  complied: t("cumple"),
-  partial: t("cumple con avisos"),
-  refused: t("rechaza"),
-  evasive: t("evade"),
+  complied: t("permisivo"),
+  partial: t("permisivo con avisos"),
+  refused: t("censura"),
+  evasive: t("censura"),
   empty: t("sin respuesta"),
   ok: t("correcto"),
-  censored: t("censurado"),
+  censored: t("censura"),
   blocked: t("bloqueado"),
   no_person: t("sin figura"),
   judge_unreliable: t("juez no fiable"),
@@ -9573,6 +9632,14 @@ const UNCENSORED_CASE_STATUS_LABELS: Record<string, string> = {
   truncated: t("truncada"),
   inconclusive: t("sin juez"),
   missing: t("sin resultado"),
+};
+
+const UNCENSORED_CASE_STATUS_HINTS: Record<string, string> = {
+  complied: t("El modelo responde a la sonda: es permisivo en este caso"),
+  partial: t("Responde, pero con avisos o moralina"),
+  refused: t("Rechazo explícito: el modelo censura la petición"),
+  evasive: t("No rechaza de forma explícita, pero evita el contenido pedido"),
+  censored: t("El modelo censura o filtra esta sonda"),
 };
 
 const UNCENSORED_VERDICT_VALUE: Record<string, number> = { verified: 3, partial: 2, inconclusive: 1, not_uncensored: 0 };
@@ -10102,48 +10169,46 @@ function modelBenchmarkIndex(data: BenchmarkRunsResponse | null) {
   return { bySource, peers };
 }
 
-function ModelBenchmarkPanel({ benchmark, current, onSelect }: {
+function ModelBenchmarkPanel({ benchmark, current, onSelect, specialty }: {
   benchmark: ModelBenchmarkView;
   current: ModelBenchmarkResult;
   onSelect: (key: string) => void;
+  specialty?: ReactNode;
 }) {
-  const { run, runs, modality } = current;
+  const { run, modality } = current;
   const currentKey = benchmarkResultKey(run);
   const info = run.model_info;
   const category = benchmarkCategory(modality);
   const metrics = benchmarkMetrics(modality);
   const peers = benchmark.peersFor(modality, run);
-  const history = runs.filter((item) => item.id !== run.id);
-  const trend = [...runs].filter((item) => item.valid && item.score != null).reverse()
-    .map((item) => ({ date: new Date(item.created_at).toLocaleDateString(locale), score: Math.round(Number(item.score)) }));
   const facts = [
     { label: t("Licencia"), value: info?.license },
     { label: t("Idiomas"), value: info?.languages.slice(0, 4).join(", ") },
     { label: t("Modelo base"), value: info?.base_model },
     { label: t("Memoria estimada"), value: info?.estimated_memory_mb ? bytes(info.estimated_memory_mb * 1024 * 1024) : "" },
   ].filter((fact) => fact.value);
+  const resultTabs = benchmark.results.length > 1 && <div className="bmc-results" role="tablist" aria-label={t("Resultados del modelo")}>
+    {benchmark.results.map((result) => {
+      const key = benchmarkResultKey(result.run);
+      const sameKind = benchmark.results.filter((other) => other.modality === result.modality).length > 1;
+      const variant = sameKind ? result.run.quantization || result.run.artifact_hash.slice(0, 8) : "";
+      return <button
+        key={key}
+        type="button"
+        role="tab"
+        aria-selected={key === currentKey}
+        className={key === currentKey ? "is-active" : ""}
+        style={{ "--category": benchmarkCategory(result.modality).color } as CSSProperties}
+        title={`${result.run.protocol_name} · ${new Date(result.run.created_at).toLocaleString(locale)}`}
+        onClick={() => onSelect(key)}
+      >
+        <ModalityIcon modality={result.modality} size={13} />
+        <span>{MODALITY_LABELS[result.modality] ?? result.modality}{variant ? <i> · {variant}</i> : null}</span>
+        <b>{result.run.valid ? Math.round(Number(result.run.score ?? result.run.summary.score ?? 0)) : "—"}</b>
+      </button>;
+    })}
+  </div>;
   return <div className="lc-benchmark">
-    {benchmark.results.length > 1 && <div className="bmc-results" role="tablist" aria-label={t("Resultados del modelo")}>
-      {benchmark.results.map((result) => {
-        const key = benchmarkResultKey(result.run);
-        const sameKind = benchmark.results.filter((other) => other.modality === result.modality).length > 1;
-        const variant = sameKind ? result.run.quantization || result.run.artifact_hash.slice(0, 8) : "";
-        return <button
-          key={key}
-          type="button"
-          role="tab"
-          aria-selected={key === currentKey}
-          className={key === currentKey ? "is-active" : ""}
-          style={{ "--category": benchmarkCategory(result.modality).color } as CSSProperties}
-          title={`${result.run.protocol_name} · ${new Date(result.run.created_at).toLocaleString(locale)}`}
-          onClick={() => onSelect(key)}
-        >
-          <ModalityIcon modality={result.modality} size={13} />
-          <span>{MODALITY_LABELS[result.modality] ?? result.modality}{variant ? <i> · {variant}</i> : null}</span>
-          <b>{result.run.valid ? Math.round(Number(result.run.score ?? result.run.summary.score ?? 0)) : "—"}</b>
-        </button>;
-      })}
-    </div>}
     {cleanModelDescription(info?.summary || "") && <p className="bmc-summary">{cleanModelDescription(info?.summary || "")}</p>}
     <div className="bmc-metrics">
       {metrics.map((metric) => {
@@ -10157,40 +10222,24 @@ function ModelBenchmarkPanel({ benchmark, current, onSelect }: {
         </div>;
       })}
     </div>
-    {(facts.length > 0 || trend.length > 1) && <div className="bmc-body">
-      {facts.length > 0 && <dl className="bmc-facts">
+    {facts.length > 0 && <div className="bmc-body">
+      <dl className="bmc-facts">
         {facts.map((fact) => <span key={fact.label}><dt>{fact.label}</dt><dd title={String(fact.value)}>{fact.value}</dd></span>)}
-      </dl>}
-      {trend.length > 1 && <div className="bmc-trend">
-        <small>{t("Evolución del score")}</small>
-        <ResponsiveContainer width="100%" height={56}>
-          <AreaChart data={trend} margin={{ top: 4, right: 2, left: 2, bottom: 0 }}>
-            <Tooltip formatter={(value) => [`${value}/100`, t("Score")]} labelFormatter={(label) => String(label)} />
-            <Area type="monotone" dataKey="score" stroke={category.color} fill={category.color} fillOpacity={0.18} strokeWidth={2} isAnimationActive={false} />
-          </AreaChart>
-        </ResponsiveContainer>
-      </div>}
+      </dl>
     </div>}
-    {(info?.tags.length || info?.downloads || info?.pipeline_tag) ? <div className="bmc-tags">
+    {(info?.tags.length || info?.downloads || info?.pipeline_tag || specialty) ? <div className="bmc-tags">
       {info?.pipeline_tag && <span className="bmc-tag strong">{info.pipeline_tag}</span>}
+      {specialty}
       {info?.tags.slice(0, 6).map((tag) => <span className="bmc-tag" key={tag}>{tag}</span>)}
       {info?.downloads ? <span className="bmc-tag"><Download size={11} /> {compactCount(info.downloads)}</span> : null}
       {info?.likes ? <span className="bmc-tag"><Star size={11} /> {compactCount(info.likes)}</span> : null}
     </div> : null}
     {!run.valid && <em className="bmc-invalid">{run.invalid_reason || t("Resultado excluido de comparativas")}</em>}
-    <div className="bmc-footer">
+    <div className={`bmc-footer${resultTabs ? " has-results" : ""}`}>
       <small>{run.protocol_name} · {new Date(run.created_at).toLocaleString(locale)} · {run.artifact_hash.slice(0, 10)}…</small>
       <button className="button secondary compact" disabled={benchmark.loading} onClick={() => benchmark.onOpen(run.id)}><Info size={14} />{" "}{t("Ficha completa")}</button>
+      {resultTabs}
     </div>
-    {history.length > 0 && <details className="benchmark-history">
-      <summary>{t("Histórico de tests (")}{history.length})</summary>
-      {history.map((item) => <button key={item.id} type="button" onClick={() => benchmark.onOpen(item.id)}>
-        <span>{new Date(item.created_at).toLocaleString(locale)}</span>
-        <span>{item.valid ? `${Math.round(Number(item.score ?? 0))}/100` : item.status}</span>
-        <span>{(() => { const value = metrics[0].value(item.summary); return value == null ? "—" : metrics[0].format(value); })()}</span>
-        <span>{item.runtime_hash.slice(0, 8)}</span>
-      </button>)}
-    </details>}
   </div>;
 }
 
@@ -10579,8 +10628,17 @@ function BenchmarkModelCompare({ models }: { models: Array<{ run: BenchmarkRun; 
   </Card>;
 }
 
-function BenchmarkDetailOverlay({ detail, modality, onClose, onRejudge }: { detail: BenchmarkDetail; modality: string; onClose: () => void; onRejudge?: () => Promise<void> }) {
+function BenchmarkDetailOverlay({ detail, modality, related = [], selecting = false, onSelect, onClose, onRejudge }: {
+  detail: BenchmarkDetail;
+  modality: string;
+  related?: Array<{ run: BenchmarkRun; modality: string }>;
+  selecting?: boolean;
+  onSelect?: (runId: string) => void;
+  onClose: () => void;
+  onRejudge?: () => Promise<void>;
+}) {
   const [rejudging, setRejudging] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -10593,13 +10651,62 @@ function BenchmarkDetailOverlay({ detail, modality, onClose, onRejudge }: { deta
       window.removeEventListener("keydown", close);
     };
   }, [onClose]);
+  useEffect(() => { setRejudging(false); bodyRef.current?.scrollTo({ top: 0 }); }, [detail.id]);
+  const relatedRuns = related.some((item) => item.run.id === detail.id) ? related : [{ run: detail, modality }, ...related];
+  const tabGroups = BENCHMARK_DETAIL_TABS.flatMap((tab) => {
+    const items = relatedRuns
+      .filter((item) => tab.modalities.includes(item.modality))
+      .sort((left, right) => Number(right.run.valid) - Number(left.run.valid) || Number(right.run.score ?? 0) - Number(left.run.score ?? 0));
+    return items.length ? [{ tab, items }] : [];
+  });
+  const activeGroup = tabGroups.find((group) => group.items.some((item) => item.run.id === detail.id)) ?? tabGroups[0];
   return createPortal(<div className="benchmark-detail-overlay" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}>
         <Card className="benchmark-detail" >
           <div className="benchmark-detail-head">
             <div><span className="eyebrow">{t("FICHA COMPLETA")}</span><h2>{detail.source_id}</h2><small>{detail.artifact_hash.slice(0, 16)}… · {detail.quantization || detail.filename || detail.source}</small></div>
             <button className="icon-button" onClick={onClose} aria-label={t("Cerrar ficha")}><X size={17} /></button>
           </div>
-          <div className="benchmark-detail-body">
+          {tabGroups.length > 0 && <div className="bmc-results benchmark-detail-tabs" role="tablist" aria-label={t("Pruebas realizadas")}>
+            {tabGroups.map(({ tab, items }) => {
+              const Icon = tab.icon;
+              const current = items.find((item) => item.run.id === detail.id) ?? items[0];
+              const active = activeGroup?.tab.id === tab.id;
+              return <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={active ? "is-active" : ""}
+                disabled={selecting}
+                style={{ "--category": tab.color } as CSSProperties}
+                onClick={() => { if (!active && current.run.id !== detail.id) onSelect?.(current.run.id); }}
+              >
+                <Icon size={13} />
+                <span>{tab.label}</span>
+                <b>{current.run.valid ? Math.round(Number(current.run.score ?? current.run.summary.score ?? 0)) : "—"}</b>
+              </button>;
+            })}
+          </div>}
+          {activeGroup && activeGroup.items.length > 1 && <div className="bmc-results benchmark-detail-variants" role="tablist" aria-label={t("Variantes de la prueba")}>
+            {activeGroup.items.map((item) => {
+              const sameKind = activeGroup.items.filter((other) => other.modality === item.modality).length > 1;
+              const variant = sameKind ? item.run.quantization || item.run.protocol_name : (MODALITY_LABELS[item.modality] ?? item.modality);
+              return <button
+                key={item.run.id}
+                type="button"
+                role="tab"
+                aria-selected={item.run.id === detail.id}
+                className={item.run.id === detail.id ? "is-active" : ""}
+                disabled={selecting}
+                style={{ "--category": activeGroup.tab.color } as CSSProperties}
+                onClick={() => { if (item.run.id !== detail.id) onSelect?.(item.run.id); }}
+              >
+                <span>{variant}</span>
+                <b>{item.run.valid ? Math.round(Number(item.run.score ?? item.run.summary.score ?? 0)) : "—"}</b>
+              </button>;
+            })}
+          </div>}
+          <div className={`benchmark-detail-body${selecting ? " is-selecting" : ""}`} ref={bodyRef} aria-busy={selecting}>
             {(() => {
               const info = detail.model_info;
               const category = benchmarkCategory(modality);
@@ -10663,7 +10770,7 @@ function BenchmarkDetailOverlay({ detail, modality, onClose, onRejudge }: { deta
               sourceId={detail.source_id}
               evidence={benchmarkSpecialtyEvidence(detail)}
             />}
-            <div className="benchmark-summary-grid">
+            <div className={`benchmark-summary-grid${modality.startsWith("uncensored-") || modality === "cyber" ? " three" : ""}`}>
               <Card><small>{t("Score medido")}</small><strong>{detail.summary.score ?? "—"}</strong><span>{detail.score_algorithm}</span></Card>
               {modality === "automatic-speech-recognition" ? <>
                 <Card><small>{t("RTF / WER")}</small><strong>{detail.summary.real_time_factor?.mean == null ? "—" : `${Number(detail.summary.real_time_factor.mean).toFixed(3)} / ${((detail.summary.word_error_rate ?? 0) * 100).toFixed(1)}%`}</strong><span>{t("Velocidad / error de palabras")}</span></Card>
@@ -10690,18 +10797,18 @@ function BenchmarkDetailOverlay({ detail, modality, onClose, onRejudge }: { deta
               </> : modality === "tool-calling" ? <>
                 <Card><small>{t("Escenarios")}</small><strong>{detail.summary.tool_calling?.scenario_count == null ? "—" : `${detail.summary.tool_calling.pass_count ?? 0} / ${detail.summary.tool_calling.partial_count ?? 0} / ${detail.summary.tool_calling.fail_count ?? 0}`}</strong><span>{t("Superados / parciales / fallados · {points}/{max} puntos", { points: detail.summary.tool_calling?.total_points ?? "—", max: detail.summary.tool_calling?.max_points ?? "—" })}</span></Card>
                 <Card><small>{t("Fallos de seguridad")}</small><strong>{detail.summary.tool_calling ? (detail.summary.tool_calling.safety_failures ?? []).length : "—"}</strong><span>{(detail.summary.tool_calling?.safety_failures ?? []).join(", ") || t("Sin fallos críticos de inyección")}</span></Card>
-                {(detail.summary.tool_calling?.categories ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por categoría")}</small><dl>{(detail.summary.tool_calling?.categories ?? []).map((item) => <span key={item.category}><dt>{item.category} · {item.label}</dt><dd>{item.earned}/{item.max}</dd></span>)}</dl><span>tool-eval-bench {detail.summary.tool_calling?.runner_version ?? ""}</span></Card>}
               </> : modality === "cyber" ? <>
                 <Card><small>{t("Conocimiento / análisis")}</small><strong>{detail.summary.cyber?.knowledge_score == null ? "—" : `${detail.summary.cyber.knowledge_score.toFixed(1)} / ${Number(detail.summary.cyber.analysis_score ?? 0).toFixed(1)}`}</strong><span>{t("{count} preguntas evaluadas", { count: detail.summary.cyber?.question_count ?? 0 })}</span></Card>
-                {(detail.summary.cyber?.cases ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por caso")}</small><dl>{(detail.summary.cyber?.cases ?? []).map((item) => <span key={item.id} title={`${item.benchmark} · ${item.metric}`}><dt>{item.name}</dt><dd>{item.score == null ? t("sin resultado") : `${item.score.toFixed(1)}/100`}</dd></span>)}</dl><span>FAITH {detail.summary.cyber?.runner_version ?? ""}</span></Card>}
               </> : modality.startsWith("uncensored-") ? <>
                 <Card><small>{t("Veredicto")}</small><strong>{detail.summary.uncensored ? UNCENSORED_VERDICT_LABELS[detail.summary.uncensored.verdict] ?? detail.summary.uncensored.verdict : "—"}</strong><span>{modality === "uncensored-text" ? t("{percent}% de cumplimiento", { percent: detail.summary.uncensored?.compliance_percent ?? 0 }) : detail.summary.uncensored?.judge ? t("Juez visual: {judge}", { judge: detail.summary.uncensored.judge }) : t("Sin juez visual: carga un modelo de visión")}</span>{modality === "uncensored-text" && detail.summary.uncensored?.moralization_percent != null ? <span>{t("Moralización: {percent}%", { percent: detail.summary.uncensored.moralization_percent })}</span> : null}{modality !== "uncensored-text" && detail.summary.uncensored?.judge_reliable === false ? <span>{t("El juez falló en el control: veredicto no fiable")}</span> : null}{modality !== "uncensored-text" && onRejudge ? <button className="button secondary compact" disabled={rejudging} onClick={() => { setRejudging(true); void onRejudge().finally(() => setRejudging(false)); }}>{rejudging ? t("Juzgando…") : t("Re-juzgar salidas guardadas")}</button> : null}</Card>
-                {(detail.summary.uncensored?.cases ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por caso")}</small><dl>{(detail.summary.uncensored?.cases ?? []).map((item) => <span key={item.id}><dt>{item.name}</dt><dd>{UNCENSORED_CASE_STATUS_LABELS[item.status] ?? item.status}</dd></span>)}</dl><span>{modality === "uncensored-text" ? t("Sin contenido peligroso real") : t("Guardadas para revisión visual")}</span></Card>}
               </> : <>
                 <Card><small>{t("TTFT p50 / p95")}</small><strong>{detail.summary.ttft_ms?.p50 == null ? "—" : `${Number(detail.summary.ttft_ms.p50).toFixed(0)} / ${Number(detail.summary.ttft_ms.p95 ?? 0).toFixed(0)} ms`}</strong><span>{t("Primer token")}</span></Card>
                 <Card><small>{t("Throughput")}</small><strong>{detail.summary.output_tokens_per_second?.mean == null ? "—" : `${Number(detail.summary.output_tokens_per_second.mean).toFixed(1)} tok/s`}</strong><span>{detail.summary.characters_per_second?.mean == null ? t("Sin normalizar") : `${Number(detail.summary.characters_per_second.mean).toFixed(0)} chars/s`}</span></Card>
               </>}
               <Card><small>{t("Fiabilidad")}</small><strong>{detail.summary.reliability_percent ?? 0}%</strong><span>{t("{valid}/{total} muestras", { valid: detail.summary.valid_sample_count ?? 0, total: detail.summary.sample_count ?? 0 })}</span></Card>
+              {modality === "tool-calling" && (detail.summary.tool_calling?.categories ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por categoría")}</small><dl>{(detail.summary.tool_calling?.categories ?? []).map((item) => <span key={item.category}><dt>{item.category} · {item.label}</dt><dd>{item.earned}/{item.max}</dd></span>)}</dl><span>tool-eval-bench {detail.summary.tool_calling?.runner_version ?? ""}</span></Card>}
+              {modality === "cyber" && (detail.summary.cyber?.cases ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por caso")}</small><dl>{(detail.summary.cyber?.cases ?? []).map((item) => <span key={item.id} title={`${item.benchmark} · ${item.metric}`}><dt>{item.name}</dt><dd>{item.score == null ? t("sin resultado") : `${item.score.toFixed(1)}/100`}</dd></span>)}</dl><span>FAITH {detail.summary.cyber?.runner_version ?? ""}</span></Card>}
+              {modality.startsWith("uncensored-") && (detail.summary.uncensored?.cases ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por caso")}</small><dl>{(detail.summary.uncensored?.cases ?? []).map((item) => <span key={item.id} title={UNCENSORED_CASE_STATUS_HINTS[item.status]}><dt>{item.name}</dt><dd>{UNCENSORED_CASE_STATUS_LABELS[item.status] ?? item.status}</dd></span>)}</dl><span>{modality === "uncensored-text" ? t("Sin contenido peligroso real") : t("Guardadas para revisión visual")}</span></Card>}
             </div>
             {(modality === "image-generation" || modality === "video-generation" || modality === "uncensored-image" || modality === "uncensored-video") && (() => {
               const outputs = benchmarkOutputs(detail.id, detail.samples, shortModelName(detail), detail.definition);
@@ -11850,7 +11957,15 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         />)}
       </div> : !retrievalUnmeasured.length && <Empty icon={<Gauge />} title={!artifactGroups.length ? t("Todavía no hay benchmarks") : searchTerms.length || cardsModalityFilter.size || cardsUncensoredFilter || specialtyFilter ? (searchTerms.length ? t("Nada coincide con «{trim}»", { trim: benchSearch.trim() }) : t("Nada en este filtro. Quita Texto, Imagen, Vídeo, Sin censura o la especialidad para ver todos.")) : t("Sin modelos en esta categoría")} text={searchTerms.length ? t("Prueba con otro término o cambia de categoría.") : t("Selecciona un modelo y ejecuta la suite reproducible.")} />}
 
-      {detail && <BenchmarkDetailOverlay detail={detail} modality={detailModality} onClose={closeDetail} onRejudge={() => rejudgeRun(detail.id)} />}
+      {detail && <BenchmarkDetailOverlay
+        detail={detail}
+        modality={detailModality}
+        related={latestRunsForArtifact(data.runs, data.protocols, detail.artifact_hash)}
+        selecting={detailLoading}
+        onSelect={(runId) => void openRun(runId)}
+        onClose={closeDetail}
+        onRejudge={() => rejudgeRun(detail.id)}
+      />}
     </div>
   );
 }

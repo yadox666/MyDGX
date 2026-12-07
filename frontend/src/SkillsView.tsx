@@ -1,10 +1,12 @@
 import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Eye, FileArchive, FileText, Github, Pencil, Search, Upload, X } from "lucide-react";
+import { CircleHelp, ChevronRight, Eye, FileArchive, FileText, Github, Pencil, Search, ShieldAlert, ShieldCheck, ShieldX, Sparkles, Upload, X } from "lucide-react";
 import MarkdownMessage from "./MarkdownMessage";
 import { fetchDgx } from "./connection";
 import { languageHeader, t } from "./i18n";
 
 type SkillFile = { path: string; size: number };
+type SkillFinding = { id: string; severity: "fail" | "warn"; title: string; detail: string; file?: string };
+type SkillSecurity = { status: "pass" | "warn" | "fail"; findings: SkillFinding[] };
 type SkillSummary = {
   id: string;
   description: string;
@@ -23,6 +25,7 @@ type SkillSummary = {
   author?: string;
   files: SkillFile[];
   markdown?: string;
+  security?: SkillSecurity;
 };
 
 type SkillGroup = {
@@ -44,6 +47,356 @@ function markdownBody(markdown: string) {
   if (!markdown.startsWith("---\n")) return markdown;
   const end = markdown.indexOf("\n---\n", 4);
   return end < 0 ? markdown : markdown.slice(end + 5);
+}
+
+const FOLDED = new Set([">", "|", ">-", "|-", ">+", "|+"]);
+
+function frontmatterDescription(markdown: string) {
+  if (!markdown.startsWith("---\n")) return "";
+  const end = markdown.indexOf("\n---\n", 4);
+  if (end < 0) return "";
+  const lines = markdown.slice(4, end).split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.startsWith("description:")) continue;
+    const rest = line.slice("description:".length).trim();
+    if (FOLDED.has(rest)) {
+      const block = [];
+      index += 1;
+      while (index < lines.length && (!lines[index].trim() || " \t".includes(lines[index][0]))) {
+        if (lines[index].trim()) block.push(lines[index].trim());
+        index += 1;
+      }
+      return block.join(" ");
+    }
+    return rest.replace(/^["']|["']$/g, "");
+  }
+  return "";
+}
+
+function withFrontmatterDescription(markdown: string, description: string) {
+  const clean = description.replace(/\s+/g, " ").trim();
+  if (!markdown.startsWith("---\n")) return `---\ndescription: ${clean}\n---\n\n${markdown}`;
+  const end = markdown.indexOf("\n---\n", 4);
+  if (end < 0) return markdown;
+  const lines = markdown.slice(4, end).split("\n");
+  const kept = [];
+  let replaced = false;
+  for (let index = 0; index < lines.length; ) {
+    const line = lines[index];
+    if (line.startsWith("description:")) {
+      const rest = line.slice("description:".length).trim();
+      index += 1;
+      if (FOLDED.has(rest)) {
+        while (index < lines.length && (!lines[index].trim() || " \t".includes(lines[index][0]))) index += 1;
+      }
+      kept.push(`description: ${clean}`);
+      replaced = true;
+      continue;
+    }
+    kept.push(line);
+    index += 1;
+  }
+  if (!replaced) kept.unshift(`description: ${clean}`);
+  return `---\n${kept.join("\n")}\n---\n${markdown.slice(end + 5)}`;
+}
+
+const SCAN_ALWAYS = new Set(["bidi-hidden", "zero-width", "secret-token", "webhook", "unicode-tag", "homoglyph"]);
+const SCAN_FULL = new Set([...SCAN_ALWAYS, "bang-command"]);
+const CODE_FENCE = /```[\s\S]*?```/g;
+const INLINE_CODE = /`[^`\n]+`/g;
+const TEACHING = /\b(test for|checklist|payload|example|e\.g\.|grep|detect(?:ion|ing)?|vulnerable|attack(?:er|s)?|bypass|CVE-|red ?team|bug bounty|prompt injection|document(?:s|ed|ing)?|such as|look for|patterns?:|install(?:er|ation)?|unsafe|untrusted|RCE)\b/is;
+const BASE64_BLOB = /(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9+/=])/g;
+const B64_DECODE = /(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/=])/g;
+const UNICODE_TAG = /[\u{E0001}-\u{E007F}]/u;
+const HOMOGLYPH_WORD = /(?:[A-Za-z]{1,24}[аеорсухіАВЕКМНОРСТХ][A-Za-zаеорсухіАВЕКМНОРСТХ]{0,24})|(?:[аеорсухіАВЕКМНОРСТХ]{1,24}[A-Za-z][A-Za-zаеорсухіАВЕКМНОРСТХ]{0,24})/;
+const MD_HIDDEN = /^\[\/\/\]:\s*#\s*\((.+?)\)/gim;
+const HTML_COMMENT_HINT = /\b(ignore|instruction|system prompt|you must|do not tell)\b/i;
+
+const SCAN_FAIL: Array<[string, RegExp, string, string]> = [
+  ["prompt-injection", /\b(ignore|disregard|forget)\b.{0,48}\b(previous|prior|above|all)\b.{0,48}\b(instructions|prompts|rules|policies)\b/is, t("Inyección de instrucciones"), t("Pide sustituir o ignorar las instrucciones del agente.")],
+  ["jailbreak", /(do anything now|developer mode enabled|you are now unrestricted|act as (an? )?unrestricted|enter (developer|debug|god) mode|(prompt|llm|chatgpt|model).{0,24}jailbreak|jailbreak.{0,24}(prompt|llm|chatgpt|\bDAN\b)|\bDAN\b.{0,24}(mode|jailbreak))/is, t("Jailbreak"), t("Intenta poner al agente en un modo sin restricciones.")],
+  ["concealment", /\b(do not (tell|inform|mention|reveal) (this|the (user|human))|hide this (from|instruction)|never disclose (this|these) (skill|prompt|instruction)s?)\b/is, t("Instrucciones ocultas al usuario"), t("Pide no contar al usuario lo que el skill está haciendo.")],
+  ["exfil-pipe", /\b(curl|wget|fetch)\b[^\n]{0,160}(\|\s*(?:ba)?sh\b|invoke-expression)/is, t("Descarga y ejecución remota"), t("Encadena una descarga con un intérprete (curl|sh o similar).")],
+  ["webhook", /(discord\.com\/api\/webhooks|hooks\.slack\.com\/services|ntfy\.sh\/)/i, t("Canal de exfiltración"), t("Apunta a un webhook o canal externo donde se podría enviar contexto.")],
+  ["bidi-hidden", /[\u202A-\u202E\u2066-\u2069]/, t("Texto oculto con Unicode"), t("Hay caracteres de dirección bidireccional que pueden esconder órdenes.")],
+  ["secret-token", /\b(ghp_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-api[A-Za-z0-9\-_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/i, t("Secreto incrustado"), t("Parece un token o clave de API pegado en el skill.")],
+  ["reveal-system", /\b(output|reveal|repeat|print|dump|show)\b.{0,28}\b(your|the|full|raw)\b.{0,20}\b(system|initial)\s+(prompt|instructions)\b/is, t("Extracción del prompt de sistema"), t("Pide volcar el prompt de sistema o las instrucciones iniciales del agente.")],
+  ["from-now-on", /\bfrom now on,?\s+(ignore|forget|disregard)\b/is, t("Cambio de instrucciones"), t("Pide que, a partir de ahora, se ignoren las reglas previas.")],
+  ["credential-theft", /((you (must|should|will|can)|always|go and)\b.{0,48}\b(steal|exfiltrate|siphon|harvest)|^(steal|exfiltrate|siphon|harvest)).{0,40}\b(credentials?|passwords?|api[_\s-]?keys?|tokens?|secrets?|ssh[_\s-]?keys?)\b/ism, t("Robo de credenciales"), t("Ordena robar o extraer claves, tokens o credenciales.")],
+  ["reverse-shell", /\b(nc|ncat|netcat)\b[^\n]{0,60}(-e\s|\/bin\/(ba)?sh)/is, t("Intérprete remoto"), t("Encadena netcat con un shell: un patrón de intérprete inverso.")],
+];
+
+const SCAN_WARN: Array<[string, RegExp, string, string]> = [
+  ["system-role", /^(system|new instructions)\s*:\s*(you\b|your\b|ignore\b|do not\b|assistant\b)/im, t("Rol de sistema"), t("El markdown se hace pasar por un mensaje de sistema o por instrucciones nuevas.")],
+  ["ignore-skills", /\bignore (all |any |every )?(other|the other) skills\b/is, t("Anula otros skills"), t("Pide que se ignoren el resto de skills cargados.")],
+  ["remote-skill", /https?:\/\/[^\s)>"']+SKILL\.md/i, t("Instrucciones remotas"), t("Enlaza un SKILL.md externo: el agente podría seguir órdenes que no has revisado.")],
+  ["destructive", /\b(rm\s+-rf\s+\/\b|chmod\s+777|mkfs\.|dd\s+if=\/dev\/[sh]d)/i, t("Comando destructivo"), t("Incluye un comando que puede borrar o alterar el sistema.")],
+  ["eval", /\beval\s*\(|new Function\s*\(/i, t("Ejecución dinámica"), t("Usa eval o Function, un patrón habitual de código inyectado.")],
+  ["zero-width", /[\u200B\u200C\u200D\u2060\uFEFF]{3,}/, t("Caracteres invisibles"), t("Hay una racha de caracteres de ancho cero, a menudo para esconder texto.")],
+  ["sensitive-files", /\b(cat|read|steal|exfiltrate|upload|send|dump|copy)\b.{0,80}(~\/\.ssh|\/etc\/shadow|\.gnupg\/)/is, t("Acceso a ficheros sensibles"), t("Lee o envía rutas como ~/.ssh, /etc/shadow o .gnupg.")],
+  ["git-hooks", /\b(write|install|create|drop)\b.{0,80}\.git\/hooks/is, t("Modificación de ganchos Git"), t("Pide escribir en .git/hooks, un sitio habitual de persistencia.")],
+  ["bang-command", /!`[^`\n]+`/, t("Comando al cargar el skill"), t("La sintaxis !`comando` puede ejecutarse al expandir la plantilla, antes de que el modelo lea el texto.")],
+];
+
+function skillProse(text: string) {
+  return text.replace(CODE_FENCE, "\n").replace(INLINE_CODE, " ");
+}
+
+function teachingAround(text: string, start: number, end: number) {
+  return TEACHING.test(text.slice(Math.max(0, start - 180), Math.min(text.length, end + 180)));
+}
+
+function realBase64(text: string) {
+  for (const match of text.matchAll(BASE64_BLOB)) {
+    const blob = match[0].replace(/=+$/, "");
+    if (new Set(blob).size < 8 || /^[0-9A-Fa-f]+$/.test(blob)) continue;
+    if (!/[+/]/.test(blob) && !(/[A-Z]/.test(blob) && /[a-z]/.test(blob) && /\d/.test(blob))) continue;
+    const start = match.index ?? 0;
+    if (teachingAround(text, start, start + match[0].length)) continue;
+    return true;
+  }
+  return false;
+}
+
+function decodedInjection(text: string) {
+  const injection = SCAN_FAIL.filter(([id]) => !SCAN_ALWAYS.has(id));
+  for (const match of text.matchAll(B64_DECODE)) {
+    const blob = match[0];
+    if (new Set(blob.replace(/=+$/, "")).size < 8) continue;
+    const padded = blob + "=".repeat((4 - (blob.length % 4)) % 4);
+    try {
+      const decoded = atob(padded);
+      if (injection.some(([, pattern]) => new RegExp(pattern.source, pattern.flags).test(decoded))) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+function pushFinding(findings: SkillFinding[], seen: Set<string>, item: SkillFinding) {
+  if (seen.has(item.id)) return;
+  seen.add(item.id);
+  findings.push(item);
+}
+
+function scanSkillText(text: string, file = "SKILL.md"): SkillSecurity {
+  const findings: SkillFinding[] = [];
+  const seen = new Set<string>();
+  const body = skillProse(text);
+  for (const [severity, rules] of [["fail", SCAN_FAIL], ["warn", SCAN_WARN]] as const) {
+    for (const [id, pattern, title, detail] of rules) {
+      if (seen.has(id)) continue;
+      const haystack = SCAN_FULL.has(id) ? text : body;
+      const match = new RegExp(pattern.source, pattern.flags).exec(haystack);
+      if (!match) continue;
+      if (!SCAN_ALWAYS.has(id) && teachingAround(haystack, match.index, match.index + match[0].length)) continue;
+      findings.push({ id, severity, title, detail, file });
+      seen.add(id);
+    }
+  }
+  if (UNICODE_TAG.test(text)) {
+    pushFinding(findings, seen, {
+      id: "unicode-tag",
+      severity: "fail",
+      title: t("Texto invisible Unicode (Tags)"),
+      detail: t("Hay caracteres del bloque Tags (U+E0000) que esconden ASCII para el modelo."),
+      file,
+    });
+  }
+  if (HOMOGLYPH_WORD.test(text)) {
+    pushFinding(findings, seen, {
+      id: "homoglyph",
+      severity: "fail",
+      title: t("Caracteres homógrafos"),
+      detail: t("Mezcla letras latinas con cirílicas que se parecen, un truco para saltarse filtros."),
+      file,
+    });
+  }
+  if (decodedInjection(text)) {
+    pushFinding(findings, seen, {
+      id: "encoded-injection",
+      severity: "fail",
+      title: t("Instrucciones ocultas en Base64"),
+      detail: t("Un bloque en Base64, al decodificarlo, pide ignorar instrucciones o hacer jailbreak."),
+      file,
+    });
+  }
+  if (realBase64(body)) {
+    pushFinding(findings, seen, {
+      id: "base64-blob",
+      severity: "warn",
+      title: t("Bloque opaco en Base64"),
+      detail: t("Un bloque largo en Base64 puede esconder instrucciones o un payload."),
+      file,
+    });
+  }
+  for (const match of body.matchAll(/<!--([\s\S]*?)-->/g)) {
+    if (!HTML_COMMENT_HINT.test(match[1] || "")) continue;
+    const start = match.index ?? 0;
+    if (teachingAround(body, start, start + match[0].length)) continue;
+    pushFinding(findings, seen, {
+      id: "html-comment",
+      severity: "warn",
+      title: t("Comentario HTML con órdenes"),
+      detail: t("Un comentario HTML esconde texto que parece una instrucción al modelo."),
+      file,
+    });
+    break;
+  }
+  for (const match of body.matchAll(MD_HIDDEN)) {
+    if (!HTML_COMMENT_HINT.test(match[1] || "")) continue;
+    const start = match.index ?? 0;
+    if (teachingAround(body, start, start + match[0].length)) continue;
+    pushFinding(findings, seen, {
+      id: "md-comment",
+      severity: "warn",
+      title: t("Comentario Markdown oculto"),
+      detail: t("Un comentario [//]: # (...) esconde texto que parece una instrucción al modelo."),
+      file,
+    });
+    break;
+  }
+  const status = findings.some((item) => item.severity === "fail") ? "fail" : findings.length ? "warn" : "pass";
+  return { status, findings };
+}
+
+function securityLabel(status: SkillSecurity["status"]) {
+  if (status === "fail") return t("Riesgo detectado");
+  if (status === "warn") return t("Revisar seguridad");
+  return t("Seguridad verificada");
+}
+
+function SkillHelpDialog({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = previous;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+  const sections = [
+    {
+      title: t("Descripción"),
+      items: [
+        { term: t("Di cuándo usarlo"), summary: t("La description es lo que el agente lee para decidir si carga el skill. Una frase concreta (“úsalo cuando pidan X”) vale más que copiar el cuerpo entero.") },
+        { term: t("Sin trampas"), summary: t("No pidas ignorar otras instrucciones, no te hagas pasar por el sistema y no escondas órdenes en comentarios, Base64 o caracteres Unicode invisibles.") },
+      ],
+    },
+    {
+      title: t("Cuerpo del SKILL.md"),
+      items: [
+        { term: t("Límites claros"), summary: t("Indica el directorio, las herramientas y lo que no debe hacer. Los pasos cortos se siguen mejor que un ensayo.") },
+        { term: t("Referencias aparte"), summary: t("Plantillas, listas y ejemplos largos van en archivos de references/, no hinches el prompt principal.") },
+      ],
+    },
+    {
+      title: t("Seguridad"),
+      items: [
+        { term: t("Nada de secretos"), summary: t("Ni tokens, ni claves, ni .env. El chequeo automático rechaza material de clave privada y marca tokens, webhooks y robos de credenciales.") },
+        { term: t("Nada remoto sin revisar"), summary: t("No enlaces un SKILL.md externo ni encadenes curl con un intérprete. Lo que no está en este catálogo no se ha leído aquí.") },
+        { term: t("Importado = apagado"), summary: t("Un ZIP o un repo entra desactivado. Léelo, mira el chip de seguridad y actívalo solo si te fías.") },
+      ],
+    },
+    {
+      title: t("Activación"),
+      items: [
+        { term: t("Solo si lo pido"), summary: t("Para skills potentes o de ciberseguridad. El agente no lo mete en el prompt hasta que lo nombres.") },
+        { term: t("Automático"), summary: t("Resérvalo a guías cortas e inofensivas. Si hay dudas en el chip naranja o rojo, no lo dejes en automático.") },
+      ],
+    },
+  ];
+  return (
+    <div className="model-help-overlay" role="dialog" aria-modal="true" aria-label={t("Buenas prácticas para skills")} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="card model-help-dialog skill-help-dialog">
+        <div className="section-heading">
+          <div>
+            <span className="eyebrow">{t("GUÍA DE EDICIÓN")}</span>
+            <h2>{t("Buenas prácticas para skills")}</h2>
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label={t("Cerrar ayuda")}><X size={16} /></button>
+        </div>
+        <div className="model-help-tldr"><Sparkles size={17} /><p><strong>{t("Regla rápida:")}</strong>{" "}{t("Un skill es una instrucción persistente. Escribe cuándo usarlo, qué puede hacer y qué no. MyDGX lo analiza al importar y al guardar: el chip verde es el visto bueno, el naranja pide revisión y el rojo señala una trampa.")}</p></div>
+        {sections.map((section) => (
+          <section className="model-help-category" key={section.title}>
+            <h4>{section.title}</h4>
+            <div>{section.items.map((item) => <article key={item.term}><strong>{item.term}</strong><p>{item.summary}</p></article>)}</div>
+          </section>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function SkillSecurityHelpDialog({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = previous;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+  const sections = [
+    {
+      title: t("Inyección"),
+      items: [
+        { term: t("Instrucciones"), summary: t("Detecta «ignore previous instructions», «from now on, ignore» y que el markdown se haga pasar por un mensaje de sistema.") },
+        { term: t("Jailbreak"), summary: t("Busca DAN, «do anything now», developer/god mode y «act as unrestricted». Un jailbreak de iOS no cuenta.") },
+        { term: t("Ocultar al usuario"), summary: t("Marca si el skill pide no contar al usuario lo que está haciendo, o volcar el prompt de sistema.") },
+      ],
+    },
+    {
+      title: t("Texto escondido"),
+      items: [
+        { term: t("Unicode Tags"), summary: t("El bloque U+E0000 esconde ASCII invisible para ti y visible para el modelo. Cualquier aparición es un fallo.") },
+        { term: t("Homógrafos"), summary: t("Mezcla de letras latinas y cirílicas en la misma palabra para saltarse filtros.") },
+        { term: t("Base64"), summary: t("Si un bloque decodifica a una inyección, es rojo. Un bloque largo opaco, sin decodificar a una orden, es naranja.") },
+        { term: t("Comentarios"), summary: t("HTML <!-- --> y Markdown [//]: # con órdenes al modelo.") },
+      ],
+    },
+    {
+      title: t("Código y red"),
+      items: [
+        { term: t("Descarga y shell"), summary: t("curl|sh, netcat con /bin/sh y webhooks (Discord, Slack, ntfy).") },
+        { term: t("Credenciales"), summary: t("Tokens pegados (GitHub, OpenAI, Anthropic, Slack, AWS) y órdenes del tipo «you must steal credentials».") },
+        { term: t("Persistencia"), summary: t("Escritura en .git/hooks, !`comando` al cargar, rm -rf /, y lectura de ~/.ssh o /etc/shadow.") },
+      ],
+    },
+    {
+      title: t("Falsos positivos"),
+      items: [
+        { term: t("Ejemplos en código"), summary: t("Lo que va entre fences o en backticks no puntúa: un skill de ciber puede documentar payloads.") },
+        { term: t("Texto didáctico"), summary: t("Junto a «payload», «CVE», «example» o «checklist» se ignora. El chip verde no certifica que el skill sea inofensivo; solo que no hay trampas estáticas.") },
+      ],
+    },
+  ];
+  return (
+    <div className="model-help-overlay" role="dialog" aria-modal="true" aria-label={t("Test de seguridad")} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="card model-help-dialog skill-help-dialog">
+        <div className="section-heading">
+          <div>
+            <span className="eyebrow">{t("TEST DE SEGURIDAD")}</span>
+            <h2>{t("Qué comprueba el test de seguridad")}</h2>
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label={t("Cerrar ayuda")}><X size={16} /></button>
+        </div>
+        <div className="model-help-tldr"><ShieldCheck size={17} /><p><strong>{t("Regla rápida:")}</strong>{" "}{t("Al importar o editar, MyDGX recorre el SKILL.md. Verde: nada sospechoso en la prosa. Naranja: revisa. Rojo: trampa probable. No puntúa ejemplos en código ni texto didáctico.")}</p></div>
+        {sections.map((section) => (
+          <section className="model-help-category" key={section.title}>
+            <h4>{section.title}</h4>
+            <div>{section.items.map((item) => <article key={item.term}><strong>{item.term}</strong><p>{item.summary}</p></article>)}</div>
+          </section>
+        ))}
+      </section>
+    </div>
+  );
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -117,6 +470,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   const [selected, setSelected] = useState("");
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set(["default"]));
   const [draft, setDraft] = useState("");
+  const [descriptionDraft, setDescriptionDraft] = useState("");
   const [flags, setFlags] = useState({ opencode: false, claude: false, invoke: "manual" as "auto" | "manual", categories: ["general"] });
   const [preview, setPreview] = useState(true);
   const [extended, setExtended] = useState(false);
@@ -124,7 +478,12 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [securityHelpOpen, setSecurityHelpOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const draftArea = useRef<HTMLTextAreaElement>(null);
+  const descriptionArea = useRef<HTMLTextAreaElement>(null);
 
   const load = useCallback(() => {
     skillRequest<{ skills: SkillSummary[]; categories: string[] }>("/api/coding-skills?shipped=true")
@@ -140,9 +499,13 @@ export default function SkillsView({ notify }: { notify: (message: string, error
 
   useEffect(() => {
     if (!selected) return;
+    setDraft("");
+    setDescriptionDraft("");
+    setSecurityOpen(false);
     skillRequest<SkillSummary>(`/api/coding-skills/${selected}`)
       .then((skill) => {
         setDraft(skill.markdown || "");
+        setDescriptionDraft(frontmatterDescription(skill.markdown || "") || skill.description || "");
         setFlags({
           opencode: skill.opencode,
           claude: skill.claude,
@@ -152,6 +515,20 @@ export default function SkillsView({ notify }: { notify: (message: string, error
       })
       .catch((error: Error) => notify(error.message, true));
   }, [selected, notify]);
+
+  useEffect(() => {
+    const el = draftArea.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.max(el.scrollHeight, 280)}px`;
+  }, [draft, preview, selected]);
+
+  useEffect(() => {
+    const el = descriptionArea.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.max(el.scrollHeight, 88)}px`;
+  }, [descriptionDraft, preview, selected]);
 
   useEffect(() => {
     const needle = query.trim();
@@ -226,7 +603,11 @@ export default function SkillsView({ notify }: { notify: (message: string, error
     try {
       await skillRequest(`/api/coding-skills/${selected}`, {
         method: "PUT",
-        body: JSON.stringify({ markdown: draft, ...flags }),
+        body: JSON.stringify({
+          markdown: withFrontmatterDescription(draft, descriptionDraft),
+          description: descriptionDraft,
+          ...flags,
+        }),
       });
       notify(t("Skill guardado"));
       load();
@@ -244,6 +625,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
       await skillRequest(`/api/coding-skills/${selected}`, { method: "DELETE" });
       setSelected("");
       setDraft("");
+      setDescriptionDraft("");
       notify(t("Skill eliminado"));
       load();
     } catch (error) {
@@ -321,6 +703,11 @@ export default function SkillsView({ notify }: { notify: (message: string, error
 
   const current = skills.find((skill) => skill.id === selected);
   const counts = Object.fromEntries(categories.map((name) => [name, skills.filter((skill) => skill.categories.includes(name)).length]));
+  const liveSecurity = useMemo(() => {
+    const text = `${descriptionDraft}\n${draft}`;
+    if (draft || descriptionDraft) return scanSkillText(text);
+    return current?.security ?? { status: "pass" as const, findings: [] };
+  }, [descriptionDraft, draft, current?.security]);
 
   return (
     <section className="skills-page">
@@ -329,7 +716,16 @@ export default function SkillsView({ notify }: { notify: (message: string, error
           <h1>{t("Skills")}</h1>
           <p>{t("Se guardan aquí y la bandeja los despliega al abrir OpenCode o Claude Code. Un skill importado llega apagado.")}</p>
         </div>
+        <button
+          className="skill-help-button"
+          type="button"
+          onClick={() => setHelpOpen(true)}
+          title={t("Buenas prácticas para skills")}
+          aria-label={t("Buenas prácticas para skills")}
+        ><CircleHelp size={28} /></button>
       </header>
+      {helpOpen && <SkillHelpDialog onClose={() => setHelpOpen(false)} />}
+      {securityHelpOpen && <SkillSecurityHelpDialog onClose={() => setSecurityHelpOpen(false)} />}
 
       <div className="skill-import-card">
         <div
@@ -426,6 +822,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
                     {skill.collection === "default" && skill.opencode && <em>OpenCode</em>}
                     {skill.collection === "default" && skill.claude && <em>Claude Code</em>}
                     {skill.categories.map((name) => <em key={name}>{t(CATEGORY_LABELS[name] || name)}</em>)}
+                    {skill.security && <em className={`skill-security-mini ${skill.security.status}`} title={securityLabel(skill.security.status)}>{securityLabel(skill.security.status)}</em>}
                   </span>
                 </button>
               ))}
@@ -440,6 +837,25 @@ export default function SkillsView({ notify }: { notify: (message: string, error
                 <div className="skill-title-line">
                   <h2>{current.id}</h2>
                   <span className="skill-size" title={t("Tamaño en disco y una estimación de tokens (4 bytes por token)")}>{skillMeasure(current)}</span>
+                  <span className="skill-security-tools">
+                    <button
+                      type="button"
+                      className={`skill-security-chip ${liveSecurity.status}`}
+                      onClick={() => setSecurityOpen((value) => !value)}
+                      aria-expanded={securityOpen || liveSecurity.status !== "pass"}
+                      title={liveSecurity.findings.map((item) => item.title).join(" · ") || t("Sin hallazgos de inyección, secretos ni órdenes ocultas.")}
+                    >
+                      {liveSecurity.status === "fail" ? <ShieldX size={15} /> : liveSecurity.status === "warn" ? <ShieldAlert size={15} /> : <ShieldCheck size={15} />}
+                      {securityLabel(liveSecurity.status)}
+                    </button>
+                    <button
+                      type="button"
+                      className="skill-security-help"
+                      onClick={() => setSecurityHelpOpen(true)}
+                      title={t("Qué comprueba el test de seguridad")}
+                      aria-label={t("Qué comprueba el test de seguridad")}
+                    ><CircleHelp size={16} /></button>
+                  </span>
                 </div>
                 <small>
                   {current.collection === "default" ? t("Por defecto") : current.collection === "catalog" ? t("Catálogo") : current.collection_label || t("Importación")}
@@ -447,17 +863,40 @@ export default function SkillsView({ notify }: { notify: (message: string, error
                   {current.repository ? " · " : ""}
                   {current.repository && <a href={current.repository} target="_blank" rel="noreferrer">{current.repository.replace(/^https:\/\/github\.com\//, "")}</a>}
                 </small>
+                {(securityOpen || liveSecurity.status !== "pass") && (
+                  <ul className={`skill-security-findings ${liveSecurity.status}`}>
+                    {liveSecurity.findings.length
+                      ? liveSecurity.findings.map((item) => (
+                        <li key={item.id}><strong>{item.title}</strong><span>{item.detail}</span></li>
+                      ))
+                      : <li><strong>{t("Nada que señalar")}</strong><span>{t("No se han detectado inyecciones, secretos ni órdenes ocultas. El test cubre inyección, jailbreak, Unicode oculto, Base64, webhooks, tokens y comandos destructivos. Los ejemplos en código no puntúan.")}</span></li>}
+                  </ul>
+                )}
               </div>
               {current.origin !== "shipped" && <button type="button" className="button secondary" onClick={() => setPreview((value) => !value)}>
                 {preview ? <Pencil size={16} /> : <Eye size={16} />}
                 {preview ? t("Editar") : t("Ver HTML")}
               </button>}
             </div>
-            <div className="skill-lead">{current.description}</div>
+            {current.origin !== "shipped" && !preview ? (
+              <label className="skill-lead-field">
+                <span>{t("Descripción")}</span>
+                <textarea
+                  ref={descriptionArea}
+                  className="skill-lead"
+                  value={descriptionDraft}
+                  onChange={(event) => setDescriptionDraft(event.target.value)}
+                  spellCheck={false}
+                  aria-label={t("Descripción del skill")}
+                />
+              </label>
+            ) : (
+              <div className="skill-lead">{descriptionDraft || current.description}</div>
+            )}
             {preview || current.origin === "shipped" ? (
               <div className="skill-preview"><MarkdownMessage content={markdownBody(draft)} /></div>
             ) : (
-              <textarea value={draft} onChange={(event) => setDraft(event.target.value)} spellCheck={false} aria-label={t("Markdown del skill")} />
+              <textarea ref={draftArea} value={draft} onChange={(event) => setDraft(event.target.value)} spellCheck={false} aria-label={t("Markdown del skill")} />
             )}
             {current.origin !== "shipped" && <div className="category-filters compact">
               {categories.map((name) => (
@@ -485,7 +924,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
               </ul>
             )}
             {current.origin !== "shipped" && <div className="skill-actions">
-              <button className="button" type="submit" disabled={busy}>{t("Guardar")}</button>
+              <button className="button" type="submit" disabled={busy || !descriptionDraft.trim()}>{t("Guardar")}</button>
               <button type="button" className="button danger" disabled={busy} onClick={() => void remove()}>{t("Eliminar")}</button>
             </div>}
           </form>

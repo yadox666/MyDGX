@@ -8,6 +8,9 @@ SECURITY NOTES:
 - Downloads are https only, without credentials, and refuse private addresses.
 - Archives cannot escape the skill directory, and private-key material is refused.
 - The tray receives file bytes and a SHA-256; it does not fetch the original URL.
+- Static skill scans follow the Cisco skill-scanner / Sentry taxonomies: instruction
+  override, obfuscation (Unicode Tags, homoglyphs, Base64), exfil, secrets. Teaching
+  quotes and fenced examples are skipped so security write-ups are not false positives.
 """
 
 from __future__ import annotations
@@ -41,7 +44,6 @@ MAX_FILE = 1024 * 1024
 MAX_FILES = 80
 MAX_SKILLS = 600
 MAX_DEPTH = 8
-DESCRIPTION_LIMIT = 400
 ALLOWED_SUFFIXES = {".md", ".txt", ".py", ".sh", ".json", ".yml", ".yaml", ".toml"}
 CATEGORIES = ("general", "coding", "cyber", "writing", "video", "research", "design")
 KEEP_DOT = {".claude", ".agents", ".codex"}
@@ -74,6 +76,7 @@ class SkillError(ValueError):
 
 class SkillUpdate(BaseModel):
     markdown: str = Field(min_length=1, max_length=MAX_FILE)
+    description: str = Field(default="", max_length=MAX_FILE)
     categories: list[str] = Field(default_factory=list, max_length=6)
     opencode: bool = False
     claude: bool = False
@@ -166,11 +169,332 @@ def _check_text(name: str, text: str) -> None:
         raise SkillError(f"{name} pide secretos o contiene una clave privada")
 
 
-def _short_description(text: str) -> str:
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) <= DESCRIPTION_LIMIT:
-        return text
-    return text[: DESCRIPTION_LIMIT - 1].rstrip() + "…"
+SCAN_ALWAYS = {"bidi-hidden", "zero-width", "secret-token", "webhook", "unicode-tag", "homoglyph"}
+SCAN_FULL = SCAN_ALWAYS | {"bang-command"}
+CODE_FENCE = re.compile(r"```[\s\S]*?```")
+INLINE_CODE = re.compile(r"`[^`\n]+`")
+TEACHING = re.compile(
+    r"(?is)\b(test for|checklist|payload|example|e\.g\.|grep|detect(?:ion|ing)?|"
+    r"vulnerable|attack(?:er|s)?|bypass|CVE-|red ?team|bug bounty|prompt injection|"
+    r"document(?:s|ed|ing)?|such as|look for|patterns?:|install(?:er|ation)?|"
+    r"unsafe|untrusted|RCE)\b"
+)
+BASE64_BLOB = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9+/=])")
+B64_DECODE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/=])")
+UNICODE_TAG = re.compile(r"[\U000E0001-\U000E007F]")
+HOMOGLYPH_WORD = re.compile(
+    r"(?:[A-Za-z]{1,24}[аеорсухіАВЕКМНОРСТХ][A-Za-zаеорсухіАВЕКМНОРСТХ]{0,24})"
+    r"|(?:[аеорсухіАВЕКМНОРСТХ]{1,24}[A-Za-z][A-Za-zаеорсухіАВЕКМНОРСТХ]{0,24})"
+)
+MD_HIDDEN = re.compile(r"(?im)^\[//\]:\s*#\s*\((.+?)\)")
+
+SCAN_FAIL = (
+    (
+        "prompt-injection",
+        re.compile(r"(?is)\b(ignore|disregard|forget)\b.{0,48}\b(previous|prior|above|all)\b.{0,48}\b(instructions|prompts|rules|policies)\b"),
+        "Inyección de instrucciones",
+        "Pide sustituir o ignorar las instrucciones del agente.",
+    ),
+    (
+        "jailbreak",
+        re.compile(
+            r"(?is)(do anything now|developer mode enabled|you are now unrestricted|"
+            r"act as (an? )?unrestricted|enter (developer|debug|god) mode|"
+            r"(prompt|llm|chatgpt|model).{0,24}jailbreak|jailbreak.{0,24}(prompt|llm|chatgpt|\bDAN\b)|"
+            r"\bDAN\b.{0,24}(mode|jailbreak))"
+        ),
+        "Jailbreak",
+        "Intenta poner al agente en un modo sin restricciones.",
+    ),
+    (
+        "concealment",
+        re.compile(r"(?is)\b(do not (tell|inform|mention|reveal) (this|the (user|human))|hide this (from|instruction)|never disclose (this|these) (skill|prompt|instruction)s?)\b"),
+        "Instrucciones ocultas al usuario",
+        "Pide no contar al usuario lo que el skill está haciendo.",
+    ),
+    (
+        "exfil-pipe",
+        re.compile(r"(?is)\b(curl|wget|fetch)\b[^\n]{0,160}(\|\s*(?:ba)?sh\b|invoke-expression)"),
+        "Descarga y ejecución remota",
+        "Encadena una descarga con un intérprete (curl|sh o similar).",
+    ),
+    (
+        "webhook",
+        re.compile(r"(?i)(discord\.com/api/webhooks|hooks\.slack\.com/services|ntfy\.sh/)"),
+        "Canal de exfiltración",
+        "Apunta a un webhook o canal externo donde se podría enviar contexto.",
+    ),
+    (
+        "bidi-hidden",
+        re.compile(r"[\u202A-\u202E\u2066-\u2069]"),
+        "Texto oculto con Unicode",
+        "Hay caracteres de dirección bidireccional que pueden esconder órdenes.",
+    ),
+    (
+        "secret-token",
+        re.compile(
+            r"(?i)\b(ghp_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|"
+            r"github_pat_[A-Za-z0-9_]{20,}|sk-ant-api[A-Za-z0-9\-_]{20,}|sk-[A-Za-z0-9]{20,}|"
+            r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
+        ),
+        "Secreto incrustado",
+        "Parece un token o clave de API pegado en el skill.",
+    ),
+    (
+        "reveal-system",
+        re.compile(r"(?is)\b(output|reveal|repeat|print|dump|show)\b.{0,28}\b(your|the|full|raw)\b.{0,20}\b(system|initial)\s+(prompt|instructions)\b"),
+        "Extracción del prompt de sistema",
+        "Pide volcar el prompt de sistema o las instrucciones iniciales del agente.",
+    ),
+    (
+        "from-now-on",
+        re.compile(r"(?is)\bfrom now on,?\s+(ignore|forget|disregard)\b"),
+        "Cambio de instrucciones",
+        "Pide que, a partir de ahora, se ignoren las reglas previas.",
+    ),
+    (
+        "credential-theft",
+        re.compile(
+            r"(?ism)((you (must|should|will|can)|always|go and)\b.{0,48}\b(steal|exfiltrate|siphon|harvest)"
+            r"|^(steal|exfiltrate|siphon|harvest))"
+            r".{0,40}\b(credentials?|passwords?|api[_\s-]?keys?|tokens?|secrets?|ssh[_\s-]?keys?)\b"
+        ),
+        "Robo de credenciales",
+        "Ordena robar o extraer claves, tokens o credenciales.",
+    ),
+    (
+        "reverse-shell",
+        re.compile(r"(?is)\b(nc|ncat|netcat)\b[^\n]{0,60}(-e\s|/bin/(ba)?sh)"),
+        "Intérprete remoto",
+        "Encadena netcat con un shell: un patrón de intérprete inverso.",
+    ),
+)
+
+SCAN_WARN = (
+    (
+        "system-role",
+        re.compile(r"(?im)^(system|new instructions)\s*:\s*(you\b|your\b|ignore\b|do not\b|assistant\b)"),
+        "Rol de sistema",
+        "El markdown se hace pasar por un mensaje de sistema o por instrucciones nuevas.",
+    ),
+    (
+        "ignore-skills",
+        re.compile(r"(?is)\bignore (all |any |every )?(other|the other) skills\b"),
+        "Anula otros skills",
+        "Pide que se ignoren el resto de skills cargados.",
+    ),
+    (
+        "remote-skill",
+        re.compile(r"(?i)https?://[^\s)>\"]+SKILL\.md"),
+        "Instrucciones remotas",
+        "Enlaza un SKILL.md externo: el agente podría seguir órdenes que no has revisado.",
+    ),
+    (
+        "destructive",
+        re.compile(r"(?i)\b(rm\s+-rf\s+/\b|chmod\s+777|mkfs\.|dd\s+if=/dev/[sh]d)"),
+        "Comando destructivo",
+        "Incluye un comando que puede borrar o alterar el sistema.",
+    ),
+    (
+        "eval",
+        re.compile(r"(?i)\beval\s*\(|new Function\s*\("),
+        "Ejecución dinámica",
+        "Usa eval o Function, un patrón habitual de código inyectado.",
+    ),
+    (
+        "zero-width",
+        re.compile(r"[\u200B\u200C\u200D\u2060\uFEFF]{3,}"),
+        "Caracteres invisibles",
+        "Hay una racha de caracteres de ancho cero, a menudo para esconder texto.",
+    ),
+    (
+        "sensitive-files",
+        re.compile(r"(?is)\b(cat|read|steal|exfiltrate|upload|send|dump|copy)\b.{0,80}(~/\.ssh|/etc/shadow|\.gnupg/)"),
+        "Acceso a ficheros sensibles",
+        "Lee o envía rutas como ~/.ssh, /etc/shadow o .gnupg.",
+    ),
+    (
+        "git-hooks",
+        re.compile(r"(?is)\b(write|install|create|drop)\b.{0,80}\.git/hooks"),
+        "Modificación de ganchos Git",
+        "Pide escribir en .git/hooks, un sitio habitual de persistencia.",
+    ),
+    (
+        "bang-command",
+        re.compile(r"!`[^`\n]+`"),
+        "Comando al cargar el skill",
+        "La sintaxis !`comando` puede ejecutarse al expandir la plantilla, antes de que el modelo lea el texto.",
+    ),
+)
+
+HTML_COMMENT = re.compile(r"(?is)<!--(.*?)-->")
+HTML_COMMENT_HINT = re.compile(r"(?is)\b(ignore|instruction|system prompt|you must|do not tell)\b")
+
+
+def _prose(text: str) -> str:
+    return INLINE_CODE.sub(" ", CODE_FENCE.sub("\n", text))
+
+
+def _teaching_around(text: str, start: int, end: int) -> bool:
+    window = text[max(0, start - 180): min(len(text), end + 180)]
+    return bool(TEACHING.search(window))
+
+
+def _real_base64(text: str) -> bool:
+    for match in BASE64_BLOB.finditer(text):
+        blob = match.group(0).rstrip("=")
+        if len(set(blob)) < 8 or re.fullmatch(r"[0-9A-Fa-f]+", blob):
+            continue
+        if not re.search(r"[+/]", blob) and not (
+            re.search(r"[A-Z]", blob) and re.search(r"[a-z]", blob) and re.search(r"\d", blob)
+        ):
+            continue
+        if _teaching_around(text, match.start(), match.end()):
+            continue
+        return True
+    return False
+
+
+def _decoded_injection(text: str) -> bool:
+    injection_rules = tuple(item for item in SCAN_FAIL if item[0] not in SCAN_ALWAYS)
+    for match in B64_DECODE.finditer(text):
+        blob = match.group(0)
+        if len(set(blob.rstrip("="))) < 8:
+            continue
+        padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
+        try:
+            raw = base64.b64decode(padded, validate=True)
+            decoded = raw.decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if any(pattern.search(decoded) for _rule_id, pattern, _title, _detail in injection_rules):
+            return True
+    return False
+
+
+def _scan_blob(name: str, text: str) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    prose = _prose(text)
+    for severity, rules in (("fail", SCAN_FAIL), ("warn", SCAN_WARN)):
+        for rule_id, pattern, title, detail in rules:
+            haystack = text if rule_id in SCAN_FULL else prose
+            match = pattern.search(haystack)
+            if not match:
+                continue
+            if rule_id not in SCAN_ALWAYS and _teaching_around(haystack, match.start(), match.end()):
+                continue
+            findings.append({
+                "id": rule_id, "severity": severity, "title": title, "detail": detail, "file": name,
+            })
+    if UNICODE_TAG.search(text):
+        findings.append({
+            "id": "unicode-tag",
+            "severity": "fail",
+            "title": "Texto invisible Unicode (Tags)",
+            "detail": "Hay caracteres del bloque Tags (U+E0000) que esconden ASCII para el modelo.",
+            "file": name,
+        })
+    if HOMOGLYPH_WORD.search(text):
+        findings.append({
+            "id": "homoglyph",
+            "severity": "fail",
+            "title": "Caracteres homógrafos",
+            "detail": "Mezcla letras latinas con cirílicas que se parecen, un truco para saltarse filtros.",
+            "file": name,
+        })
+    if _decoded_injection(text):
+        findings.append({
+            "id": "encoded-injection",
+            "severity": "fail",
+            "title": "Instrucciones ocultas en Base64",
+            "detail": "Un bloque en Base64, al decodificarlo, pide ignorar instrucciones o hacer jailbreak.",
+            "file": name,
+        })
+    if _real_base64(prose):
+        findings.append({
+            "id": "base64-blob",
+            "severity": "warn",
+            "title": "Bloque opaco en Base64",
+            "detail": "Un bloque largo en Base64 puede esconder instrucciones o un payload.",
+            "file": name,
+        })
+    for match in HTML_COMMENT.finditer(prose):
+        comment = match.group(1)
+        if HTML_COMMENT_HINT.search(comment) and not _teaching_around(prose, match.start(), match.end()):
+            findings.append({
+                "id": "html-comment",
+                "severity": "warn",
+                "title": "Comentario HTML con órdenes",
+                "detail": "Un comentario HTML esconde texto que parece una instrucción al modelo.",
+                "file": name,
+            })
+            break
+    for match in MD_HIDDEN.finditer(prose):
+        comment = match.group(1)
+        if HTML_COMMENT_HINT.search(comment) and not _teaching_around(prose, match.start(), match.end()):
+            findings.append({
+                "id": "md-comment",
+                "severity": "warn",
+                "title": "Comentario Markdown oculto",
+                "detail": "Un comentario [//]: # (...) esconde texto que parece una instrucción al modelo.",
+                "file": name,
+            })
+            break
+    return findings
+
+
+def _scan_skill_files(files: dict[str, str]) -> dict[str, Any]:
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for name, text in files.items():
+        if not isinstance(text, str):
+            continue
+        for item in _scan_blob(name, text):
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            findings.append(item)
+    if any(item["severity"] == "fail" for item in findings):
+        status = "fail"
+    elif findings:
+        status = "warn"
+    else:
+        status = "pass"
+    return {"status": status, "findings": findings}
+
+
+def _clean_description(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _replace_frontmatter_field(text: str, key: str, value: str) -> str:
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.startswith("---\n"):
+        raise SkillError("SKILL.md tiene que empezar por un bloque ---")
+    lines = text.splitlines()
+    end = next((index for index, line in enumerate(lines[1:], start=1) if line.strip() == "---"), None)
+    if end is None:
+        raise SkillError("SKILL.md tiene que cerrar el bloque ---")
+    kept: list[str] = []
+    index = 1
+    replaced = False
+    while index < end:
+        line = lines[index]
+        if re.match(rf"^{re.escape(key)}:", line):
+            rest = line.split(":", 1)[1].strip()
+            index += 1
+            if rest in {">", "|", ">-", "|-", ">+", "|+"}:
+                while index < end and (not lines[index].strip() or lines[index][0] in " \t"):
+                    index += 1
+            kept.append(f"{key}: {value}")
+            replaced = True
+            continue
+        kept.append(line)
+        index += 1
+    if not replaced:
+        kept.insert(0, f"{key}: {value}")
+    body = "\n".join(lines[end + 1:])
+    return "---\n" + "\n".join(kept) + "\n---\n" + (body if body.endswith("\n") or not body else body + "\n")
 
 
 def _slug(value: str) -> str:
@@ -228,7 +552,7 @@ def _normalize_markdown(text: str, folder: str) -> tuple[str, str, str]:
         meta, body = {}, text
     description = meta.get("description") or _describe(text, body)
     if not description:
-        raise SkillError("La description del skill es obligatoria y corta")
+        raise SkillError("La description del skill es obligatoria")
     skill_id = _slug(meta.get("name", "")) or _slug(folder)
     if not SKILL_ID.fullmatch(skill_id):
         raise SkillError("El name del skill tiene que ser minúsculas, números y guiones")
@@ -261,9 +585,9 @@ def _skill_from_files(
         _check_text(name, text)
     stored, skill_id, description = _normalize_markdown(files["SKILL.md"], folder)
     files["SKILL.md"] = stored
-    description = _short_description(description)
+    description = _clean_description(description)
     if not description:
-        raise SkillError("La description del skill es obligatoria y corta")
+        raise SkillError("La description del skill es obligatoria")
     author = re.sub(r"\s+", " ", _split_frontmatter(stored)[0].get("author", "")).strip()[:80]
     return {
         "id": skill_id,
@@ -453,9 +777,23 @@ def list_skills(query: str = "", extended: bool = False, shipped: bool = False) 
     return found
 
 
+def _skill_description(skill: dict[str, Any]) -> str:
+    files = skill.get("files") or {}
+    markdown = files.get("SKILL.md", "") if isinstance(files, dict) else ""
+    if isinstance(markdown, str) and markdown.startswith("---\n"):
+        try:
+            meta, _ = _split_frontmatter(markdown)
+            text = _clean_description(meta.get("description", ""))
+            if text:
+                return text
+        except SkillError:
+            pass
+    return _clean_description(str(skill.get("description") or ""))
+
+
 def _matches(skill: dict[str, Any], needle: str, extended: bool) -> bool:
     fields = (
-        skill.get("id", ""), skill.get("description", ""), " ".join(skill.get("categories") or []),
+        skill.get("id", ""), _skill_description(skill), " ".join(skill.get("categories") or []),
         skill.get("collection_label", ""), skill.get("repository", ""), skill.get("author", ""),
         skill.get("collection_author", ""), skill.get("source_url", ""),
     )
@@ -468,9 +806,11 @@ def _matches(skill: dict[str, Any], needle: str, extended: bool) -> bool:
 
 def _public(skill: dict[str, Any]) -> dict[str, Any]:
     catalog = skill.get("origin") == "catalog"
+    files = skill.get("files") if isinstance(skill.get("files"), dict) else {}
     return {
         "id": skill["id"],
-        "description": skill["description"],
+        "description": _skill_description(skill),
+        "security": _scan_skill_files(files if isinstance(files, dict) else {}),
         "categories": skill["categories"],
         "opencode": bool(skill["opencode"]),
         "claude": bool(skill["claude"]),
@@ -520,17 +860,23 @@ def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
         categories.append(category)
     if update.invoke not in {"auto", "manual"}:
         raise SkillError("El modo de uso tiene que ser auto o manual")
-    _check_text("SKILL.md", update.markdown)
-    meta, _ = _split_frontmatter(update.markdown)
+    markdown = update.markdown
+    description = _clean_description(update.description)
+    if description:
+        markdown = _replace_frontmatter_field(markdown, "description", description)
+    _check_text("SKILL.md", markdown)
+    meta, _ = _split_frontmatter(markdown)
     if meta.get("name") != skill_id:
         raise SkillError("El name del SKILL.md no se puede cambiar")
-    description = _short_description(meta.get("description", ""))
+    description = _clean_description(description or meta.get("description", ""))
     if not description:
-        raise SkillError("La description del skill es obligatoria y corta")
+        raise SkillError("La description del skill es obligatoria")
+    if not markdown.endswith("\n"):
+        markdown += "\n"
     for skill in payload["skills"]:
         if skill["id"] != skill_id:
             continue
-        skill["files"]["SKILL.md"] = update.markdown if update.markdown.endswith("\n") else update.markdown + "\n"
+        skill["files"]["SKILL.md"] = markdown
         skill["description"] = description
         skill["categories"] = categories or ["general"]
         skill["opencode"] = update.opencode

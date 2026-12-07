@@ -1813,6 +1813,66 @@ export class TrayModel {
         this.codingAgentBlockReason = problem || null;
     }
 
+    /** Downloads the enabled skills from the dashboard. A failed download keeps the last complete copy. */
+    async _codingSkillsDirectory(agent) {
+        const root = GLib.build_filenamev([GLib.get_user_cache_dir(), 'mydgx-tray', 'skills', agent]);
+        const cached = this._cachedCodingSkills(root);
+        try {
+            const bundle = await (await this._clientFor(this.connection)).codingSkillBundle(agent);
+            if (!/^[0-9a-f]{64}$/.test(bundle.revision ?? ''))
+                throw new Error('revision');
+            const destination = GLib.build_filenamev([root, bundle.revision]);
+            if (!GLib.file_test(destination, GLib.FileTest.IS_DIR))
+                this._writeCodingSkills(bundle, destination);
+            GLib.mkdir_with_parents(root, 0o700);
+            GLib.file_set_contents_full(
+                GLib.build_filenamev([root, 'current']),
+                new TextEncoder().encode(bundle.revision),
+                GLib.FileSetContentsFlags.CONSISTENT,
+                0o600);
+            return {path: destination, notice: null};
+        } catch {
+            if (cached)
+                return {path: cached, notice: _('Skills del panel no disponibles; se usa la última copia descargada.')};
+            return {path: null, notice: _('Skills del panel no disponibles; esta sesión usa los del proyecto local.')};
+        }
+    }
+
+    _cachedCodingSkills(root) {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(GLib.build_filenamev([root, 'current']));
+            const revision = ok ? new TextDecoder().decode(bytes).trim() : '';
+            const cached = GLib.build_filenamev([root, revision]);
+            return /^[0-9a-f]{64}$/.test(revision) && GLib.file_test(cached, GLib.FileTest.IS_DIR) ? cached : null;
+        } catch {
+            return null;
+        }
+    }
+
+    _writeCodingSkills(bundle, destination) {
+        const staging = `${destination}.partial`;
+        GLib.spawn_command_line_sync(`rm -rf -- ${shellQuote(staging)}`);
+        GLib.mkdir_with_parents(staging, 0o700);
+        for (const skill of bundle.skills ?? []) {
+            if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(skill.id ?? ''))
+                throw new Error('skill');
+            for (const file of skill.files ?? []) {
+                const parts = String(file.path ?? '').split('/');
+                if (!parts.length || parts.some(part => !part || part === '.' || part === '..'))
+                    throw new Error('path');
+                const raw = GLib.base64_decode(file.content_base64 ?? '');
+                const digest = GLib.compute_checksum_for_bytes(GLib.ChecksumType.SHA256, new GLib.Bytes(raw));
+                if (digest !== file.sha256)
+                    throw new Error('sha256');
+                const path = GLib.build_filenamev([staging, skill.id, ...parts]);
+                GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o700);
+                GLib.file_set_contents_full(path, raw, GLib.FileSetContentsFlags.CONSISTENT, 0o600);
+            }
+        }
+        const staged = Gio.File.new_for_path(staging);
+        staged.move(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
+    }
+
     async openCodingAgent(agent, active) {
         const problem = await this._codingAgentReadinessProblem();
         this.codingAgentBlockReason = problem || null;
@@ -1824,9 +1884,13 @@ export class TrayModel {
         }
         try {
             const source = await Jobs.deploymentSource(this.connection, this._extensionDir);
+            const skills = await this._codingSkillsDirectory(agent.id);
+            if (skills.notice)
+                this.statusMessage = skills.notice;
             const mode = active ? ' --active' : '';
+            const skillsLine = skills.path ? `export MYDGX_SKILLS_DIR=${shellQuote(skills.path)}\n` : '';
             this._launchScript(`${agent.id}.sh`,
-                `export COLORTERM=truecolor\ncd ${shellQuote(source)} && exec ./start.sh ${agent.id}${mode}`);
+                `export COLORTERM=truecolor\n${skillsLine}cd ${shellQuote(source)} && exec ./start.sh ${agent.id}${mode}`);
             this.lastError = null;
         } catch (error) {
             this.lastError = errorMessage(error);

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -1504,22 +1505,99 @@ final class AppModel: ObservableObject {
                 lastError = String(localized: "\(agent.title) no se puede abrir: \(problem)")
                 return
             }
-            launchCodingAgent(agent, active: active)
+            let skills = await codingSkillsDirectory(agent)
+            if let notice = skills.notice {
+                statusMessage = notice
+            }
+            launchCodingAgent(agent, active: active, skillsDirectory: skills.path)
         }
     }
 
-    private func launchCodingAgent(_ agent: CodingAgent, active: Bool) {
+    /// Downloads the enabled skills from the dashboard API into ~/.MyDGX/skills.
+    /// A failed download keeps the last complete copy.
+    private func codingSkillsDirectory(_ agent: CodingAgent) async -> (path: String?, notice: String?) {
+        let root = SupportLayout.root
+            .appendingPathComponent("skills", isDirectory: true)
+            .appendingPathComponent(agent.rawValue, isDirectory: true)
+        let cached = cachedCodingSkills(in: root)
+        do {
+            let bundle = try await MyDGXClient(configuration: configuration).codingSkillBundle(agent: agent.rawValue)
+            guard bundle.revision.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            let destination = root.appendingPathComponent(bundle.revision, isDirectory: true)
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                try writeCodingSkills(bundle, to: destination)
+            }
+            try bundle.revision.write(to: root.appendingPathComponent("current"), atomically: true, encoding: .utf8)
+            return (destination.path, nil)
+        } catch {
+            if let cached {
+                return (cached, String(localized: "Skills del panel no disponibles; se usa la última copia descargada."))
+            }
+            return (nil, String(localized: "Skills del panel no disponibles; esta sesión usa los del proyecto local."))
+        }
+    }
+
+    private func cachedCodingSkills(in root: URL) -> String? {
+        let pointer = root.appendingPathComponent("current")
+        guard let revision = try? String(contentsOf: pointer, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              revision.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        let cached = root.appendingPathComponent(revision, isDirectory: true)
+        return FileManager.default.fileExists(atPath: cached.path) ? cached.path : nil
+    }
+
+    private func writeCodingSkills(_ bundle: CodingSkillBundle, to destination: URL) throws {
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).partial", isDirectory: true)
+        if FileManager.default.fileExists(atPath: staging.path) {
+            try FileManager.default.removeItem(at: staging)
+        }
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        for skill in bundle.skills {
+            guard skill.id.range(of: #"^[a-z0-9][a-z0-9-]{0,62}$"#, options: .regularExpression) != nil else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            let skillDirectory = staging.appendingPathComponent(skill.id, isDirectory: true)
+            try FileManager.default.createDirectory(at: skillDirectory, withIntermediateDirectories: true)
+            for file in skill.files {
+                let parts = file.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+                    throw URLError(.cannotDecodeContentData)
+                }
+                guard let data = Data(base64Encoded: file.contentBase64) else {
+                    throw URLError(.cannotDecodeContentData)
+                }
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard digest == file.sha256 else { throw URLError(.cannotDecodeContentData) }
+                var url = skillDirectory
+                for part in parts { url.appendPathComponent(part) }
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            }
+        }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.moveItem(at: staging, to: destination)
+    }
+
+    private func launchCodingAgent(_ agent: CodingAgent, active: Bool, skillsDirectory: String?) {
         do {
             let profile = configuration.activeConnection
             let source = try deploymentSource(profile)
             try SupportLayout.install()
             let mode = active ? " --active" : ""
             let scriptURL = SupportLayout.bin.appendingPathComponent("\(agent.rawValue).command")
+            let skillsLine = skillsDirectory.map { "export MYDGX_SKILLS_DIR=\(shellQuote($0))\n" } ?? ""
             // Without COLORTERM the agents' TUIs fall back to a reduced palette.
             let script = """
             #!/bin/zsh
             export COLORTERM=truecolor
-            cd \(shellQuote(source)) && exec ./start.sh \(agent.rawValue)\(mode)
+            \(skillsLine)cd \(shellQuote(source)) && exec ./start.sh \(agent.rawValue)\(mode)
 
             """
             try Data(script.utf8).write(to: scriptURL, options: .atomic)

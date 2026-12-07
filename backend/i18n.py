@@ -28,8 +28,10 @@ UNTRANSLATED_KEYS = frozenset({
 })
 # Profile editors send these fields back unchanged, so translating them would
 # persist the translation.
-USER_DATA_ROUTE_PREFIXES = ("/api/profiles",)
-USER_DATA_KEYS = frozenset({"name", "alias", "model_alias", "model_ref", "description"})
+USER_DATA_ROUTE_PREFIXES = ("/api/profiles", "/api/coding-skills")
+USER_DATA_KEYS = frozenset({
+    "name", "alias", "model_alias", "model_ref", "description", "markdown", "source_url",
+})
 PLACEHOLDER = re.compile(r"\{(\d+)\}")
 TEMPLATE_MIN_LITERAL_SHARE = 0.4
 

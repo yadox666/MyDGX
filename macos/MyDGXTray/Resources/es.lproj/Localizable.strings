@@ -566,6 +566,8 @@
 "Sin respuesta tras reiniciar" = "Sin respuesta tras reiniciar";
 "Sincronizando proyecto" = "Sincronizando proyecto";
 "Sistema" = "Sistema";
+"Skills del panel no disponibles; esta sesión usa los del proyecto local." = "Skills del panel no disponibles; esta sesión usa los del proyecto local.";
+"Skills del panel no disponibles; se usa la última copia descargada." = "Skills del panel no disponibles; se usa la última copia descargada.";
 "Sobrescribir" = "Sobrescribir";
 "Solo el certificado público de la CA (.pem o .crt). La clave SSH va en SSH › Clave privada." = "Solo el certificado público de la CA (.pem o .crt). La clave SSH va en SSH › Clave privada.";
 "Solo hace falta para Reinstalar. Conectar no instala nada en el Spark." = "Solo hace falta para Reinstalar. Conectar no instala nada en el Spark.";

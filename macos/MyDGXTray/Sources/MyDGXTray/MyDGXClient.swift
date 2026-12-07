@@ -68,6 +68,10 @@ final class MyDGXClient {
         )
     }
 
+    func codingSkillBundle(agent: String) async throws -> CodingSkillBundle {
+        try await request(path: "/api/coding-skills/bundle?agent=\(try safePathComponent(agent))")
+    }
+
     func stopQuickModel(_ model: ProfileModelSummary) async throws {
         let body = try JSONSerialization.data(withJSONObject: [
             "source": model.quickSource,
@@ -116,6 +120,27 @@ final class MyDGXClient {
         }
         return value
     }
+}
+
+struct CodingSkillBundle: Decodable {
+    struct File: Decodable {
+        let path: String
+        let sha256: String
+        let contentBase64: String
+
+        enum CodingKeys: String, CodingKey {
+            case path, sha256
+            case contentBase64 = "content_base64"
+        }
+    }
+
+    struct Skill: Decodable {
+        let id: String
+        let files: [File]
+    }
+
+    let revision: String
+    let skills: [Skill]
 }
 
 private final class CertificateDelegate: NSObject, URLSessionDelegate {

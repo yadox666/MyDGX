@@ -69,6 +69,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend import recovery as backup_recovery
 from backend import model_vault
+from backend.coding_skills import register_coding_skill_routes
 from backend import vllm_runtime
 from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_payload, translate_text
 
@@ -8233,6 +8234,7 @@ async def dashboard_auth_logout() -> JSONResponse:
 
 secure = [Depends(require_api_key)]
 openwebui_tool_secure = [Depends(require_openwebui_tool_key)]
+register_coding_skill_routes(app, secure)
 
 
 async def service_probe(url: str, path: str = "/") -> bool:

@@ -26,6 +26,7 @@ import {
   Image as ImageIcon,
   Info,
   Layers,
+  Library,
   LogOut,
   Maximize2,
   Menu,
@@ -83,6 +84,7 @@ import DialogHost from "./DialogHost";
 import { confirmDialog, promptDialog } from "./dialogs";
 import { DgxOfflineError, fetchDgx, useDgxConnection } from "./connection";
 import { language, languageHeader, locale, rememberSparkLanguage, setLanguagePreference, sparkLanguage, storedLanguagePreference, t, translateServerText, type Language, type LanguagePreference } from "./i18n";
+import SkillsView from "./SkillsView";
 import {
   Area,
   AreaChart,
@@ -108,7 +110,7 @@ import {
   ZAxis,
 } from "recharts";
 
-type View = "dashboard" | "models" | "benchmarks" | "profiles" | "engines" | "multimodal" | "storage" | "system" | "logs" | "settings";
+type View = "dashboard" | "models" | "benchmarks" | "profiles" | "skills" | "engines" | "multimodal" | "storage" | "system" | "logs" | "settings";
 type Theme = "light" | "dark";
 type ThemePreference = Theme | "system";
 
@@ -2645,6 +2647,7 @@ const navItems: Array<{ id: View; label: string; icon: typeof Gauge }> = [
   { id: "dashboard", label: t("Resumen"), icon: Gauge },
   { id: "models", label: t("Modelos"), icon: Boxes },
   { id: "profiles", label: t("Perfiles"), icon: SlidersHorizontal },
+  { id: "skills", label: t("Skills"), icon: Library },
   { id: "benchmarks", label: t("Benchmarks"), icon: Activity },
   { id: "storage", label: t("Almacenamiento"), icon: HardDrive },
   { id: "engines", label: t("Motores"), icon: Cpu },
@@ -14348,6 +14351,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   else if (view === "models") content = <ModelsView models={models} overview={overview} modelMetrics={modelMetrics} jobs={jobs} refresh={refreshModels} notify={notify} />;
   else if (view === "benchmarks") content = <BenchmarksView jobs={jobs} notify={notify} />;
   else if (view === "profiles") content = <ProfilesView jobs={jobs} notify={notify} />;
+  else if (view === "skills") content = <SkillsView notify={notify} />;
   else if (view === "engines") content = <EnginesView notify={notify} />;
   else if (view === "multimodal") content = <MultimodalLabView notify={notify} />;
   else if (view === "storage") content = <StorageView notify={notify} />;

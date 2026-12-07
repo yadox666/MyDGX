@@ -562,6 +562,8 @@
 "Selecciona un volumen montado, escribible y etiquetado exactamente OEMDATA." = "Select a mounted, writable volume labeled exactly OEMDATA.";
 "Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta." = "When disabled, it stays saved, but MyDGXTray doesn't check it or switch to it on its own.";
 "Si no los guardas, se perderán y MyDGX seguirá usando la configuración anterior." = "If you don't save them, they'll be lost and MyDGX will keep using the previous settings.";
+"Skills del panel no disponibles; esta sesión usa los del proyecto local." = "Panel skills are unavailable; this session uses the ones from the local project.";
+"Skills del panel no disponibles; se usa la última copia descargada." = "Panel skills are unavailable; the last downloaded copy is used.";
 "Sin clave" = "No key";
 "Sin respuesta tras reiniciar" = "No response after restart";
 "Sincronizando proyecto" = "Syncing project";

@@ -150,6 +150,10 @@ export class MyDGXClient {
         return this._request('POST', `/api/profiles/${checkIdentifier(profileID)}/stop`, {});
     }
 
+    codingSkillBundle(agent) {
+        return this._request('GET', `/api/coding-skills/bundle?agent=${checkIdentifier(agent)}`);
+    }
+
     stopQuickModel(model) {
         return this._request('POST', '/api/models/quick/stop', {
             source: model.engine === 'ollama' ? 'ollama' : 'huggingface',

@@ -52,6 +52,76 @@ READ_RULES = {
     "*.key": "deny",
 }
 SKILLS_SOURCE = Path(__file__).resolve().parents[1] / "config" / "opencode" / "skills"
+SKILLS_LEDGER = ".mydgx-skills.json"
+
+
+def install_skills(target: Path) -> None:
+    """Copy skills into the agent workspace.
+
+    MYDGX_SKILLS_DIR is the set the tray downloaded from the dashboard. That set
+    replaces the skills this installer wrote last time. Without it, the shipped
+    templates are copied and skills already in the workspace are left in place.
+    """
+    override = os.environ.get("MYDGX_SKILLS_DIR", "").strip()
+    authoritative = False
+    source = SKILLS_SOURCE
+    if override:
+        candidate = Path(override).expanduser()
+        if not candidate.is_dir() or candidate.is_symlink():
+            raise SystemExit(
+                tr(
+                    f"ERROR: MYDGX_SKILLS_DIR no es un directorio: {override}",
+                    f"ERROR: MYDGX_SKILLS_DIR is not a directory: {override}",
+                )
+            )
+        source = candidate.resolve()
+        authoritative = True
+    elif not source.is_dir():
+        raise SystemExit(
+            tr(
+                f"ERROR: no se encontraron las plantillas de skills en {SKILLS_SOURCE}",
+                f"ERROR: skill templates not found at {SKILLS_SOURCE}",
+            )
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    names: list[str] = []
+    for item in sorted(source.iterdir()):
+        if not item.is_dir() or item.is_symlink() or item.name.startswith(".") or not (item / "SKILL.md").is_file():
+            continue
+        destination = target / item.name
+        if destination.is_symlink() or destination.exists():
+            shutil.rmtree(destination)
+        destination.mkdir()
+        for path in item.rglob("*"):
+            if path.is_symlink():
+                continue
+            relative = path.relative_to(item)
+            if ".." in relative.parts:
+                continue
+            copied = destination / relative
+            if path.is_dir():
+                copied.mkdir(parents=True, exist_ok=True)
+            elif path.is_file():
+                copied.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, copied)
+        names.append(item.name)
+    ledger = target / SKILLS_LEDGER
+    if not authoritative:
+        return
+    previous: list[str] = []
+    if ledger.is_file() and not ledger.is_symlink():
+        try:
+            loaded = json.loads(ledger.read_text(encoding="utf-8")).get("names")
+            previous = [name for name in loaded or [] if isinstance(name, str)]
+        except (OSError, json.JSONDecodeError):
+            previous = []
+    for name in previous:
+        if name in names or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", name):
+            continue
+        stale = target / name
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
+    ledger.write_text(json.dumps({"names": names}, indent=2) + "\n", encoding="utf-8")
 
 INSTRUCTIONS = """\
 You are using models served through the private MyDGX gateway.
@@ -534,18 +604,7 @@ def create_workspace(workspace: Path, slug: str, version: str) -> None:
         + "\n",
         encoding="utf-8",
     )
-    skills_target = workspace / ".opencode" / "skills"
-    if not SKILLS_SOURCE.is_dir():
-        raise SystemExit(
-            tr(
-                f"ERROR: no se encontraron las plantillas de skills en {SKILLS_SOURCE}",
-                f"ERROR: skill templates not found at {SKILLS_SOURCE}",
-            )
-        )
-    skills_target.mkdir(parents=True, exist_ok=True)
-    for source in SKILLS_SOURCE.iterdir():
-        if source.is_dir():
-            shutil.copytree(source, skills_target / source.name, dirs_exist_ok=True)
+    install_skills(workspace / ".opencode" / "skills")
     readme = workspace / "README.md"
     if not readme.exists():
         readme.write_text(

@@ -548,5 +548,7 @@
 "¿Detener %s?": "Stop %s?",
 "¿Eliminar %s?": "Delete %s?",
 "¿Reiniciar %s?": "Restart %s?",
-"¿Tu Spark es nuevo y aún no lo has encendido?": "Is your Spark new and not started yet?"
+"¿Tu Spark es nuevo y aún no lo has encendido?": "Is your Spark new and not started yet?",
+"Skills del panel no disponibles; esta sesión usa los del proyecto local.": "Panel skills are unavailable; this session uses the ones from the local project.",
+"Skills del panel no disponibles; se usa la última copia descargada.": "Panel skills are unavailable; the last downloaded copy is used."
 }

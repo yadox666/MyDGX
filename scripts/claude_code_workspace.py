@@ -23,8 +23,8 @@ from opencode_workspace import (
     PLAYWRIGHT_MCP,
     SEARXNG_MCP,
     SHODAN_MCP,
-    SKILLS_SOURCE,
     discover,
+    install_skills,
     max_output_tokens,
     select_model,
     select_small_model,
@@ -202,18 +202,7 @@ def create_workspace(workspace: Path) -> None:
     config_dir = workspace / ".claude"
     config_dir.mkdir(parents=True, exist_ok=True)
     (workspace / "CLAUDE.md").write_text(INSTRUCTIONS, encoding="utf-8")
-    if not SKILLS_SOURCE.is_dir():
-        raise SystemExit(
-            tr(
-                f"ERROR: no se encontraron las plantillas de skills en {SKILLS_SOURCE}",
-                f"ERROR: skill templates not found at {SKILLS_SOURCE}",
-            )
-        )
-    skills_target = config_dir / "skills"
-    skills_target.mkdir(parents=True, exist_ok=True)
-    for source in SKILLS_SOURCE.iterdir():
-        if source.is_dir():
-            shutil.copytree(source, skills_target / source.name, dirs_exist_ok=True)
+    install_skills(config_dir / "skills")
 
 
 def main() -> int:

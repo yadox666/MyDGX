@@ -491,6 +491,20 @@ API: `/api/profiles*`, `GET /api/profile-apps`, `POST /api/profile-apps/{name}/{
 `PUT /api/profile-apps/{name}/web`; las apps web activas están en
 `GET /api/overview` (`web_apps`).
 
+## Skills
+
+Catálogo de instrucciones para OpenCode y Claude Code. Cada skill es una carpeta
+con `SKILL.md`. Se edita en markdown y se ve convertido a HTML.
+
+- Las categorías sirven para encontrarlos. Los interruptores eligen en qué
+  herramienta están al arrancar desde la bandeja.
+- **Solo si lo pido** evita que el modelo lo cargue por su cuenta. Los skills
+  importados nacen así, y apagados.
+- **Importar ZIP** usa un archivo ya descargado. **Importar URL** acepta un
+  repositorio de GitHub, un ZIP https o un `SKILL.md`. No se guardan claves.
+- La bandeja pide `GET /api/coding-skills/bundle` y escribe el conjunto activo
+  antes de abrir el terminal. Si el panel no responde, reutiliza la última copia.
+
 ## Almacenamiento
 
 - Capacidad y uso por partición.

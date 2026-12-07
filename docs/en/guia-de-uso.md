@@ -486,6 +486,21 @@ API: `/api/profiles*`, `GET /api/profile-apps`, `POST /api/profile-apps/{name}/{
 `PUT /api/profile-apps/{name}/web`; active web apps are in
 `GET /api/overview` (`web_apps`).
 
+## Skills
+
+Catalog of instructions for OpenCode and Claude Code. Each skill is a folder
+with `SKILL.md`. It is edited as markdown and shown as HTML.
+
+- Categories are for finding them. The switches choose which tool receives them
+  when the tray starts a session.
+- **Only when I ask** keeps the model from loading a skill on its own. Imported
+  skills start that way, and disabled.
+- **Import ZIP** takes a file already downloaded. **Import URL** accepts a
+  GitHub repository, an https ZIP or a `SKILL.md`. Keys are not stored.
+- The tray calls `GET /api/coding-skills/bundle` and writes the enabled set
+  before opening the terminal. If the dashboard does not answer, it reuses the
+  last copy.
+
 ## Storage
 
 - Capacity and usage per partition.

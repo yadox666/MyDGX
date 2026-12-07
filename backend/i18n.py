@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar, Token
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -31,9 +32,25 @@ UNTRANSLATED_KEYS = frozenset({
 USER_DATA_ROUTE_PREFIXES = ("/api/profiles", "/api/coding-skills")
 USER_DATA_KEYS = frozenset({
     "name", "alias", "model_alias", "model_ref", "description", "markdown", "source_url",
+    "collection_label", "repository", "author", "collection_author",
 })
 PLACEHOLDER = re.compile(r"\{(\d+)\}")
 TEMPLATE_MIN_LITERAL_SHARE = 0.4
+
+
+_request_language: ContextVar[str] = ContextVar("mydgx_request_language", default=DEFAULT_LANGUAGE)
+
+
+def push_request_language(language: str) -> Token[str]:
+    return _request_language.set(language if language in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE)
+
+
+def reset_request_language(token: Token[str]) -> None:
+    _request_language.reset(token)
+
+
+def active_request_language() -> str:
+    return _request_language.get()
 
 
 def request_language(headers: Any, default: str = DEFAULT_LANGUAGE) -> str:

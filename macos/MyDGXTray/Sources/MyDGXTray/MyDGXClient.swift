@@ -68,8 +68,18 @@ final class MyDGXClient {
         )
     }
 
-    func codingSkillBundle(agent: String) async throws -> CodingSkillBundle {
-        try await request(path: "/api/coding-skills/bundle?agent=\(try safePathComponent(agent))")
+    func codingSkills() async throws -> [CodingSkillSummary] {
+        let catalog: CodingSkillCatalog = try await request(path: "/api/coding-skills", timeoutInterval: 30)
+        return catalog.skills
+    }
+
+    func codingSkillBundle(agent: String, ids: [String]) async throws -> CodingSkillBundle {
+        let agent = try safePathComponent(agent)
+        let selected = ids.map { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "" }.joined(separator: ",")
+        return try await request(
+            path: "/api/coding-skills/bundle?agent=\(agent)&ids=\(selected)",
+            timeoutInterval: 60
+        )
     }
 
     func stopQuickModel(_ model: ProfileModelSummary) async throws {
@@ -119,6 +129,32 @@ final class MyDGXClient {
             throw ClientError.invalidIdentifier
         }
         return value
+    }
+}
+
+struct CodingSkillCatalog: Decodable {
+    let skills: [CodingSkillSummary]
+}
+
+struct CodingSkillSummary: Decodable, Identifiable, Hashable {
+    let id: String
+    let description: String
+    let categories: [String]
+    let opencode: Bool
+    let claude: Bool
+    let collectionLabel: String
+    let collectionAuthor: String
+    let repository: String
+    let author: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, description, categories, opencode, claude, repository, author
+        case collectionLabel = "collection_label"
+        case collectionAuthor = "collection_author"
+    }
+
+    func enabled(for agent: String) -> Bool {
+        agent == "claude" ? claude : opencode
     }
 }
 

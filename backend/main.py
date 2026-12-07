@@ -69,9 +69,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend import recovery as backup_recovery
 from backend import model_vault
-from backend.coding_skills import register_coding_skill_routes
+from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
-from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_payload, translate_text
+from backend.i18n import (
+    DEFAULT_LANGUAGE,
+    push_request_language,
+    request_language,
+    reset_request_language,
+    translate_payload,
+    translate_text,
+)
+from backend.model_cards import benchmark_curated_card, curated_model_card
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -8118,7 +8126,11 @@ TRANSLATABLE_RESPONSE_MAX_BYTES = 4_000_000
 @app.middleware("http")
 async def translate_api_responses(request: Request, call_next: Any) -> Any:
     language = request_language(request.headers)
-    response = await call_next(request)
+    language_token = push_request_language(language)
+    try:
+        response = await call_next(request)
+    finally:
+        reset_request_language(language_token)
     if (
         language == DEFAULT_LANGUAGE
         or not request.url.path.startswith("/api/")
@@ -8289,6 +8301,7 @@ async def public_config() -> dict[str, Any]:
 ENV_FILE = ROOT / ".env"
 ENV_MANAGED_HEADER = "# Ajustes gestionados desde Configuración de MyDGX"
 HF_TOKEN_PATTERN = re.compile(r"^hf_[A-Za-z0-9_-]{16,200}$")
+GITHUB_TOKEN_PATTERN = re.compile(r"^(?:github_pat_[A-Za-z0-9_]{22,240}|gh[pousr]_[A-Za-z0-9_]{16,240})$")
 # Authentication and network exposure stay out on purpose: they are only changed by hand in .env.
 # Privileged switches can be turned off freely, but turning them on requires their typed confirmation phrase.
 EDITABLE_ENV_SETTINGS: dict[str, dict[str, Any]] = {
@@ -8384,13 +8397,55 @@ class EnvSettingsPayload(BaseModel):
     values: dict[str, bool | int | str] = Field(default_factory=dict, max_length=len(EDITABLE_ENV_SETTINGS))
     hf_token: str | None = Field(default=None, max_length=256)
     clear_hf_token: bool = False
+    github_token: str | None = Field(default=None, max_length=300)
+    clear_github_token: bool = False
     confirmations: dict[str, str] = Field(default_factory=dict, max_length=len(EDITABLE_ENV_SETTINGS))
+
+
+def github_pages_token_key() -> str:
+    """The .env key that currently authorizes catalog updates, or the catalog key when none is set."""
+    if (settings.benchmark_catalog_github_token or "").strip():
+        return "BENCHMARK_CATALOG_GITHUB_TOKEN"
+    if (settings.benchmark_report_github_token or "").strip():
+        return "BENCHMARK_REPORT_GITHUB_TOKEN"
+    return "BENCHMARK_CATALOG_GITHUB_TOKEN"
+
+
+def verify_github_token(token: str) -> str:
+    """Confirm the token with GitHub. A fine-grained token may hide the account; that still counts as accepted."""
+    try:
+        response = httpx.get(
+            "https://api.github.com/user",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "MyDGX",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=15,
+            follow_redirects=False,
+            trust_env=False,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="No se pudo verificar el token con GitHub") from exc
+    if response.status_code == 401:
+        raise HTTPException(status_code=400, detail="GitHub rechazó el token: es inválido o ha caducado")
+    if response.status_code == 200:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        return str(payload.get("login") or "") if isinstance(payload, dict) else ""
+    if response.status_code == 403:
+        return ""
+    raise HTTPException(status_code=502, detail="No se pudo verificar el token con GitHub")
 
 
 def env_settings_snapshot() -> dict[str, Any]:
     return {
         "env_file": ENV_FILE.is_file(),
         "hf_token_configured": huggingface_token() is not None,
+        "github_token_configured": bool(catalog_github_token()),
         "settings": [
             {
                 "key": key,
@@ -8415,6 +8470,8 @@ async def get_env_settings() -> dict[str, Any]:
 @app.put("/api/settings/env", dependencies=secure)
 async def update_env_settings(payload: EnvSettingsPayload) -> dict[str, Any]:
     if payload.hf_token is not None and payload.clear_hf_token:
+        raise HTTPException(status_code=400, detail="Elige guardar o quitar el token, no ambas cosas")
+    if payload.github_token is not None and payload.clear_github_token:
         raise HTTPException(status_code=400, detail="Elige guardar o quitar el token, no ambas cosas")
     parsed: dict[str, Any] = {}
     for key, raw in payload.values.items():
@@ -8444,6 +8501,16 @@ async def update_env_settings(payload: EnvSettingsPayload) -> dict[str, Any]:
         updates["HF_TOKEN"] = token
     elif payload.clear_hf_token:
         updates["HF_TOKEN"] = ""
+    github_user = ""
+    github_key = github_pages_token_key()
+    if payload.github_token is not None:
+        token = payload.github_token.strip()
+        if not GITHUB_TOKEN_PATTERN.fullmatch(token):
+            raise HTTPException(status_code=400, detail="El token de GitHub debe ser github_pat_ o ghp_ y no contener espacios")
+        github_user = await asyncio.to_thread(verify_github_token, token)
+        updates[github_key] = token
+    elif payload.clear_github_token:
+        updates[github_pages_token_key()] = ""
     if not updates:
         return {"updated": [], "restart_required": [], **env_settings_snapshot()}
     async with _env_write_lock:
@@ -8456,7 +8523,16 @@ async def update_env_settings(payload: EnvSettingsPayload) -> dict[str, Any]:
         setattr(settings, EDITABLE_ENV_SETTINGS[key]["attr"], value)
     if "HF_TOKEN" in updates:
         settings.hf_token = updates["HF_TOKEN"] or None
-    db.audit("settings.env", ",".join(sorted(updates)), True, "hf_token changed" if "HF_TOKEN" in updates else "")
+    if "BENCHMARK_CATALOG_GITHUB_TOKEN" in updates:
+        settings.benchmark_catalog_github_token = updates["BENCHMARK_CATALOG_GITHUB_TOKEN"] or None
+    if "BENCHMARK_REPORT_GITHUB_TOKEN" in updates:
+        settings.benchmark_report_github_token = updates["BENCHMARK_REPORT_GITHUB_TOKEN"] or None
+    changed = []
+    if "HF_TOKEN" in updates:
+        changed.append("hf_token")
+    if "BENCHMARK_CATALOG_GITHUB_TOKEN" in updates or "BENCHMARK_REPORT_GITHUB_TOKEN" in updates:
+        changed.append("github_token")
+    db.audit("settings.env", ",".join(sorted(updates)), True, " ".join(changed))
     if privileged_enabled:
         keys = ", ".join(privileged_enabled)
         db.audit("settings.privileged.enable", keys, True)
@@ -8470,6 +8546,7 @@ async def update_env_settings(payload: EnvSettingsPayload) -> dict[str, Any]:
         "updated": sorted(updates),
         "restart_required": sorted(key for key in parsed if EDITABLE_ENV_SETTINGS[key]["restart"]),
         "hf_user": hf_user,
+        "github_user": github_user,
         **env_settings_snapshot(),
     }
 
@@ -8507,6 +8584,15 @@ async def verify_configured_hf_token() -> dict[str, Any]:
     if token is None:
         return {"configured": False, "valid": False, "user": ""}
     user = await asyncio.to_thread(verify_hf_token, token)
+    return {"configured": True, "valid": True, "user": user}
+
+
+@app.post("/api/settings/github-token/verify", dependencies=secure)
+async def verify_configured_github_token() -> dict[str, Any]:
+    token = catalog_github_token()
+    if not token:
+        return {"configured": False, "valid": False, "user": ""}
+    user = await asyncio.to_thread(verify_github_token, token)
     return {"configured": True, "valid": True, "user": user}
 
 
@@ -9581,7 +9667,7 @@ def local_hf_models() -> list[dict[str, Any]]:
         file_health_marks = {}
     for directory in hub.glob("models--*"):
         repo_id = directory.name.removeprefix("models--").replace("--", "/")
-        size = sum(item.stat().st_size for item in directory.rglob("*") if item.is_file() and not item.is_symlink())
+        size = model_vault.directory_payload_bytes(directory, hub)
         details = local_hf_repo_details(directory)
         files = [
             file
@@ -9620,6 +9706,7 @@ def local_hf_models() -> list[dict[str, Any]]:
             break
         front_matter = hf_card_front_matter(directory, details["snapshots"])
         pipeline_tag, card_tags = hf_card_task_hints(front_matter)
+        curated = curated_model_card(repo_id) or {}
         architecture_hints = [str(item) for item in configuration.get("architectures") or [] if isinstance(item, str)]
         if isinstance(configuration.get("model_type"), str):
             architecture_hints.append(configuration["model_type"])
@@ -9651,6 +9738,8 @@ def local_hf_models() -> list[dict[str, Any]]:
                 UNCENSORED_MODEL_PATTERN.search(repo_id)
                 or UNCENSORED_MODEL_PATTERN.search(front_matter)
             ),
+            "category": curated.get("category") or "",
+            "specialties": list(curated.get("specialties") or []),
             "downloaded_at": datetime.fromtimestamp(
                 directory.stat().st_mtime, timezone.utc
             ).isoformat(),
@@ -14408,6 +14497,16 @@ async def inspect_hf_model(repo_id: str, revision: str = Query(default="main", m
     except Exception as exc:
         remote = None
         remote_error = type(exc).__name__
+    curated = curated_model_card(repo_id)
+    if curated:
+        description_record = {
+            **(description_record or {}),
+            "description": curated["description"],
+            "metadata": {
+                **((description_record or {}).get("metadata") or {}),
+                "_mydgx_description_source": "curated",
+            },
+        }
     return {
         "repo_id": repo_id,
         "description": str((description_record or {}).get("description") or ""),
@@ -27382,7 +27481,7 @@ OPTIONAL_SERVICES: dict[str, dict[str, str]] = {
     "gateway": {
         "name": "Gateway API",
         "unit": "mydgx-gateway",
-        "impact": "Los clientes de la API OpenAI compatible pierden acceso a los modelos del DGX.",
+        "impact": "Suele hacer falta para usar los modelos por API. Si lo detienes, los clientes dejan de llegar a los modelos hasta que lo arranques otra vez.",
     },
 }
 MEMORY_MODE_STATE_FILE = Path(settings.database_path).expanduser().resolve().parent / "memory-mode.json"
@@ -28140,6 +28239,7 @@ def benchmark_model_info(run: dict[str, Any], metadata: dict[str, Any]) -> dict[
     runtime = metadata.get("runtime") if isinstance(metadata.get("runtime"), dict) else {}
     source_id = str(run.get("source_id") or "")
     saved = saved_model_description(source_id) if run.get("source") == "huggingface" and "/" in source_id else None
+    curated = benchmark_curated_card(str(run.get("source") or ""), source_id)
     card = remote.get("card_data") if isinstance(remote.get("card_data"), dict) else {}
     if not card and saved:
         card = saved.get("metadata") or {}
@@ -28159,7 +28259,7 @@ def benchmark_model_info(run: dict[str, Any], metadata: dict[str, Any]) -> dict[
     ][:8]
     return {
         "name": str(runtime.get("name") or source_id.split("/")[-1] or source_id),
-        "author": source_id.split("/")[0] if "/" in source_id else "",
+        "author": (source_id.split("/")[0] if "/" in source_id else "") or (curated or {}).get("author") or "",
         "task": runtime.get("task") or "",
         "pipeline_tag": remote.get("pipeline_tag") or card.get("pipeline_tag") or "",
         "license": ", ".join(listed(card.get("license"))),
@@ -28176,7 +28276,9 @@ def benchmark_model_info(run: dict[str, Any], metadata: dict[str, Any]) -> dict[
         "estimated_memory_mb": runtime.get("estimated_memory_mb") or None,
         "input_modalities": listed(runtime.get("input_modalities")),
         "output_modalities": listed(runtime.get("output_modalities")),
-        "summary": model_card_summary(str((saved or {}).get("description") or run.get("card_text") or "")),
+        "summary": model_card_summary(
+            str((curated or {}).get("description") or (saved or {}).get("description") or run.get("card_text") or "")
+        ),
     }
 
 
@@ -28880,7 +28982,7 @@ async def publish_benchmark_catalog(payload: BenchmarkCatalogPublishRequest) -> 
     if not catalog_github_configured():
         raise HTTPException(
             status_code=409,
-            detail="Configura BENCHMARK_CATALOG_GITHUB_TOKEN o BENCHMARK_REPORT_GITHUB_TOKEN en el .env del DGX",
+            detail="Configura el token de GitHub en Configuración",
         )
     repository = settings.benchmark_catalog_github_repo
     branch = settings.benchmark_catalog_github_branch
@@ -32574,22 +32676,7 @@ async def model_vault_status() -> dict[str, Any]:
 
 def _vault_export_payload(repo_ids: list[str]) -> dict[str, Any]:
     models = local_hf_models()
-    profiles: list[dict[str, Any]] = []
-    for row in db.rows("SELECT * FROM profiles ORDER BY name"):
-        profile = dict(row)
-        model_list = profile_models(profile)
-        if not model_list:
-            continue
-        primary = dict(model_list[0])
-        primary.update({
-            "id": profile.get("id"),
-            "name": profile.get("name"),
-            "additional_models_json": json.dumps([
-                {key: item.get(key) for key in item if key not in {"id"} or item.get(key) is not None}
-                for item in model_list[1:]
-            ]),
-        })
-        profiles.append(primary)
+    raw_profiles = [dict(row) for row in db.rows("SELECT * FROM profiles ORDER BY name")]
     specialties = model_specialty_assignments()
     overrides = all_model_overrides()
     settings = {
@@ -32601,13 +32688,57 @@ def _vault_export_payload(repo_ids: list[str]) -> dict[str, Any]:
     recipes = vllm_runtime.vllm_recipe_catalog()
     return {
         "models": models,
-        "profiles": profiles,
+        "profiles": raw_profiles,
         "specialties": specialties,
         "settings": settings,
         "pins": pins,
         "recipes": recipes,
+        "dependencies": _vault_dependencies(recipes, raw_profiles),
         "repo_ids": repo_ids or [str(item.get("repo_id") or "") for item in models],
     }
+
+
+def _vault_dependencies(recipes: dict[str, Any], profiles: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Companion repos a copied model needs: DFlash/draft, mmproj and extra models in its profiles."""
+    deps: dict[str, list[str]] = {}
+
+    def add(parent: str, child: str) -> None:
+        parent = str(parent or "").strip()
+        child = str(child or "").strip()
+        if not model_vault.REPO_RE.fullmatch(parent) or not model_vault.REPO_RE.fullmatch(child):
+            return
+        if parent.casefold() == child.casefold():
+            return
+        bucket = deps.setdefault(parent.casefold(), [])
+        if child not in bucket:
+            bucket.append(child)
+
+    for recipe in recipes.get("recipes") or []:
+        if not isinstance(recipe, dict):
+            continue
+        install = recipe.get("hf_install") if isinstance(recipe.get("hf_install"), dict) else {}
+        parents = [str(recipe.get("model_repo") or ""), str(install.get("primary") or "")]
+        extras = [str(item) for item in list(recipe.get("companion_repos") or []) + list(install.get("companions") or [])]
+        speculative = recipe.get("speculative") if isinstance(recipe.get("speculative"), dict) else {}
+        if speculative.get("draft_model"):
+            extras.append(str(speculative["draft_model"]))
+        for parent in parents:
+            for extra in extras:
+                add(parent, extra)
+    for profile in profiles:
+        parent = str(profile.get("model_repo") or "")
+        add(parent, str(profile.get("mmproj_repo") or ""))
+        try:
+            extra_models = json.loads(profile.get("additional_models_json") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            extra_models = []
+        if isinstance(extra_models, list):
+            for model in extra_models:
+                if not isinstance(model, dict):
+                    continue
+                add(parent, str(model.get("model_repo") or ""))
+                add(parent, str(model.get("mmproj_repo") or ""))
+    return deps
 
 
 async def run_model_vault_export(job_id: str, mountpoint: str, repo_ids: list[str]) -> None:
@@ -32629,6 +32760,7 @@ async def run_model_vault_export(job_id: str, mountpoint: str, repo_ids: list[st
             model_settings=payload["settings"],
             hf_pins=payload["pins"],
             vllm_recipes=payload["recipes"],
+            dependencies=payload.get("dependencies") or {},
             progress=progress,
         )
         db.update_job(
@@ -32645,28 +32777,30 @@ async def run_model_vault_export(job_id: str, mountpoint: str, repo_ids: list[st
         notify_safely("model.vault.export_failed", "Vault de modelos", message, target=mountpoint)
 
 
-def _merge_vault_configs(configs: dict[str, Any]) -> dict[str, int]:
-    merged = {"specialties": 0, "settings": 0, "pins": 0}
+def _merge_vault_configs(configs: dict[str, Any], restored: list[str]) -> dict[str, int]:
+    """Write the saved settings back over the restored models so they match the copy."""
+    restored_cf = {repo.casefold() for repo in restored}
+    merged = {"specialties": 0, "settings": 0, "pins": 0, "profiles": 0, "profiles_skipped": 0}
     specialties_payload = configs.get("specialties.json") if isinstance(configs.get("specialties.json"), dict) else {}
     assignments = specialties_payload.get("assignments") if isinstance(specialties_payload.get("assignments"), dict) else {}
     if assignments:
         current = model_specialty_assignments()
         for key, value in assignments.items():
-            if key not in current and isinstance(value, list):
-                current[key] = normalize_model_specialties(item for item in value if isinstance(item, str))
-                merged["specialties"] += 1
+            if not isinstance(key, str) or not isinstance(value, list) or not key.casefold().startswith("huggingface:"):
+                continue
+            if key.split(":", 1)[1].casefold() not in restored_cf:
+                continue
+            current[key.casefold()] = normalize_model_specialties(item for item in value if isinstance(item, str))
+            merged["specialties"] += 1
         save_model_specialty_assignments(current)
     settings_payload = configs.get("model_settings.json") if isinstance(configs.get("model_settings.json"), dict) else {}
     models = settings_payload.get("models") if isinstance(settings_payload.get("models"), dict) else {}
     if models:
         overrides = all_model_overrides()
         for model_id, values in models.items():
-            if not isinstance(model_id, str) or not isinstance(values, dict):
+            if not isinstance(model_id, str) or not isinstance(values, dict) or model_id.casefold() not in restored_cf:
                 continue
-            identity = f"huggingface:{model_id}".casefold()
-            if identity in overrides:
-                continue
-            overrides[identity] = values
+            overrides[f"huggingface:{model_id}".casefold()] = values
             merged["settings"] += 1
         db.execute(
             """
@@ -32683,10 +32817,17 @@ def _merge_vault_configs(configs: dict[str, Any]) -> dict[str, int]:
         repo = str(row.get("repo_id") or "")
         filename = str(row.get("filename") or "")
         revision = str(row.get("revision") or "")
-        if not repo or not filename or not revision:
+        if not repo or repo.casefold() not in restored_cf or not filename or not revision:
             continue
-        record_hf_pins(repo, revision, [filename], replace=False)
+        record_hf_pins(repo, revision, [filename], replace=True)
         merged["pins"] += 1
+    profiles_payload = configs.get("profiles.json") if isinstance(configs.get("profiles.json"), dict) else {}
+    saved_profiles = profiles_payload.get("profiles") if isinstance(profiles_payload.get("profiles"), list) else []
+    if saved_profiles:
+        with db.connect() as connection:
+            applied = model_vault.apply_saved_profiles(connection, saved_profiles, restored_cf)
+        merged["profiles"] = applied["profiles"]
+        merged["profiles_skipped"] = applied["profiles_skipped"]
     return merged
 
 
@@ -32706,7 +32847,7 @@ async def run_model_vault_import(job_id: str, mountpoint: str, repo_ids: list[st
         )
         merged = {}
         if merge_configs:
-            merged = await asyncio.to_thread(_merge_vault_configs, result.get("configs") or {})
+            merged = await asyncio.to_thread(_merge_vault_configs, result.get("configs") or {}, list(result.get("restored") or []))
         db.update_job(
             job_id,
             "completed",
@@ -33660,6 +33801,7 @@ COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "hashcat": {"name": "Hashcat", "category": "security", "needs": ()},
     "tool-eval-bench": {"name": "tool-eval-bench", "category": "benchmark", "needs": ()},
     "faith": {"name": "FAITH", "category": "benchmark", "needs": ()},
+    "example-skills": {"name": "Skills de ejemplo", "category": "agent", "needs": ()},
 }
 
 
@@ -33761,6 +33903,8 @@ def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, s
         installed = bool(commit) and (data / "tool-eval-bench" / "current" / "bin" / "tool-eval-bench").is_file()
         label = f"{version} · {commit[:12]}" if version else commit[:12]
         return installed, label, pinned, commit == pinned
+    if component_id == "example-skills":
+        return example_skills_versions()
     if component_id == "faith":
         commit = component_marker(data / "faith" / "COMMIT")
         version = component_marker(data / "faith" / "VERSION")

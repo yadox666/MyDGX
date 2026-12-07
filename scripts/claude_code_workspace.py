@@ -54,9 +54,11 @@ both profiles. It queries the public web through local SearXNG. Send short
 search terms only. Never send file contents, credentials, tokens, cookies, or
 private data. The built-in WebSearch and WebFetch tools stay disabled.
 
-For security assessments, load the authorized-pentest skill before starting.
-Load blackbox-wordpress only for an authorized WordPress initial-access
-reconstruction. Skills never expand the scope or authorization in scope.md.
+The claude-code skill is installed in every session. Load it before other work.
+default-skills is installed in every session. Load it when the task is an
+authorized assessment or an authorized WordPress reconstruction. Do not load
+any other skill unless the user names it. Skills never expand the scope or
+authorization in scope.md.
 """
 
 SECRET_READS = [
@@ -202,7 +204,7 @@ def create_workspace(workspace: Path) -> None:
     config_dir = workspace / ".claude"
     config_dir.mkdir(parents=True, exist_ok=True)
     (workspace / "CLAUDE.md").write_text(INSTRUCTIONS, encoding="utf-8")
-    install_skills(config_dir / "skills")
+    install_skills(config_dir / "skills", agent="claude")
 
 
 def main() -> int:

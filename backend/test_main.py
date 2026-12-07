@@ -733,7 +733,20 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(info["tags"], ["gguf", "code"])
         self.assertEqual(info["languages"], ["en", "es"])
         self.assertEqual(info["license"], "apache-2.0")
-        self.assertTrue(info["summary"].startswith("Un modelo de código potente con contexto largo"))
+        self.assertTrue(info["summary"].startswith("Cyber-Tiel es el modelo de peculiar-ragdoll"))
+        nemotron = main_module.benchmark_model_info(
+            {"source": "ollama", "source_id": "nemotron-3.5-super:120b-a12b", "filename": "", "quantization": "Q4_K_M"},
+            {"runtime": {"name": "nemotron-3.5-super:120b-a12b"}},
+        )
+        self.assertEqual(nemotron["author"], "NVIDIA")
+        self.assertIn("Q4", nemotron["summary"])
+        self.assertIn("Ollama", nemotron["summary"])
+        draft = main_module.benchmark_model_info(
+            {"source": "huggingface", "source_id": "orcarouter/Mistral-Large-4-1T-A52B-GGUF", "filename": "Mistral-Large-4-1T-A52B-DSpark-Q8_0.gguf"},
+            {},
+        )
+        self.assertIn("DSpark", draft["summary"])
+        self.assertIn("no es Mistral Large 4", draft["summary"])
 
     def test_memory_mode_is_reapplied_after_reboot_until_restored(self) -> None:
         stops: list[str] = []
@@ -8170,6 +8183,53 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertIn("HF_TOKEN=\n", env_file.read_text(encoding="utf-8"))
         db.path = original_path
 
+    def test_github_token_updates_the_env_key_that_already_authorizes_pages(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "env.db"
+            env_file = Path(directory) / ".env"
+            current = "github_pat_" + "b" * 30
+            replacement = "github_pat_" + "c" * 30
+            env_file.write_text(f"BENCHMARK_REPORT_GITHUB_TOKEN={current}\nPORT=8088\n", encoding="utf-8")
+
+            class Response:
+                status_code = 200
+
+                @staticmethod
+                def json():
+                    return {"login": "octo"}
+
+            with (
+                patch.object(main_module, "ENV_FILE", env_file),
+                patch.object(settings, "benchmark_catalog_github_token", None),
+                patch.object(settings, "benchmark_report_github_token", current),
+                patch("backend.main.httpx.get", return_value=Response()),
+                TestClient(app) as client,
+            ):
+                snapshot = client.get("/api/settings/env")
+                self.assertEqual(snapshot.status_code, 200)
+                self.assertTrue(snapshot.json()["github_token_configured"])
+                self.assertNotIn(current, snapshot.text)
+                rejected = client.put("/api/settings/env", json={"github_token": "not-a-token"})
+                self.assertEqual(rejected.status_code, 400)
+                self.assertNotIn(current, rejected.text)
+                saved = client.put("/api/settings/env", json={"github_token": replacement})
+                self.assertEqual(saved.status_code, 200)
+                self.assertEqual(saved.json()["github_user"], "octo")
+                self.assertNotIn(replacement, saved.text)
+                self.assertNotIn(current, saved.text)
+                content = env_file.read_text(encoding="utf-8")
+                self.assertIn(f"BENCHMARK_REPORT_GITHUB_TOKEN={replacement}", content)
+                self.assertNotIn("BENCHMARK_CATALOG_GITHUB_TOKEN", content)
+                self.assertIn("PORT=8088", content)
+                self.assertEqual(settings.benchmark_report_github_token, replacement)
+                cleared = client.put("/api/settings/env", json={"clear_github_token": True})
+                self.assertEqual(cleared.status_code, 200)
+                self.assertFalse(cleared.json()["github_token_configured"])
+                self.assertIsNone(settings.benchmark_report_github_token)
+                self.assertNotIn(replacement, cleared.text)
+        db.path = original_path
+
     @staticmethod
     def openwebui_fixture(root: Path, locale: str = "", ocr: Optional[list] = None, tts: str = "en") -> None:
         (root / "data").mkdir(parents=True)
@@ -10358,7 +10418,7 @@ class ComponentInstallerTests(unittest.TestCase):
         for name, dataset in main_module.CYBER_BENCHMARK_PROTOCOL["datasets"].items():
             self.assertIn(dataset.get("revision") or dataset["commit"], faith_script, name)
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
-            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tool-eval-bench", "faith",
+            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tool-eval-bench", "faith", "example-skills",
         })
 
     def test_comfyui_installs_pinned_cuda13_pytorch_from_the_pytorch_index_only(self) -> None:
@@ -11911,9 +11971,10 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(streamed.status_code, 200)
         events = [json.loads(line[6:]) for line in streamed.text.splitlines() if line.startswith("data: {")]
         content = events[0]["choices"][0]["delta"]["content"]
-        self.assertTrue(content.startswith("```text\nSoy <PRIVATE_PERSON>. Clave <SECRET>, token <SECRET>.\n```"))
+        self.assertTrue(content.startswith("```text\nSoy <PRIVATE_PERSON>. Clave <AWS_KEY_1>, token <GITHUB_TOKEN_1>.\n```"))
         self.assertNotIn("AKIA", content)
-        self.assertIn("3 datos sustituidos: 1 persona, 2 secreto.", content)
+        self.assertNotIn("ghp_", content)
+        self.assertIn("3 datos sustituidos: 1 persona, 1 clave AWS, 1 token de GitHub.", content)
         self.assertEqual(plain.status_code, 200)
         self.assertEqual(post.await_args_list[1].args[0], "http://127.0.0.1:8190/v1/redact")
         self.assertEqual(post.await_args_list[1].kwargs["json"], {"model": "openai/privacy-filter", "input": "Soy Juan Pérez."})

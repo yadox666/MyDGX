@@ -308,15 +308,9 @@ struct MenuContentView: View {
             }
             ForEach(AppModel.CodingAgent.allCases) { agent in
                 Button {
-                    model.openCodingAgent(agent, active: false)
+                    model.openCodingAgent(agent)
                 } label: {
-                    Text("\(agent.title) · plan, solo lectura")
-                }
-                .disabled(model.codingAgentBlockReason != nil)
-                Button {
-                    model.openCodingAgent(agent, active: true)
-                } label: {
-                    Text("\(agent.title) · edición (--active)")
+                    Text(agent.title)
                 }
                 .disabled(model.codingAgentBlockReason != nil)
             }

@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import tarfile
 import zipfile
@@ -33,12 +34,28 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parents[1]
 SHIPPED = ROOT / "config" / "opencode" / "skills"
+DEFAULT_SKILLS = ROOT / "config" / "default-skills"
+RETIRED_SKILLS = {"authorized-pentest", "blackbox-wordpress"}
 MAX_ARCHIVE = 8 * 1024 * 1024
 MAX_FILE = 1024 * 1024
-MAX_FILES = 40
-MAX_SKILLS = 80
+MAX_FILES = 80
+MAX_SKILLS = 600
+MAX_DEPTH = 8
+DESCRIPTION_LIMIT = 400
 ALLOWED_SUFFIXES = {".md", ".txt", ".py", ".sh", ".json", ".yml", ".yaml", ".toml"}
-CATEGORIES = ("general", "coding", "cyber", "writing", "video", "research")
+CATEGORIES = ("general", "coding", "cyber", "writing", "video", "research", "design")
+KEEP_DOT = {".claude", ".agents", ".codex"}
+DOC_NAMES = {
+    "readme.md", "contributing.md", "changelog.md", "license.md", "agents.md", "claude.md",
+    "security.md", "code_of_conduct.md", "install.md", "usage.md", "pull_request_template.md",
+}
+FOLDER_CATEGORY = {
+    "engineering": "coding", "testing": "coding", "game-development": "coding",
+    "academic": "research", "product": "research", "strategy": "research",
+    "design": "design", "spatial-computing": "design",
+    "marketing": "writing", "sales": "writing", "paid-media": "writing", "support": "writing",
+    "security": "cyber", "offensive": "cyber", "integrations": "coding",
+}
 AGENTS = ("opencode", "claude")
 SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -91,6 +108,10 @@ def _load() -> dict[str, Any]:
         raise SkillError("El catálogo de skills está dañado") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("skills"), list):
         raise SkillError("El catálogo de skills está dañado")
+    kept = [skill for skill in payload["skills"] if skill.get("id") not in RETIRED_SKILLS]
+    if len(kept) != len(payload["skills"]):
+        payload["skills"] = kept
+        _save(payload)
     return payload
 
 
@@ -99,23 +120,40 @@ def _save(payload: dict[str, Any]) -> None:
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if not text.startswith("---\n"):
         raise SkillError("SKILL.md tiene que empezar por un bloque ---")
-    end = text.find("\n---\n", 4)
-    if end < 0:
+    lines = text.splitlines()
+    end = next((index for index, line in enumerate(lines[1:], start=1) if line.strip() == "---"), None)
+    if end is None:
         raise SkillError("SKILL.md tiene que cerrar el bloque ---")
     meta: dict[str, str] = {}
-    for line in text[4:end].splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
+    index = 1
+    while index < end:
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#") or line[0] in " \t":
+            index += 1
             continue
         if ":" not in line:
-            raise SkillError("El bloque inicial de SKILL.md solo admite líneas clave: valor")
+            index += 1
+            continue
         key, value = line.split(":", 1)
         key = key.strip()
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", key):
-            raise SkillError("Clave no admitida en SKILL.md")
-        meta[key] = value.strip().strip('"').strip("'")
-    return meta, text[end + 5:]
+            index += 1
+            continue
+        value = value.strip()
+        if value in {">", "|", ">-", "|-", ">+", "|+"}:
+            block: list[str] = []
+            index += 1
+            while index < end and (not lines[index].strip() or lines[index][0] in " \t"):
+                block.append(lines[index].strip())
+                index += 1
+            meta[key] = " ".join(part for part in block if part)
+            continue
+        meta[key] = value.strip('"').strip("'")
+        index += 1
+    return meta, "\n".join(lines[end + 1:])
 
 
 def _dump_frontmatter(meta: dict[str, str], body: str) -> str:
@@ -128,7 +166,86 @@ def _check_text(name: str, text: str) -> None:
         raise SkillError(f"{name} pide secretos o contiene una clave privada")
 
 
-def _skill_from_files(files: dict[str, str], *, origin: str, source_url: str = "", revision: str = "") -> dict[str, Any]:
+def _short_description(text: str) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= DESCRIPTION_LIMIT:
+        return text
+    return text[: DESCRIPTION_LIMIT - 1].rstrip() + "…"
+
+
+def _slug(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return re.sub(r"-{2,}", "-", slug)[:63].strip("-")
+
+
+def _hidden(name: str) -> bool:
+    return any(part.startswith(".") and part not in KEEP_DOT for part in Path(name).parts)
+
+
+def _guess_category(skill_id: str, path: str) -> str:
+    if Path(path).name.lower() == "design.md":
+        return "design"
+    for part in Path(path).parts:
+        category = FOLDER_CATEGORY.get(part.lower())
+        if category:
+            return category
+    blob = skill_id.lower()
+    if skill_id.startswith(("hunt-", "offensive-", "apk-", "bb-")) or "bug-bounty" in blob or any(
+        word in blob for word in ("bounty", "redteam", "pentest", "exploit", "malware", "osint", "attack", "recon", "bugcrowd", "arsenal")
+    ) or ("audit" in blob and any(word in blob for word in ("web3", "coin", "security", "contract"))):
+        return "cyber"
+    if any(word in blob for word in ("design", "art-bible", "ui-ux")):
+        return "design"
+    if any(word in blob for word in ("research", "due-diligence")):
+        return "research"
+    if any(word in blob for word in ("changelog", "copywriting", "blog-draft", "brand-voice", "report-writing")):
+        return "writing"
+    if any(word in blob for word in ("code-review", "refactor", "tdd", "karpathy", "programming")):
+        return "coding"
+    if "video" in blob or "storyboard" in blob:
+        return "video"
+    return "general"
+
+
+def _describe(text: str, body: str) -> str:
+    match = re.search(r"(?im)^## Description\s+(.+)", text)
+    if match:
+        return match.group(1).strip()
+    paragraph = re.search(r"(?m)^(?!#)(\S.+)", body)
+    if paragraph:
+        return paragraph.group(1).strip()
+    heading = re.search(r"(?m)^#\s+(.+)", body)
+    return heading.group(1).strip() if heading else ""
+
+
+def _normalize_markdown(text: str, folder: str) -> tuple[str, str, str]:
+    """Return the stored markdown, the catalog id and the full description."""
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    had_frontmatter = text.startswith("---\n")
+    if had_frontmatter:
+        meta, body = _split_frontmatter(text)
+    else:
+        meta, body = {}, text
+    description = meta.get("description") or _describe(text, body)
+    if not description:
+        raise SkillError("La description del skill es obligatoria y corta")
+    skill_id = _slug(meta.get("name", "")) or _slug(folder)
+    if not SKILL_ID.fullmatch(skill_id):
+        raise SkillError("El name del skill tiene que ser minúsculas, números y guiones")
+    if had_frontmatter and re.search(rf"(?m)^name:\s*{re.escape(skill_id)}\s*$", text):
+        stored = text if text.endswith("\n") else text + "\n"
+    elif had_frontmatter and re.search(r"(?m)^name:", text):
+        stored = re.sub(r"(?m)^name:.*$", f"name: {skill_id}", text, count=1)
+        stored = stored if stored.endswith("\n") else stored + "\n"
+    else:
+        stored = _dump_frontmatter({"name": skill_id, "description": re.sub(r"\s+", " ", description).strip()}, body)
+    return stored, skill_id, description
+
+
+def _skill_from_files(
+    files: dict[str, str], *, origin: str, source_url: str = "", revision: str = "",
+    category: str = "general", folder: str = "skill",
+) -> dict[str, Any]:
     if "SKILL.md" not in files:
         raise SkillError("El skill no tiene SKILL.md")
     if len(files) > MAX_FILES:
@@ -137,22 +254,22 @@ def _skill_from_files(files: dict[str, str], *, origin: str, source_url: str = "
         parts = Path(name).parts
         if not parts or ".." in parts or name.startswith("/") or "\\" in name:
             raise SkillError(f"Ruta no permitida: {name[:80]}")
-        if len(parts) > 4 or Path(name).suffix.lower() not in ALLOWED_SUFFIXES:
+        if len(parts) > MAX_DEPTH or Path(name).suffix.lower() not in ALLOWED_SUFFIXES:
             raise SkillError(f"Archivo no admitido: {name[:80]}")
         if len(text.encode("utf-8")) > MAX_FILE:
             raise SkillError(f"{name} supera el tamaño permitido")
         _check_text(name, text)
-    meta, _ = _split_frontmatter(files["SKILL.md"])
-    skill_id = meta.get("name", "")
-    description = meta.get("description", "")
-    if not SKILL_ID.fullmatch(skill_id):
-        raise SkillError("El name del skill tiene que ser minúsculas, números y guiones")
-    if not description or len(description) > 400:
+    stored, skill_id, description = _normalize_markdown(files["SKILL.md"], folder)
+    files["SKILL.md"] = stored
+    description = _short_description(description)
+    if not description:
         raise SkillError("La description del skill es obligatoria y corta")
+    author = re.sub(r"\s+", " ", _split_frontmatter(stored)[0].get("author", "")).strip()[:80]
     return {
         "id": skill_id,
         "description": description,
-        "categories": ["general"],
+        "categories": [category if category in CATEGORIES else "general"],
+        "author": author,
         "opencode": False,
         "claude": False,
         "invoke": "manual",
@@ -185,17 +302,172 @@ def _seed() -> dict[str, Any]:
             skill["opencode"] = True
             skill["claude"] = True
             skill["invoke"] = "auto"
+            skill["collection"] = "catalog"
+            skill["collection_label"] = "Catálogo"
+            skill["collection_author"] = ""
+            skill["repository"] = ""
             if "pentest" in skill["id"] or "wordpress" in skill["id"]:
                 skill["categories"] = ["cyber"]
             skills.append(skill)
     return {"skills": skills}
 
 
-def list_skills() -> list[dict[str, Any]]:
-    return [_public(skill) for skill in _load()["skills"]]
+EXAMPLE_SKILL_TARGETS = (
+    ("MYDGX_OPENCODE_HOME", "opencode", Path(".opencode") / "skills", frozenset({"default-skills", "opencode"})),
+    ("MYDGX_CLAUDE_HOME", "claude-code", Path(".claude") / "skills", frozenset({"default-skills", "claude-code"})),
+)
+
+
+def _example_destinations() -> list[tuple[Path, frozenset[str]]]:
+    home = Path.home().resolve()
+    destinations = []
+    for env, folder, leaf, names in EXAMPLE_SKILL_TARGETS:
+        raw = os.environ.get(env, "").strip()
+        base = Path(raw).expanduser() if raw else home / folder
+        if base.is_symlink():
+            raise SkillError("La carpeta del agente no puede ser un enlace")
+        resolved = base.resolve()
+        if resolved != home and home not in resolved.parents:
+            raise SkillError("Los skills de ejemplo solo se instalan dentro del home")
+        target = base / leaf
+        if target.is_symlink():
+            raise SkillError("La carpeta de skills no puede ser un enlace")
+        destinations.append((target, names))
+    return destinations
+
+
+def _example_digest(root: Path, names: frozenset[str]) -> str:
+    hasher = hashlib.sha256()
+    for name in sorted(names):
+        directory = root / name
+        skill = directory / "SKILL.md"
+        if not directory.is_dir() or directory.is_symlink() or not skill.is_file() or skill.is_symlink():
+            return ""
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            relative = path.relative_to(root).as_posix()
+            if ".." in Path(relative).parts:
+                return ""
+            hasher.update(relative.encode())
+            hasher.update(b"\0")
+            hasher.update(path.read_bytes())
+            hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def example_skills_versions() -> tuple[bool, str, str, bool | None]:
+    """Whether the shipped example skills are copied as-is into both agent workspaces."""
+    shipped = [_example_digest(DEFAULT_SKILLS, names) for *_, names in EXAMPLE_SKILL_TARGETS]
+    if not all(shipped):
+        return False, "", "", None
+    pinned = "opencode, claude-code, default-skills"
+    try:
+        installed = [_example_digest(path, names) for path, names in _example_destinations()]
+    except SkillError:
+        return False, "", pinned, False
+    current = installed == shipped
+    return any(installed), pinned if current else "", pinned, current
+
+
+def _copy_example_skill(source: Path, destination: Path) -> None:
+    if destination.is_symlink() or destination.exists():
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink()
+        else:
+            shutil.rmtree(destination)
+    destination.mkdir()
+    for path in sorted(source.rglob("*")):
+        if path.is_symlink():
+            continue
+        relative = path.relative_to(source)
+        if ".." in relative.parts:
+            continue
+        copied = destination / relative
+        if path.is_dir():
+            copied.mkdir(parents=True, exist_ok=True)
+        elif path.is_file():
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, copied)
+
+
+def install_example_skills() -> None:
+    """Copy the shipped example skills into OpenCode and Claude Code, unchanged."""
+    for destination, names in _example_destinations():
+        destination.mkdir(parents=True, exist_ok=True)
+        for name in sorted(names):
+            source = DEFAULT_SKILLS / name
+            if source.is_symlink() or not (source / "SKILL.md").is_file():
+                raise SkillError(f"Falta el skill de ejemplo {name}")
+            _copy_example_skill(source, destination / name)
+
+
+def shipped_default_skills() -> list[dict[str, Any]]:
+    """Skills copied into every OpenCode and Claude Code session, outside the catalog."""
+    if not DEFAULT_SKILLS.is_dir():
+        return []
+    skills = []
+    for directory in sorted(path for path in DEFAULT_SKILLS.iterdir() if path.is_dir() and not path.name.startswith(".")):
+        if directory.is_symlink() or not (directory / "SKILL.md").is_file():
+            continue
+        files: dict[str, str] = {}
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            relative = path.relative_to(directory).as_posix()
+            if Path(relative).suffix.lower() not in ALLOWED_SUFFIXES:
+                continue
+            files[relative] = path.read_text(encoding="utf-8")
+        if "SKILL.md" not in files:
+            continue
+        try:
+            skill = _skill_from_files(files, origin="shipped", category="general", folder=directory.name)
+        except SkillError:
+            continue
+        skill["opencode"] = directory.name != "claude-code"
+        skill["claude"] = directory.name != "opencode"
+        skill["invoke"] = "auto"
+        skill["collection"] = "default"
+        skill["collection_label"] = "Por defecto"
+        skill["collection_author"] = ""
+        skill["repository"] = ""
+        skill["author"] = ""
+        skills.append(skill)
+    order = {"opencode": 0, "claude-code": 1}
+    skills.sort(key=lambda skill: (order.get(skill["id"], 2), skill["id"]))
+    return skills
+
+
+def list_skills(query: str = "", extended: bool = False, shipped: bool = False) -> list[dict[str, Any]]:
+    needle = re.sub(r"\s+", " ", query).strip().casefold()[:200]
+    found = []
+    if shipped:
+        for skill in shipped_default_skills():
+            if needle and not _matches(skill, needle, extended):
+                continue
+            found.append(_public(skill))
+    for skill in _load()["skills"]:
+        if needle and not _matches(skill, needle, extended):
+            continue
+        found.append(_public(skill))
+    return found
+
+
+def _matches(skill: dict[str, Any], needle: str, extended: bool) -> bool:
+    fields = (
+        skill.get("id", ""), skill.get("description", ""), " ".join(skill.get("categories") or []),
+        skill.get("collection_label", ""), skill.get("repository", ""), skill.get("author", ""),
+        skill.get("collection_author", ""), skill.get("source_url", ""),
+    )
+    if needle in " ".join(fields).casefold():
+        return True
+    if not extended:
+        return False
+    return any(needle in text.casefold() for text in skill.get("files", {}).values())
 
 
 def _public(skill: dict[str, Any]) -> dict[str, Any]:
+    catalog = skill.get("origin") == "catalog"
     return {
         "id": skill["id"],
         "description": skill["description"],
@@ -207,11 +479,21 @@ def _public(skill: dict[str, Any]) -> dict[str, Any]:
         "source_url": skill["source_url"],
         "revision": skill["revision"],
         "updated_at": skill["updated_at"],
+        "collection": skill.get("collection") or ("catalog" if catalog else "import"),
+        "collection_label": skill.get("collection_label") or ("Catálogo" if catalog else "Importación"),
+        "collection_author": skill.get("collection_author") or "",
+        "repository": skill.get("repository") or "",
+        "author": skill.get("author") or "",
         "files": [{"path": name, "size": len(text.encode("utf-8"))} for name, text in skill["files"].items()],
     }
 
 
 def get_skill(skill_id: str) -> dict[str, Any]:
+    for skill in shipped_default_skills():
+        if skill["id"] == skill_id:
+            public = _public(skill)
+            public["markdown"] = skill["files"]["SKILL.md"]
+            return public
     skill = _find(skill_id)
     public = _public(skill)
     public["markdown"] = skill["files"]["SKILL.md"]
@@ -228,6 +510,8 @@ def _find(skill_id: str) -> dict[str, Any]:
 
 
 def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
+    if any(skill["id"] == skill_id for skill in shipped_default_skills()):
+        raise SkillError("Este skill va siempre con la sesión y no se edita aquí")
     payload = _load()
     categories = []
     for category in update.categories:
@@ -240,8 +524,8 @@ def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
     meta, _ = _split_frontmatter(update.markdown)
     if meta.get("name") != skill_id:
         raise SkillError("El name del SKILL.md no se puede cambiar")
-    description = meta.get("description", "")
-    if not description or len(description) > 400:
+    description = _short_description(meta.get("description", ""))
+    if not description:
         raise SkillError("La description del skill es obligatoria y corta")
     for skill in payload["skills"]:
         if skill["id"] != skill_id:
@@ -259,6 +543,8 @@ def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
 
 
 def delete_skill(skill_id: str) -> None:
+    if any(skill["id"] == skill_id for skill in shipped_default_skills()):
+        raise SkillError("Este skill va siempre con la sesión y no se puede quitar")
     payload = _load()
     kept = [skill for skill in payload["skills"] if skill["id"] != skill_id]
     if len(kept) == len(payload["skills"]):
@@ -267,57 +553,312 @@ def delete_skill(skill_id: str) -> None:
     _save(payload)
 
 
-def _add_skills(skills: list[dict[str, Any]]) -> list[str]:
-    payload = _load()
-    known = {skill["id"] for skill in payload["skills"]}
-    added = []
-    for skill in skills:
-        if skill["id"] in known:
-            raise SkillError(f"{skill['id']} ya está en el catálogo")
-        if len(payload["skills"]) + 1 > MAX_SKILLS:
-            raise SkillError("El catálogo está lleno")
-        payload["skills"].append(skill)
-        known.add(skill["id"])
-        added.append(skill["id"])
-    _save(payload)
-    return added
+def _heading(text: str) -> str:
+    html = re.search(r"(?is)<h1[^>]*>(.*?)</h1>", text)
+    raw = re.sub(r"<[^>]+>", "", html.group(1)) if html else ""
+    if not raw:
+        match = re.search(r"(?m)^#\s+(.+)$", text)
+        raw = match.group(1) if match else ""
+    raw = re.sub(r"[\U00010000-\U0010ffff]", "", raw).replace("**", "")
+    return re.sub(r"\s+", " ", raw).strip(" #-")[:80]
 
 
-def _archive_skills(members: list[tuple[str, bytes]], *, origin: str, source_url: str = "", revision: str = "") -> list[str]:
-    roots = sorted({
-        "" if name == "SKILL.md" else name[: -len("/SKILL.md")].rstrip("/")
-        for name, _ in members
-        if name == "SKILL.md" or name.endswith("/SKILL.md")
-    }, key=len, reverse=True)
-    if not roots:
-        raise SkillError("No hay ningún SKILL.md")
-    skills = []
-    claimed: set[str] = set()
-    for root in roots:
-        prefix = f"{root}/" if root else ""
-        files: dict[str, str] = {}
-        for name, data in members:
-            if name in claimed:
-                continue
-            if prefix and not (name == f"{root}/SKILL.md" or name.startswith(prefix)):
-                continue
-            if not prefix and "/" in name:
-                continue
-            relative = name[len(prefix):] if prefix else name
-            if not relative:
-                continue
-            try:
-                text = data.decode("utf-8")
-            except UnicodeError as exc:
-                raise SkillError(f"{relative} no es texto UTF-8") from exc
-            files[relative] = text
-            claimed.add(name)
-        if "SKILL.md" not in files:
+def _pretty_name(name: str) -> str:
+    stem = re.sub(r"\.zip$", "", Path(name).name, flags=re.I)
+    stem = re.sub(r"-(main|master)$", "", stem, flags=re.I)
+    return " ".join(part for part in re.split(r"[-_]+", stem) if part)[:80]
+
+
+def _root_text(members: list[tuple[str, bytes]], names: set[str]) -> str:
+    chosen = []
+    for name, data in members:
+        if Path(name).name.lower() in names and len(Path(name).parts) <= 2 and len(data) <= 80_000:
+            chosen.append((len(Path(name).parts), name, data))
+    if not chosen:
+        return ""
+    try:
+        return sorted(chosen)[0][2].decode("utf-8")
+    except UnicodeError:
+        return ""
+
+
+def _github_repo(text: str, archive: str) -> str:
+    """Use the clone URL, or a GitHub link whose repository name matches the archive."""
+    slug = _slug(archive)
+    skipped = {"sponsors", "user-attachments", "apps", "settings", "orgs", "features", "topics", "sites"}
+    clone = re.search(
+        r"git clone\s+https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\s|$)",
+        text,
+    )
+    if clone and clone.group(1) not in skipped:
+        return f"https://github.com/{clone.group(1)}/{clone.group(2)}"
+    for owner, repo in re.findall(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", text):
+        repo = re.sub(r"\.git$", "", repo)
+        if owner in skipped or repo in skipped or repo in {"assets", "badge", "awesome"}:
             continue
-        skills.append(_skill_from_files(files, origin=origin, source_url=source_url, revision=revision))
+        repo_slug = _slug(repo)
+        if slug and (repo_slug in slug or slug in repo_slug):
+            return f"https://github.com/{owner}/{repo}"
+    return ""
+
+
+def _explicit_author(text: str) -> str:
+    match = re.search(r"(?i)built by\s+\*\*\[([^\]\n]{1,80})\]", text)
+    if not match:
+        match = re.search(r"(?im)^(?:author|maintainer|created by)\s*:\s*([^\n]{1,80})", text)
+    if not match:
+        return ""
+    return re.sub(r"\s+", " ", match.group(1)).strip(" *[]")[:80]
+
+
+def _package_author(text: str) -> str:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return ""
+    author = payload.get("author", "")
+    if isinstance(author, dict):
+        author = author.get("name", "")
+    return author.strip()[:80] if isinstance(author, str) else ""
+
+
+def collection_from(members: list[tuple[str, bytes]], *, filename: str = "", source_url: str = "") -> dict[str, str]:
+    """Name the import from the archive, and keep a repository or author only when the pack states one."""
+    readme = _root_text(members, {"readme.md"})
+    package = _root_text(members, {"package.json"})
+    title = _heading(readme)
+    pretty = _pretty_name(filename)
+    label = title if title and " " in title else pretty or title or "Importación"
+    repository = source_url if "github.com/" in source_url else _github_repo(readme, pretty or title)
+    author = _explicit_author(readme) or _package_author(package)
+    if not author and repository.startswith("https://github.com/"):
+        author = repository.split("/")[3]
+    return {"label": label or "Importación", "repository": repository, "author": author}
+
+
+def _collection_id(payload: dict[str, Any], collection: dict[str, str]) -> str:
+    for skill in payload["skills"]:
+        if collection["repository"] and skill.get("repository") == collection["repository"]:
+            return str(skill.get("collection") or "import")
+        if not collection["repository"] and skill.get("collection_label") == collection["label"]:
+            return str(skill.get("collection") or "import")
+    base = _slug(collection["label"]) or "import"
+    used = {str(skill.get("collection") or "") for skill in payload["skills"]}
+    candidate = base
+    number = 2
+    while candidate in used:
+        candidate = f"{base[:58].rstrip('-')}-{number}"
+        number += 1
+    return candidate
+
+
+def _unique_skill_id(skill_id: str, label: str, used: set[str]) -> str:
+    suffix = _slug(label)[:16].strip("-") or "2"
+    base = skill_id[:46].rstrip("-")
+    candidate = f"{base}-{suffix}"
+    number = 2
+    while candidate in used or not SKILL_ID.fullmatch(candidate):
+        candidate = f"{base}-{number}"
+        number += 1
+    return candidate
+
+
+def _add_skills(
+    skills: list[dict[str, Any]], skipped: list[dict[str, str]] | None = None, collection: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload = _load()
+    if collection:
+        collection_id = _collection_id(payload, collection)
+        for skill in skills:
+            skill["collection"] = collection_id
+            skill["collection_label"] = collection["label"]
+            skill["collection_author"] = collection["author"]
+            skill["repository"] = collection["repository"]
+            skill["author"] = skill.get("author") or collection["author"]
+    known = {skill["id"]: skill for skill in payload["skills"]}
+    added = []
+    skipped = list(skipped or [])
+    for skill in skills:
+        current = known.get(skill["id"])
+        if current is not None and current.get("collection") == skill.get("collection"):
+            skipped.append({"path": skill["id"], "reason": f"{skill['id']} ya está en el catálogo"})
+            continue
+        if current is not None:
+            skill["id"] = _unique_skill_id(skill["id"], skill.get("collection_label", ""), set(known))
+            skill["files"]["SKILL.md"] = re.sub(r"(?m)^name:.*$", f"name: {skill['id']}", skill["files"]["SKILL.md"], count=1)
+        if len(payload["skills"]) >= MAX_SKILLS:
+            skipped.append({"path": skill["id"], "reason": "El catálogo está lleno"})
+            continue
+        payload["skills"].append(skill)
+        known[skill["id"]] = skill
+        added.append(skill["id"])
+    if added:
+        _save(payload)
+    return {"ids": added, "skipped": skipped}
+
+
+def _has_frontmatter_skill(data: bytes) -> bool:
+    if not data.startswith(b"---"):
+        return False
+    try:
+        meta, _ = _split_frontmatter(data.decode("utf-8"))
+    except (UnicodeError, SkillError):
+        return False
+    return bool(meta.get("name") and meta.get("description"))
+
+
+def _standalone_agent(name: str, data: bytes) -> bool:
+    base = Path(name).name.lower()
+    if base in DOC_NAMES or base.startswith("readme") or base in {"skill.md", "design.md"}:
+        return False
+    if _hidden(name) or any(part.lower() == "agents" for part in Path(name).parts):
+        return False
+    return base.endswith(".md") and _has_frontmatter_skill(data)
+
+
+def _main_file(root: str, names: set[str]) -> str:
+    prefix = f"{root}/" if root else ""
+    for base in ("SKILL.md", "skill.md", "DESIGN.md", "design.md"):
+        candidate = f"{prefix}{base}"
+        if candidate in names:
+            return candidate
+    return ""
+
+
+def _reserve_id(stored: str, skill_id: str, path: str, used: set[str]) -> tuple[str, str]:
+    if skill_id not in used:
+        used.add(skill_id)
+        return stored, skill_id
+    alt = _slug(Path(path).stem)
+    if alt and alt not in used and SKILL_ID.fullmatch(alt):
+        skill_id = alt
+    else:
+        number = 2
+        base = skill_id[:58].rstrip("-")
+        while f"{base}-{number}" in used:
+            number += 1
+        skill_id = f"{base}-{number}"
+    used.add(skill_id)
+    if re.search(r"(?m)^name:", stored):
+        stored = re.sub(r"(?m)^name:.*$", f"name: {skill_id}", stored, count=1)
+    return stored, skill_id
+
+
+def _skill_from_group(
+    main: str, companions: list[tuple[str, bytes]], root: str, *,
+    origin: str, source_url: str, revision: str, used: set[str],
+) -> dict[str, Any]:
+    data = next(item for name, item in companions if name == main)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeError as exc:
+        raise SkillError(f"{Path(main).name} no es texto UTF-8") from exc
+    folder = Path(main).parent.name
+    if folder in {"", "."}:
+        folder = Path(main).stem
+    stored, skill_id, _ = _normalize_markdown(text, folder)
+    stored, skill_id = _reserve_id(stored, skill_id, main, used)
+    files = {"SKILL.md": stored}
+    prefix = f"{root}/" if root else ""
+    for name, payload in sorted(companions):
+        if name == main or len(files) >= MAX_FILES:
+            continue
+        relative = name[len(prefix):] if not prefix or name.startswith(prefix) else Path(name).name
+        if not relative or Path(relative).name.lower() in {"skill.md", "design.md"}:
+            continue
+        if len(Path(relative).parts) > MAX_DEPTH or Path(relative).suffix.lower() not in ALLOWED_SUFFIXES:
+            continue
+        try:
+            companion = payload.decode("utf-8")
+            _check_text(relative, companion)
+        except (UnicodeError, SkillError):
+            continue
+        if len(companion.encode("utf-8")) > MAX_FILE:
+            continue
+        files[relative] = companion
+    return _skill_from_files(
+        files, origin=origin, source_url=source_url, revision=revision,
+        category=_guess_category(skill_id, main), folder=skill_id,
+    )
+
+
+def _archive_skills(
+    members: list[tuple[str, bytes]], *, origin: str, source_url: str = "", revision: str = "",
+    collection: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Keep every readable skill in the archive. One bad document does not reject the rest."""
+    names = {name for name, _ in members}
+    directories: list[str] = []
+    singles: list[str] = []
+    for name, data in members:
+        if _hidden(name):
+            continue
+        parent = Path(name).parent.as_posix()
+        if parent == ".":
+            parent = ""
+        if Path(name).name.lower() in {"skill.md", "design.md"}:
+            directories.append(parent)
+    for name, data in members:
+        if _hidden(name) or not _standalone_agent(name, data):
+            continue
+        parent = Path(name).parent.as_posix()
+        if parent == ".":
+            parent = ""
+        if any(parent == root or parent.startswith(root + "/") for root in directories if root or parent):
+            continue
+        singles.append(name)
+    if not directories and not singles:
+        raise SkillError("No hay ningún skill en ese archivo")
+    claimed: set[str] = set()
+    skills: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    used: set[str] = set()
+    for root in sorted(set(directories), key=len, reverse=True):
+        main = _main_file(root, names)
+        if not main:
+            continue
+        companions = []
+        for name, data in members:
+            if name in claimed or _hidden(name) or name in singles:
+                continue
+            if name != main and any(part.lower() == "agents" for part in Path(name).parts):
+                continue
+            deeper = any(
+                other != root and (not root or other.startswith(root + "/")) and (name == other or name.startswith(other + "/"))
+                for other in directories
+            )
+            if deeper:
+                continue
+            if root and not (name == root or name.startswith(root + "/")):
+                continue
+            if not root and any(name == other or name.startswith(other + "/") for other in directories if other):
+                continue
+            companions.append((name, data))
+        if not any(name == main for name, _ in companions):
+            continue
+        for name, _ in companions:
+            claimed.add(name)
+        try:
+            skills.append(_skill_from_group(
+                main, companions, root, origin=origin, source_url=source_url, revision=revision, used=used,
+            ))
+        except SkillError as exc:
+            skipped.append({"path": main, "reason": str(exc)})
+    for name in singles:
+        if name in claimed:
+            continue
+        parent = Path(name).parent.as_posix()
+        try:
+            skills.append(_skill_from_group(
+                name, [(name, next(data for item, data in members if item == name))],
+                "" if parent == "." else parent,
+                origin=origin, source_url=source_url, revision=revision, used=used,
+            ))
+        except SkillError as exc:
+            skipped.append({"path": name, "reason": str(exc)})
     if not skills:
-        raise SkillError("No hay ningún SKILL.md válido")
-    return _add_skills(skills)
+        raise SkillError(skipped[0]["reason"] if skipped else "No hay ningún skill en ese archivo")
+    return _add_skills(skills, skipped, collection)
 
 
 def _zip_members(blob: bytes) -> list[tuple[str, bytes]]:
@@ -335,13 +876,13 @@ def _zip_members(blob: bytes) -> list[tuple[str, bytes]]:
             parts = Path(name).parts
             if name.startswith("/") or ".." in parts or not parts:
                 raise SkillError(f"Ruta no permitida dentro del ZIP: {name[:80]}")
-            if info.file_size > MAX_FILE:
-                raise SkillError(f"{Path(name).name} supera el tamaño permitido")
             if info.compress_size and info.file_size / info.compress_size > 50:
                 raise SkillError(f"{Path(name).name}: compresión anómala")
             total += info.file_size
             if total > MAX_ARCHIVE:
                 raise SkillError("El ZIP descomprimido es demasiado grande")
+            if info.file_size > MAX_FILE:
+                continue
             members.append((name, archive.read(info)))
     if members and len({name.split("/", 1)[0] for name, _ in members}) == 1 and all("/" in name for name, _ in members):
         prefix = members[0][0].split("/", 1)[0] + "/"
@@ -349,10 +890,37 @@ def _zip_members(blob: bytes) -> list[tuple[str, bytes]]:
     return members
 
 
-def import_zip(blob: bytes) -> list[str]:
+def import_zip(blob: bytes, filename: str = "") -> dict[str, Any]:
     if not blob or len(blob) > MAX_ARCHIVE:
         raise SkillError("El ZIP supera el tamaño permitido")
-    return _archive_skills(_zip_members(blob), origin="upload")
+    members = _zip_members(blob)
+    collection = collection_from(members, filename=Path(filename).name)
+    return _archive_skills(members, origin="upload", collection=collection)
+
+
+def import_markdown(blob: bytes, filename: str = "") -> dict[str, Any]:
+    if not blob or len(blob) > MAX_FILE:
+        raise SkillError("El archivo supera el tamaño permitido")
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeError as exc:
+        raise SkillError("El archivo de skill no es texto UTF-8") from exc
+    folder = Path(filename).stem or "skill"
+    skill = _skill_from_files(
+        {"SKILL.md": text}, origin="upload", folder=folder,
+        category=_guess_category(folder, filename or "SKILL.md"),
+    )
+    label = _pretty_name(folder) or skill["id"]
+    return _add_skills([skill], collection={"label": label, "repository": "", "author": skill.get("author", "")})
+
+
+def import_upload(blob: bytes, filename: str = "") -> dict[str, Any]:
+    name = Path(filename).name
+    if name.lower().endswith(".zip") or blob.startswith(b"PK"):
+        return import_zip(blob, name)
+    if name.lower().endswith(".md"):
+        return import_markdown(blob, name)
+    raise SkillError("Suelta un ZIP o un archivo SKILL.md")
 
 
 def assert_public_https(url: str) -> str:
@@ -451,13 +1019,19 @@ def import_url(url: str, fetch: Callable[[str], bytes] | None = None) -> list[st
             raise SkillError("GitHub no devolvió un commit")
         blob = fetch(f"https://codeload.github.com/{owner}/{repo}/tar.gz/{sha}")
         source = f"https://github.com/{owner}/{repo}/tree/{sha}/{subpath}".rstrip("/")
-        return _archive_skills(_tar_members(blob, subpath), origin="url", source_url=source, revision=sha)
+        members = _tar_members(blob, subpath)
+        collection = collection_from(members, filename=repo, source_url=f"https://github.com/{owner}/{repo}")
+        return _archive_skills(members, origin="url", source_url=source, revision=sha, collection=collection)
     if clean.endswith(".zip"):
-        return _archive_skills(_zip_members(fetch(clean)), origin="url", source_url=clean)
+        fetched = fetch(clean)
+        members = _zip_members(fetched)
+        collection = collection_from(members, filename=Path(parsed.path).name, source_url=clean)
+        return _archive_skills(members, origin="url", source_url=clean, collection=collection)
     if clean.endswith("/SKILL.md") or clean.endswith(".md"):
         text = fetch(clean).decode("utf-8")
         skill = _skill_from_files({"SKILL.md": text}, origin="url", source_url=clean)
-        return _add_skills([skill])
+        label = _pretty_name(Path(parsed.path).name) or "Importación"
+        return _add_skills([skill], collection={"label": label, "repository": "", "author": skill.get("author", "")})
     raise SkillError("La URL tiene que ser un repositorio de GitHub, un ZIP o un SKILL.md")
 
 
@@ -471,12 +1045,18 @@ def _deployment_markdown(text: str, manual: bool) -> str:
     return _dump_frontmatter(meta, body)
 
 
-def bundle(agent: str) -> dict[str, Any]:
+def bundle(agent: str, selected: set[str] | None = None) -> dict[str, Any]:
+    """Return skills for one launch. ``selected`` is the dialog choice; omitted means every skill enabled for the agent."""
     if agent not in AGENTS:
         raise SkillError("El agente tiene que ser opencode o claude")
     skills = []
     for skill in _load()["skills"]:
-        if not skill.get(agent):
+        if skill.get("id") in RETIRED_SKILLS:
+            continue
+        if selected is None:
+            if not skill.get(agent):
+                continue
+        elif skill["id"] not in selected:
             continue
         files = []
         for name, text in skill["files"].items():
@@ -503,24 +1083,35 @@ def register_coding_skill_routes(app: Any, secure: list[Any]) -> None:
             raise HTTPException(status_code=code, detail=str(exc)) from exc
 
     @router.get("/api/coding-skills")
-    def coding_skills() -> dict[str, Any]:
-        return {"skills": run(list_skills), "categories": list(CATEGORIES)}
+    def coding_skills(q: str = "", extended: bool = False, shipped: bool = False) -> dict[str, Any]:
+        return {"skills": run(lambda: list_skills(q, extended, shipped)), "categories": list(CATEGORIES)}
 
     @router.get("/api/coding-skills/bundle")
-    def coding_skill_bundle(agent: str = Query(min_length=1, max_length=20)) -> dict[str, Any]:
-        return run(lambda: bundle(agent))
+    def coding_skill_bundle(agent: str = Query(min_length=1, max_length=20), ids: str | None = None) -> dict[str, Any]:
+        selected = None
+        if ids is not None:
+            selected = set()
+            for part in ids.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if not SKILL_ID.fullmatch(part):
+                    raise HTTPException(status_code=400, detail="Skill desconocido")
+                selected.add(part)
+        return run(lambda: bundle(agent, selected))
 
     @router.post("/api/coding-skills/import")
     async def coding_skill_import(file: UploadFile = File(...)) -> dict[str, Any]:
         blob = await file.read(MAX_ARCHIVE + 1)
-        return {"ids": run(lambda: import_zip(blob))}
+        filename = Path(file.filename or "").name
+        return run(lambda: import_upload(blob, filename))
 
     class ImportURL(BaseModel):
         url: str = Field(min_length=8, max_length=500)
 
     @router.post("/api/coding-skills/import-url")
     def coding_skill_import_url(payload: ImportURL) -> dict[str, Any]:
-        return {"ids": run(lambda: import_url(payload.url))}
+        return run(lambda: import_url(payload.url))
 
     @router.get("/api/coding-skills/{skill_id}")
     def coding_skill(skill_id: str) -> dict[str, Any]:

@@ -52,15 +52,49 @@ READ_RULES = {
     "*.key": "deny",
 }
 SKILLS_SOURCE = Path(__file__).resolve().parents[1] / "config" / "opencode" / "skills"
+DEFAULT_SKILLS = Path(__file__).resolve().parents[1] / "config" / "default-skills"
 SKILLS_LEDGER = ".mydgx-skills.json"
+SHARED_SKILLS = {"default-skills"}
+AGENT_SKILLS = {"opencode": "opencode", "claude": "claude-code"}
 
 
-def install_skills(target: Path) -> None:
-    """Copy skills into the agent workspace.
+def _copy_skill_tree(source: Path, destination: Path) -> None:
+    if destination.is_symlink() or destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir()
+    for path in source.rglob("*"):
+        if path.is_symlink():
+            continue
+        relative = path.relative_to(source)
+        if ".." in relative.parts:
+            continue
+        copied = destination / relative
+        if path.is_dir():
+            copied.mkdir(parents=True, exist_ok=True)
+        elif path.is_file():
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, copied)
 
-    MYDGX_SKILLS_DIR is the set the tray downloaded from the dashboard. That set
-    replaces the skills this installer wrote last time. Without it, the shipped
-    templates are copied and skills already in the workspace are left in place.
+
+def _install_tree(source: Path, target: Path, names: list[str], *, skip: set[str] | None = None) -> None:
+    if not source.is_dir():
+        return
+    skipped = skip or set()
+    for item in sorted(source.iterdir()):
+        if item.name in skipped or not item.is_dir() or item.is_symlink() or item.name.startswith(".") or not (item / "SKILL.md").is_file():
+            continue
+        _copy_skill_tree(item, target / item.name)
+        if item.name not in names:
+            names.append(item.name)
+
+
+def install_skills(target: Path, agent: str = "") -> None:
+    """Copy the session skills, then the shipped skills for this agent.
+
+    MYDGX_SKILLS_DIR is the set chosen in the tray for this launch. That set
+    replaces the skills this installer wrote last time. default-skills is copied
+    into every session. The opencode skill is copied only for OpenCode, and the
+    claude-code skill only for Claude Code. Those shipped skills are never removed.
     """
     override = os.environ.get("MYDGX_SKILLS_DIR", "").strip()
     authoritative = False
@@ -76,7 +110,7 @@ def install_skills(target: Path) -> None:
             )
         source = candidate.resolve()
         authoritative = True
-    elif not source.is_dir():
+    elif not source.is_dir() and not DEFAULT_SKILLS.is_dir():
         raise SystemExit(
             tr(
                 f"ERROR: no se encontraron las plantillas de skills en {SKILLS_SOURCE}",
@@ -85,26 +119,11 @@ def install_skills(target: Path) -> None:
         )
     target.mkdir(parents=True, exist_ok=True)
     names: list[str] = []
-    for item in sorted(source.iterdir()):
-        if not item.is_dir() or item.is_symlink() or item.name.startswith(".") or not (item / "SKILL.md").is_file():
-            continue
-        destination = target / item.name
-        if destination.is_symlink() or destination.exists():
-            shutil.rmtree(destination)
-        destination.mkdir()
-        for path in item.rglob("*"):
-            if path.is_symlink():
-                continue
-            relative = path.relative_to(item)
-            if ".." in relative.parts:
-                continue
-            copied = destination / relative
-            if path.is_dir():
-                copied.mkdir(parents=True, exist_ok=True)
-            elif path.is_file():
-                copied.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, copied)
-        names.append(item.name)
+    _install_tree(source, target, names)
+    other = {name for key, name in AGENT_SKILLS.items() if key != agent}
+    _install_tree(DEFAULT_SKILLS, target, names, skip=other if agent else None)
+    protected = set(SHARED_SKILLS)
+    protected.add(AGENT_SKILLS[agent]) if agent in AGENT_SKILLS else protected.update(AGENT_SKILLS.values())
     ledger = target / SKILLS_LEDGER
     if not authoritative:
         return
@@ -116,7 +135,7 @@ def install_skills(target: Path) -> None:
         except (OSError, json.JSONDecodeError):
             previous = []
     for name in previous:
-        if name in names or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", name):
+        if name in names or name in protected or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", name):
             continue
         stale = target / name
         if stale.is_dir() and not stale.is_symlink():
@@ -141,9 +160,11 @@ both profiles. It queries the public web through local SearXNG. Send short
 search terms only. Never send file contents, credentials, tokens, cookies, or
 private data. The built-in websearch and webfetch tools stay disabled.
 
-For security assessments, load the authorized-pentest skill before starting.
-Load blackbox-wordpress only for an authorized WordPress initial-access
-reconstruction. Skills never expand the scope or authorization in scope.md.
+The opencode skill is installed in every session. Load it before other work.
+default-skills is installed in every session. Load it when the task is an
+authorized assessment or an authorized WordPress reconstruction. Do not load
+any other skill unless the user names it. Skills never expand the scope or
+authorization in scope.md.
 """
 
 SCOPE = """\
@@ -604,7 +625,7 @@ def create_workspace(workspace: Path, slug: str, version: str) -> None:
         + "\n",
         encoding="utf-8",
     )
-    install_skills(workspace / ".opencode" / "skills")
+    install_skills(workspace / ".opencode" / "skills", agent="opencode")
     readme = workspace / "README.md"
     if not readme.exists():
         readme.write_text(

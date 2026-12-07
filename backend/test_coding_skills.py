@@ -50,12 +50,16 @@ class CodingSkillTests(unittest.TestCase):
         self.directory.cleanup()
 
     def test_a_zip_is_stored_disabled_and_the_bundle_waits_until_it_is_enabled(self) -> None:
-        ids = skills.import_zip(skill_zip())
+        ids = skills.import_zip(skill_zip())["ids"]
         self.assertEqual(ids, ["demo-skill"])
         stored = skills.get_skill("demo-skill")
         self.assertFalse(stored["opencode"] or stored["claude"])
         self.assertEqual(stored["invoke"], "manual")
         self.assertNotIn("demo-skill", [item["id"] for item in skills.bundle("claude")["skills"]])
+        self.assertEqual(skills.bundle("claude", set())["skills"], [])
+        self.assertEqual([item["id"] for item in skills.bundle("claude", {"demo-skill"})["skills"]], ["demo-skill"])
+        self.assertNotIn("authorized-pentest", [item["id"] for item in skills.list_skills()])
+        self.assertNotIn("blackbox-wordpress", [item["id"] for item in skills.list_skills()])
         skills.update_skill("demo-skill", skills.SkillUpdate(
             markdown=SKILL, categories=["writing"], opencode=False, claude=True, invoke="manual",
         ))
@@ -99,7 +103,7 @@ class CodingSkillTests(unittest.TestCase):
             raise AssertionError(url)
 
         with patch.object(skills, "assert_public_https", side_effect=lambda url: url):
-            ids = skills.import_url("https://github.com/someone/demo", fetch=fetch)
+            ids = skills.import_url("https://github.com/someone/demo", fetch=fetch)["ids"]
         self.assertEqual(ids, ["demo-skill"])
         stored = skills.get_skill("demo-skill")
         self.assertEqual(stored["revision"], sha)
@@ -129,6 +133,55 @@ class CodingSkillTests(unittest.TestCase):
             self.assertFalse((target / "demo-skill" / "escape").exists())
             self.assertFalse((target / "old-skill").exists())
             self.assertTrue((target / "kept-by-hand").is_dir())
+            self.assertTrue((target / "default-skills" / "SKILL.md").is_file())
+            self.assertIn("name: default-skills", (target / "default-skills" / "SKILL.md").read_text(encoding="utf-8"))
+            opencode_target = Path(directory) / "opencode-skills"
+            claude_target = Path(directory) / "claude-skills"
+            module.install_skills(opencode_target, agent="opencode")
+            module.install_skills(claude_target, agent="claude")
+            self.assertTrue((opencode_target / "opencode" / "SKILL.md").is_file())
+            self.assertTrue((opencode_target / "default-skills" / "SKILL.md").is_file())
+            self.assertFalse((opencode_target / "claude-code").exists())
+            self.assertTrue((claude_target / "claude-code" / "SKILL.md").is_file())
+            self.assertFalse((claude_target / "opencode").exists())
+
+    def test_the_default_skill_is_listed_only_for_the_skills_page(self) -> None:
+        self.assertNotIn("default-skills", [item["id"] for item in skills.list_skills()])
+        shown = {item["id"]: item for item in skills.list_skills(shipped=True)}
+        self.assertEqual([item["id"] for item in skills.list_skills(shipped=True)[:3]], ["opencode", "claude-code", "default-skills"])
+        self.assertTrue(shown["opencode"]["opencode"] and not shown["opencode"]["claude"])
+        self.assertTrue(shown["claude-code"]["claude"] and not shown["claude-code"]["opencode"])
+        self.assertTrue(shown["default-skills"]["opencode"] and shown["default-skills"]["claude"])
+        detail = skills.get_skill("opencode")
+        self.assertIn("name: opencode", detail["markdown"])
+        bundled = [item["id"] for item in skills.bundle("claude")["skills"]]
+        self.assertNotIn("default-skills", bundled)
+        self.assertNotIn("claude-code", bundled)
+        with self.assertRaises(skills.SkillError):
+            skills.delete_skill("claude-code")
+
+    def test_example_skills_install_copies_each_agent_tree_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with patch.dict(os.environ, {"MYDGX_OPENCODE_HOME": "", "MYDGX_CLAUDE_HOME": ""}, clear=False), patch.object(skills.Path, "home", return_value=home):
+                self.assertFalse(skills.example_skills_versions()[0])
+                skills.install_example_skills()
+                installed, label, pinned, current = skills.example_skills_versions()
+            opencode = home / "opencode" / ".opencode" / "skills"
+            claude = home / "claude-code" / ".claude" / "skills"
+            self.assertEqual((opencode / "opencode" / "SKILL.md").read_text(encoding="utf-8"), (skills.DEFAULT_SKILLS / "opencode" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertEqual((claude / "claude-code" / "SKILL.md").read_text(encoding="utf-8"), (skills.DEFAULT_SKILLS / "claude-code" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertTrue((opencode / "default-skills" / "SKILL.md").is_file())
+            self.assertTrue((claude / "default-skills" / "SKILL.md").is_file())
+            self.assertFalse((opencode / "claude-code").exists())
+            self.assertFalse((claude / "opencode").exists())
+            self.assertTrue(installed and current)
+            self.assertEqual(label, pinned)
+            (opencode / "opencode" / "SKILL.md").write_text("changed\n", encoding="utf-8")
+            with patch.dict(os.environ, {"MYDGX_OPENCODE_HOME": "", "MYDGX_CLAUDE_HOME": ""}, clear=False), patch.object(skills.Path, "home", return_value=home):
+                again = skills.example_skills_versions()
+            self.assertTrue(again[0])
+            self.assertFalse(again[3])
 
     def test_skill_errors_and_the_page_have_english(self) -> None:
         samples = {
@@ -150,6 +203,123 @@ class CodingSkillTests(unittest.TestCase):
         for key in ("Skills", "Ver HTML", "Solo si lo pido", "Ciber", "Importar URL"):
             self.assertIn(key, frontend)
             self.assertNotEqual(frontend[key], "")
+
+    def test_github_packs_keep_their_shape_and_a_bad_skill_does_not_block_the_rest(self) -> None:
+        long = "x" * 500
+        folded = """---
+name: tdd-red-green-refactor
+description: >
+  Write a failing test
+  then make it pass.
+---
+
+# TDD
+"""
+        plain = "# Offensive recon\n\n## Description\nLooks for exposed panels.\n"
+        agent = """---
+name: Frontend Developer
+description: Builds interfaces.
+---
+
+# Frontend
+"""
+        design = "# Airbnb\n\nA warm marketplace.\n"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("skills/tdd/SKILL.md", folded)
+            archive.writestr("skills/long-one/SKILL.md", f"---\nname: long-one\ndescription: {long}\n---\n\n# Long\n")
+            archive.writestr("offensive-recon/SKILL.md", plain)
+            archive.writestr("engineering/Frontend Developer.md", agent)
+            archive.writestr(".claude/agents/reviewer.md", agent)
+            archive.writestr("design-md/airbnb/DESIGN.md", design)
+            archive.writestr("design-md/airbnb/preview.html", "<html></html>")
+            archive.writestr("notes/SKILL.md", SKILL.replace("name: demo-skill", "name: notes"))
+            archive.writestr("notes/banner.png", b"\x89PNG")
+            archive.writestr("notes/references/extra.md", "# Extra\n")
+            archive.writestr("secret-skill/SKILL.md", SKILL.replace("name: demo-skill", "name: secret-skill").replace(
+                "Stay inside the project.", "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
+            ))
+            archive.writestr("SKILL.md", SKILL)
+            archive.writestr("references/sources.md", "# Sources\n")
+        result = skills.import_zip(buffer.getvalue())
+        self.assertIn("demo-skill", result["ids"])
+        self.assertIn("tdd-red-green-refactor", result["ids"])
+        self.assertIn("long-one", result["ids"])
+        self.assertIn("offensive-recon", result["ids"])
+        self.assertIn("frontend-developer", result["ids"])
+        self.assertIn("airbnb", result["ids"])
+        self.assertIn("notes", result["ids"])
+        self.assertNotIn("reviewer", result["ids"])
+        self.assertTrue(any(item["path"].endswith("secret-skill/SKILL.md") for item in result["skipped"]))
+        stored = {item["id"]: item for item in skills.list_skills()}
+        self.assertIn("Write a failing test", stored["tdd-red-green-refactor"]["description"])
+        self.assertIn("then make it pass", stored["tdd-red-green-refactor"]["description"])
+        self.assertLessEqual(len(stored["long-one"]["description"]), 400)
+        self.assertTrue(stored["long-one"]["description"].endswith("…"))
+        self.assertEqual(stored["offensive-recon"]["categories"], ["cyber"])
+        self.assertEqual(stored["frontend-developer"]["categories"], ["coding"])
+        self.assertEqual(stored["airbnb"]["categories"], ["design"])
+        self.assertIn("x" * 500, skills.get_skill("long-one")["markdown"])
+        paths = {item["path"] for item in skills.get_skill("demo-skill")["files"]}
+        self.assertIn("references/sources.md", paths)
+        self.assertNotIn("banner.png", {item["path"] for item in skills.get_skill("notes")["files"]})
+        self.assertIn("references/extra.md", {item["path"] for item in skills.get_skill("notes")["files"]})
+        again = skills.import_zip(skill_zip())
+        self.assertEqual(again["ids"], [])
+        self.assertTrue(again["skipped"])
+        empty = io.BytesIO()
+        with zipfile.ZipFile(empty, "w") as archive:
+            archive.writestr("README.md", "# Tool\n")
+        with self.assertRaises(skills.SkillError):
+            skills.import_zip(empty.getvalue())
+        self.assertEqual(skills._guess_category("bug-bounty", "skills/bug-bounty/SKILL.md"), "cyber")
+        self.assertEqual(skills._guess_category("bug-report", "bug-report/SKILL.md"), "general")
+        self.assertEqual(skills._guess_category("meme-coin-audit", "skills/meme-coin-audit/SKILL.md"), "cyber")
+        self.assertEqual(skills._guess_category("asset-audit", "asset-audit/SKILL.md"), "general")
+
+    def test_a_markdown_file_imports_as_one_skill(self) -> None:
+        result = skills.import_upload(SKILL.encode("utf-8"), "demo-skill.md")
+        self.assertEqual(result["ids"], ["demo-skill"])
+        stored = skills.get_skill("demo-skill")
+        self.assertEqual(stored["origin"], "upload")
+        self.assertFalse(stored["opencode"])
+        self.assertFalse(stored["claude"])
+        with self.assertRaises(skills.SkillError):
+            skills.import_upload(b"hello", "notes.txt")
+
+    def test_an_import_keeps_its_group_and_extended_search_reads_the_files(self) -> None:
+        readme = """# Harbor Tools
+
+Built by **[Ada Lovelace](https://ada.example)**
+
+See https://github.com/ada-labs/harbor-tools
+"""
+        body = SKILL.replace("Stay inside the project.", "The marker word is lanternfish.")
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("README.md", readme)
+            archive.writestr("harbor/SKILL.md", body)
+            archive.writestr("notes/SKILL.md", SKILL.replace("name: demo-skill", "name: notes"))
+        result = skills.import_zip(buffer.getvalue(), "Harbor-Tools-main.zip")
+        self.assertEqual(sorted(result["ids"]), ["demo-skill", "notes"])
+        demo = skills.get_skill("demo-skill")
+        notes = skills.get_skill("notes")
+        self.assertEqual(demo["collection"], notes["collection"])
+        self.assertEqual(demo["collection_label"], "Harbor Tools")
+        self.assertEqual(demo["author"], "Ada Lovelace")
+        self.assertEqual(demo["repository"], "https://github.com/ada-labs/harbor-tools")
+        self.assertEqual([item["id"] for item in skills.list_skills("lanternfish")], [])
+        self.assertEqual([item["id"] for item in skills.list_skills("lanternfish", True)], ["demo-skill"])
+        self.assertIn("demo-skill", [item["id"] for item in skills.list_skills("Ada Lovelace")])
+        other = io.BytesIO()
+        with zipfile.ZipFile(other, "w") as archive:
+            archive.writestr("README.md", "# Other Harbor\n")
+            archive.writestr("harbor/SKILL.md", SKILL)
+        second = skills.import_zip(other.getvalue(), "Other-Harbor-main.zip")
+        self.assertEqual(second["ids"], ["demo-skill-other-harbor"])
+        moved = skills.get_skill("demo-skill-other-harbor")
+        self.assertEqual(moved["collection_label"], "Other Harbor")
+        self.assertNotEqual(moved["collection"], demo["collection"])
 
     def test_the_api_rejects_a_bad_zip_and_documents_the_routes(self) -> None:
         settings.trusted_hosts = "testserver"

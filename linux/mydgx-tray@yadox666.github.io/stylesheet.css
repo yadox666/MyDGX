@@ -107,3 +107,53 @@
 .mydgx-dialog .message-dialog-description {
   max-width: 34em;
 }
+
+.mydgx-session-dialog {
+  spacing: 10px;
+}
+
+.mydgx-session-title {
+  font-weight: bold;
+  font-size: 1.25em;
+}
+
+.mydgx-session-scroll {
+  min-height: 280px;
+  max-height: 420px;
+}
+
+.mydgx-session-group {
+  font-weight: bold;
+  margin-top: 10px;
+}
+
+.mydgx-chip-row {
+  spacing: 6px;
+}
+
+.mydgx-chip {
+  padding: 3px 10px;
+  border-radius: 12px;
+  font-size: 0.85em;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.mydgx-chip:checked {
+  background-color: rgba(118, 185, 0, 0.45);
+  color: #111;
+}
+
+.mydgx-skill-row {
+  padding: 8px 10px;
+  margin: 4px 0;
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.mydgx-skill-row:checked {
+  background-color: rgba(118, 185, 0, 0.18);
+}
+
+.mydgx-alias-row {
+  spacing: 8px;
+}

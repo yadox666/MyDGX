@@ -715,10 +715,11 @@ and image input from the gateway; the output limit is one eighth of the context 
 4096 and 32000 tokens, adjustable with `MYDGX_OPENCODE_MAX_OUTPUT_TOKENS`). The
 MyDGX rules are added as `instructions` without replacing OpenCode's base
 prompt, and both modes block reading `.env`, `*.pem` and `*.key`.
-The installation adds the `authorized-pentest` and `blackbox-wordpress`
-workflows to `~/opencode/.opencode/skills/`, adapted from the
-BugHunter lab. The skills respect the documented scope and do not enable invasive
-actions without authorization.
+Every session installs `default-skills` and the `opencode` skill in
+`~/opencode/.opencode/skills/`. `default-skills` is the assessment workflow,
+adapted from the BugHunter lab. `opencode` explains how this OpenCode session
+works. They respect the documented scope and do not enable invasive actions
+without authorization.
 Optional keys are injected only through `MYDGX_GATEWAY_API_KEY`,
 `SHODAN_API_KEY` and `NVD_API_KEY`; they are not written to the configuration.
 `SHODAN_API_KEY` and `NVD_API_KEY` are read from the environment or, if missing, from the
@@ -759,7 +760,8 @@ Web search is enabled by default in both modes, with the same `searxng` MCP
 as OpenCode and the same checkbox in Settings → Gateway. Native `WebSearch`
 and `WebFetch` remain blocked. Both modes block subagents and
 reading `.env` and private keys. The skills are copied to
-`~/claude-code/.claude/skills/` and the instructions to `~/claude-code/CLAUDE.md`.
+`~/claude-code/.claude/skills/`, including `default-skills` and the
+`claude-code` skill, and the instructions to `~/claude-code/CLAUDE.md`.
 The gateway key is provided only through `MYDGX_GATEWAY_API_KEY` and
 `ANTHROPIC_API_KEY` is removed from the session environment.
 

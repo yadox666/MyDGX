@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -19,6 +20,12 @@ EXPORT_CONFIRM = "COPIAR MODELOS"
 IMPORT_CONFIRM = "RESTAURAR MODELOS"
 MOUNT_RE = re.compile(r"^(/media|/mnt|/run/media|/Volumes)/[A-Za-z0-9._+@%-][A-Za-z0-9._+@%/-]*$")
 REPO_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_NEEDED_FILE = re.compile(r"\.(?:safetensors|gguf|bin|pt|pth|onnx|json|jinja|txt|md|model)$", re.IGNORECASE)
+_PROFILE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+PROFILE_ENGINES = frozenset({
+    "llama.cpp", "ollama", "vllm", "sglang", "tensorrt-llm", "openai-compatible",
+    "comfyui", "diffusers", "whisper", "riva", "nvidia-nim", "privacy-filter",
+})
 SYSTEM_MOUNTS = frozenset({
     "/", "/boot", "/boot/efi", "/efi", "/home", "/var", "/usr", "/opt",
     "/tmp", "/dev", "/proc", "/sys", "/run", "/snap",
@@ -36,6 +43,14 @@ def hub_folder_name(repo_id: str) -> str:
 
 def repo_from_hub_folder(name: str) -> str:
     return name.removeprefix("models--").replace("--", "/")
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def directory_bytes(path: Path) -> int:
@@ -130,90 +145,223 @@ def inventory_models(local_hf_models: list[dict[str, Any]]) -> list[dict[str, An
         repo = str(model.get("repo_id") or "")
         if not REPO_RE.fullmatch(repo):
             continue
+        configuration = model.get("configuration") if isinstance(model.get("configuration"), dict) else {}
         items.append({
             "repo_id": repo,
             "size": int(model.get("size") or 0),
-            "formats": list(model.get("formats") or []),
+            "formats": [str(item) for item in (model.get("formats") or []) if isinstance(item, str)][:6],
+            "quantizations": [str(item) for item in (model.get("quantizations") or []) if isinstance(item, str)][:8],
+            "tasks": [str(item) for item in (model.get("tasks") or []) if isinstance(item, str)][:6],
+            "pipeline_tag": str(model.get("pipeline_tag") or "")[:40],
+            "model_type": str(configuration.get("model_type") or "")[:40],
+            "file_count": int(model.get("file_count") or 0),
+            "downloaded_at": str(model.get("downloaded_at") or "")[:40],
             "partial_downloads": int(model.get("partial_downloads") or 0),
             "incomplete_shards": int(model.get("incomplete_shards") or 0),
             "revision": str(model.get("revision") or ""),
-            "path": str(model.get("path") or ""),
         })
     return sorted(items, key=lambda item: item["repo_id"].casefold())
 
 
-def copy_tree(source: Path, destination: Path, *, progress: Progress | None = None, label: str = "") -> int:
-    """Copy a directory tree as regular files (no external symlinks; hardlinks expanded)."""
+def directory_payload_bytes(source: Path, hub: Path) -> int:
+    """Bytes needed to copy one repo, counting each shared hub blob once."""
+    if not source.is_dir():
+        return 0
+    total = 0
+    shared: set[str] = set()
+    for item in source.rglob("*"):
+        try:
+            if item.is_symlink():
+                resolved = item.resolve(strict=True)
+                if not resolved.is_file() or _within(resolved, source) or not _within(resolved, hub):
+                    continue
+                key = str(resolved)
+                if key in shared:
+                    continue
+                shared.add(key)
+                total += resolved.stat().st_size
+            elif item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _place(
+    source: Path,
+    destination: Path,
+    repo_root: Path,
+    hub: Path,
+    shared_copies: dict[str, Path],
+) -> int:
+    """Copy one file. Relative links inside the repo are kept; blobs in the shared hub store are written out."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or destination.exists():
+        destination.unlink()
+    if not source.is_symlink():
+        shutil.copy2(source, destination)
+        return source.stat().st_size
+    raw = os.readlink(source)
+    try:
+        resolved = source.resolve(strict=True)
+    except OSError as exc:
+        raise FileNotFoundError(f"Enlace roto en {source.name}") from exc
+    if not os.path.isabs(raw):
+        candidate = (source.parent / raw).resolve()
+        if candidate.is_file() and _within(candidate, repo_root):
+            destination.symlink_to(raw)
+            return 0
+    if resolved.is_file() and _within(resolved, hub):
+        previous = shared_copies.get(str(resolved))
+        if previous is not None and previous.is_file():
+            os.link(previous, destination)
+            return 0
+        shutil.copy2(resolved, destination)
+        shared_copies[str(resolved)] = destination
+        return resolved.stat().st_size
+    raise ValueError(f"El archivo {source.name} apunta fuera de la caché de Hugging Face")
+
+
+def copy_tree(
+    source: Path,
+    destination: Path,
+    *,
+    hub_dir: Path | None = None,
+    progress: Progress | None = None,
+    label: str = "",
+) -> int:
+    """Copy a Hugging Face repo, including snapshot files that link into the shared hub blob store."""
     if not source.is_dir():
         raise FileNotFoundError(str(source))
+    hub = (hub_dir or source.parent).resolve()
+    repo_root = source.resolve()
+    if not _within(repo_root, hub) and repo_root != hub:
+        raise ValueError("La carpeta del modelo no está dentro de la caché")
     destination.mkdir(parents=True, exist_ok=True)
-    copied = 0
     files = [item for item in source.rglob("*") if item.is_file()]
     total = max(1, len(files))
+    copied = 0
+    shared_copies: dict[str, Path] = {}
     for index, item in enumerate(files, start=1):
         relative = item.relative_to(source)
-        if ".." in relative.parts:
+        if relative.is_absolute() or ".." in relative.parts:
             continue
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if item.is_symlink():
-            # Materialize symlink targets that stay inside the source tree.
-            try:
-                resolved = item.resolve(strict=True)
-            except OSError:
-                continue
-            if not str(resolved).startswith(str(source.resolve()) + os.sep) and resolved != source.resolve():
-                continue
-            if resolved.is_file():
-                shutil.copy2(resolved, target)
-                copied += resolved.stat().st_size
-        else:
-            shutil.copy2(item, target)
-            copied += item.stat().st_size
+        try:
+            copied += _place(item, destination / relative, repo_root, hub, shared_copies)
+        except (OSError, ValueError):
+            if _NEEDED_FILE.search(item.name):
+                raise
+            continue
         if progress and index % 25 == 0:
             progress(min(99.0, 5 + (index / total) * 85), f"{label}: {index}/{total} archivos")
     return copied
 
 
-def profiles_for_repos(profiles: list[dict[str, Any]], repo_ids: set[str]) -> list[dict[str, Any]]:
-    selected = []
-    wanted = {repo.casefold() for repo in repo_ids}
-    for profile in profiles:
-        models = [profile]
-        try:
-            extra = json.loads(profile.get("additional_models_json") or "[]")
-            if isinstance(extra, list):
-                models = [profile, *[item for item in extra if isinstance(item, dict)]]
-        except (TypeError, json.JSONDecodeError):
-            pass
-        hit = False
-        for model in models:
-            blob = " ".join(
-                str(model.get(key) or "")
-                for key in ("model_repo", "source_id", "model_ref", "model_alias", "vllm_recipe")
-            ).casefold()
-            if any(repo in blob for repo in wanted):
-                hit = True
-                break
-        if not hit:
+def _copy_repo(
+    source: Path,
+    destination: Path,
+    hub: Path,
+    *,
+    progress: Progress | None = None,
+    label: str = "",
+) -> int:
+    staging = destination.parent / f".mydgx-incoming-{destination.name}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    try:
+        copied = copy_tree(source, staging, hub_dir=hub, progress=progress, label=label)
+        commit_tree(staging, destination)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return copied
+
+
+def commit_tree(staging: Path, destination: Path) -> None:
+    """Put a finished copy in place. A failure leaves the previous tree where it was."""
+    if not staging.is_dir():
+        raise FileNotFoundError(str(staging))
+    if not destination.exists():
+        staging.rename(destination)
+        return
+    previous = destination.parent / f".mydgx-previous-{destination.name}"
+    if previous.exists():
+        shutil.rmtree(previous)
+    destination.rename(previous)
+    try:
+        staging.rename(destination)
+    except OSError:
+        previous.rename(destination)
+        raise
+    shutil.rmtree(previous, ignore_errors=True)
+
+
+def expand_repo_selection(
+    selected: list[str],
+    installed: set[str],
+    dependencies: dict[str, list[str]],
+) -> tuple[list[str], dict[str, str], list[dict[str, str]]]:
+    """Add installed companion repos (DFlash, mmproj, extra models). Missing ones are reported, not invented."""
+    installed_cf = {repo.casefold(): repo for repo in installed if REPO_RE.fullmatch(repo)}
+    ordered: list[str] = []
+    reason: dict[str, str] = {}
+    missing: list[dict[str, str]] = []
+    seen: set[str] = set()
+    queue = [(repo, "") for repo in selected if REPO_RE.fullmatch(repo)]
+    while queue and len(ordered) < 800:
+        repo, parent = queue.pop(0)
+        key = repo.casefold()
+        if key in seen:
             continue
-        selected.append({
-            key: profile.get(key)
-            for key in (
-                "id", "name", "engine", "task", "model_ref", "model_alias", "model_repo",
-                "model_filename", "model_files", "mmproj_repo", "mmproj_filename",
-                "runtime_backend", "endpoint_url", "api_protocol", "vllm_recipe",
-                "context_size", "estimated_memory_mb", "port", "port_auto",
-                "input_modalities", "output_modalities", "input_modalities_json",
-                "output_modalities_json", "additional_models_json",
-                "timeout_seconds", "temperature", "top_p", "top_k", "min_p",
-                "repeat_penalty", "presence_penalty", "reasoning_off", "reasoning_effort",
-                "spec_type", "draft_filename", "spec_draft_n_max", "flash_attention",
-                "cache_type_k", "cache_type_v", "jinja", "gpu_layers", "threads",
-                "parallel", "batch_size", "ubatch_size",
-            )
-            if key in profile and profile.get(key) is not None
-        })
+        canonical = installed_cf.get(key)
+        if canonical is None:
+            if parent:
+                missing.append({"repo_id": repo, "dependency_of": parent})
+            continue
+        seen.add(key)
+        ordered.append(canonical)
+        if parent:
+            reason[canonical] = parent
+        for dep in dependencies.get(key, []):
+            name = str(dep or "").strip()
+            if REPO_RE.fullmatch(name) and name.casefold() not in seen:
+                queue.append((name, canonical))
+    return ordered, reason, missing
+
+
+def profile_repo_ids(profile: dict[str, Any]) -> set[str]:
+    found: set[str] = set()
+    models = [profile]
+    try:
+        extra = json.loads(profile.get("additional_models_json") or "[]")
+        if isinstance(extra, list):
+            models.extend(item for item in extra if isinstance(item, dict))
+    except (TypeError, json.JSONDecodeError):
+        pass
+    for model in models:
+        for key in ("model_repo", "mmproj_repo"):
+            value = str(model.get(key) or "").strip()
+            if REPO_RE.fullmatch(value):
+                found.add(value.casefold())
+    return found
+
+
+def profiles_for_repos(profiles: list[dict[str, Any]], repo_ids: set[str]) -> list[dict[str, Any]]:
+    """Keep the stored profile row so a restore can put that model back as it was."""
+    wanted = {repo.casefold() for repo in repo_ids}
+    selected = []
+    for profile in profiles:
+        if not profile_repo_ids(profile) & wanted:
+            continue
+        saved: dict[str, Any] = {}
+        for key, value in profile.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[a-z_]{1,64}", key):
+                continue
+            if isinstance(value, (str, int, float)) or value is None:
+                saved[key] = value
+        if saved.get("id") and saved.get("name") and saved.get("engine"):
+            selected.append(saved)
     return selected
 
 
@@ -233,17 +381,24 @@ def export_vault(
     model_settings: dict[str, Any],
     hf_pins: list[dict[str, Any]],
     vllm_recipes: dict[str, Any] | None,
+    dependencies: dict[str, list[str]] | None = None,
     progress: Progress | None = None,
 ) -> dict[str, Any]:
     root = vault_root_for_mount(mountpoint)
-    selected = [repo for repo in dict.fromkeys(repo_ids) if REPO_RE.fullmatch(repo)]
-    if not selected:
+    requested = [repo for repo in dict.fromkeys(repo_ids) if REPO_RE.fullmatch(repo)]
+    if not requested:
         raise ValueError("Selecciona al menos un modelo Hugging Face")
-    by_repo = {str(item.get("repo_id") or ""): item for item in local_models}
-    missing = [repo for repo in selected if repo not in by_repo]
+    by_repo = {str(item.get("repo_id") or ""): item for item in local_models if REPO_RE.fullmatch(str(item.get("repo_id") or ""))}
+    known = {repo.casefold() for repo in by_repo}
+    missing = [repo for repo in requested if repo.casefold() not in known]
     if missing:
         raise ValueError(f"Modelo no instalado en caché: {missing[0]}")
-    needed = sum(int(by_repo[repo].get("size") or 0) for repo in selected)
+    selected, dependency_of, missing_dependencies = expand_repo_selection(requested, set(by_repo), dependencies or {})
+    needed = 0
+    for repo in selected:
+        folder = hub_dir / hub_folder_name(repo)
+        measured = directory_payload_bytes(folder, hub_dir)
+        needed += measured or int(by_repo.get(repo, {}).get("size") or 0)
     free = shutil.disk_usage(Path(mountpoint)).free
     if free < needed + 1_000_000_000:
         raise ValueError(
@@ -262,29 +417,25 @@ def export_vault(
         if not source.is_dir():
             raise FileNotFoundError(f"Falta la carpeta de caché de {repo}")
         destination = hub_out / hub_folder_name(repo)
-        if destination.exists():
-            shutil.rmtree(destination)
         if progress:
-            progress(2 + (index - 1) * (90 / max(1, len(selected))), f"Copiando {repo}")
-        copied = copy_tree(
-            source,
-            destination,
-            progress=progress,
-            label=repo,
-        )
-        bytes_copied += copied
+            label = f"Copiando {repo}" + (f" (dependencia de {dependency_of[repo]})" if repo in dependency_of else "")
+            progress(2 + (index - 1) * (90 / max(1, len(selected))), label)
+        bytes_copied += _copy_repo(source, destination, hub_dir, progress=progress, label=repo)
+        meta = by_repo.get(repo, {})
         exported.append({
             "repo_id": repo,
             "hub_folder": hub_folder_name(repo),
-            "size": int(by_repo[repo].get("size") or copied),
-            "formats": by_repo[repo].get("formats") or [],
-            "revision": by_repo[repo].get("revision") or "",
+            "size": directory_payload_bytes(source, hub_dir) or int(meta.get("size") or 0),
+            "formats": meta.get("formats") or [],
+            "revision": meta.get("revision") or "",
+            "dependency_of": dependency_of.get(repo, ""),
         })
     repo_set = set(selected)
     profile_slice = profiles_for_repos(profiles, repo_set)
     specialty_slice = {
         key: value for key, value in specialties.items()
-        if any(repo.casefold() in key.casefold() for repo in selected)
+        if isinstance(key, str) and key.casefold().startswith("huggingface:")
+        and key.split(":", 1)[1].casefold() in {repo.casefold() for repo in selected}
     }
     settings_slice = {
         key: value for key, value in model_settings.items()
@@ -328,6 +479,7 @@ def export_vault(
         "specialties": len(specialty_slice),
         "settings": len(settings_slice),
         "pins": len(pins_slice),
+        "missing_dependencies": missing_dependencies,
     }
     write_json(root / MANIFEST_NAME, manifest)
     if progress:
@@ -380,9 +532,7 @@ def import_vault(
         destination = hub_dir / hub_folder_name(repo)
         if progress:
             progress(2 + (index - 1) * (90 / max(1, len(selected))), f"Restaurando {repo}")
-        if destination.exists():
-            shutil.rmtree(destination)
-        bytes_copied += copy_tree(source, destination, progress=progress, label=repo)
+        bytes_copied += _copy_repo(source, destination, root / "huggingface" / "hub", progress=progress, label=repo)
         restored.append(repo)
     configs_dir = root / "configs"
     config_payload: dict[str, Any] = {}
@@ -404,3 +554,58 @@ def import_vault(
             "models": len(available),
         },
     }
+
+
+def apply_saved_profiles(
+    connection: sqlite3.Connection,
+    profiles: list[dict[str, Any]],
+    restored: set[str],
+) -> dict[str, int]:
+    """Put saved profiles back for the restored repos. A bad row is skipped; the others still apply."""
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(profiles)")}
+    restored_cf = {repo.casefold() for repo in restored}
+    applied = skipped = 0
+    for profile in profiles:
+        if not isinstance(profile, dict) or not (profile_repo_ids(profile) & restored_cf):
+            continue
+        ident = str(profile.get("id") or "")
+        engine = str(profile.get("engine") or "")
+        if not _PROFILE_ID.fullmatch(ident) or not str(profile.get("name") or "").strip() or engine not in PROFILE_ENGINES:
+            skipped += 1
+            continue
+        fields: dict[str, Any] = {}
+        for key, value in profile.items():
+            if key == "id" or key not in columns or not re.fullmatch(r"[a-z_]{1,64}", key):
+                continue
+            if isinstance(value, bool):
+                value = int(value)
+            if isinstance(value, str) and len(value) > 200_000:
+                continue
+            if not isinstance(value, (str, int, float)):
+                continue
+            fields[key] = value
+        try:
+            connection.execute("SAVEPOINT vault_profile")
+            if int(fields.get("active") or 0) == 1 and "active" in columns:
+                connection.execute("UPDATE profiles SET active=0 WHERE active=1 AND id<>?", (ident,))
+            existing = connection.execute("SELECT id FROM profiles WHERE id=?", (ident,)).fetchone()
+            if existing:
+                assignment = ", ".join(f"{key}=?" for key in fields)
+                connection.execute(
+                    f"UPDATE profiles SET {assignment} WHERE id=?",
+                    (*fields.values(), ident),
+                )
+            else:
+                names = ["id", *fields]
+                marks = ", ".join("?" for _ in names)
+                connection.execute(
+                    f"INSERT INTO profiles ({', '.join(names)}) VALUES ({marks})",
+                    (ident, *fields.values()),
+                )
+            connection.execute("RELEASE vault_profile")
+            applied += 1
+        except (sqlite3.Error, TypeError, ValueError):
+            connection.execute("ROLLBACK TO vault_profile")
+            connection.execute("RELEASE vault_profile")
+            skipped += 1
+    return {"profiles": applied, "profiles_skipped": skipped}

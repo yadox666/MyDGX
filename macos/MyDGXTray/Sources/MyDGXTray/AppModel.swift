@@ -152,6 +152,7 @@ final class AppModel: ObservableObject {
     var settingsEditor: SettingsEditor?
     private var setupWindowController: NSWindowController?
     private var setupWindowDelegate: SetupWindowDelegate?
+    private var sessionWindowController: NSWindowController?
     let launchedWithoutConfiguration = !FileManager.default.fileExists(
         atPath: ConfigurationStore.fileURL.path
     )
@@ -1497,7 +1498,7 @@ final class AppModel: ObservableObject {
     /// Opens Terminal on this Mac and runs `start.sh claude|opencode` from the local MyDGX project.
     /// The script switches to its workspace (~/claude-code, ~/opencode) and reaches the Spark's
     /// gateway through this tray's tunnel (`localGatewayPort` of the active profile).
-    func openCodingAgent(_ agent: CodingAgent, active: Bool) {
+    func openCodingAgent(_ agent: CodingAgent) {
         Task {
             let problem = await codingAgentReadinessProblem()
             setCodingAgentBlockReason(problem.isEmpty ? nil : problem)
@@ -1505,23 +1506,82 @@ final class AppModel: ObservableObject {
                 lastError = String(localized: "\(agent.title) no se puede abrir: \(problem)")
                 return
             }
-            let skills = await codingSkillsDirectory(agent)
+            let catalog: [CodingSkillSummary]
+            do {
+                catalog = try await MyDGXClient(configuration: configuration).codingSkills()
+            } catch {
+                catalog = []
+                statusMessage = String(localized: "No se pudo leer el catálogo de skills. La sesión llevará solo los skills por defecto.")
+            }
+            await MainActor.run {
+                presentCodingSession(agent, skills: catalog)
+            }
+        }
+    }
+
+    private func presentCodingSession(_ agent: CodingAgent, skills: [CodingSkillSummary]) {
+        let view = SessionPickerView(agentTitle: agent.title, agentID: agent.rawValue, skills: skills) { [weak self] request in
+            self?.sessionWindowController?.close()
+            self?.startCodingSession(agent, request)
+        } onCancel: { [weak self] in
+            self?.sessionWindowController?.close()
+        }
+        let controller = NSHostingController(rootView: view)
+        let window = SettingsWindow(contentViewController: controller)
+        window.title = agent.title
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 760, height: 640))
+        window.minSize = NSSize(width: 640, height: 480)
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.center()
+        sessionWindowController = NSWindowController(window: window)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func startCodingSession(_ agent: CodingAgent, _ request: CodingSessionRequest) {
+        Task {
+            let skills = await codingSkillsDirectory(agent, ids: request.skillIDs)
             if let notice = skills.notice {
                 statusMessage = notice
             }
-            launchCodingAgent(agent, active: active, skillsDirectory: skills.path)
+            let project = projectDirectory(agent, alias: request.alias)
+            launchCodingAgent(agent, active: request.active, skillsDirectory: skills.path, projectDirectory: project)
         }
+    }
+
+    private func projectDirectory(_ agent: CodingAgent, alias: String) -> String? {
+        let slug = alias.lowercased().unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : "-"
+        }
+        let cleaned = String(slug).split(separator: "-").joined(separator: "-")
+        let trimmed = String(cleaned.prefix(48))
+        guard !trimmed.isEmpty else { return nil }
+        let folder = agent == .claude ? "claude-code" : "opencode"
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(folder, isDirectory: true)
+            .appendingPathComponent("projects", isDirectory: true)
+            .appendingPathComponent(trimmed, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            lastError = String(localized: "No se pudo crear el directorio del proyecto.")
+            return nil
+        }
+        return directory.path
     }
 
     /// Downloads the enabled skills from the dashboard API into ~/.MyDGX/skills.
     /// A failed download keeps the last complete copy.
-    private func codingSkillsDirectory(_ agent: CodingAgent) async -> (path: String?, notice: String?) {
+    private func codingSkillsDirectory(_ agent: CodingAgent, ids: [String]) async -> (path: String?, notice: String?) {
         let root = SupportLayout.root
             .appendingPathComponent("skills", isDirectory: true)
             .appendingPathComponent(agent.rawValue, isDirectory: true)
         let cached = cachedCodingSkills(in: root)
         do {
-            let bundle = try await MyDGXClient(configuration: configuration).codingSkillBundle(agent: agent.rawValue)
+            let bundle = try await MyDGXClient(configuration: configuration).codingSkillBundle(agent: agent.rawValue, ids: ids)
             guard bundle.revision.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
                 throw URLError(.cannotDecodeContentData)
             }
@@ -1585,7 +1645,7 @@ final class AppModel: ObservableObject {
         try FileManager.default.moveItem(at: staging, to: destination)
     }
 
-    private func launchCodingAgent(_ agent: CodingAgent, active: Bool, skillsDirectory: String?) {
+    private func launchCodingAgent(_ agent: CodingAgent, active: Bool, skillsDirectory: String?, projectDirectory: String?) {
         do {
             let profile = configuration.activeConnection
             let source = try deploymentSource(profile)
@@ -1593,11 +1653,13 @@ final class AppModel: ObservableObject {
             let mode = active ? " --active" : ""
             let scriptURL = SupportLayout.bin.appendingPathComponent("\(agent.rawValue).command")
             let skillsLine = skillsDirectory.map { "export MYDGX_SKILLS_DIR=\(shellQuote($0))\n" } ?? ""
+            let homeName = agent == .claude ? "MYDGX_CLAUDE_HOME" : "MYDGX_OPENCODE_HOME"
+            let projectLine = projectDirectory.map { "export \(homeName)=\(shellQuote($0))\n" } ?? ""
             // Without COLORTERM the agents' TUIs fall back to a reduced palette.
             let script = """
             #!/bin/zsh
             export COLORTERM=truecolor
-            \(skillsLine)cd \(shellQuote(source)) && exec ./start.sh \(agent.rawValue)\(mode)
+            \(projectLine)\(skillsLine)cd \(shellQuote(source)) && exec ./start.sh \(agent.rawValue)\(mode)
 
             """
             try Data(script.utf8).write(to: scriptURL, options: .atomic)

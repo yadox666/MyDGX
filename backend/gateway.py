@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import hmac
+import importlib.util
 import ipaddress
 import json
 import os
@@ -1587,16 +1588,23 @@ async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: di
 
 
 # Privacy Filter misses credentials with an unambiguous shape, so the chat adapter masks them as well.
-SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
-    re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b"),
-    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"(?<=\bBearer )[A-Za-z0-9._~+/-]{16,}=*", re.I),
-)
+# The service already numbers its own finds; this pass only catches what is still in clear text.
+_PLACEHOLDER_MODULE = Path(__file__).resolve().parents[1] / "services" / "privacy-filter" / "placeholders.py"
+_placeholders = None
+
+
+def placeholder_index():
+    global _placeholders
+    if _placeholders is None:
+        spec = importlib.util.spec_from_file_location("privacy_placeholders", _PLACEHOLDER_MODULE)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("No se encontró el asignador de marcadores de Privacy Filter")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _placeholders = module
+    return _placeholders
+
+
 REDACTION_LABELS = {
     "private_person": "persona",
     "private_email": "email",
@@ -1605,16 +1613,26 @@ REDACTION_LABELS = {
     "private_url": "URL",
     "private_date": "fecha",
     "account_number": "número de cuenta",
+    "private_key": "clave privada",
+    "aws_key": "clave AWS",
+    "github_token": "token de GitHub",
+    "openai_key": "clave OpenAI",
+    "slack_token": "token de Slack",
+    "google_api_key": "clave de Google",
+    "jwt": "JWT",
+    "bearer": "token Bearer",
+    "card": "tarjeta",
     "secret": "secreto",
 }
 
 
-def mask_known_secrets(text: str) -> tuple[str, int]:
-    count = 0
-    for pattern in SECRET_PATTERNS:
-        text, replaced = pattern.subn("<SECRET>", text)
-        count += replaced
-    return text, count
+def mask_known_secrets(text: str) -> tuple[str, dict[str, int]]:
+    redacted, spans = placeholder_index().index_redaction(text, [])
+    labels: dict[str, int] = {}
+    for span in spans:
+        label = str(span["label"])
+        labels[label] = labels.get(label, 0) + 1
+    return redacted, labels
 
 
 def redaction_chat_content(redacted: str, labels: dict[str, int]) -> str:
@@ -1657,8 +1675,8 @@ async def redaction_chat_response(model: dict[str, Any], payload: dict[str, Any]
         label = str(span.get("label") or "")
         labels[label] = labels.get(label, 0) + 1
     redacted, extra = mask_known_secrets(redacted)
-    if extra:
-        labels["secret"] = labels.get("secret", 0) + extra
+    for label, count in extra.items():
+        labels[label] = labels.get(label, 0) + count
     return chat_completion_response(payload, alias, redaction_chat_content(redacted, labels))
 
 

@@ -150,8 +150,13 @@ export class MyDGXClient {
         return this._request('POST', `/api/profiles/${checkIdentifier(profileID)}/stop`, {});
     }
 
-    codingSkillBundle(agent) {
-        return this._request('GET', `/api/coding-skills/bundle?agent=${checkIdentifier(agent)}`);
+    codingSkills() {
+        return this._request('GET', '/api/coding-skills');
+    }
+
+    codingSkillBundle(agent, ids = []) {
+        const selected = ids.filter(id => /^[a-z0-9][a-z0-9-]{0,62}$/.test(id)).join(',');
+        return this._request('GET', `/api/coding-skills/bundle?agent=${checkIdentifier(agent)}&ids=${encodeURIComponent(selected)}`);
     }
 
     stopQuickModel(model) {

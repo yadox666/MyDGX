@@ -1814,11 +1814,11 @@ export class TrayModel {
     }
 
     /** Downloads the enabled skills from the dashboard. A failed download keeps the last complete copy. */
-    async _codingSkillsDirectory(agent) {
+    async _codingSkillsDirectory(agent, ids = null) {
         const root = GLib.build_filenamev([GLib.get_user_cache_dir(), 'mydgx-tray', 'skills', agent]);
         const cached = this._cachedCodingSkills(root);
         try {
-            const bundle = await (await this._clientFor(this.connection)).codingSkillBundle(agent);
+            const bundle = await (await this._clientFor(this.connection)).codingSkillBundle(agent, ids ?? []);
             if (!/^[0-9a-f]{64}$/.test(bundle.revision ?? ''))
                 throw new Error('revision');
             const destination = GLib.build_filenamev([root, bundle.revision]);
@@ -1873,7 +1873,30 @@ export class TrayModel {
         staged.move(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, null, null);
     }
 
-    async openCodingAgent(agent, active) {
+    async codingSkillCatalog() {
+        try {
+            const response = await (await this._clientFor(this.connection)).codingSkills();
+            return Array.isArray(response?.skills) ? response.skills : [];
+        } catch {
+            this.statusMessage = _('No se pudo leer el catálogo de skills. La sesión llevará solo los skills por defecto.');
+            return [];
+        }
+    }
+
+    _projectDirectory(agent, alias) {
+        const slug = String(alias || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+        if (!slug)
+            return null;
+        const folder = agent === 'claude' ? 'claude-code' : 'opencode';
+        const directory = GLib.build_filenamev([GLib.get_home_dir(), folder, 'projects', slug]);
+        if (GLib.mkdir_with_parents(directory, 0o700) !== 0) {
+            this.lastError = _('No se pudo crear el directorio del proyecto.');
+            return null;
+        }
+        return directory;
+    }
+
+    async openCodingAgent(agent, request) {
         const problem = await this._codingAgentReadinessProblem();
         this.codingAgentBlockReason = problem || null;
         if (problem) {
@@ -1884,13 +1907,16 @@ export class TrayModel {
         }
         try {
             const source = await Jobs.deploymentSource(this.connection, this._extensionDir);
-            const skills = await this._codingSkillsDirectory(agent.id);
+            const skills = await this._codingSkillsDirectory(agent.id, request.ids ?? []);
             if (skills.notice)
                 this.statusMessage = skills.notice;
-            const mode = active ? ' --active' : '';
+            const mode = request.active ? ' --active' : '';
             const skillsLine = skills.path ? `export MYDGX_SKILLS_DIR=${shellQuote(skills.path)}\n` : '';
+            const project = this._projectDirectory(agent.id, request.alias);
+            const homeName = agent.id === 'claude' ? 'MYDGX_CLAUDE_HOME' : 'MYDGX_OPENCODE_HOME';
+            const projectLine = project ? `export ${homeName}=${shellQuote(project)}\n` : '';
             this._launchScript(`${agent.id}.sh`,
-                `export COLORTERM=truecolor\n${skillsLine}cd ${shellQuote(source)} && exec ./start.sh ${agent.id}${mode}`);
+                `export COLORTERM=truecolor\n${projectLine}${skillsLine}cd ${shellQuote(source)} && exec ./start.sh ${agent.id}${mode}`);
             this.lastError = null;
         } catch (error) {
             this.lastError = errorMessage(error);

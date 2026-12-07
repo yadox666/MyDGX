@@ -278,7 +278,8 @@ Internal logs (*Logs* and `logs/`) are always stored in Spanish.
 | `BENCHMARK_REPORT_GITHUB_REPO` | empty | `owner/name` repository where **Publish to GitHub** uploads the benchmark report. Empty disables publishing. |
 | `BENCHMARK_REPORT_GITHUB_BRANCH` | `main` | Branch the report is written to. |
 | `BENCHMARK_REPORT_GITHUB_PATH` | `benchmarks` | Repository folder for the reports (`mydgx-benchmarks-YYYY-MM-DD.md`). |
-| `BENCHMARK_REPORT_GITHUB_TOKEN` | empty | Fine-grained token with **Contents: read and write** on that repository only. It goes in the DGX's `.env` only; it is never returned or logged. |
+| `BENCHMARK_REPORT_GITHUB_TOKEN` | empty | Fine-grained token with **Contents: read and write** on that repository only. It also authorizes publishing the catalog to GitHub Pages when `BENCHMARK_CATALOG_GITHUB_TOKEN` is empty. Change it in Settings; the value is never shown or logged. |
+| `BENCHMARK_CATALOG_GITHUB_TOKEN` | empty | Token used to publish the catalog to the GitHub Pages repository. When empty, `BENCHMARK_REPORT_GITHUB_TOKEN` is used. Saved from Settings → GitHub token. |
 
 ## Deployment variables
 

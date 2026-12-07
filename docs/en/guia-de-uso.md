@@ -399,7 +399,8 @@ curl http://DGX:4000/v1/redact \
 ```
 
 `input` takes a text or a list of up to 64 texts. Each result has
-`redacted_text`, with placeholders such as `<PRIVATE_PERSON>`, and `spans` with
+`redacted_text`, with a distinct placeholder per value (`<PRIVATE_PERSON_1>`,
+`<AWS_KEY_1>`, `<CARD_1>`), and `spans` with
 the label and position of each item. The original text of each item only comes
 back with `"include_text": true`. Neither the service nor the gateway logs the
 text. The model is trained mostly on English: it reduces data exposure but
@@ -497,7 +498,21 @@ with `SKILL.md`. It is edited as markdown and shown as HTML.
   skills start that way, and disabled.
 - **Import ZIP** takes a file already downloaded. **Import URL** accepts a
   GitHub repository, an https ZIP or a `SKILL.md`. Keys are not stored.
-- The tray calls `GET /api/coding-skills/bundle` and writes the enabled set
+  A ZIP may contain many skills, agent files with a name and description, or a
+  `DESIGN.md`. The category comes from the folder and the name, and it can be
+  changed afterwards. Each import stays in its own group, with the repository
+  and the author when the pack states them. Search covers name, author,
+  repository and category; extended search also covers the file contents.
+- Opening OpenCode or Claude Code shows the skills for that tool, grouped by
+  distribution, author and category. The checked ones are copied only for that
+  session. `default-skills` is installed for both. `opencode` is installed
+  only for OpenCode and `claude-code` only for Claude Code. None of them is
+  listed. On the Skills page they are the first group, Default, on a gray
+  background.
+- A project alias creates `~/opencode/projects/<alias>` or
+  `~/claude-code/projects/<alias>` and the session starts there. The same alias
+  opens that directory again.
+- The tray calls `GET /api/coding-skills/bundle` and writes the chosen set
   before opening the terminal. If the dashboard does not answer, it reuses the
   last copy.
 
@@ -614,9 +629,10 @@ The **Platform** tab retains:
 - Machine identity (NVIDIA, ASUS, HP, Lenovo, Dell, or generic).
 - *Readiness*: mandatory requirements, warnings with fix instructions, and
   optional items.
-- Platform, operating system, and installed versions: driver, CUDA, kernel, and
-  runtimes.
-- Integrity of the kernel, DKMS, NVIDIA packages, and llama.cpp.
+- Platform and operating system.
+- Integrity of the kernel, DKMS, NVIDIA packages, and llama.cpp. Check and
+  repair stays on this tab and requires `ENABLE_SYSTEM_UPDATES=true` and the
+  confirmation `REPARAR MYDGX`.
 - **llama.cpp engine**: if Health Center detects that the binary cannot load a
   newer GGUF (unknown tokenizer or architecture), it notifies and proposes an
   update. The update is manual from this card (with progress) and does not mark
@@ -632,15 +648,19 @@ The **Platform** tab retains:
   remains available if you already run vLLM yourself.
 - Managed services. Starting, stopping, or restarting requires
   `ENABLE_SERVICE_CONTROL=true` and confirmation.
-- APT updates and runtime repair. They require
-  `ENABLE_SYSTEM_UPDATES=true` and typing the confirmation (`ACTUALIZAR MYDGX`,
-  `REPARAR MYDGX`).
+
+The **Updates** tab, after Components, holds:
+
+- APT packages. Installing them requires `ENABLE_SYSTEM_UPDATES=true` and the
+  confirmation `ACTUALIZAR MYDGX`.
 - Firmware: what fwupd has pending (EC, UEFI, SSD…) and the ConnectX-7 status.
   MyDGX checks every 6 hours and posts a notification when a new version
   appears. Installing requires `ENABLE_FIRMWARE_UPDATES=true`, confirmation, and
   no running jobs; MyDGX never restarts the machine on its own. The ConnectX-7
   is updated by the NVIDIA service at boot, only with a QSFP cable connected.
   Check the NVIDIA OTA status in DGX Dashboard.
+- Installed versions (driver, CUDA, kernel, and runtimes), collapsed until
+  opened.
 
 ### Backup
 
@@ -656,9 +676,9 @@ attachments, without its cache), plus a `manifest.json` listing its contents.
 Besides the configuration archive, the same tab offers a **model vault**: mount
 a large disk (USB/Thunderbolt/NAS under `/media`, `/mnt` or `/run/media`), pick
 installed Hugging Face repositories and confirm with `COPIAR MODELOS`. MyDGX
-writes `{mount}/mydgx-model-vault/` with HF hub folders per model, related
+writes `{mount}/mydgx-model-vault/` with HF hub folders per model (including files that are links into the shared blob store, a bundled `dflash2/` directory, and a separate drafter or `mmproj` repo when it is installed), related
 profiles/settings, `manifest.json` and `README.txt`. On another Spark, mount the
-volume and confirm `RESTAURAR MODELOS`. Secrets and `.env` are never copied.
+volume and confirm `RESTAURAR MODELOS`. Restore puts those models and their profiles, settings, specialties and pins back as they were in the copy. If the copy is interrupted, the cache already on disk is left in place. Secrets and `.env` are never copied.
 
 By default it does not include secrets: it leaves out `.env` and any `*.env`
 file (`*.env.example` files are included). If you tick *Include encrypted

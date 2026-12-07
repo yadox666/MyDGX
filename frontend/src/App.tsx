@@ -12691,6 +12691,14 @@ type LlamaCppStatus = {
   update_allowed: boolean;
 };
 
+const SYSTEM_TABS = ["overview", "health", "components", "updates", "backups"] as const;
+type SystemTab = (typeof SYSTEM_TABS)[number];
+
+function readSystemTab(fallback: SystemTab): SystemTab {
+  const stored = localStorage.getItem("mydgx-system-tab");
+  return (SYSTEM_TABS as readonly string[]).includes(stored ?? "") ? stored as SystemTab : fallback;
+}
+
 function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "overview", focusLlama = false, onFocusLlamaConsumed }: {
   config: Config | null;
   jobs: Job[];
@@ -12701,7 +12709,14 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   focusLlama?: boolean;
   onFocusLlamaConsumed?: () => void;
 }) {
-  const [systemTab, setSystemTab] = useState<"overview" | "health" | "components" | "updates" | "backups">(initialTab);
+  const [systemTab, setSystemTab] = useState<SystemTab>(() => {
+    if (focusLlama) return "overview";
+    if (initialTab !== "overview") return initialTab;
+    return readSystemTab("overview");
+  });
+  useEffect(() => {
+    localStorage.setItem("mydgx-system-tab", systemTab);
+  }, [systemTab]);
   const [healthCenter, setHealthCenter] = useState<HealthCenter | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [services, setServices] = useState<Array<Record<string, unknown>>>([]);
@@ -12878,22 +12893,21 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
         ? <BackupsPanel notify={notify} />
         : systemTab === "updates"
         ? <>
+        <div className="update-stats">
+          <Card className="total"><small>{updates?.supported ? t("Total") : t("APT no disponible")}</small><strong>{updates?.supported ? updates.packages.length : "—"}</strong></Card>
+          <Card className={(updates?.summary.security ?? 0) > 0 ? "warning" : ""}><small>{t("Seguridad")}</small><strong>{updates?.summary.security ?? 0}</strong></Card>
+          <Card><small>{t("Kernel")}</small><strong>{updates?.summary.kernel ?? 0}</strong></Card>
+          <Card><small>{t("NVIDIA/CUDA")}</small><strong>{updates?.summary.nvidia ?? 0}</strong></Card>
+          <Card><small>{t("Contenedores")}</small><strong>{updates?.summary.containers ?? 0}</strong></Card>
+        </div>
         <Card className="updates-card">
-          <div className="card-kicker"><PackageCheck size={16} />{" "}{t("Actualizaciones")}</div>
-          <div className="updates-overview">
-            <div className="update-total">
-              <strong>{updates?.supported ? updates.packages.length : "—"}</strong>
-              <span>{updates?.supported ? t("paquetes disponibles") : t("APT no disponible")}</span>
-            </div>
-            <div className="update-stats">
-              <span className={(updates?.summary.security ?? 0) > 0 ? "warning" : ""}><strong>{updates?.summary.security ?? 0}</strong><small>{t("Seguridad")}</small></span>
-              <span><strong>{updates?.summary.kernel ?? 0}</strong><small>{t("Kernel")}</small></span>
-              <span><strong>{updates?.summary.nvidia ?? 0}</strong><small>{t("NVIDIA/CUDA")}</small></span>
-              <span><strong>{updates?.summary.containers ?? 0}</strong><small>{t("Contenedores")}</small></span>
+          <div className="updates-card-head">
+            <div>
+              <div className="card-kicker"><PackageCheck size={16} />{" "}{t("Paquetes pendientes")}</div>
+              <small className="updates-checked">{updates?.checked_at ? t("Comprobado {date}", { date: new Date(updates.checked_at).toLocaleString(locale) }) : t("Comprobando APT…")}</small>
             </div>
             <div className="update-actions">
               {updates?.reboot_required && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Hay un reinicio pendiente")}</span>}
-              <small>{updates?.checked_at ? t("Comprobado {date}", { date: new Date(updates.checked_at).toLocaleString(locale) }) : t("Comprobando APT…")}</small>
               <button className="button primary" disabled={!config?.system_updates_enabled || !updates?.packages.length || maintenanceActive} onClick={applyUpdates}>{maintenanceActive ? t("Mantenimiento en curso") : t("Actualizar sistema")}</button>
               {!config?.system_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
             </div>
@@ -12901,13 +12915,18 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
           {updates?.message && <div className="update-message">{updates.message}</div>}
           {updates?.packages.length ? (
             <div className="update-packages">
+              <div className="update-package is-head">
+                <span>{t("Paquete")}</span>
+                <span>{t("Estado")}</span>
+                <span>{t("Versión")}</span>
+              </div>
               {updates.packages.map((item) => (
                 <div className="update-package" key={item.name}>
                   <span>
                     <strong>{item.name}</strong>
                     <small>{updateCategoryLabels[item.category]} · {item.architecture} · {item.repository}</small>
                   </span>
-                  {item.security && <span className="badge warning">{t("Seguridad")}</span>}
+                  {item.security ? <span className="badge warning">{t("Seguridad")}</span> : <span className="badge">{updateCategoryLabels[item.category]}</span>}
                   <code>{item.current_version || "—"} <span>→</span> {item.candidate_version}</code>
                 </div>
               ))}
@@ -12915,56 +12934,75 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
           ) : updates?.supported ? <p className="updates-empty"><CheckCircle2 size={17} />{" "}{t("El sistema está actualizado.")}</p> : null}
         </Card>
         <Card className="updates-card">
-          <div className="card-kicker"><Cpu size={16} />{" "}{t("Firmware")}</div>
-          <div className="updates-overview">
-            <div className="update-total">
-              <strong>{firmware?.supported ? firmware.updates.length : "—"}</strong>
-              <span>{firmware?.supported ? t("actualizaciones de firmware") : t("fwupd no disponible")}</span>
+          <div className="updates-card-head">
+            <div>
+              <div className="card-kicker"><Cpu size={16} />{" "}{t("Firmware")}</div>
+              <small className="updates-checked">{firmwareChecking ? t("Comprobando firmware…") : firmware?.checked_at ? t("Comprobado {date}", { date: new Date(firmware.checked_at).toLocaleString(locale) }) : t("fwupd no disponible")}</small>
             </div>
             <div className="update-actions">
               {firmware?.reboot_pending && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Firmware preparado; reinicia para aplicarlo")}</span>}
-              <small>{firmwareChecking ? t("Comprobando firmware…") : firmware?.checked_at ? t("Comprobado {date}", { date: new Date(firmware.checked_at).toLocaleString(locale) }) : ""}</small>
-              <button className="button secondary" disabled={firmwareChecking} onClick={() => loadFirmware(true)}>{t("Buscar firmware")}</button>
-              <button className="button primary" disabled={!config?.firmware_updates_enabled || !firmware?.updates.length || maintenanceActive} onClick={applyFirmware}>{maintenanceActive ? t("Mantenimiento en curso") : t("Instalar firmware")}</button>
+              <div className="update-action-row">
+                <button className="button secondary" disabled={firmwareChecking} onClick={() => loadFirmware(true)}>{t("Buscar firmware")}</button>
+                <button className="button primary" disabled={!config?.firmware_updates_enabled || !firmware?.updates.length || maintenanceActive} onClick={applyFirmware}>{maintenanceActive ? t("Mantenimiento en curso") : t("Instalar firmware")}</button>
+              </div>
               {!config?.firmware_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
             </div>
           </div>
+          {firmware?.supported && !firmware.updates.length && <p className="updates-status"><CheckCircle2 size={16} />{" "}{t("No hay firmware pendiente en fwupd.")}</p>}
           {firmware?.message && <div className="update-message">{firmware.message}</div>}
-          <div className="update-packages">
-            {firmware?.updates.map((item) => (
-              <div className="update-package" key={item.device_id}>
-                <span>
-                  <strong>{item.name}</strong>
-                  <small>{[item.vendor, item.summary].filter(Boolean).join(" · ")}</small>
-                  {item.description && <small className="firmware-notes">{item.description}</small>}
-                </span>
-                {item.needs_reboot && <span className="badge warning">{t("Requiere reinicio")}</span>}
-                <code>{item.current_version || "—"} <span>→</span> {item.new_version}</code>
+          {firmware?.updates.length ? (
+            <div className="update-packages">
+              <div className="update-package is-head">
+                <span>{t("Dispositivo")}</span>
+                <span>{t("Estado")}</span>
+                <span>{t("Versión")}</span>
               </div>
-            ))}
-            {firmware?.connectx && (
-              <div className="update-package">
-                <span>
-                  <strong>{firmware.connectx.name}</strong>
-                  <small>{
-                    firmware.connectx.state === "cable_required" ? t("Sin cable QSFP conectado: NVIDIA la actualiza al arrancar cuando detecta el cable") :
-                    firmware.connectx.state === "pending" ? t("Se actualizará en el próximo arranque con el cable QSFP conectado") :
-                    firmware.connectx.state === "current" ? t("Firmware al día") : t("Versión en uso no detectada")
-                  }</small>
-                </span>
-                {firmware.connectx.state === "pending" && <span className="badge warning">{t("Pendiente")}</span>}
-                <code>{firmware.connectx.running_version || "—"} <span>→</span> {firmware.connectx.package_version}</code>
-              </div>
-            )}
-          </div>
-          {firmware?.supported && !firmware.updates.length && <p className="updates-empty"><CheckCircle2 size={17} />{" "}{t("No hay firmware pendiente en fwupd.")}</p>}
+              {firmware.updates.map((item) => (
+                <div className="update-package" key={item.device_id}>
+                  <span>
+                    <strong>{item.name}</strong>
+                    <small>{[item.vendor, item.summary].filter(Boolean).join(" · ")}</small>
+                    {item.description && <small className="firmware-notes">{item.description}</small>}
+                  </span>
+                  {item.needs_reboot && <span className="badge warning">{t("Requiere reinicio")}</span>}
+                  <code>{item.current_version || "—"} <span>→</span> {item.new_version}</code>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </Card>
+        {firmware?.connectx && (
+          <Card className="updates-card">
+            <div className="card-kicker"><Cpu size={16} />{" "}{firmware.connectx.name}</div>
+            <div className="update-package">
+              <span>
+                <strong>{
+                  firmware.connectx.state === "cable_required" ? t("Sin cable QSFP conectado") :
+                  firmware.connectx.state === "pending" ? t("Pendiente de arranque") :
+                  firmware.connectx.state === "current" ? t("Firmware al día") : t("Versión en uso no detectada")
+                }</strong>
+                <small>{
+                  firmware.connectx.state === "cable_required" ? t("NVIDIA la actualiza al arrancar cuando detecta el cable") :
+                  firmware.connectx.state === "pending" ? t("Se actualizará en el próximo arranque con el cable QSFP conectado") :
+                  t("Firmware del adaptador de red")
+                }</small>
+              </span>
+              {firmware.connectx.state === "pending" && <span className="badge warning">{t("Pendiente")}</span>}
+              <code>{firmware.connectx.running_version || "—"} <span>→</span> {firmware.connectx.package_version}</code>
+            </div>
+          </Card>
+        )}
         <details className="installed-versions">
           <summary>
-            <SectionHeading eyebrow={t("SOFTWARE")} title={t("Versiones instaladas")} />
-            <ChevronRight size={18} className="chevron" />
+            <span className="installed-versions-chevron"><ChevronRight size={18} /></span>
+            <span>
+              <strong>{t("Versiones instaladas")}</strong>
+              <em className="when-closed">{t("Cerrada. Pulsa para ver driver, CUDA, kernel y el resto.")}</em>
+              <em className="when-open">{t("Abierta. Pulsa para ocultarlas.")}</em>
+            </span>
+            <b>{(versions?.components.length ?? 0) + (versions?.packages.length ?? 0)}</b>
           </summary>
-          <Card className="version-list">
+          <div className="version-list">
             {versions?.components.map((component) => (
               <div key={component.name}>
                 <StatusDot online={component.available} />
@@ -12975,7 +13013,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
             {versions?.packages.map((item) => (
               <div key={item.name}><StatusDot online /><span><strong>{item.name}</strong><small>{t("Paquete DGX OS")}</small></span><code>{item.version}</code></div>
             ))}
-          </Card>
+          </div>
         </details>
         {jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind)) && <Card className="notice"><Terminal /><span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span></Card>}
         </>
@@ -13250,10 +13288,6 @@ function NotificationsPanel({ data, onRead, notify, onOpenHealth, onOpenLlamaUpd
   }, [onRead, unreadIds]);
   const items = data?.items ?? [];
   return <Card className="notifications-panel">
-    <div className="notifications-head">
-      <div><Bell size={16} /><span><strong>{t("Notificaciones")}</strong><small>{items.length ? t("{count} aviso(s) recientes · se marcan como leídos al verlos", { count: items.length }) : t("Sin avisos")}</small></span></div>
-      {data && data.unread > 0 && <button className="button secondary compact" onClick={() => onRead("all")}>{t("Marcar todas como leídas")}</button>}
-    </div>
     {items.length ? <ol className="notifications-list">
       {items.map((item) => <li key={item.id} className={`${item.level} ${fresh.has(item.id) ? "fresh" : ""}`}>
         <TriangleAlert size={15} />
@@ -13319,25 +13353,38 @@ function LogsView({ notify, notifications, onReadNotifications, onOpenHealth, on
   }
 
   const counts = data?.summary ?? {};
+  const notificationCount = notifications?.items.length ?? 0;
   return (
     <div className="view-stack">
-      <SectionHeading
-        eyebrow={t("DIAGNÓSTICO PERSISTENTE")}
-        title={t("Logs")}
-        action={<div className="logs-heading-actions">
-          <button className={`button ${live ? "primary" : "secondary"}`} onClick={() => setLive((current) => !current)}>
-            {live ? <Activity size={14} /> : <Square size={13} />} {live ? t("En directo") : t("Pausado")}
-          </button>
-          <button className="icon-button" onClick={() => void load()} aria-label={t("Actualizar logs")}><RefreshCw size={16} /></button>
-        </div>}
-      />
-      <NotificationsPanel data={notifications} onRead={onReadNotifications} notify={notify} onOpenHealth={onOpenHealth} onOpenLlamaUpdate={onOpenLlamaUpdate} />
+      <SectionHeading eyebrow={t("DIAGNÓSTICO PERSISTENTE")} title={t("Logs")} />
       <div className="logs-summary">
+        <Card className={notifications?.unread ? "warning" : ""}><small>{t("Notificaciones")}</small><strong>{notificationCount}</strong></Card>
         <Card><small>{t("Últimas 24 h")}</small><strong>{Object.values(counts).reduce((total, count) => total + (count ?? 0), 0)}</strong></Card>
         <Card className="warning"><small>{t("Warnings")}</small><strong>{counts.warning ?? 0}</strong></Card>
         <Card className="error"><small>{t("Errores")}</small><strong>{(counts.error ?? 0) + (counts.critical ?? 0)}</strong></Card>
         <Card><small>{t("Retención")}</small><strong>{data?.retention_days ?? 30}{" "}{t("días")}</strong></Card>
       </div>
+      <section className="logs-block">
+        <SectionHeading
+          eyebrow={t("AVISOS")}
+          title={t("Notificaciones")}
+          action={notifications && notifications.unread > 0 ? <button className="button secondary compact" onClick={() => onReadNotifications("all")}>{t("Marcar todas como leídas")}</button> : undefined}
+        />
+        <p>{t("Avisos de descargas, modelos, benchmarks y servicios. Se marcan como leídos al verlos.")}</p>
+        <NotificationsPanel data={notifications} onRead={onReadNotifications} notify={notify} onOpenHealth={onOpenHealth} onOpenLlamaUpdate={onOpenLlamaUpdate} />
+      </section>
+      <section className="logs-block">
+        <SectionHeading
+          eyebrow={t("REGISTRO")}
+          title={t("Logs")}
+          action={<div className="logs-heading-actions">
+            <button className={`button ${live ? "primary" : "secondary"}`} onClick={() => setLive((current) => !current)}>
+              {live ? <Activity size={14} /> : <Square size={13} />} {live ? t("En directo") : t("Pausado")}
+            </button>
+            <button className="icon-button" onClick={() => void load()} aria-label={t("Actualizar logs")}><RefreshCw size={16} /></button>
+          </div>}
+        />
+        <p>{t("Eventos guardados del dashboard. Los filtros solo cambian lo que se muestra.")}</p>
       <Card className="logs-panel">
         <form className="logs-filters" onSubmit={search}>
           <label>{t("Nivel")}
@@ -13382,6 +13429,7 @@ function LogsView({ notify, notifications, onReadNotifications, onOpenHealth, on
         </div>
         {data?.has_more && <small className="logs-limit-note">{t("Se muestran los 200 eventos más recientes. Acota los filtros para investigar un caso concreto.")}</small>}
       </Card>
+      </section>
     </div>
   );
 }
@@ -14539,7 +14587,19 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
           <span className="nav-label">{t("MENÚ PRINCIPAL")}</span>
           {navItems.map((item) => {
             const Icon = item.icon;
-            return <button key={item.id} className={view === item.id ? "active" : ""} onClick={() => { setView(item.id); setSystemTabRequest("overview"); setMenuOpen(false); }}><Icon size={18} /><span>{item.label}</span>{navCounts[item.id]?.value ? <b className="nav-count" title={navCounts[item.id]?.title} aria-label={navCounts[item.id]?.title}>{navCounts[item.id]?.value}</b> : null}{item.id === "benchmarks" && benchmarkSuiteJob ? <b className="nav-running-dot" title={t("Suite {progress}%", { progress: Math.round(benchmarkSuiteJob.progress) })} /> : null}{view === item.id && <ChevronRight size={14} />}</button>;
+            const count = navCounts[item.id]?.value;
+            const running = item.id === "benchmarks" && Boolean(benchmarkSuiteJob);
+            const runningTitle = running ? t("Suite {progress}%", { progress: Math.round(benchmarkSuiteJob?.progress ?? 0) }) : navCounts[item.id]?.title;
+            return <button key={item.id} className={view === item.id ? "active" : ""} onClick={() => { setView(item.id); setSystemTabRequest("overview"); setMenuOpen(false); }}>
+              <Icon size={18} />
+              <span>{item.label}</span>
+              <span className="nav-end">
+                {count ? <b className={running ? "nav-count is-running" : "nav-count"} title={runningTitle} aria-label={navCounts[item.id]?.title}>{count}</b>
+                  : running ? <b className="nav-running-dot" title={runningTitle} />
+                  : null}
+                {view === item.id && <ChevronRight size={14} />}
+              </span>
+            </button>;
           })}
         </nav>
         <div className="sidebar-bottom">

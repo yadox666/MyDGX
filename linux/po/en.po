@@ -126,12 +126,6 @@ msgstr "Coding agents · no suitable model"
 msgid "Agentes de código"
 msgstr "Coding agents"
 
-msgid "%s · plan, solo lectura"
-msgstr "%s · plan, read-only"
-
-msgid "%s · edición (--active)"
-msgstr "%s · edit (--active)"
-
 msgid "¿Detener %s?"
 msgstr "Stop %s?"
 
@@ -395,6 +389,57 @@ msgstr "Cancel"
 
 msgid "Aceptar"
 msgstr "OK"
+
+msgid "General"
+msgstr "General"
+
+msgid "Código"
+msgstr "Code"
+
+msgid "Ciber"
+msgstr "Cyber"
+
+msgid "Redacción"
+msgstr "Writing"
+
+msgid "Vídeo"
+msgstr "Video"
+
+msgid "Investigación"
+msgstr "Research"
+
+msgid "Diseño"
+msgstr "Design"
+
+msgid "Los skills por defecto se cargan siempre. Marca aquí solo los skills de esta sesión."
+msgstr "The default skills are always loaded. Check only the skills for this session."
+
+msgid "Buscar por nombre, autor, distribución o categoría"
+msgstr "Search by name, author, distribution or category"
+
+msgid "Alias del proyecto"
+msgstr "Project alias"
+
+msgid "Workspace habitual"
+msgstr "Usual workspace"
+
+msgid "Todas"
+msgstr "All"
+
+msgid "Importación"
+msgstr "Import"
+
+msgid "Ningún skill con ese filtro"
+msgstr "No skill matches that filter"
+
+msgid "%d en esta sesión"
+msgstr "%d in this session"
+
+msgid "Plan, solo lectura"
+msgstr "Plan, read-only"
+
+msgid "Edición"
+msgstr "Edit"
 
 msgid "La identidad SSH del Spark cambió"
 msgstr "The Spark's SSH identity changed"
@@ -786,6 +831,18 @@ msgstr "No text model reaches %dk of context (loaded: %s). Increase the profile�
 msgid "Los modelos con contexto suficiente no admiten tool calling (llama.cpp sin --jinja)."
 msgstr "Models with enough context don’t support tool calling (llama.cpp without --jinja)."
 
+msgid "Skills del panel no disponibles; se usa la última copia descargada."
+msgstr "Panel skills are unavailable; the last downloaded copy is used."
+
+msgid "Skills del panel no disponibles; esta sesión usa los del proyecto local."
+msgstr "Panel skills are unavailable; this session uses the ones from the local project."
+
+msgid "No se pudo leer el catálogo de skills. La sesión llevará solo los skills por defecto."
+msgstr "The skill catalog could not be read. This session will include only the default skills."
+
+msgid "No se pudo crear el directorio del proyecto."
+msgstr "The project directory could not be created."
+
 msgid "%s no se puede abrir: %s"
 msgstr "%s can’t be opened: %s"
 
@@ -1145,9 +1202,6 @@ msgstr "Save"
 
 msgid "Equipo detectado"
 msgstr "Detected device"
-
-msgid "General"
-msgstr "General"
 
 msgid "Alias"
 msgstr "Alias"

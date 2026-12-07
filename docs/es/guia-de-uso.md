@@ -403,7 +403,8 @@ curl http://DGX:4000/v1/redact \
 ```
 
 `input` admite un texto o una lista de hasta 64. Cada resultado trae
-`redacted_text`, con etiquetas como `<PRIVATE_PERSON>`, y `spans` con la
+`redacted_text`, con un marcador distinto por valor (`<PRIVATE_PERSON_1>`,
+`<AWS_KEY_1>`, `<CARD_1>`), y `spans` con la
 etiqueta y la posición de cada dato. El texto original de cada dato solo se
 devuelve con `"include_text": true`. Ni el servicio ni el gateway registran el
 texto. El modelo está entrenado sobre todo en inglés: reduce la exposición de
@@ -502,7 +503,20 @@ con `SKILL.md`. Se edita en markdown y se ve convertido a HTML.
   importados nacen así, y apagados.
 - **Importar ZIP** usa un archivo ya descargado. **Importar URL** acepta un
   repositorio de GitHub, un ZIP https o un `SKILL.md`. No se guardan claves.
-- La bandeja pide `GET /api/coding-skills/bundle` y escribe el conjunto activo
+  Un ZIP puede traer muchos skills, fichas de agente con nombre y descripción,
+  o un `DESIGN.md`. La categoría sale de la carpeta y del nombre, y se puede
+  cambiar después. Cada importación queda agrupada, con el repositorio y el
+  autor cuando el paquete los indica. La búsqueda mira nombre, autor,
+  repositorio y categoría; la búsqueda extendida mira también el contenido.
+- Al abrir OpenCode o Claude Code, la bandeja enseña los skills de esa
+  herramienta agrupados por distribución, autor y categoría. Los marcados se
+  copian solo en esa sesión. `default-skills` va en las dos. `opencode` solo
+  va a OpenCode y `claude-code` solo a Claude Code. Ninguno se elige.
+  En Skills aparecen los primeros, en el grupo Por defecto, con fondo gris.
+- Un alias de proyecto crea `~/opencode/projects/<alias>` o
+  `~/claude-code/projects/<alias>` y la sesión arranca ahí. El mismo alias
+  reabre ese directorio.
+- La bandeja pide `GET /api/coding-skills/bundle` y escribe el conjunto elegido
   antes de abrir el terminal. Si el panel no responde, reutiliza la última copia.
 
 ## Almacenamiento
@@ -621,9 +635,10 @@ La pestaña **Plataforma** mantiene:
 - Identidad del equipo (NVIDIA, ASUS, HP, Lenovo, Dell o genérico).
 - *Readiness*: requisitos obligatorios, avisos con instrucciones de corrección y
   opcionales.
-- Plataforma, sistema operativo y versiones instaladas: driver, CUDA, kernel y
-  runtimes.
-- Integridad de kernel, DKMS, paquetes NVIDIA y llama.cpp.
+- Plataforma y sistema operativo.
+- Integridad de kernel, DKMS, paquetes NVIDIA y llama.cpp. Comprobar y reparar
+  sigue en esta pestaña y requiere `ENABLE_SYSTEM_UPDATES=true` y la
+  confirmación `REPARAR MYDGX`.
 - **Motor llama.cpp**: si Health Center detecta que el binario no reconoce un
   GGUF reciente (tokenizador o arquitectura desconocidos), avisa y propone
   actualizar. La actualización es manual desde esta tarjeta (progreso incluido);
@@ -639,15 +654,19 @@ La pestaña **Plataforma** mantiene:
   endpoint externo si ya tienes vLLM en marcha.
 - Servicios administrados. Arrancar, parar o reiniciar requiere
   `ENABLE_SERVICE_CONTROL=true` y confirmación.
-- Actualizaciones APT y reparación del runtime. Requieren
-  `ENABLE_SYSTEM_UPDATES=true` y escribir la confirmación (`ACTUALIZAR MYDGX`,
-  `REPARAR MYDGX`).
+
+La pestaña **Actualizaciones**, después de Componentes, reúne:
+
+- Paquetes APT. Instalarlos requiere `ENABLE_SYSTEM_UPDATES=true` y la
+  confirmación `ACTUALIZAR MYDGX`.
 - Firmware: lo pendiente en fwupd (EC, UEFI, SSD…) y el estado de la ConnectX-7.
   MyDGX lo revisa cada 6 horas y avisa en Notificaciones cuando aparece una
   versión nueva. Instalar exige `ENABLE_FIRMWARE_UPDATES=true`, confirmación y
   que no haya trabajos en curso; MyDGX no reinicia el equipo por su cuenta. La
   ConnectX-7 la actualiza el servicio de NVIDIA al arrancar, solo con un cable
   QSFP conectado. El estado OTA de NVIDIA se consulta en DGX Dashboard.
+- Versiones instaladas (driver, CUDA, kernel y runtimes), cerradas hasta que
+  se abren.
 
 ### Copia de seguridad
 
@@ -665,9 +684,11 @@ modelos**: monta un disco grande (USB/Thunderbolt/NAS en `/media`, `/mnt` o
 `/run/media`), elige repositorios Hugging Face instalados y confirma con
 `COPIAR MODELOS`. MyDGX escribe `{montaje}/mydgx-model-vault/` con:
 
-- `huggingface/hub/models--…` (layout de caché HF, una carpeta por modelo)
+- `huggingface/hub/models--…` (layout de caché HF, una carpeta por modelo, con los ficheros que en disco son enlaces al almacén común, la carpeta `dflash2/` si viene dentro y el repo aparte del drafter o del `mmproj` si está instalado)
 - `configs/` (perfiles relacionados, ajustes, especialidades, pins y recetas vLLM)
 - `manifest.json` y `README.txt`
+
+Restaurar vuelve a dejar esos modelos y su configuración como en la copia: perfiles, ajustes, especialidades y pins de los repos restaurados. Si la copia se interrumpe, la caché que ya había no se borra.
 
 En otro Spark: monta el mismo volumen y confirma `RESTAURAR MODELOS`. No copia
 secretos ni `.env`. La operación corre como trabajo (`model.vault.export` /

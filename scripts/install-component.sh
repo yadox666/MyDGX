@@ -26,7 +26,7 @@ progress() {
 }
 
 case "$COMPONENT" in
-  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|tool-eval-bench|faith) ;;
+  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|tool-eval-bench|faith|example-skills) ;;
   *) fail "Componente desconocido: ${COMPONENT:-vacío}" "Unknown component: ${COMPONENT:-empty}" ;;
 esac
 [[ -x "$ROOT/.venv/bin/python" ]] || fail "MyDGX no está instalado en $ROOT." "MyDGX is not installed at $ROOT."
@@ -130,6 +130,10 @@ case "$COMPONENT" in
   faith)
     progress 15 "Instalando FAITH ${MYDGX_PIN_FAITH_REF:0:12}" "Installing FAITH ${MYDGX_PIN_FAITH_REF:0:12}"
     ./scripts/install-faith.sh "$MYDGX_PIN_FAITH_REF" "$DATA/faith"
+    ;;
+  example-skills)
+    progress 20 "Copiando los skills de ejemplo tal como están" "Copying the example skills as they are"
+    "$ROOT/.venv/bin/python" -c "from backend.coding_skills import install_example_skills; install_example_skills()"
     ;;
 esac
 progress 100 "$COMPONENT instalado" "$COMPONENT installed"

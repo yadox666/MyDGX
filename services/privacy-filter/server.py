@@ -27,6 +27,8 @@ if DEVICE == "cuda" and "OPF_MOE_TRITON" not in os.environ:
 
 from opf import DecodeOptions, OPF  # noqa: E402
 
+from placeholders import index_redaction  # noqa: E402
+
 _redactor: OPF | None = None
 _lock = asyncio.Lock()
 _moe_kernel = "pytorch"
@@ -88,14 +90,15 @@ class RedactRequest(BaseModel):
     decode_mode: Literal["viterbi", "argmax"] = "viterbi"
 
 
-def result_item(index: int, result: Any, include_text: bool) -> dict[str, Any]:
-    spans = []
-    for span in result.detected_spans:
-        item = {"label": span.label, "start": span.start, "end": span.end, "placeholder": span.placeholder}
-        if include_text:
-            item["text"] = span.text
-        spans.append(item)
-    payload: dict[str, Any] = {"index": index, "redacted_text": result.redacted_text, "spans": spans}
+def result_item(index: int, source: str, result: Any, include_text: bool) -> dict[str, Any]:
+    redacted, spans = index_redaction(source, [
+        {"label": span.label, "start": span.start, "end": span.end}
+        for span in result.detected_spans
+    ])
+    if include_text:
+        for span in spans:
+            span["text"] = source[span["start"]:span["end"]]
+    payload: dict[str, Any] = {"index": index, "redacted_text": redacted, "spans": spans}
     if result.warning:
         payload["warning"] = result.warning
     return payload
@@ -105,7 +108,7 @@ def run_redaction(texts: list[str], decode_mode: str, include_text: bool) -> lis
     assert _redactor is not None
     options = DecodeOptions(decode_mode=decode_mode)
     return [
-        result_item(index, _redactor.redact(text, decode=options), include_text)
+        result_item(index, text, _redactor.redact(text, decode=options), include_text)
         for index, text in enumerate(texts)
     ]
 

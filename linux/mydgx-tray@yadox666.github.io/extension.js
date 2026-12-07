@@ -374,11 +374,16 @@ class MyDGXIndicator extends PanelMenu.Button {
             agents.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         }
         for (const agent of CODING_AGENTS) {
-            this._action(agents.menu, fmt(_('%s · plan, solo lectura'), agent.title), 'document-open-symbolic',
-                () => model.openCodingAgent(agent, false), !blocked);
-            this._action(agents.menu, fmt(_('%s · edición (--active)'), agent.title), 'document-edit-symbolic',
-                () => model.openCodingAgent(agent, true), !blocked);
+            this._action(agents.menu, agent.title, 'applications-engineering-symbolic',
+                () => run(this._startCodingAgent(agent)), !blocked);
         }
+    }
+
+    async _startCodingAgent(agent) {
+        const skills = await this._model.codingSkillCatalog();
+        const choice = await Dialogs.pickCodingSession({agent, skills});
+        if (choice)
+            await this._model.openCodingAgent(agent, choice);
     }
 
     async _confirmStopProfile(profile) {

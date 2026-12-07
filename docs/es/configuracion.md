@@ -280,7 +280,8 @@ Los logs internos (*Logs* y `logs/`) se guardan siempre en español.
 | `BENCHMARK_REPORT_GITHUB_REPO` | vacío | Repositorio `owner/nombre` donde **Publicar en GitHub** sube el informe de benchmarks. Vacío desactiva la publicación. |
 | `BENCHMARK_REPORT_GITHUB_BRANCH` | `main` | Rama donde se escribe el informe. |
 | `BENCHMARK_REPORT_GITHUB_PATH` | `benchmarks` | Carpeta del repositorio para los informes (`mydgx-benchmarks-AAAA-MM-DD.md`). |
-| `BENCHMARK_REPORT_GITHUB_TOKEN` | vacío | Token *fine-grained* con permiso **Contents: read and write** solo sobre ese repositorio. Va únicamente en el `.env` del DGX; nunca se devuelve ni se registra. |
+| `BENCHMARK_REPORT_GITHUB_TOKEN` | vacío | Token *fine-grained* con permiso **Contents: read and write** solo sobre ese repositorio. También autoriza la publicación del catálogo en GitHub Pages si `BENCHMARK_CATALOG_GITHUB_TOKEN` está vacío. Se cambia en Configuración; el valor no se muestra ni se registra. |
+| `BENCHMARK_CATALOG_GITHUB_TOKEN` | vacío | Token para publicar el catálogo en el repositorio de GitHub Pages. Si está vacío se usa `BENCHMARK_REPORT_GITHUB_TOKEN`. Se guarda desde Configuración → Token de GitHub. |
 
 ## Variables del despliegue
 

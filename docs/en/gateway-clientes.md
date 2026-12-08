@@ -102,7 +102,9 @@ Both models also appear in the chat's model selector, named after the model chos
 the image and video profiles. If you pick the image model and write, the reply is the image. If you pick
 the video model, the reply says it is generating and, when done, plays the video in
 the message; meanwhile the gateway keeps the connection open. The video only stays in
-the conversation; it is not saved in MyDGX or in ComfyUI's output folder.
+the conversation; MyDGX deletes the ComfyUI output and history right after embedding it.
+Open WebUI may keep a copy under its `uploads/` while the chat exists; deleting the chat
+drops the conversation, and MyDGX sweeps orphaned uploads after a one-hour grace period.
 
 With **LTX-2.5 Distilled** or **MiniMax H3** (and user models based on them) you can
 also attach an image to the message and ask for it to be animated: the image is the

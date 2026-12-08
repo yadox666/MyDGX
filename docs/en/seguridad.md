@@ -121,7 +121,7 @@ user's systemd (same user, no extra privileges), so the app does not inherit the
   through arguments, environment variables or logs.
 - **Verified installers.** Ollama is checked by SHA-256 and a fixed version.
   Node.js comes from NodeSource's signed APT repository, with its key
-  fingerprint verified. hashcat is checked by SHA-256. The native
+  fingerprint verified. hashcat and TensorFold are checked by SHA-256. The native
   Claude Code installer requires `MYDGX_CLAUDE_INSTALLER_SHA256`.
 - **Pinned versions.** tool-eval-bench by commit, with its dependencies pinned
   to that revision's `uv.lock`. FAITH by commit, with pinned dependencies,

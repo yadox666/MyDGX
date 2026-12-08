@@ -657,7 +657,7 @@ The **Platform** tab retains:
 
 The **Components** tab, after Health Center, installs or updates what this MyDGX
 version pins: Open WebUI, SearXNG, Docling, ComfyUI, Whisper, TTS, Hashcat,
-tool-eval-bench, FAITH, and **Example skills**. That last card copies
+TensorFold, tool-eval-bench, FAITH, and **Example skills**. That last card copies
 `opencode`, `claude-code`, and `default-skills` unchanged into
 `~/opencode/.opencode/skills` and `~/claude-code/.claude/skills`. It does not add
 them to the catalog or the tray. It replaces an existing copy of those folders

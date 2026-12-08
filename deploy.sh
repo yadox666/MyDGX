@@ -26,6 +26,7 @@ INSTALL_COMFYUI="${MYDGX_INSTALL_COMFYUI:-1}"
 COMFYUI_REF="${MYDGX_COMFYUI_REF:-$MYDGX_PIN_COMFYUI_REF}"
 INSTALL_COMFYUI_MODELS="${MYDGX_INSTALL_COMFYUI_MODELS:-1}"
 INSTALL_HASHCAT="${MYDGX_INSTALL_HASHCAT:-1}"
+INSTALL_TENSORFOLD="${MYDGX_INSTALL_TENSORFOLD:-1}"
 INSTALL_WHISPER="${MYDGX_INSTALL_WHISPER:-1}"
 INSTALL_TTS="${MYDGX_INSTALL_TTS:-1}"
 WHISPER_BASE_IMAGE="${MYDGX_WHISPER_BASE_IMAGE:-$MYDGX_PIN_WHISPER_BASE_IMAGE}"
@@ -325,6 +326,7 @@ fi
    "$INSTALL_COMFYUI" =~ ^[01]$ &&
    "$INSTALL_COMFYUI_MODELS" =~ ^[01]$ &&
    "$INSTALL_HASHCAT" =~ ^[01]$ &&
+   "$INSTALL_TENSORFOLD" =~ ^[01]$ &&
    "$INSTALL_WHISPER" =~ ^[01]$ &&
    "$INSTALL_TTS" =~ ^[01]$ ]] ||
   die "Las opciones MYDGX_INSTALL_* y MYDGX_FORCE_LLAMA_CPP_BUILD deben valer 0 o 1." "MYDGX_INSTALL_* and MYDGX_FORCE_LLAMA_CPP_BUILD options must be 0 or 1."
@@ -971,6 +973,8 @@ spark_language="${31:-__MYDGX_EMPTY__}"
 [[ "$spark_language" == "__MYDGX_EMPTY__" ]] && spark_language=""
 [[ -z "$spark_language" || "$spark_language" == "es" || "$spark_language" == "en" ]] ||
   { say "Idioma del Spark no válido." "Spark language is not valid." >&2; exit 1; }
+install_tensorfold="${32:-1}"
+[[ "$install_tensorfold" =~ ^[01]$ ]] || { say "Estado de TensorFold no válido." "TensorFold state is not valid." >&2; exit 1; }
 setup_secrets_file="$HOME/${remote_dir}.setup-secrets"
 chosen_dashboard_password=""
 chosen_api_key=""
@@ -1013,6 +1017,7 @@ valid_switch "$force_llama_build" &&
   valid_switch "$install_comfyui" &&
   valid_switch "$install_comfyui_models" &&
   valid_switch "$install_hashcat" &&
+  valid_switch "$install_tensorfold" &&
   valid_switch "$install_whisper" &&
   valid_switch "$install_duckdns" &&
   valid_switch "$restore_database" &&
@@ -1390,6 +1395,7 @@ chmod +x \
   "$app_root/deploy.sh" \
   "$app_root/scripts/deploy-from-tray.sh" \
   "$app_root/scripts/install-hashcat.sh" \
+  "$app_root/scripts/install-tensorfold.sh" \
   "$app_root/scripts/install-comfyui.sh" \
   "$app_root/scripts/install-openwebui.sh" \
   "$app_root/scripts/install-searxng.sh" \
@@ -1432,9 +1438,20 @@ else
 fi
 llama-server --version
 
+# Optional component pins live in the deployed tree (this remote runtime is a quoted heredoc).
+# shellcheck source=/dev/null
+source "$app_root/config/components.env"
+
 if [[ "$install_hashcat" == "1" ]]; then
   log "Instalando Hashcat con soporte CUDA" "Installing Hashcat with CUDA support"
-  "$app_root/scripts/install-hashcat.sh"
+  MYDGX_HASHCAT_VERSION="${MYDGX_PIN_HASHCAT_VERSION:-}" \
+    "$app_root/scripts/install-hashcat.sh"
+fi
+
+if [[ "$install_tensorfold" == "1" ]]; then
+  log "Instalando TensorFold ${MYDGX_PIN_TENSORFOLD_VERSION}" "Installing TensorFold ${MYDGX_PIN_TENSORFOLD_VERSION}"
+  MYDGX_TENSORFOLD_VERSION="${MYDGX_PIN_TENSORFOLD_VERSION}" \
+    "$app_root/scripts/install-tensorfold.sh"
 fi
 
 if [[ "$install_ollama" == "1" ]]; then
@@ -2313,6 +2330,7 @@ done
 command -v ollama >/dev/null 2>&1 && ollama --version || true
 command -v nvidia-ctk >/dev/null 2>&1 && nvidia-ctk --version || true
 [[ -x "$HOME/.local/bin/hashcat" ]] && "$HOME/.local/bin/hashcat" --version || true
+[[ -x "$HOME/.local/bin/tensorfold-native" ]] && "$HOME/.local/bin/tensorfold-native" --version || true
 
 log "Resumen final del despliegue" "Final deploy summary"
 ./.venv/bin/python ./scripts/deploy-summary.py || \
@@ -2441,6 +2459,7 @@ remote_args=(
   "${DOCLING_AUTOSTART:-__MYDGX_EMPTY__}"
   "$INSTALL_TTS"
   "${SPARK_LANGUAGE:-__MYDGX_EMPTY__}"
+  "$INSTALL_TENSORFOLD"
 )
 # The remote runtime reads this 0600 file outside the staging area first and deletes it.
 if [[ -n "$setup_dashboard_password$setup_api_key" ]]; then

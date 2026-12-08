@@ -123,7 +123,7 @@ que la app no hereda el endurecimiento de `mydgx.service`, como `PrivateTmp`.
   por argumentos, variables de entorno o registros.
 - **Instaladores verificados.** Ollama se comprueba por SHA-256 y versión fija.
   Node.js llega del repositorio APT firmado de NodeSource, con la huella de su
-  clave verificada. hashcat se comprueba por SHA-256. El instalador nativo de
+  clave verificada. hashcat y TensorFold se comprueban por SHA-256. El instalador nativo de
   Claude Code exige `MYDGX_CLAUDE_INSTALLER_SHA256`.
 - **Versiones fijadas.** tool-eval-bench por commit y con sus dependencias
   fijadas al `uv.lock` de esa revisión. FAITH por commit, con dependencias

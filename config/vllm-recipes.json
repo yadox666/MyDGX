@@ -6,8 +6,8 @@
       "id": "cyber-frost-35b-nvfp4",
       "name": "Cyber-Frost 35B NVFP4",
       "description": {
-        "es": "Qwen4 MoE afinado a ciberseguridad en NVFP4 ModelOpt. Instalable desde Hugging Face (~47 GB). Para más velocidad en Spark usa la receta con DFlash2.",
-        "en": "Cyber-tuned Qwen4 MoE in ModelOpt NVFP4. Installable from Hugging Face (~47 GB). For more Spark throughput use the DFlash2 recipe."
+        "es": "Qwen4 MoE afinado a ciberseguridad en NVFP4 ModelOpt. Receta por defecto en Spark: la imagen vLLM Qwen4Exp no implementa DFlash2 (solo MTP nativo y n-gram).",
+        "en": "Cyber-tuned Qwen4 MoE in ModelOpt NVFP4. Default Spark recipe: the Qwen4Exp vLLM image does not implement DFlash2 (native MTP and n-gram only)."
       },
       "model_repo": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
       "served_model_name": "Cyber-Frost-35B-NVFP4",
@@ -40,8 +40,8 @@
       "id": "cyber-frost-35b-nvfp4-dflash2",
       "name": "Cyber-Frost 35B NVFP4 + DFlash2",
       "description": {
-        "es": "Misma base NVFP4 con decodificación especulativa DFlash2 (block-8). Mejor receta vLLM para Spark: instala el target (~47 GB) y el drafter (~754 MB) desde Hugging Face.",
-        "en": "Same NVFP4 target with DFlash2 speculative decoding (block-8). Best vLLM Spark recipe: install the target (~47 GB) and drafter (~754 MB) from Hugging Face."
+        "es": "Misma base NVFP4 con DFlash2 (block-8). La imagen vLLM Qwen4Exp actual rechaza method=dflash; reserva esta receta para cuando el runtime lo soporte.",
+        "en": "Same NVFP4 target with DFlash2 (block-8). The current Qwen4Exp vLLM image rejects method=dflash; keep this recipe for when the runtime supports it."
       },
       "model_repo": "Blackfrost-AI/Cyber-Frost-35B-NVFP4",
       "served_model_name": "Cyber-Frost-35B-NVFP4",
@@ -116,18 +116,23 @@
       "task": "vision",
       "port": 8000,
       "estimated_memory_mb": 78000,
-      "gpu_memory_utilization": 0.9,
+      "gpu_memory_utilization": 0.75,
       "max_model_len": 131072,
-      "max_num_seqs": 4,
+      "max_num_seqs": 2,
       "kv_cache_dtype": "fp8",
       "trust_remote_code": true,
       "tokenizer_mode": "",
       "enable_prefix_caching": true,
       "enable_auto_tool_choice": true,
-      "tool_call_parser": "",
-      "reasoning_parser": "",
+      "tool_call_parser": "qwen3_coder",
+      "reasoning_parser": "nemotron_v3",
       "shm_size": "16g",
-      "extra_args": []
+      "start_timeout_seconds": 1800,
+      "extra_args": [
+        "--disable-flashinfer-autotune",
+        "--max-num-batched-tokens",
+        "8192"
+      ]
     }
   ]
 }

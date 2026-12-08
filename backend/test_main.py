@@ -1555,6 +1555,11 @@ class CollectorTests(unittest.TestCase):
         audio = hf_model_capabilities("org/audio-chat", "audio-text-to-text", [])
         self.assertEqual(audio["input_modalities"], ["audio", "text"])
         self.assertIn("audio-chat", audio["tasks"])
+        embedding = hf_model_capabilities("gpustack/bge-m3-GGUF", None, [])
+        self.assertEqual(set(embedding["tasks"]), {"embedding"})
+        rerank = hf_model_capabilities("gpustack/bge-reranker-v2-m3-GGUF", None, [])
+        self.assertIn("reranking", rerank["tasks"])
+        self.assertNotIn("chat", rerank["tasks"])
         self.assertTrue(hf_is_uncensored("org/Model-Abliterated-GGUF", []))
         self.assertTrue(hf_is_uncensored("org/model", ["no-refusal"]))
         self.assertFalse(hf_is_uncensored("org/Standard-Instruct-GGUF", ["text-generation"]))
@@ -4658,10 +4663,12 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_pending_benchmarks_counts_only_runnable_candidates(self) -> None:
         candidates = [
-            {"target": "a"},
-            {"target": "b", "runnable": True},
-            {"target": "c", "runnable": False},
-            {"target": "d", "runnable": True, "suite_completed": True},
+            {"name": "Alpha"},
+            {"name": "Beta", "runnable": True},
+            {"name": "Gamma", "runnable": False},
+            {"name": "Delta", "runnable": True, "suite_completed": True},
+            {"name": "Flux", "runnable": True, "optional": "uncensored"},
+            {"name": "Alpha", "runnable": True},
         ]
         with patch("backend.main.benchmark_suite_candidates", new=AsyncMock(return_value=candidates)) as listed:
             self.assertEqual(asyncio.run(main_module.benchmarks_pending()), {"pending": 2})
@@ -4807,6 +4814,7 @@ class BenchmarkTests(unittest.TestCase):
                 patch.object(main_module, "local_hf_models", return_value=models),
                 patch.object(main_module, "local_hf_repo_details", return_value=details),
                 patch.object(main_module, "benchmark_hf_local_artifact", side_effect=artifact),
+                patch.object(main_module.db, "rows", return_value=[]),
             ):
                 found = main_module.installed_semantic_models()
             self.assertEqual(
@@ -4822,9 +4830,149 @@ class BenchmarkTests(unittest.TestCase):
                 patch.object(main_module, "local_hf_models", return_value=[models[0]]),
                 patch.object(main_module, "local_hf_repo_details", return_value=bin_only),
                 patch.object(main_module, "benchmark_hf_local_artifact", side_effect=artifact),
+                patch.object(main_module.db, "rows", return_value=[]),
             ):
                 binary = main_module.installed_semantic_models()
             self.assertEqual(binary[0]["filename"], "pytorch_model.bin")
+
+    def test_installed_semantic_models_skip_repos_already_covered_by_a_profile(self) -> None:
+        self.assertEqual(main_module.semantic_repo_stem("gpustack/bge-m3-GGUF"), "bge-m3")
+        self.assertEqual(
+            main_module.semantic_repo_stem("second-state/All-MiniLM-L6-v2-Embedding-GGUF"),
+            "all-minilm-l6-v2",
+        )
+        payload = ProfilePayload(
+            name="BGE embeddings",
+            engine="llama.cpp",
+            model_ref="bge-m3",
+            model_repo="gpustack/bge-m3-GGUF",
+            model_filename="bge-m3-Q8_0.gguf",
+            task="embeddings",
+            input_modalities=["text"],
+            output_modalities=["embedding"],
+            port=18110,
+        )
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "semantic-covered.db"
+            db.initialize()
+            db.execute(
+                main_module.PROFILE_INSERT_SQL,
+                main_module.profile_values("embed-bge", payload, datetime.now(timezone.utc).isoformat()),
+            )
+            models = [
+                {"repo_id": "BAAI/bge-m3", "path": str(directory), "tasks": ["embedding"], "partial_downloads": 0, "incomplete_shards": 0},
+                {"repo_id": "sentence-transformers/all-MiniLM-L6-v2", "path": str(directory), "tasks": ["embedding"], "partial_downloads": 0, "incomplete_shards": 0},
+            ]
+            details = {"refs": {"main": "abc"}, "snapshots": [{"commit": "abc", "files": [
+                {"name": "model.safetensors", "size": 1000, "complete": True},
+            ]}]}
+            try:
+                with (
+                    patch.object(main_module, "local_hf_models", return_value=models),
+                    patch.object(main_module, "local_hf_repo_details", return_value=details),
+                    patch.object(
+                        main_module, "benchmark_hf_local_artifact",
+                        return_value={"revision": "abc", "filename": "model.safetensors", "size": 1000, "digest": ""},
+                    ),
+                ):
+                    found = main_module.installed_semantic_models()
+            finally:
+                db.path = original_path
+        self.assertEqual([item["repo_id"] for item in found], ["sentence-transformers/all-MiniLM-L6-v2"])
+
+    def test_installed_semantic_models_skip_minilm_when_embedding_gguf_profile_covers_stem(self) -> None:
+        payload = ProfilePayload(
+            name="MiniLM embeddings",
+            engine="llama.cpp",
+            model_ref="all-minilm-l6-v2",
+            model_repo="second-state/All-MiniLM-L6-v2-Embedding-GGUF",
+            model_filename="all-MiniLM-L6-v2-Q8_0.gguf",
+            task="embeddings",
+            input_modalities=["text"],
+            output_modalities=["embedding"],
+            port=18122,
+        )
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "semantic-minilm.db"
+            db.initialize()
+            db.execute(
+                main_module.PROFILE_INSERT_SQL,
+                main_module.profile_values("embed-mini", payload, datetime.now(timezone.utc).isoformat()),
+            )
+            models = [
+                {"repo_id": "sentence-transformers/all-MiniLM-L6-v2", "path": str(directory), "tasks": ["embedding"], "partial_downloads": 0, "incomplete_shards": 0},
+            ]
+            details = {"refs": {"main": "abc"}, "snapshots": [{"commit": "abc", "files": [
+                {"name": "model.safetensors", "size": 1000, "complete": True},
+            ]}]}
+            try:
+                with (
+                    patch.object(main_module, "local_hf_models", return_value=models),
+                    patch.object(main_module, "local_hf_repo_details", return_value=details),
+                    patch.object(
+                        main_module, "benchmark_hf_local_artifact",
+                        return_value={"revision": "abc", "filename": "model.safetensors", "size": 1000, "digest": ""},
+                    ),
+                ):
+                    found = main_module.installed_semantic_models()
+            finally:
+                db.path = original_path
+        self.assertEqual(found, [])
+
+    def test_suite_lists_llama_cpp_embeddings_as_runnable_when_server_is_down(self) -> None:
+        original_path = db.path
+        payload = ProfilePayload(
+            name="BGE embeddings",
+            engine="llama.cpp",
+            model_ref="bge-m3",
+            model_repo="gpustack/bge-m3-GGUF",
+            model_filename="bge-m3-Q8_0.gguf",
+            task="embeddings",
+            input_modalities=["text"],
+            output_modalities=["embedding"],
+            port=18120,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "suite-embed-llamacpp.db"
+            db.initialize()
+            db.execute(
+                main_module.PROFILE_INSERT_SQL,
+                main_module.profile_values("embed-bge", payload, datetime.now(timezone.utc).isoformat()),
+            )
+            try:
+                with (
+                    patch("backend.main.ollama_payload", new=AsyncMock(return_value={"models": []})),
+                    patch("backend.main.profile_model_is_downloaded", return_value=True),
+                    patch(
+                        "backend.main.benchmark_hf_local_artifact",
+                        return_value={"size": 4096, "digest": "cd" * 32, "revision": "main", "filename": "bge-m3-Q8_0.gguf"},
+                    ),
+                    patch("backend.main.local_hf_models", return_value=[]),
+                    patch("backend.main.local_gguf_benchmark_artifacts", return_value=[]),
+                    patch("backend.main.installed_semantic_models", return_value=[]),
+                    patch("backend.main.managed_tts_benchmark_models", new=AsyncMock(return_value=[])),
+                    patch(
+                        "backend.main.external_endpoint_reachable",
+                        new=AsyncMock(return_value=False),
+                    ),
+                    patch(
+                        "backend.main.whisper_service_benchmark_models",
+                        new=AsyncMock(return_value=[]),
+                    ),
+                    patch("backend.main.managed_comfyui_enabled", return_value=False),
+                    patch("backend.main.benchmark_artifact_completed_in_suite", return_value=False),
+                    patch("backend.main.benchmark_artifact_was_measured", return_value=False),
+                ):
+                    candidates = asyncio.run(main_module.benchmark_suite_candidates(include_measured=True))
+            finally:
+                db.path = original_path
+        embed = [item for item in candidates if item.get("modality") == "embeddings"]
+        self.assertEqual(len(embed), 1)
+        self.assertTrue(embed[0]["runnable"])
+        self.assertEqual(embed[0]["blocked_reason"], "")
+        self.assertEqual(embed[0]["engine"], "llama.cpp")
 
     def test_suite_lists_cached_embedding_models_without_a_profile(self) -> None:
         semantic = [
@@ -4840,6 +4988,7 @@ class BenchmarkTests(unittest.TestCase):
                 patch("backend.main.local_hf_models", return_value=[]),
                 patch("backend.main.local_gguf_benchmark_artifacts", return_value=[]),
                 patch("backend.main.installed_semantic_models", return_value=semantic),
+                patch("backend.main.managed_tts_benchmark_models", new=AsyncMock(return_value=[])),
                 patch("backend.main.whisper_service_benchmark_models", new=AsyncMock(return_value=[])),
                 patch("backend.main.managed_comfyui_enabled", return_value=False),
                 patch("backend.main.benchmark_artifact_completed_in_suite", return_value=False),
@@ -5038,6 +5187,45 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(calls, [("comfyui", "start"), ("open-webui", "start")])
             self.assertEqual(started_profiles, ["tiel"])
             self.assertEqual(main_module.memory_mode_state(), {"stopped": [], "profiles": [], "since": None})
+
+    def test_benchmark_parks_comfyui_and_restores_previous_state(self) -> None:
+        actions: list[tuple[str, str]] = []
+        enables: list[str] = []
+        active = {"comfyui": True, "tts": True, "whisper": False}
+
+        async def fake_set(service_id: str, action: str) -> None:
+            actions.append((service_id, action))
+            active[service_id] = action == "start"
+
+        def fake_run(command: list[str], timeout: float = 30) -> Any:
+            if command[:3] == ["sudo", "-n", "systemctl"] and command[3] == "enable":
+                enables.append(command[4])
+                return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        with (
+            patch("backend.main.optional_service_installed", side_effect=lambda item: item in {"comfyui", "tts"}),
+            patch("backend.main.optional_service_active", side_effect=lambda item: active.get(item, False)),
+            patch("backend.main.optional_service_enabled", return_value=True),
+            patch("backend.main.set_optional_service", new=fake_set),
+            patch("backend.main.run_command", side_effect=fake_run),
+        ):
+            snapshot = asyncio.run(main_module.snapshot_parkable_engines())
+            parked = asyncio.run(main_module.park_benchmark_engines())
+            kept = asyncio.run(main_module.park_benchmark_engines(keep="comfyui"))
+            errors = asyncio.run(main_module.restore_parkable_engines(snapshot))
+        self.assertEqual(snapshot["comfyui"], {"active": True, "enabled": True})
+        self.assertEqual(snapshot["tts"], {"active": True, "enabled": True})
+        self.assertEqual(parked, ["comfyui", "tts"])
+        self.assertEqual(kept, [])
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            actions,
+            [("comfyui", "stop"), ("tts", "stop"), ("comfyui", "start"), ("tts", "start")],
+        )
+        self.assertEqual(enables, ["mydgx-comfyui", "mydgx-tts"])
+        self.assertEqual(main_module.benchmark_required_engine({"engine": "vllm", "task": "vision"}), "")
+        self.assertEqual(main_module.benchmark_required_engine({"engine": "comfyui", "task": "image-generation"}), "comfyui")
 
     def test_cuda_device_mappings_are_not_mistaken_for_page_cache(self) -> None:
         smaps = (
@@ -6242,6 +6430,64 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(item["status"], "skipped")
         self.assertIn("no está disponible", item["error"])
 
+    def test_benchmark_suite_skips_later_protocols_when_runtime_fails_to_start(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "suite-skip-runtime.db"
+            db.initialize()
+            suite_id = "suite-skip-runtime"
+            job_id = db.create_job("benchmark.suite", "2 protocolos")
+            now = datetime.now(timezone.utc).isoformat()
+            db.execute(
+                """
+                INSERT INTO benchmark_suites(
+                    id,job_id,status,repetitions,total_models,snapshot_json,created_at
+                ) VALUES(?,?,'queued',1,2,'{}',?)
+                """,
+                (suite_id, job_id, now),
+            )
+            target = "profile:nemotron:primary"
+            for position, protocol in ((1, "mydgx-text-generation-v1"), (2, "mydgx-vision-v1")):
+                db.execute(
+                    """
+                    INSERT INTO benchmark_suite_items(
+                        suite_id,position,candidate_key,target,model_name,engine,protocol_id,
+                        artifact_hash,artifact_size,profile_id,model_id,status
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending')
+                    """,
+                    (
+                        suite_id, position, f"vllm:{position}", target, "Nemotron", "vllm",
+                        protocol, "a" * 64, 1024, "profile", "primary",
+                    ),
+                )
+            with (
+                patch("backend.main.stop_profile_process", new=AsyncMock()),
+                patch("backend.main.release_all_ollama_models", new=AsyncMock(return_value=[])),
+                patch("backend.main.release_whisper_models", new=AsyncMock()),
+                patch("backend.main.release_comfyui_models", new=AsyncMock()),
+                patch("backend.main.wait_for_memory_recovery", new=AsyncMock()),
+                patch(
+                    "backend.main.load_benchmark_suite_item",
+                    new=AsyncMock(side_effect=RuntimeError("vLLM exige --tool-call-parser")),
+                ),
+                patch("backend.main.run_benchmark_job", new=AsyncMock()) as run,
+                patch(
+                    "backend.main.restore_benchmark_suite_snapshot",
+                    new=AsyncMock(return_value=[]),
+                ),
+            ):
+                asyncio.run(main_module.run_benchmark_suite(suite_id, job_id))
+            rows = db.rows(
+                "SELECT position,status,error FROM benchmark_suite_items WHERE suite_id=? ORDER BY position",
+                (suite_id,),
+            )
+        db.path = original_path
+        run.assert_not_awaited()
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertIn("tool-call-parser", rows[0]["error"])
+        self.assertEqual(rows[1]["status"], "skipped")
+        self.assertIn("mismo runtime ya falló", rows[1]["error"])
+
     def test_suite_lists_external_tts_and_blocks_it_while_runtime_is_down(self) -> None:
         original_path = db.path
         payload = {
@@ -6273,6 +6519,63 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("127.0.0.1:8010", tts[0]["blocked_reason"])
         self.assertTrue(next(item for item in up if item.get("variant") == "Marcos voz")["runnable"])
         self.assertEqual(status_code, 409)
+
+    def test_suite_lists_managed_vllm_as_runnable_when_container_is_down(self) -> None:
+        original_path = db.path
+        payload = ProfilePayload(
+            name="Cyber-Frost test",
+            engine="vllm",
+            model_ref="Cyber-Frost-35B-NVFP4",
+            model_repo="Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+            model_alias="cyber-frost-test",
+            port=18003,
+            task="vision",
+            input_modalities=["text", "image"],
+            output_modalities=["text"],
+            runtime_backend="managed",
+            endpoint_url="http://127.0.0.1:18003",
+            api_protocol="openai",
+            vllm_recipe="cyber-frost-35b-nvfp4-dflash2",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "suite-managed-vllm.db"
+            db.initialize()
+            db.execute(
+                main_module.PROFILE_INSERT_SQL,
+                main_module.profile_values("frost-test", payload, datetime.now(timezone.utc).isoformat()),
+            )
+            try:
+                with (
+                    patch("backend.main.ollama_payload", new=AsyncMock(return_value={"models": []})),
+                    patch("backend.main.profile_model_is_downloaded", return_value=True),
+                    patch(
+                        "backend.main.benchmark_hf_local_artifact",
+                        return_value={"size": 4096, "digest": "ab" * 32, "revision": "main", "filename": "model.safetensors"},
+                    ),
+                    patch("backend.main.local_hf_models", return_value=[]),
+                    patch("backend.main.local_gguf_benchmark_artifacts", return_value=[]),
+                    patch("backend.main.installed_semantic_models", return_value=[]),
+                    patch("backend.main.managed_tts_benchmark_models", new=AsyncMock(return_value=[])),
+                    patch(
+                        "backend.main.external_endpoint_reachable",
+                        new=AsyncMock(return_value=False),
+                    ),
+                    patch(
+                        "backend.main.whisper_service_benchmark_models",
+                        new=AsyncMock(return_value=[]),
+                    ),
+                    patch("backend.main.managed_comfyui_enabled", return_value=False),
+                    patch("backend.main.benchmark_artifact_completed_in_suite", return_value=False),
+                    patch("backend.main.benchmark_artifact_was_measured", return_value=False),
+                ):
+                    candidates = asyncio.run(main_module.benchmark_suite_candidates(include_measured=True))
+            finally:
+                db.path = original_path
+        frost = [item for item in candidates if "Cyber-Frost" in str(item.get("name") or "")]
+        self.assertGreaterEqual(len(frost), 1)
+        self.assertTrue(all(item["runnable"] for item in frost))
+        self.assertTrue(all(not item.get("blocked_reason") for item in frost))
+        self.assertEqual(frost[0]["engine"], "vllm")
 
     def test_suite_discovers_downloaded_gguf_without_profile_and_launches_it(self) -> None:
         original_path, original_hf = db.path, settings.hf_home
@@ -6324,7 +6627,7 @@ class BenchmarkTests(unittest.TestCase):
             finally:
                 db.path, settings.hf_home = original_path, original_hf
         self.assertEqual(
-            sorted((item["artifact_size"], item["variant"]) for item in gguf),
+            sorted({(item["artifact_size"], item["variant"]) for item in gguf}),
             [(7, "Q4_K_M"), (20, "Q8_0 · 2 shards")],
         )
         self.assertTrue(all(item["name"] == "org/Demo-GGUF" and item["runnable"] for item in gguf))
@@ -6593,6 +6896,10 @@ class BenchmarkTests(unittest.TestCase):
                     "backend.main.benchmark_ollama_residents",
                     new=AsyncMock(return_value={"assistant:latest"}),
                 ),
+                patch(
+                    "backend.main.snapshot_parkable_engines",
+                    new=AsyncMock(return_value={"comfyui": {"active": True, "enabled": True}}),
+                ),
                 patch("backend.main.run_benchmark_suite", new=AsyncMock()) as runner,
                 patch.object(main_module, "_runtime_profile_ids", ["profile-before"]),
             ):
@@ -6618,6 +6925,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(suite["total_models"], 1)
         self.assertEqual(snapshot["profile_ids"], ["profile-before"])
         self.assertEqual(snapshot["ollama_residents"], ["assistant:latest"])
+        self.assertEqual(snapshot["engines"], {"comfyui": {"active": True, "enabled": True}})
         self.assertEqual(items[0]["artifact_size"], 2048)
 
     def test_start_benchmark_suite_uses_selected_candidates_only(self) -> None:
@@ -8708,18 +9016,106 @@ class ProfileApiTests(unittest.TestCase):
             "model_ref": "Cyber-Frost-35B-NVFP4",
         })
         self.assertEqual(dflash["id"], "cyber-frost-35b-nvfp4-dflash2")
+        self.assertEqual((dflash.get("speculative") or {}).get("method"), "dflash")
         dflash_args = vllm_runtime.build_vllm_serve_args(dflash, port=8003)
-        self.assertIn("--speculative-config", dflash_args)
-        spec_idx = dflash_args.index("--speculative-config")
-        self.assertIn("Cyber-Frost-35B-DFlash2", dflash_args[spec_idx + 1])
-        self.assertIn('"num_speculative_tokens":8', dflash_args[spec_idx + 1])
+        # Qwen4Exp cannot run DFlash2; launch drops speculation instead of crashing the suite.
+        self.assertNotIn("--speculative-config", dflash_args)
         self.assertEqual(
             vllm_runtime.companion_repos_for_hf("Blackfrost-AI/Cyber-Frost-35B-NVFP4"),
             ["Blackfrost-AI/Cyber-Frost-35B-DFlash2"],
         )
         by_repo = vllm_runtime.vllm_recipe_for_repo("Blackfrost-AI/Cyber-Frost-35B-NVFP4")
         self.assertIsNotNone(by_repo)
-        self.assertEqual(by_repo["id"], "cyber-frost-35b-nvfp4-dflash2")
+        self.assertEqual(by_repo["id"], "cyber-frost-35b-nvfp4")
+        nemotron = vllm_runtime.vllm_recipe_by_id("nemotron-35-super-vl-nvfp4")
+        self.assertIsNotNone(nemotron)
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            ngc_cmd = vllm_runtime.build_vllm_docker_command(
+                nemotron,
+                container="mydgx-vllm-nemotron-test",
+                port=8000,
+                profile_id="p-ngc",
+                runtime_key="k-ngc",
+                hf_cache=cache,
+                signature="sig",
+                cli=["docker"],
+            )
+            frost_cmd = vllm_runtime.build_vllm_docker_command(
+                recipe,
+                container="mydgx-vllm-frost-test",
+                port=8001,
+                profile_id="p-frost",
+                runtime_key="k-frost",
+                hf_cache=cache,
+                signature="sig",
+                cli=["docker"],
+            )
+        ngc_image = str(nemotron["image"])
+        ngc_idx = ngc_cmd.index(ngc_image)
+        self.assertEqual(ngc_cmd[ngc_idx + 1:ngc_idx + 4], ["vllm", "serve", nemotron["model_repo"]])
+        self.assertIn("HF_HOME=/root/.cache/huggingface", ngc_cmd)
+        self.assertIn("HF_HUB_CACHE=/root/.cache/huggingface/hub", ngc_cmd)
+        self.assertTrue(any(str(item).endswith(":/root/.cache/huggingface/hub") for item in ngc_cmd))
+        self.assertIn("--enable-auto-tool-choice", ngc_cmd)
+        self.assertEqual(ngc_cmd[ngc_cmd.index("--tool-call-parser") + 1], "qwen3_coder")
+        self.assertEqual(ngc_cmd[ngc_cmd.index("--reasoning-parser") + 1], "nemotron_v3")
+        self.assertIn("--disable-flashinfer-autotune", ngc_cmd)
+        self.assertTrue(any(str(item).endswith(":/root/.cache/vllm") for item in ngc_cmd))
+        self.assertIn(
+            "gpu_memory_utilization",
+            vllm_runtime.explain_vllm_container_failure(
+                "ValueError: Free memory on device cuda:0 (96.1/121.69 GiB) on startup is less than desired GPU memory utilization (0.85, 103.43 GiB)."
+            ),
+        )
+        with tempfile.TemporaryDirectory() as nested_home:
+            home = Path(nested_home)
+            real_hub = home / "huggingface" / "hub"
+            nested_hub = real_hub / "hub"
+            (real_hub / "models--nvidia--Nemotron").mkdir(parents=True)
+            (real_hub / "models--other--weights").mkdir()
+            (nested_hub / "models--nvidia--Nemotron").mkdir(parents=True)
+            self.assertEqual(vllm_runtime.huggingface_hub_bind(real_hub), real_hub)
+            self.assertEqual(vllm_runtime.huggingface_hub_bind(nested_hub), real_hub)
+            self.assertEqual(vllm_runtime.persistent_runtime_cache_home(real_hub), home / "huggingface")
+            self.assertEqual(vllm_runtime.persistent_runtime_cache_home(nested_hub), home / "huggingface")
+        frost_idx = frost_cmd.index(str(recipe["image"]))
+        self.assertEqual(frost_cmd[frost_idx + 1], recipe["model_repo"])
+        self.assertNotEqual(frost_cmd[frost_idx + 1], "vllm")
+        missing_parser = vllm_runtime.prepare_recipe_for_launch({
+            **dict(nemotron),
+            "tool_call_parser": "",
+            "reasoning_parser": "",
+            "enable_auto_tool_choice": True,
+        })
+        self.assertEqual(missing_parser["tool_call_parser"], "qwen3_coder")
+        self.assertEqual(missing_parser["reasoning_parser"], "nemotron_v3")
+        self.assertIn(
+            "tool-call-parser",
+            vllm_runtime.explain_vllm_container_failure(
+                "TypeError: Error: --enable-auto-tool-choice requires --tool-call-parser"
+            ),
+        )
+        with tempfile.TemporaryDirectory() as lint_directory:
+            lint_cache = Path(lint_directory)
+            for catalog_recipe in vllm_runtime.vllm_recipe_catalog()["recipes"]:
+                port = int(catalog_recipe.get("port") or 8000)
+                args = vllm_runtime.build_vllm_serve_args(catalog_recipe, port=port)
+                if "--enable-auto-tool-choice" in args:
+                    self.assertIn("--tool-call-parser", args, catalog_recipe["id"])
+                cmd = vllm_runtime.build_vllm_docker_command(
+                    catalog_recipe,
+                    container="mydgx-vllm-catalog-lint",
+                    port=port,
+                    profile_id="p-lint",
+                    runtime_key="k-lint",
+                    hf_cache=lint_cache,
+                    signature="sig",
+                    cli=["docker"],
+                )
+                image = str(catalog_recipe["image"])
+                if vllm_runtime.ngc_vllm_image(image):
+                    self.assertEqual(cmd[cmd.index(image) + 1], "vllm", catalog_recipe["id"])
         custom = vllm_runtime.resolve_vllm_recipe({
             "model_repo": "org/Custom-NVFP4",
             "model_ref": "custom",
@@ -10403,6 +10799,7 @@ class ComponentInstallerTests(unittest.TestCase):
             "install-whisper.sh": f'BASE_IMAGE="${{2:-{pins["whisper_base_image"]}}}"',
             "install-tts.sh": f'BASE_IMAGE="${{3:-{pins["tts_base_image"]}}}"',
             "install-hashcat.sh": f'VERSION="${{MYDGX_HASHCAT_VERSION:-{pins["hashcat_version"]}}}"',
+            "install-tensorfold.sh": f'VERSION="${{MYDGX_TENSORFOLD_VERSION:-{pins["tensorfold_version"]}}}"',
             "install-tool-eval-bench.sh": f'REF="${{1:-{pins["tool_eval_bench_ref"]}}}"',
             "install-faith.sh": f'REF="${{1:-{pins["faith_ref"]}}}"',
         }
@@ -10418,8 +10815,12 @@ class ComponentInstallerTests(unittest.TestCase):
         for name, dataset in main_module.CYBER_BENCHMARK_PROTOCOL["datasets"].items():
             self.assertIn(dataset.get("revision") or dataset["commit"], faith_script, name)
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
-            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tool-eval-bench", "faith", "example-skills",
+            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tensorfold",
+            "tool-eval-bench", "faith", "example-skills",
         })
+        tensorfold_script = (scripts / "install-tensorfold.sh").read_text(encoding="utf-8")
+        self.assertIn(f"{pins['tensorfold_version']}:linux-aarch64", tensorfold_script)
+        self.assertIn("sha256sum --check --status", tensorfold_script)
 
     def test_comfyui_installs_pinned_cuda13_pytorch_from_the_pytorch_index_only(self) -> None:
         pins = main_module.component_pins()
@@ -11256,7 +11657,7 @@ class ComfyUIRecipeTests(unittest.TestCase):
         self.assertEqual(unchanged["13"]["class_type"], "SaveImage")
         self.assertEqual(unchanged["6"]["inputs"]["width"], 1024)
 
-    def test_ephemeral_videos_leave_no_blank_asset_and_chat_videos_stay_in_comfyui(self) -> None:
+    def test_ephemeral_media_deletes_comfyui_output_and_history(self) -> None:
         output = {"filename": "clip_00001_.mp4", "subfolder": "video", "type": "output"}
 
         def run(**kwargs: Any) -> tuple[list[httpx.Request], int]:
@@ -11710,7 +12111,7 @@ class GatewayTests(unittest.TestCase):
             request: Any, *, persist_output: bool = True, keep_comfyui_output: bool = False,
         ) -> dict[str, Any]:
             self.assertFalse(persist_output)
-            self.assertTrue(keep_comfyui_output)
+            self.assertFalse(keep_comfyui_output)
             await asyncio.sleep(0.05)
             return {"content_type": "video/mp4", "data_base64": "AAAAIGZ0eXA="}
 
@@ -14827,6 +15228,23 @@ class PrivacyPurgeTests(unittest.TestCase):
         self.assertFalse((data / "uploads" / "chat.pdf").exists())
         self.assertTrue((data / "uploads" / "manual.pdf").exists())
         self.assertEqual(list(data.glob("webui.before-*")), [])
+
+    def test_openwebui_orphan_upload_cleanup_removes_files_left_after_chat_delete(self) -> None:
+        self.make_webui()
+        data = self.webui / "data"
+        orphan = self.write(data / "uploads" / "generated-image.png", "png-bytes")
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            connection.execute("INSERT INTO file VALUES (?,?)", ("f3", str(orphan)))
+            connection.execute("DELETE FROM chat")
+            connection.execute("DELETE FROM chat_file")
+            connection.commit()
+        cleaned = main_module.cleanup_openwebui_orphan_uploads(grace_seconds=0)
+        self.assertEqual(cleaned["files"], 2)  # chat.pdf (f1) + generated-image.png (f3); knowledge kept
+        self.assertFalse(orphan.exists())
+        self.assertFalse((data / "uploads" / "chat.pdf").exists())
+        self.assertTrue((data / "uploads" / "manual.pdf").exists())
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            self.assertEqual([row[0] for row in connection.execute("SELECT id FROM file")], ["f2"])
 
     def test_privileged_purges_only_call_the_repair_script_modes_allowed_by_sudoers(self) -> None:
         ok = subprocess.CompletedProcess([], 0, "", "")

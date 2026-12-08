@@ -107,8 +107,10 @@ Los dos modelos aparecen también en el selector de modelos del chat, con el nom
 del modelo elegido en los perfiles de imagen y vídeo. Si eliges el de imagen y escribes, la respuesta es la
 imagen. Si eliges el de vídeo, la respuesta avisa de que lo está generando y, al
 terminar, muestra el vídeo en el mensaje; mientras tanto, el gateway mantiene la
-conexión abierta. El vídeo solo queda en la conversación, no se guarda en MyDGX ni
-en la carpeta de salida de ComfyUI.
+conexión abierta. El vídeo solo queda en la conversación; MyDGX borra la salida y el
+historial de ComfyUI justo después de incrustarlo. Open WebUI puede guardar una copia
+en `uploads/` mientras el chat exista; al borrar el chat desaparece la conversación y
+MyDGX barre los uploads huérfanos tras una hora de gracia.
 
 Con **LTX-2.5 Distilled** o **MiniMax H3** (y los modelos de usuario basados en
 ellos) también puedes adjuntar una imagen al mensaje y pedir que la anime: la

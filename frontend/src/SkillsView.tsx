@@ -1,5 +1,5 @@
 import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleHelp, ChevronRight, Eye, FileArchive, FileText, Github, Pencil, Search, ShieldAlert, ShieldCheck, ShieldX, Sparkles, Upload, X } from "lucide-react";
+import { CircleHelp, ChevronRight, Eye, FileArchive, FileText, Github, Pencil, Plus, Search, ShieldAlert, ShieldCheck, ShieldX, Sparkles, Upload, X } from "lucide-react";
 import MarkdownMessage from "./MarkdownMessage";
 import { fetchDgx } from "./connection";
 import { languageHeader, t } from "./i18n";
@@ -410,6 +410,20 @@ const CATEGORY_LABELS: Record<string, string> = {
   design: "Diseño",
 };
 
+function categoryLabel(name: string) {
+  return CATEGORY_LABELS[name] ? t(CATEGORY_LABELS[name]) : name.replace(/-/g, " ");
+}
+
+function slugCategory(value: string) {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+}
+
 function skillBytes(skill: SkillSummary) {
   return skill.files.reduce((sum, file) => sum + (file.size || 0), 0);
 }
@@ -486,6 +500,9 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   const [helpOpen, setHelpOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
   const [securityHelpOpen, setSecurityHelpOpen] = useState(false);
+  const [categoryDraft, setCategoryDraft] = useState("");
+  const [renameFrom, setRenameFrom] = useState("");
+  const [renameDraft, setRenameDraft] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const draftArea = useRef<HTMLTextAreaElement>(null);
   const descriptionArea = useRef<HTMLTextAreaElement>(null);
@@ -706,6 +723,69 @@ export default function SkillsView({ notify }: { notify: (message: string, error
     });
   }
 
+  async function addCategory() {
+    const name = slugCategory(categoryDraft);
+    if (!name) {
+      notify(t("Categoría no admitida"), true);
+      return;
+    }
+    if (!flags.categories.includes(name) && flags.categories.length >= 6) {
+      notify(t("Un skill admite como mucho seis categorías"), true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await skillRequest<{ categories: string[]; added: string }>("/api/coding-skills/categories", {
+        method: "POST",
+        body: JSON.stringify({ name: categoryDraft }),
+      });
+      const added = result.added || name;
+      setCategories(result.categories);
+      setFlags((current) => {
+        if (current.categories.includes(added) || current.categories.length >= 6) return current;
+        return { ...current, categories: [...current.categories, added] };
+      });
+      setCategoryDraft("");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t("Categoría no admitida"), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function renameCategory() {
+    const target = slugCategory(renameDraft);
+    if (!renameFrom || !target) {
+      notify(t("Categoría no admitida"), true);
+      return;
+    }
+    if (CATEGORY_LABELS[renameFrom]) {
+      notify(t("Las categorías de fábrica no se renombran"), true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await skillRequest<{ categories: string[] }>("/api/coding-skills/categories", {
+        method: "PUT",
+        body: JSON.stringify({ source: renameFrom, target }),
+      });
+      setCategories(result.categories);
+      setFlags((current) => ({
+        ...current,
+        categories: current.categories.map((item) => item === renameFrom ? target : item),
+      }));
+      if (category === renameFrom) setCategory(target);
+      setRenameFrom("");
+      setRenameDraft("");
+      notify(t("Categoría renombrada"));
+      load();
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t("No se pudo renombrar la categoría"), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const current = skills.find((skill) => skill.id === selected);
   const categoryTabs = useMemo(() => {
     const extra = Object.keys(CATEGORY_LABELS).filter(
@@ -802,7 +882,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
             disabled={!counts[name] && category !== name}
             onClick={() => setCategory(category === name ? "" : name)}
           >
-            {t(CATEGORY_LABELS[name] || name)}<b>{counts[name] || 0}</b>
+            {categoryLabel(name)}<b>{counts[name] || 0}</b>
           </button>
         ))}
       </div>
@@ -834,7 +914,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
                   <span className="skill-row-chips">
                     {skill.collection === "default" && skill.opencode && <em>OpenCode</em>}
                     {skill.collection === "default" && skill.claude && <em>Claude Code</em>}
-                    {skill.categories.map((name) => <em key={name}>{t(CATEGORY_LABELS[name] || name)}</em>)}
+                    {skill.categories.map((name) => <em key={name}>{categoryLabel(name)}</em>)}
                     {skill.security && <em className={`skill-security-mini ${skill.security.status}`} title={securityLabel(skill.security.status)}>{securityLabel(skill.security.status)}</em>}
                   </span>
                 </button>
@@ -911,12 +991,52 @@ export default function SkillsView({ notify }: { notify: (message: string, error
             ) : (
               <textarea ref={draftArea} value={draft} onChange={(event) => setDraft(event.target.value)} spellCheck={false} aria-label={t("Markdown del skill")} />
             )}
-            {current.origin !== "shipped" && <div className="category-filters compact">
+            {current.origin !== "shipped" && <div className="category-filters compact skill-category-edit">
               {categoryTabs.map((name) => (
-                <button type="button" key={name} className={flags.categories.includes(name) ? "active" : ""} onClick={() => toggleCategory(name)}>
-                  {t(CATEGORY_LABELS[name] || name)}
-                </button>
+                renameFrom === name ? (
+                  <span className="skill-cat is-renaming" key={name}>
+                    <input
+                      value={renameDraft}
+                      onChange={(event) => setRenameDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") { event.preventDefault(); void renameCategory(); }
+                        if (event.key === "Escape") { setRenameFrom(""); setRenameDraft(""); }
+                      }}
+                      aria-label={t("Renombrar categoría")}
+                      autoFocus
+                    />
+                    <button type="button" className="icon-button" onClick={() => void renameCategory()} aria-label={t("Guardar")}>{t("Aceptar")}</button>
+                    <button type="button" className="icon-button" onClick={() => { setRenameFrom(""); setRenameDraft(""); }} aria-label={t("Cancelar")}><X size={12} /></button>
+                  </span>
+                ) : (
+                  <span className="skill-cat" key={name}>
+                    <button type="button" className={flags.categories.includes(name) ? "active" : ""} onClick={() => toggleCategory(name)}>
+                      {categoryLabel(name)}
+                    </button>
+                    {!CATEGORY_LABELS[name] && (
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title={t("Renombrar categoría")}
+                        aria-label={t("Renombrar categoría")}
+                        onClick={() => { setRenameFrom(name); setRenameDraft(name.replace(/-/g, " ")); }}
+                      ><Pencil size={12} /></button>
+                    )}
+                  </span>
+                )
               ))}
+              <div className="skill-category-add">
+                <input
+                  value={categoryDraft}
+                  onChange={(event) => setCategoryDraft(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addCategory(); } }}
+                  placeholder={t("Nueva categoría")}
+                  aria-label={t("Nueva categoría")}
+                />
+                <button type="button" className="button secondary compact" onClick={() => void addCategory()} disabled={busy || !slugCategory(categoryDraft)}>
+                  <Plus size={14} /> {t("Añadir")}
+                </button>
+              </div>
             </div>}
             {current.origin === "shipped" ? (
               <p className="skill-shipped-note">{t(current.opencode && current.claude

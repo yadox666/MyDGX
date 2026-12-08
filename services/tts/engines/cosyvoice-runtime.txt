@@ -1,0 +1,8 @@
+# CosyVoice/Matcha-TTS imports these when it loads YAML. Kept out of
+# cosyvoice.txt so the engine venv layer stays cached.
+hydra-core==1.3.2
+lightning>=2.4,<2.6
+gdown==5.1.0
+matplotlib
+modelscope==1.20.0
+pyarrow

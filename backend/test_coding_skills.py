@@ -145,6 +145,27 @@ class CodingSkillTests(unittest.TestCase):
         skills.import_zip(skill_zip("seo-specialist", markdown))
         self.assertEqual(skills.get_skill("seo-specialist")["categories"], ["seo"])
 
+    def test_users_can_add_and_rename_skill_categories(self) -> None:
+        skills.import_zip(skill_zip())
+        added = skills.add_category("Legal")
+        self.assertIn("legal", added["categories"])
+        self.assertIn("legal", skills.list_categories())
+        skills.update_skill("demo-skill", skills.SkillUpdate(
+            markdown=SKILL, categories=["writing", "Revisión Legal"], opencode=False, claude=False, invoke="manual",
+        ))
+        stored = skills.get_skill("demo-skill")
+        self.assertEqual(stored["categories"], ["writing", "revision-legal"])
+        self.assertIn("revision-legal", skills.list_categories())
+        renamed = skills.rename_category("revision-legal", "counsel")
+        self.assertEqual(renamed["renamed"], 1)
+        self.assertEqual(skills.get_skill("demo-skill")["categories"], ["writing", "counsel"])
+        with self.assertRaises(skills.SkillError):
+            skills.rename_category("writing", "notes")
+        with self.assertRaises(skills.SkillError):
+            skills.update_skill("demo-skill", skills.SkillUpdate(
+                markdown=SKILL, categories=["???"], opencode=False, claude=False, invoke="manual",
+            ))
+
     def test_a_zip_cannot_escape_or_carry_a_private_key(self) -> None:
         slipped = io.BytesIO()
         with zipfile.ZipFile(slipped, "w") as archive:

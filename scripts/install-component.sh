@@ -26,7 +26,7 @@ progress() {
 }
 
 case "$COMPONENT" in
-  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|tool-eval-bench|faith|example-skills) ;;
+  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|tensorfold|tool-eval-bench|faith|example-skills) ;;
   *) fail "Componente desconocido: ${COMPONENT:-vacío}" "Unknown component: ${COMPONENT:-empty}" ;;
 esac
 [[ -x "$ROOT/.venv/bin/python" ]] || fail "MyDGX no está instalado en $ROOT." "MyDGX is not installed at $ROOT."
@@ -122,6 +122,10 @@ case "$COMPONENT" in
   hashcat)
     progress 15 "Instalando Hashcat $MYDGX_PIN_HASHCAT_VERSION" "Installing Hashcat $MYDGX_PIN_HASHCAT_VERSION"
     MYDGX_HASHCAT_VERSION="$MYDGX_PIN_HASHCAT_VERSION" ./scripts/install-hashcat.sh
+    ;;
+  tensorfold)
+    progress 15 "Instalando TensorFold $MYDGX_PIN_TENSORFOLD_VERSION" "Installing TensorFold $MYDGX_PIN_TENSORFOLD_VERSION"
+    MYDGX_TENSORFOLD_VERSION="$MYDGX_PIN_TENSORFOLD_VERSION" ./scripts/install-tensorfold.sh
     ;;
   tool-eval-bench)
     progress 15 "Instalando tool-eval-bench ${MYDGX_PIN_TOOL_EVAL_BENCH_REF:0:12}" "Installing tool-eval-bench ${MYDGX_PIN_TOOL_EVAL_BENCH_REF:0:12}"

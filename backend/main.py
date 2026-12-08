@@ -6334,7 +6334,9 @@ async def launch_managed_vllm(
     model_id: str,
 ) -> None:
     """Start (or reuse) a labeled Docker container and register it as the profile endpoint."""
-    recipe = vllm_runtime.resolve_vllm_recipe(model, default_image=vllm_default_image())
+    recipe = vllm_runtime.prepare_recipe_for_launch(
+        vllm_runtime.resolve_vllm_recipe(model, default_image=vllm_default_image())
+    )
     port = int(model.get("port") or recipe.get("port") or 8000)
     endpoint = vllm_runtime.endpoint_for_port(port)
     container = vllm_runtime.managed_vllm_container_name(str(profile["id"]), str(model.get("id") or model_id))
@@ -6352,6 +6354,7 @@ async def launch_managed_vllm(
         info = None
     if not reuse:
         estimate = int(model.get("estimated_memory_mb") or recipe.get("estimated_memory_mb") or 0)
+        await release_gpu_neighbors_for_vllm()
         if estimate > 0:
             await prepare_memory_for_model(model["name"], estimate * 1024 * 1024)
         await asyncio.to_thread(vllm_runtime.ensure_vllm_image, cli, str(recipe["image"]), run_command)
@@ -6389,13 +6392,23 @@ async def launch_managed_vllm(
         "model_ref": str(recipe.get("served_model_name") or model.get("model_ref") or ""),
         "api_protocol": "openai",
     }
-    timeout = max(float(settings.profile_start_timeout_seconds), float(model.get("timeout_seconds") or 600), 300.0)
+    timeout = max(
+        float(settings.profile_start_timeout_seconds),
+        float(model.get("timeout_seconds") or 600),
+        float(recipe.get("start_timeout_seconds") or 0),
+        300.0,
+    )
     deadline = vllm_runtime.wait_poll_deadline(timeout)
     live = {**model, "endpoint_url": endpoint}
     while time.monotonic() < deadline:
         info = await asyncio.to_thread(vllm_runtime.container_inspect, cli, container, run_command)
         if not vllm_runtime.container_running(info):
-            raise RuntimeError(f"El contenedor vLLM {container} terminó antes de quedar listo")
+            log = await asyncio.to_thread(
+                vllm_runtime.container_log_excerpt, cli, container, run_command,
+            )
+            reason = vllm_runtime.explain_vllm_container_failure(log)
+            detail = reason or redact_log_text(log, 400) or f"El contenedor vLLM {container} terminó antes de quedar listo"
+            raise RuntimeError(detail)
         if await external_endpoint_reachable(live, timeout=3):
             break
         await asyncio.sleep(2)
@@ -7097,6 +7110,14 @@ async def health_center_watchdog() -> None:
         except Exception as exc:
             with suppress(Exception):
                 db.log("error", "health", "health.evaluate.error", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
+        try:
+            await asyncio.to_thread(cleanup_openwebui_orphan_uploads)
+        except Exception as exc:
+            with suppress(Exception):
+                db.log(
+                    "error", "privacy", "openwebui.orphan_uploads.error",
+                    f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}",
+                )
 
 
 async def memory_pressure_watchdog() -> None:
@@ -17342,7 +17363,7 @@ def validate_model(payload: ModelPayload) -> None:
     required_input, required_output = expected[payload.task]
     if not required_input.issubset(payload.input_modalities) or not required_output.issubset(payload.output_modalities):
         raise HTTPException(status_code=400, detail="Las modalidades no coinciden con la tarea seleccionada")
-    if payload.engine == "llama.cpp" and payload.task not in {"chat", "vision", "embeddings"}:
+    if payload.engine == "llama.cpp" and payload.task not in {"chat", "vision", "embeddings", "reranking"}:
         raise HTTPException(status_code=400, detail="llama.cpp no admite esta tarea en MyDGX")
     if payload.engine == "ollama" and payload.task not in {"chat", "vision", "embeddings"}:
         raise HTTPException(status_code=400, detail="Ollama no admite esta tarea en MyDGX")
@@ -20415,7 +20436,8 @@ async def execute_managed_comfyui(
                     settings.multimodal_max_upload_mb * 1024 * 1024,
                 )
             finally:
-                if task == "video-generation" and not persist_output and not keep_comfyui_output:
+                # Ephemeral chat/API replies must leave no ComfyUI output, temp preview, or history ghost.
+                if not persist_output and not keep_comfyui_output:
                     await asyncio.to_thread(delete_managed_comfyui_output, output_file)
                     await forget_comfyui_prompt(client, base_url, prompt_id)
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
@@ -22559,6 +22581,10 @@ def local_gguf_benchmark_artifacts() -> list[dict[str, Any]]:
         snapshot = snapshot or (snapshots[-1] if snapshots else None)
         if not snapshot:
             continue
+        capabilities = hf_model_capabilities(repo_id, None, [])
+        tasks = set(capabilities.get("tasks") or [])
+        if {"embedding", "reranking"} & tasks and "chat" not in tasks:
+            continue
         siblings = [
             SimpleNamespace(rfilename=item["name"], size=item["size"])
             for item in snapshot["files"]
@@ -23010,7 +23036,6 @@ MANAGED_TTS_MODELS: dict[str, dict[str, str]] = {
     "SWivid/F5-TTS": {"engine": "f5", "name": "F5-TTS v1 Base", "requires": "charactr/vocos-mel-24khz"},
     "FunAudioLLM/Fun-CosyVoice3-0.5B-2512": {"engine": "cosyvoice", "name": "CosyVoice3 0.5B"},
     "fishaudio/s2-pro": {"engine": "fish", "name": "Fish Audio S2 Pro"},
-    "mistralai/Voxtral-4B-TTS-2603": {"engine": "voxtral", "name": "Voxtral 4B TTS"},
 }
 
 
@@ -23283,17 +23308,36 @@ async def benchmark_suite_candidates(
     return sorted(selected, key=lambda item: (item["engine"], item["name"].casefold()))
 
 
+def semantic_repo_stem(repo_id: str) -> str:
+    name = repo_id.rsplit("/", 1)[-1].casefold()
+    while True:
+        stripped = re.sub(r"-(gguf|embedding|embeddings)$", "", name)
+        if stripped == name:
+            return name
+        name = stripped
+
+
 def installed_semantic_models() -> list[dict[str, Any]]:
     """Embedding and reranker weights sitting in the HF cache.
 
     A profile is optional. The suite can list a downloaded BGE or MiniLM
     even when nobody created an embeddings profile for it.
     """
+    covered = {
+        semantic_repo_stem(str(model.get("model_repo") or model.get("model_ref") or ""))
+        for profile in db.rows("SELECT * FROM profiles")
+        for model in profile_models(profile)
+        if str(model.get("task") or "") in {"embeddings", "reranking"}
+        and (model.get("model_repo") or model.get("model_ref"))
+    }
+    covered.discard("")
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in local_hf_models():
         repo_id = str(item.get("repo_id") or "")
         if not repo_id or repo_id in seen:
+            continue
+        if semantic_repo_stem(repo_id) in covered:
             continue
         tasks = {str(task) for task in item.get("tasks") or []}
         lowered = repo_id.casefold()
@@ -23411,7 +23455,12 @@ async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
     endpoint_probes: dict[str, bool] = {}
 
     async def external_runtime_state(model: dict[str, Any]) -> tuple[bool, str]:
-        """External runtimes are not started by MyDGX; only list them as runnable when up."""
+        """Runtimes MyDGX does not start itself are only runnable when already up.
+
+        Managed vLLM is started by the suite (Docker), same as llama.cpp.
+        """
+        if is_managed_vllm_model(model):
+            return True, ""
         try:
             endpoint = model_endpoint(model).rstrip("/")
         except (KeyError, TypeError, ValueError):
@@ -23565,6 +23614,9 @@ async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
             )
     for artifact in await asyncio.to_thread(local_gguf_benchmark_artifacts):
         model = gguf_benchmark_model(artifact)
+        capabilities = hf_model_capabilities(str(model.get("model_repo") or ""), None, [])
+        if {"embedding", "reranking"} & set(capabilities.get("tasks") or []) and "chat" not in set(capabilities.get("tasks") or []):
+            continue
         local = await asyncio.to_thread(benchmark_hf_local_artifact, model)
         size = integer_value(local.get("size"))
         if not size:
@@ -23751,7 +23803,7 @@ async def benchmark_artifact_candidates() -> list[dict[str, Any]]:
             name = installed_model_name(model, model_id)
             runnable, blocked_reason = (
                 (True, "")
-                if str(model.get("engine") or "") == "ollama"
+                if str(model.get("engine") or "") in {"ollama", "llama.cpp"}
                 else await external_runtime_state(model)
             )
             candidates.append({
@@ -26918,6 +26970,8 @@ async def run_benchmark_job(
     model: dict[str, Any] = {}
     launching = False
     downloaded_gguf = request.target.startswith("gguf:")
+    engine_snapshot: dict[str, Any] = {}
+    owns_engine_snapshot = parent_job_id is None
     async with _benchmark_lock:
         _benchmark_active_job_id = job_id
         try:
@@ -26973,6 +27027,11 @@ async def run_benchmark_job(
                     raise RuntimeError("El benchmark de ciberseguridad exige un endpoint loopback")
             sample_ttl = float(model.get("timeout_seconds") or 600) + 60
             released: list[str] = []
+            if owns_engine_snapshot:
+                engine_snapshot = await snapshot_parkable_engines()
+            keep = benchmark_required_engine(model)
+            await park_benchmark_engines(keep=keep)
+            await ensure_benchmark_engine(keep)
             if request.strict_isolation and settings.benchmark_release_idle_ollama:
                 released = await release_idle_ollama_residents(str(model.get("model_ref") or ""))
             await wait_for_benchmark_isolation(
@@ -27308,6 +27367,8 @@ async def run_benchmark_job(
                 await telemetry_task
             if gguf_runtime_key:
                 await stop_model_process(gguf_runtime_key)
+            if owns_engine_snapshot and engine_snapshot:
+                await restore_parkable_engines(engine_snapshot)
             set_benchmark_gate(None)
             _benchmark_active_job_id = None
             _job_cancel_events.pop(job_id, None)
@@ -27396,6 +27457,26 @@ async def release_comfyui_models() -> None:
     _comfyui_freed_at = time.time()
 
 
+def comfyui_holding_gpu() -> bool:
+    if not shutil.which("nvidia-smi"):
+        return False
+    result = run_command(
+        ["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader"],
+        8,
+    )
+    if result.returncode != 0:
+        return False
+    return any("comfy" in line.casefold() for line in result.stdout.splitlines())
+
+
+async def release_gpu_neighbors_for_vllm() -> None:
+    """Unload ComfyUI / Whisper / TTS so a 70–120B vLLM boot can reserve GPU."""
+    await release_comfyui_models()
+    await release_whisper_models()
+    await release_tts_models()
+    await park_benchmark_engines()
+
+
 async def drop_page_cache() -> bool:
     """Spark CUDA allocations do not reclaim page cache fast enough; large models need it dropped."""
     if sys.platform != "linux" or not SYSTEM_REPAIR_SCRIPT.is_file():
@@ -27433,6 +27514,7 @@ async def release_all_benchmark_memory() -> str:
     await release_whisper_models()
     await release_comfyui_models()
     await release_tts_models()
+    parked = await park_benchmark_engines()
     dropped = await drop_page_cache()
     await wait_for_memory_recovery()
     memory = await safe_memory_breakdown()
@@ -27442,6 +27524,9 @@ async def release_all_benchmark_memory() -> str:
         if item["models"] or item["kind"] == "llama-server"
     ]
     summary = f"{memory['free'] / 1024**3:.1f} GiB libres" if memory else "medición no disponible"
+    if parked:
+        names = ", ".join(OPTIONAL_SERVICES[item]["name"] for item in parked if item in OPTIONAL_SERVICES)
+        summary += f" · detenidos: {names}"
     if not dropped:
         summary += " · caché de disco no vaciada"
     return summary + (f" · siguen cargados: {'; '.join(residual)}" if residual else "")
@@ -27484,6 +27569,7 @@ OPTIONAL_SERVICES: dict[str, dict[str, str]] = {
         "impact": "Suele hacer falta para usar los modelos por API. Si lo detienes, los clientes dejan de llegar a los modelos hasta que lo arranques otra vez.",
     },
 }
+BENCHMARK_PARKABLE_ENGINES = ("comfyui", "tts", "whisper")
 MEMORY_MODE_STATE_FILE = Path(settings.database_path).expanduser().resolve().parent / "memory-mode.json"
 _memory_mode_lock = asyncio.Lock()
 
@@ -27541,6 +27627,96 @@ def optional_service_active(service_id: str) -> bool:
         return False
     result = run_command(["systemctl", "is-active", OPTIONAL_SERVICES[service_id]["unit"]], 5)
     return result.stdout.strip() in {"active", "activating", "reloading"}
+
+
+def optional_service_enabled(service_id: str) -> bool:
+    if service_id == "docling":
+        return optional_service_installed(service_id)
+    if not shutil.which("systemctl"):
+        return False
+    result = run_command(["systemctl", "is-enabled", OPTIONAL_SERVICES[service_id]["unit"]], 5)
+    return result.stdout.strip() in {"enabled", "enabled-runtime", "alias", "static", "indirect", "generated"}
+
+
+def benchmark_required_engine(payload: dict[str, Any]) -> str:
+    engine = str(payload.get("engine") or "").casefold()
+    task = str(payload.get("task") or "").casefold()
+    if engine == "comfyui" or task in {"image-generation", "video-generation"}:
+        return "comfyui"
+    if engine in {"tts", "mydgx-tts"} or task == "tts":
+        return "tts"
+    if engine == "whisper" or task == "asr":
+        return "whisper"
+    return ""
+
+
+async def snapshot_parkable_engines() -> dict[str, dict[str, bool]]:
+    def capture() -> dict[str, dict[str, bool]]:
+        captured: dict[str, dict[str, bool]] = {}
+        for service_id in BENCHMARK_PARKABLE_ENGINES:
+            if not optional_service_installed(service_id):
+                continue
+            captured[service_id] = {
+                "active": optional_service_active(service_id),
+                "enabled": optional_service_enabled(service_id),
+            }
+        return captured
+
+    return await asyncio.to_thread(capture)
+
+
+async def park_benchmark_engines(*, keep: str = "") -> list[str]:
+    """Stop GPU-heavy optional engines for a bench; do not disable them so restore can start them."""
+    parked: list[str] = []
+    for service_id in BENCHMARK_PARKABLE_ENGINES:
+        if service_id == keep:
+            continue
+        if not await asyncio.to_thread(optional_service_installed, service_id):
+            continue
+        if not await asyncio.to_thread(optional_service_active, service_id):
+            continue
+        try:
+            await set_optional_service(service_id, "stop")
+            parked.append(service_id)
+        except HTTPException:
+            continue
+    return parked
+
+
+async def ensure_benchmark_engine(service_id: str) -> None:
+    if not service_id or service_id not in BENCHMARK_PARKABLE_ENGINES:
+        return
+    if not await asyncio.to_thread(optional_service_installed, service_id):
+        return
+    if await asyncio.to_thread(optional_service_active, service_id):
+        return
+    await set_optional_service(service_id, "start")
+
+
+async def restore_parkable_engines(engines: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for service_id in BENCHMARK_PARKABLE_ENGINES:
+        state = engines.get(service_id)
+        if not isinstance(state, dict):
+            continue
+        try:
+            if not await asyncio.to_thread(optional_service_installed, service_id):
+                continue
+            unit = OPTIONAL_SERVICES[service_id]["unit"]
+            if state.get("enabled") and service_id != "docling":
+                result = await asyncio.to_thread(
+                    run_command, ["sudo", "-n", "systemctl", "enable", unit], 30,
+                )
+                if result.returncode != 0:
+                    errors.append(f"{OPTIONAL_SERVICES[service_id]['name']}: no se pudo reactivar el arranque")
+            if state.get("active"):
+                await set_optional_service(service_id, "start")
+        except HTTPException as exc:
+            detail = str(exc.detail) if exc.detail else "restauración fallida"
+            errors.append(f"{OPTIONAL_SERVICES[service_id]['name']}: {detail[:200]}")
+        except Exception:
+            errors.append(f"{OPTIONAL_SERVICES[service_id]['name']}: restauración fallida")
+    return errors
 
 
 async def set_optional_service(service_id: str, action: Literal["start", "stop"]) -> None:
@@ -27692,6 +27868,7 @@ def benchmark_suite_model(profile_id: str, model_id: str) -> tuple[dict[str, Any
 
 async def load_benchmark_suite_item(item: dict[str, Any]) -> str:
     global _runtime_profile_id
+    await ensure_benchmark_engine(benchmark_required_engine(item))
     if item["engine"] in {"ollama", "comfyui"} and not item["profile_id"]:
         await resolve_benchmark_target(item["target"])
         return item["target"]
@@ -27756,6 +27933,7 @@ async def restore_benchmark_suite_snapshot(snapshot: dict[str, Any]) -> list[str
     errors: list[str] = []
     await stop_profile_process(preserve_desired=True)
     await release_all_ollama_models()
+    errors.extend(await restore_parkable_engines(snapshot.get("engines") or {}))
     for profile_id in snapshot.get("profile_ids", []):
         rows = db.rows("SELECT * FROM profiles WHERE id=?", (profile_id,))
         if not rows:
@@ -27838,9 +28016,31 @@ async def run_benchmark_suite(suite_id: str, job_id: str) -> None:
         )
         total = max(1, len(items))
         completed = 0
+        failed_targets: set[str] = set()
         for item in items:
             if cancel_event.is_set() or db.job_cancel_requested(job_id):
                 raise BenchmarkCancelled()
+            if item["target"] in failed_targets:
+                db.execute(
+                    """
+                    UPDATE benchmark_suite_items
+                    SET status='skipped',error=?,completed_at=? WHERE id=?
+                    """,
+                    (
+                        "Se omite: el mismo runtime ya falló al arrancar",
+                        utc_now(),
+                        item["id"],
+                    ),
+                )
+                completed += 1
+                db.execute(
+                    """
+                    UPDATE benchmark_suites
+                    SET completed_models=?,current_child_job_id=NULL WHERE id=?
+                    """,
+                    (completed, suite_id),
+                )
+                continue
             set_benchmark_gate(job_id, 3600)
             progress = completed / total * 94
             db.execute(
@@ -27864,8 +28064,10 @@ async def run_benchmark_suite(suite_id: str, job_id: str) -> None:
                 progress,
                 f"Cargando {item['model_name']} · {completed + 1}/{total}",
             )
+            runtime_ready = False
             try:
                 target = await load_benchmark_suite_item_cancellable(item, cancel_event)
+                runtime_ready = True
                 if cancel_event.is_set() or db.job_cancel_requested(job_id):
                     raise BenchmarkCancelled()
                 child_job_id = db.create_job("benchmark.run", target)
@@ -27912,9 +28114,13 @@ async def run_benchmark_suite(suite_id: str, job_id: str) -> None:
             except ExternalRuntimeUnavailable as exc:
                 item_status = "skipped"
                 error = redact_log_text(str(exc), 500)
+                if not runtime_ready:
+                    failed_targets.add(str(item["target"]))
             except Exception as exc:
                 item_status = "failed"
                 error = redact_log_text(f"{type(exc).__name__}: {exc}", 500)
+                if not runtime_ready:
+                    failed_targets.add(str(item["target"]))
             finally:
                 released = await release_all_benchmark_memory()
                 db.update_job(job_id, "running", (completed + 1) / total * 94, f"Memoria vaciada · {released}")
@@ -28282,10 +28488,27 @@ def benchmark_model_info(run: dict[str, Any], metadata: dict[str, Any]) -> dict[
     }
 
 
+def benchmark_pending_model_count(candidates: list[dict[str, Any]]) -> int:
+    """Models whose standard suite work is still open.
+
+    Opt-in chips (tools, cyber, uncensored extras such as Flux/Wan probes) stay
+    off the sidebar badge; they match what the suite Pendientes button selects.
+    """
+    names = {
+        str(item.get("name") or "").strip().casefold()
+        for item in candidates
+        if item.get("runnable") is not False
+        and not item.get("suite_completed")
+        and not item.get("optional")
+    }
+    names.discard("")
+    return len(names)
+
+
 @app.get("/api/benchmarks/pending", dependencies=secure)
 async def benchmarks_pending() -> dict[str, int]:
     candidates = await benchmark_suite_candidates(include_measured=True)
-    return {"pending": sum(1 for item in candidates if item.get("runnable") is not False and not item.get("suite_completed"))}
+    return {"pending": benchmark_pending_model_count(candidates)}
 
 
 def benchmark_protocol_rows() -> list[dict[str, Any]]:
@@ -28497,6 +28720,7 @@ async def start_benchmark_suite(payload: BenchmarkSuiteRequest) -> dict[str, str
         "profile_ids": list(_runtime_profile_ids),
         "ollama_residents": residents,
         "whisper": await whisper_runtime_snapshot(),
+        "engines": await snapshot_parkable_engines(),
         "captured_at": utc_now(),
     }
     suite_id = str(uuid.uuid4())
@@ -33206,6 +33430,93 @@ def purge_openwebui_chats() -> dict[str, Any]:
     return {"chats": chats, "files": files, "bytes": freed, "vacuumed": vacuumed}
 
 
+# Open WebUI deletes the chat row but leaves `file` rows and uploads/ behind; sweep those after a grace period.
+OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS = 3600
+
+
+def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS) -> dict[str, Any]:
+    """Remove upload files no longer linked to any chat (or knowledge), after Open WebUI chat deletion."""
+    database = OPENWEBUI_ROOT / "data" / "webui.db"
+    uploads = (OPENWEBUI_ROOT / "data" / "uploads").resolve()
+    removed = freed = 0
+    if not database.is_file() or database.is_symlink() or not uploads.is_dir() or uploads.is_symlink():
+        return {"files": 0, "bytes": 0}
+    cutoff = int(time.time()) - max(0, int(grace_seconds))
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"file", "chat_file"} <= tables:
+            return {"files": 0, "bytes": 0}
+        knowledge = (
+            "AND id NOT IN (SELECT file_id FROM knowledge_file WHERE file_id IS NOT NULL)"
+            if "knowledge_file" in tables
+            else ""
+        )
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(file)")}
+        if "updated_at" in columns and "created_at" in columns:
+            stamp_sql = "COALESCE(updated_at, created_at, 0)"
+        elif "updated_at" in columns:
+            stamp_sql = "COALESCE(updated_at, 0)"
+        elif "created_at" in columns:
+            stamp_sql = "COALESCE(created_at, 0)"
+        else:
+            stamp_sql = "0"
+        orphans = list(connection.execute(
+            f"""
+            SELECT id, path, {stamp_sql}
+            FROM file
+            WHERE id NOT IN (SELECT file_id FROM chat_file WHERE file_id IS NOT NULL)
+              {knowledge}
+            """
+        ))
+        stale = [(file_id, path) for file_id, path, stamp in orphans if int(stamp or 0) <= cutoff]
+        if stale:
+            connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _ in stale])
+            connection.commit()
+        referenced = {
+            Path(str(path or "")).name
+            for path, in connection.execute("SELECT path FROM file WHERE path IS NOT NULL AND path != ''")
+        }
+        if "filename" in columns:
+            referenced.update(
+                name
+                for name, in connection.execute(
+                    "SELECT filename FROM file WHERE filename IS NOT NULL AND filename != ''"
+                )
+            )
+    for file_id, path in stale:
+        candidate = Path(str(path or "")).expanduser()
+        with suppress(OSError, ValueError):
+            resolved = candidate.resolve()
+            if resolved.is_file() and not resolved.is_symlink() and (
+                resolved.parent == uploads or uploads in resolved.parents
+            ):
+                freed += resolved.stat().st_size
+                resolved.unlink()
+                removed += 1
+                continue
+        # Path column empty or outside uploads: try the conventional upload name.
+        with suppress(OSError):
+            for match in uploads.glob(f"{file_id}_*"):
+                if match.is_file() and not match.is_symlink():
+                    freed += match.stat().st_size
+                    match.unlink()
+                    removed += 1
+    # Stray bytes left behind without a file row (chat delete race or interrupted upload).
+    for path in purge_owned_files(uploads):
+        if path.name in referenced:
+            continue
+        with suppress(OSError):
+            if path.stat().st_mtime > cutoff:
+                continue
+            freed += path.stat().st_size
+            path.unlink()
+            removed += 1
+    if removed:
+        with suppress(Exception):
+            db.audit("openwebui.orphan_uploads", "cleanup", True, f"{removed} file(s)")
+    return {"files": removed, "bytes": freed}
+
+
 def purge_privileged(category: str) -> dict[str, Any]:
     result = run_command(["sudo", "-n", str(SYSTEM_REPAIR_SCRIPT), PURGE_PRIVILEGED_MODES[category]], 300)
     if result.returncode != 0:
@@ -33799,6 +34110,7 @@ COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "whisper": {"name": "Whisper", "category": "transcription", "needs": ("docker", "systemd", "helper")},
     "tts": {"name": "MyDGX TTS", "category": "voice", "needs": ("docker", "systemd", "helper")},
     "hashcat": {"name": "Hashcat", "category": "security", "needs": ()},
+    "tensorfold": {"name": "TensorFold", "category": "runtime", "needs": ()},
     "tool-eval-bench": {"name": "tool-eval-bench", "category": "benchmark", "needs": ()},
     "faith": {"name": "FAITH", "category": "benchmark", "needs": ()},
     "example-skills": {"name": "Skills de ejemplo", "category": "agent", "needs": ()},
@@ -33896,6 +34208,11 @@ def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, s
         version = component_marker(data / "hashcat" / "VERSION")
         pinned = pins.get("hashcat_version", "")
         return bool(version), version, pinned, version == pinned
+    if component_id == "tensorfold":
+        version = component_marker(data / "tensorfold" / "VERSION")
+        pinned = pins.get("tensorfold_version", "")
+        installed = bool(version) and (data / "tensorfold" / "bin" / "tensorfold-native").is_file()
+        return installed, version, pinned, version == pinned
     if component_id == "tool-eval-bench":
         commit = component_marker(data / "tool-eval-bench" / "COMMIT")
         version = component_marker(data / "tool-eval-bench" / "VERSION")

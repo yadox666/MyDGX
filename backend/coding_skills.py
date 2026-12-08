@@ -25,6 +25,7 @@ import re
 import shutil
 import socket
 import tarfile
+import unicodedata
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,8 @@ MAX_SKILLS = 600
 MAX_DEPTH = 8
 ALLOWED_SUFFIXES = {".md", ".txt", ".py", ".sh", ".json", ".yml", ".yaml", ".toml"}
 CATEGORIES = ("general", "coding", "cyber", "writing", "seo", "video", "research", "design")
+CATEGORY_ID = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+MAX_EXTRA_CATEGORIES = 80
 KEEP_DOT = {".claude", ".agents", ".codex"}
 DOC_NAMES = {
     "readme.md", "contributing.md", "changelog.md", "license.md", "agents.md", "claude.md",
@@ -528,6 +531,94 @@ def _looks_like_seo(skill_id: str, description: str = "") -> bool:
     return "search engine optimization" in text or "technical seo" in text or "schema markup" in text
 
 
+def _clean_category(value: str) -> str:
+    folded = "".join(ch for ch in unicodedata.normalize("NFD", value) if unicodedata.category(ch) != "Mn")
+    slug = _slug(folded)[:32].strip("-")
+    if not CATEGORY_ID.fullmatch(slug):
+        raise SkillError("Categoría no admitida")
+    return slug
+
+
+def _payload_categories(payload: dict[str, Any]) -> list[str]:
+    extras = payload.get("extra_categories")
+    names: list[str] = []
+    seen: set[str] = set()
+    used = (
+        cat
+        for skill in payload.get("skills") or []
+        if isinstance(skill, dict)
+        for cat in (skill.get("categories") or [])
+    )
+    for raw in (*CATEGORIES, *(extras if isinstance(extras, list) else ()), *used):
+        if not isinstance(raw, str):
+            continue
+        try:
+            name = _clean_category(raw)
+        except SkillError:
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _remember_extra(payload: dict[str, Any], names: list[str]) -> None:
+    extras = [item for item in (payload.get("extra_categories") or []) if isinstance(item, str)]
+    for name in names:
+        if name in CATEGORIES or name in extras:
+            continue
+        if len(extras) >= MAX_EXTRA_CATEGORIES:
+            break
+        extras.append(name)
+    payload["extra_categories"] = extras
+
+
+def list_categories() -> list[str]:
+    return _payload_categories(_load())
+
+
+def add_category(name: str) -> dict[str, Any]:
+    cleaned = _clean_category(name)
+    payload = _load()
+    known = _payload_categories(payload)
+    if cleaned in known:
+        return {"categories": known, "added": cleaned}
+    extras = [item for item in (payload.get("extra_categories") or []) if isinstance(item, str)]
+    if len(extras) >= MAX_EXTRA_CATEGORIES:
+        raise SkillError("No caben más categorías")
+    _remember_extra(payload, [cleaned])
+    _save(payload)
+    return {"categories": _payload_categories(payload), "added": cleaned}
+
+
+def rename_category(source: str, target: str) -> dict[str, Any]:
+    old = _clean_category(source)
+    new = _clean_category(target)
+    if old in CATEGORIES:
+        raise SkillError("Las categorías de fábrica no se renombran")
+    payload = _load()
+    renamed = 0
+    if old != new:
+        for skill in payload["skills"]:
+            cats = skill.get("categories") or []
+            if old not in cats:
+                continue
+            next_cats: list[str] = []
+            for cat in cats:
+                item = new if cat == old else cat
+                if item not in next_cats:
+                    next_cats.append(item)
+            skill["categories"] = next_cats or ["general"]
+            renamed += 1
+    extras = [item for item in (payload.get("extra_categories") or []) if isinstance(item, str) and item != old]
+    if new not in CATEGORIES and new not in extras:
+        extras.append(new)
+    payload["extra_categories"] = extras[:MAX_EXTRA_CATEGORIES]
+    _save(payload)
+    return {"categories": _payload_categories(payload), "renamed": renamed}
+
+
 def _guess_category(skill_id: str, path: str) -> str:
     if Path(path).name.lower() == "design.md":
         return "design"
@@ -617,7 +708,7 @@ def _skill_from_files(
     return {
         "id": skill_id,
         "description": description,
-        "categories": [category if category in CATEGORIES else "general"],
+        "categories": [category if CATEGORY_ID.fullmatch(category) else "general"],
         "author": author,
         "opencode": False,
         "claude": False,
@@ -879,10 +970,13 @@ def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
         raise SkillError("Este skill va siempre con la sesión y no se edita aquí")
     payload = _load()
     categories = []
-    for category in update.categories:
-        if category not in CATEGORIES or category in categories:
-            raise SkillError("Categoría no admitida")
-        categories.append(category)
+    for raw in update.categories:
+        name = _clean_category(raw)
+        if name in categories:
+            continue
+        categories.append(name)
+    if len(categories) > 6:
+        raise SkillError("Un skill admite como mucho seis categorías")
     if update.invoke not in {"auto", "manual"}:
         raise SkillError("El modo de uso tiene que ser auto o manual")
     markdown = update.markdown
@@ -904,6 +998,7 @@ def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
         skill["files"]["SKILL.md"] = markdown
         skill["description"] = description
         skill["categories"] = categories or ["general"]
+        _remember_extra(payload, skill["categories"])
         skill["opencode"] = update.opencode
         skill["claude"] = update.claude
         skill["invoke"] = update.invoke
@@ -1461,7 +1556,7 @@ def register_coding_skill_routes(app: Any, secure: list[Any]) -> None:
 
     @router.get("/api/coding-skills")
     def coding_skills(q: str = "", extended: bool = False, shipped: bool = False) -> dict[str, Any]:
-        return {"skills": run(lambda: list_skills(q, extended, shipped)), "categories": list(CATEGORIES)}
+        return {"skills": run(lambda: list_skills(q, extended, shipped)), "categories": run(list_categories)}
 
     @router.get("/api/coding-skills/bundle")
     def coding_skill_bundle(agent: str = Query(min_length=1, max_length=20), ids: str | None = None) -> dict[str, Any]:
@@ -1486,9 +1581,24 @@ def register_coding_skill_routes(app: Any, secure: list[Any]) -> None:
     class ImportURL(BaseModel):
         url: str = Field(min_length=8, max_length=500)
 
+    class CategoryChange(BaseModel):
+        source: str = Field(min_length=1, max_length=40)
+        target: str = Field(min_length=1, max_length=40)
+
+    class CategoryAdd(BaseModel):
+        name: str = Field(min_length=1, max_length=40)
+
     @router.post("/api/coding-skills/import-url")
     def coding_skill_import_url(payload: ImportURL) -> dict[str, Any]:
         return run(lambda: import_url(payload.url))
+
+    @router.post("/api/coding-skills/categories")
+    def coding_skill_add_category(payload: CategoryAdd) -> dict[str, Any]:
+        return run(lambda: add_category(payload.name))
+
+    @router.put("/api/coding-skills/categories")
+    def coding_skill_rename_category(payload: CategoryChange) -> dict[str, Any]:
+        return run(lambda: rename_category(payload.source, payload.target))
 
     @router.get("/api/coding-skills/{skill_id}")
     def coding_skill(skill_id: str) -> dict[str, Any]:

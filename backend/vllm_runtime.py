@@ -26,6 +26,8 @@ REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 ARG_RE = re.compile(r"^[A-Za-z0-9._/:@+=,{}\[\]\"'\\ -]{1,512}$")
 SAFE_ID_RE = re.compile(r"[^a-z0-9]+")
+CONTAINER_HF_HOME = "/root/.cache/huggingface"
+CONTAINER_HF_HUB = "/root/.cache/huggingface/hub"
 
 RunCommand = Callable[[list[str], float], Any]
 
@@ -63,7 +65,8 @@ def vllm_recipe_for_repo(model_repo: str) -> dict[str, Any] | None:
     repo = model_repo.strip()
     if not repo:
         return None
-    # Prefer the speculative Spark recipe when several share the same target repo.
+    # Default to the non-speculative Spark recipe. Qwen4Exp vLLM only implements
+    # native MTP and n-gram; DFlash2 is opt-in via an explicit recipe id.
     matches = [
         dict(recipe)
         for recipe in vllm_recipe_catalog()["recipes"]
@@ -71,8 +74,135 @@ def vllm_recipe_for_repo(model_repo: str) -> dict[str, Any] | None:
     ]
     if not matches:
         return None
-    with_spec = [item for item in matches if isinstance(item.get("speculative"), dict) and item["speculative"].get("draft_model")]
-    return with_spec[0] if with_spec else matches[0]
+    without_spec = [
+        item for item in matches
+        if not (isinstance(item.get("speculative"), dict) and item["speculative"].get("draft_model"))
+    ]
+    return without_spec[0] if without_spec else matches[0]
+
+
+def ngc_vllm_image(image: str) -> bool:
+    """NGC vLLM images use nvidia_entrypoint.sh; the first arg must be a command."""
+    lowered = image.strip().casefold()
+    return lowered.startswith("nvcr.io/") or lowered.startswith("nvidia/vllm:") or "/nvidia/vllm:" in lowered
+
+
+def image_supports_speculative_method(image: str, method: str) -> bool:
+    """Qwen4Exp vLLM only implements native MTP and n-gram, not DFlash."""
+    method_key = method.strip().casefold()
+    image_key = image.strip().casefold()
+    if method_key in {"dflash", "dflash2"} and "qwen4" in image_key:
+        return False
+    return True
+
+
+def infer_vllm_parsers(recipe: dict[str, Any]) -> tuple[str, str]:
+    """Fill tool/reasoning parsers that vLLM requires to boot, from the HF repo family."""
+    blob = " ".join(
+        str(recipe.get(key) or "")
+        for key in ("id", "model_repo", "served_model_name", "tokenizer_mode", "name")
+    ).casefold()
+    tool = str(recipe.get("tool_call_parser") or "").strip()
+    reason = str(recipe.get("reasoning_parser") or "").strip()
+    if "nemotron" in blob:
+        return tool or "qwen3_coder", reason or "nemotron_v3"
+    if "qwen4" in blob or "cyber-frost" in blob:
+        return tool or "qwen4", reason or "qwen4"
+    return tool, reason
+
+
+def prepare_recipe_for_launch(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Drop flags that make vLLM exit on start so HF-downloaded recipes stay suite-runnable."""
+    prepared = dict(recipe)
+    image = str(prepared.get("image") or "")
+    spec = prepared.get("speculative") if isinstance(prepared.get("speculative"), dict) else {}
+    method = str(spec.get("method") or "")
+    if method and not image_supports_speculative_method(image, method):
+        prepared["speculative"] = {}
+    tool, reason = infer_vllm_parsers(prepared)
+    if prepared.get("enable_auto_tool_choice") and not tool:
+        prepared["enable_auto_tool_choice"] = False
+    if tool:
+        prepared["tool_call_parser"] = tool
+    if reason:
+        prepared["reasoning_parser"] = reason
+    return prepared
+
+
+def _hub_snapshot_count(path: Path) -> int:
+    try:
+        return sum(1 for item in path.iterdir() if item.is_dir() and item.name.startswith("models--"))
+    except OSError:
+        return 0
+
+
+def huggingface_hub_bind(hf_cache: Path) -> Path | None:
+    """Host directory that contains models--* snapshots (the HF hub, not HF_HOME)."""
+    if not hf_cache.is_dir():
+        return None
+    # HF_HOME=/.../huggingface → cache_dir appends /hub. If HF_HOME is already
+    # .../hub, or a previous bind created .../hub/hub, prefer the tree that
+    # actually has snapshots instead of an empty nested hub.
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for path in (hf_cache, hf_cache / "hub", hf_cache.parent):
+        if not path.is_dir():
+            continue
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(path)
+    if not candidates:
+        return hf_cache
+    return max(candidates, key=_hub_snapshot_count)
+
+
+def persistent_runtime_cache_home(hub: Path) -> Path:
+    """Host directory next to HF_HOME for torch.compile / FlashInfer JIT caches."""
+    hf_home = hub
+    while hf_home.name == "hub" and hf_home.parent != hf_home:
+        hf_home = hf_home.parent
+    return hf_home
+
+
+def explain_vllm_container_failure(log: str) -> str:
+    """Turn a vLLM crash log into a short operator-facing reason (no secrets)."""
+    compact = " ".join(log.split())
+    lowered = compact.casefold()
+    if "requires --tool-call-parser" in compact:
+        return "vLLM exige --tool-call-parser cuando --enable-auto-tool-choice está activo"
+    if "speculative decoding supports only" in lowered or (
+        "notimplementederror" in lowered and "speculative" in lowered
+    ):
+        return "Esta imagen de vLLM no soporta el método especulativo de la receta (DFlash2); usa MTP o n-gram"
+    if "no such file" in lowered and ("/workspace/" in lowered or "nvidia_entrypoint" in lowered):
+        return "La imagen NGC de vLLM no recibió el comando vllm serve; el entrypoint ejecutó la ruta del modelo"
+    if "less than desired gpu memory utilization" in lowered or (
+        "free memory on device" in lowered and "gpu memory utilization" in lowered
+    ):
+        return "vLLM no arranca: hay menos GPU libre que gpu_memory_utilization; libera ComfyUI u otros procesos GPU"
+    if "cuda out of memory" in lowered or "outofmemoryerror" in lowered:
+        return "vLLM se quedó sin memoria GPU al cargar el modelo"
+    for line in reversed(log.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(("TypeError:", "RuntimeError:", "ValueError:", "Error:", "NotImplementedError:")):
+            return stripped[:400]
+    return ""
+
+
+def container_log_excerpt(
+    cli: list[str],
+    container: str,
+    run_command: RunCommand,
+    *,
+    lines: int = 60,
+) -> str:
+    if not NAME_RE.fullmatch(container):
+        return ""
+    result = run_command([*cli, "logs", "--tail", str(max(1, min(lines, 200))), container], 15)
+    text = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
+    return text[-4000:]
 
 
 def companion_repos_for_hf(model_repo: str) -> list[str]:
@@ -253,6 +383,7 @@ def _validate_recipe(recipe: dict[str, Any], port: int) -> None:
 
 
 def build_vllm_serve_args(recipe: dict[str, Any], *, port: int) -> list[str]:
+    recipe = prepare_recipe_for_launch(recipe)
     _validate_recipe(recipe, port)
     args = [
         str(recipe["model_repo"]),
@@ -271,10 +402,12 @@ def build_vllm_serve_args(recipe: dict[str, Any], *, port: int) -> list[str]:
         args.extend(["--tokenizer-mode", str(recipe["tokenizer_mode"])])
     if recipe.get("enable_prefix_caching"):
         args.append("--enable-prefix-caching")
-    if recipe.get("enable_auto_tool_choice"):
-        args.append("--enable-auto-tool-choice")
-    if recipe.get("tool_call_parser"):
-        args.extend(["--tool-call-parser", str(recipe["tool_call_parser"])])
+    parser = str(recipe.get("tool_call_parser") or "").strip()
+    # NGC vLLM 0.33 rejects --enable-auto-tool-choice unless a parser is set.
+    if parser:
+        if recipe.get("enable_auto_tool_choice"):
+            args.append("--enable-auto-tool-choice")
+        args.extend(["--tool-call-parser", parser])
     if recipe.get("reasoning_parser"):
         args.extend(["--reasoning-parser", str(recipe["reasoning_parser"])])
     speculative = _speculative_config(recipe)
@@ -299,6 +432,7 @@ def build_vllm_docker_command(
     signature: str,
     cli: list[str],
 ) -> list[str]:
+    recipe = prepare_recipe_for_launch(recipe)
     _validate_recipe(recipe, port)
     if not NAME_RE.fullmatch(container):
         raise RuntimeError("Nombre de contenedor vLLM inválido")
@@ -323,14 +457,32 @@ def build_vllm_docker_command(
         "--label", f"{LABEL_SIGNATURE}={signature}",
         "-e", "HF_HUB_DISABLE_TELEMETRY=1",
         "-e", "VLLM_LOGGING_LEVEL=INFO",
+        "-e", f"HF_HOME={CONTAINER_HF_HOME}",
+        "-e", f"HF_HUB_CACHE={CONTAINER_HF_HUB}",
+        "-e", f"HUGGINGFACE_HUB_CACHE={CONTAINER_HF_HUB}",
+        "-e", f"TRANSFORMERS_CACHE={CONTAINER_HF_HUB}",
     ]
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
     if token and re.fullmatch(r"^[A-Za-z0-9._-]+$", token):
         command.extend(["-e", f"HF_TOKEN={token}"])
-    if hf_cache.is_dir():
-        command.extend(["-v", f"{hf_cache}:/root/.cache/huggingface"])
-    command.append(str(recipe["image"]))
-    command.extend(build_vllm_serve_args(recipe, port=port))
+    hub = huggingface_hub_bind(hf_cache)
+    if hub is not None:
+        command.extend(["-v", f"{hub}:{CONTAINER_HF_HUB}"])
+        # Persist torch.compile / FlashInfer JIT so a 120B first boot is not paid on every suite.
+        cache_home = persistent_runtime_cache_home(hub)
+        for name, dest in (("vllm", "/root/.cache/vllm"), ("flashinfer", "/root/.cache/flashinfer")):
+            host = cache_home / name
+            host.mkdir(parents=True, exist_ok=True)
+            command.extend(["-v", f"{host}:{dest}"])
+    image = str(recipe["image"])
+    command.append(image)
+    serve_args = build_vllm_serve_args(recipe, port=port)
+    # Official vllm/vllm-openai ENTRYPOINT is already `vllm serve`. NGC's
+    # nvidia_entrypoint.sh execs argv[1] as a binary, so the model repo path
+    # must be prefixed with `vllm serve` or the container exits 127.
+    if ngc_vllm_image(image):
+        serve_args = ["vllm", "serve", *serve_args]
+    command.extend(serve_args)
     return command
 
 

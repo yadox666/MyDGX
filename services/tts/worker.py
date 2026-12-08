@@ -62,6 +62,7 @@ EXTRA_BOUNDS: dict[str, tuple[float, float]] = {
     "position_temperature": (0.0, 20.0),
     "cfg_strength": (0.0, 10.0),
     "steps": (4, 128),
+    "speed": (0.5, 2.0),
 }
 INTEGER_EXTRAS = {"top_k", "max_new_tokens", "num_steps", "steps"}
 ENGINE_EXTRAS: dict[str, set[str]] = {
@@ -69,6 +70,8 @@ ENGINE_EXTRAS: dict[str, set[str]] = {
     "chatterbox": {"temperature", "cfg_weight", "exaggeration", "repetition_penalty", "min_p", "top_p"},
     "omnivoice": {"num_steps", "guidance_scale", "class_temperature", "position_temperature"},
     "f5": {"cfg_strength", "steps"},
+    "cosyvoice": {"speed"},
+    "fish": {"temperature", "top_p", "repetition_penalty", "max_new_tokens"},
 }
 
 
@@ -268,11 +271,104 @@ def load_f5(_ref_audio: Path, _ref_text: str) -> tuple[Synth, int]:
     return synth, int(model.target_sample_rate)
 
 
+def engine_src(engine: str) -> Path:
+    return Path(os.getenv("MYDGX_TTS_ENGINE_ROOT", "/opt/engines")) / engine / "src"
+
+
+def load_cosyvoice(ref_audio: Path, ref_text: str) -> tuple[Synth, int]:
+    src = engine_src("cosyvoice")
+    if not src.is_dir():
+        raise RuntimeError("El código de CosyVoice no está en la imagen TTS")
+    sys.path.insert(0, str(src))
+    sys.path.insert(0, str(src / "third_party" / "Matcha-TTS"))
+    import onnxruntime as ort
+
+    original_session = ort.InferenceSession
+
+    def cpu_session(path, sess_options=None, providers=None, **kwargs):  # noqa: ANN001
+        return original_session(
+            path, sess_options=sess_options, providers=["CPUExecutionProvider"], **kwargs,
+        )
+
+    ort.InferenceSession = cpu_session  # type: ignore[method-assign]
+    from cosyvoice.cli.cosyvoice import AutoModel
+
+    model = AutoModel(model_dir=str(snapshot_dir(REPO)), load_trt=False, load_vllm=False, fp16=True)
+    sample_rate = int(model.sample_rate)
+
+    def prompt_text(transcript: str) -> str:
+        body = " ".join(transcript.split()) or "You are a helpful assistant."
+        if "<|endofprompt|>" in body:
+            return body
+        return f"You are a helpful assistant.<|endofprompt|>{body}"
+
+    def synth(text: str, _: str, ref: Path, ref_text_: str, extras: dict[str, float]) -> np.ndarray:
+        chunks = []
+        for out in model.inference_zero_shot(
+            text,
+            prompt_text(ref_text_),
+            str(ref),
+            stream=False,
+            speed=float(extras.get("speed", 1.0)),
+        ):
+            chunks.append(as_mono(out["tts_speech"]))
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+
+    _ = (ref_audio, ref_text)
+    return synth, sample_rate
+
+
+def load_fish(ref_audio: Path, ref_text: str) -> tuple[Synth, int]:
+    src = engine_src("fish")
+    if not src.is_dir():
+        raise RuntimeError("El código de Fish Speech no está en la imagen TTS")
+    sys.path.insert(0, str(src))
+    os.chdir(src)
+    from fish_speech.utils.schema import ServeReferenceAudio, ServeTTSRequest
+    from tools.server.model_manager import ModelManager
+
+    root = snapshot_dir(REPO)
+    manager = ModelManager(
+        mode="tts",
+        device="cuda",
+        half=False,
+        compile=False,
+        llama_checkpoint_path=str(root),
+        decoder_checkpoint_path=str(root / "codec.pth"),
+        decoder_config_name="modded_dac_vq",
+    )
+    engine = manager.tts_inference_engine
+    decoder = engine.decoder_model
+    sample_rate = int(getattr(decoder, "sample_rate", 44100))
+
+    def synth(text: str, _: str, ref: Path, ref_text_: str, extras: dict[str, float]) -> np.ndarray:
+        request = ServeTTSRequest(
+            text=text,
+            references=[ServeReferenceAudio(audio=ref.read_bytes(), text=ref_text_)],
+            temperature=float(extras.get("temperature", 0.8)),
+            top_p=float(extras.get("top_p", 0.8)),
+            repetition_penalty=float(extras.get("repetition_penalty", 1.1)),
+            max_new_tokens=int(extras.get("max_new_tokens", 1024)),
+        )
+        audio = None
+        for result in engine.inference(request):
+            if result.code == "error":
+                raise RuntimeError(str(result.error or "Fish Speech no generó audio"))
+            if result.code == "final" and result.audio:
+                audio = as_mono(result.audio[1])
+        return audio if audio is not None else np.zeros(0, dtype=np.float32)
+
+    _ = (ref_audio, ref_text)
+    return synth, sample_rate
+
+
 LOADERS = {
     "qwen3": load_qwen3,
     "chatterbox": load_chatterbox,
     "omnivoice": load_omnivoice,
     "f5": load_f5,
+    "cosyvoice": load_cosyvoice,
+    "fish": load_fish,
 }
 
 state: dict[str, Any] = {"ready": False}
@@ -301,9 +397,17 @@ def synthesize(body: SynthesisBody) -> Response:
         torch.manual_seed(SEED)
         torch.cuda.manual_seed_all(SEED)
         started = time.monotonic()
-        with torch.inference_mode():
-            samples = state["synth"](text, body.language, ref_audio, ref_text, engine_extras(body))
-        torch.cuda.synchronize()
+        try:
+            with torch.inference_mode():
+                samples = state["synth"](text, body.language, ref_audio, ref_text, engine_extras(body))
+            torch.cuda.synchronize()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"{type(exc).__name__}: {exc}"[:500],
+            ) from exc
         elapsed_ms = (time.monotonic() - started) * 1000
     if not samples.size:
         raise HTTPException(status_code=500, detail="El motor devolvió audio vacío")
@@ -317,7 +421,23 @@ def synthesize(body: SynthesisBody) -> Response:
 
 
 def soundfile_load(path: Any, *_: Any, **__: Any) -> tuple[torch.Tensor, int]:
-    data, sample_rate = sf.read(str(path), dtype="float32", always_2d=True)
+    """Stand in for torchaudio.load on aarch64 torch 2.9 (no torchcodec).
+
+    Fish Speech passes a BytesIO of the reference WAV; CosyVoice and others pass
+    filesystem paths. sf.read accepts both, but str(BytesIO) is not a filename.
+    """
+    source: Any = path
+    if hasattr(path, "read"):
+        if hasattr(path, "seek"):
+            try:
+                path.seek(0)
+            except Exception:
+                pass
+    elif isinstance(path, (str, os.PathLike)):
+        source = os.fspath(path)
+    else:
+        source = str(path)
+    data, sample_rate = sf.read(source, dtype="float32", always_2d=True)
     return torch.from_numpy(np.ascontiguousarray(data.T)), int(sample_rate)
 
 

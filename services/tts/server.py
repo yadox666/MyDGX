@@ -33,7 +33,6 @@ MODELS: dict[str, dict[str, str]] = {
     "SWivid/F5-TTS": {"engine": "f5", "name": "F5-TTS v1 Base"},
     "FunAudioLLM/Fun-CosyVoice3-0.5B-2512": {"engine": "cosyvoice", "name": "CosyVoice3 0.5B"},
     "fishaudio/s2-pro": {"engine": "fish", "name": "Fish Audio S2 Pro"},
-    "mistralai/Voxtral-4B-TTS-2603": {"engine": "voxtral", "name": "Voxtral 4B TTS"},
 }
 
 

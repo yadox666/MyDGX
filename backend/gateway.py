@@ -1537,7 +1537,8 @@ async def managed_comfyui_video_chat_stream(model: dict[str, Any], request: Mult
     name = str(model.get("name") or alias)
     action = "Animando la imagen" if request.data_url else "Generando el vídeo"
     yield chunk({"role": "assistant", "content": f"{action} con {name}…\n\n"})
-    generation = asyncio.create_task(execute_multimodal_request(request, persist_output=False, keep_comfyui_output=True))
+    # Ephemeral: return the clip in the chat reply and delete ComfyUI's copy so nothing remains on disk.
+    generation = asyncio.create_task(execute_multimodal_request(request, persist_output=False, keep_comfyui_output=False))
     try:
         # A clip takes minutes; comment lines keep the connection and any proxy in between open.
         while not (await asyncio.wait({generation}, timeout=CHAT_VIDEO_KEEPALIVE_SECONDS))[0]:
@@ -1580,7 +1581,7 @@ async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: di
             managed_comfyui_video_chat_stream(model, request), media_type="text/event-stream", headers=NO_BUFFERING,
         )
     content = chat_video_content(
-        await execute_multimodal_request(request, persist_output=False, keep_comfyui_output=True)
+        await execute_multimodal_request(request, persist_output=False, keep_comfyui_output=False)
     )
     if content is None:
         return openai_error("ComfyUI no devolvió un vídeo", 502, "invalid_upstream_response")
@@ -2697,7 +2698,13 @@ def managed_video_job_response(job_id: str, content_suffix: str | None, method: 
         for extension, media_type in ((".webm", "video/webm"), (".mp4", "video/mp4")):
             path = artifact_dir / f"{video['artifact_id']}{extension}"
             if path.is_file() and not path.is_symlink():
-                return FileResponse(path, media_type=media_type, filename=path.name)
+                # Open WebUI copies the bytes into its own uploads; drop the MyDGX copy after the reply.
+                return FileResponse(
+                    path,
+                    media_type=media_type,
+                    filename=path.name,
+                    background=BackgroundTask(path.unlink, missing_ok=True),
+                )
         return openai_error("Artefacto de vídeo no encontrado", 404, "artifact_not_found")
     return JSONResponse(video)
 

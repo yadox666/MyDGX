@@ -771,23 +771,6 @@ CARDS: dict[str, dict[str, Any]] = {
 - **License declared on the card:** Apache-2.0
 - **Category:** vision · general chat""",
     ),
-    "mistralai/Voxtral-4B-TTS-2603": _card(
-        "audio", (),
-        """Voxtral TTS es el modelo de texto a voz de Mistral, revisión de marzo de 2026, de unos 4B. Parte de Ministral 3 3B y está pensado para agentes de voz: habla expresiva y voces de referencia. La licencia de los pesos y de las voces es CC-BY-NC-4.0, así que el uso comercial no entra en esa licencia.
-
-- **Autor:** Mistral AI
-- **Base:** mistralai/Ministral-3-3B-Base-2512
-- **Idiomas de la ficha:** en, fr, es, pt, it, nl, de, ar, hi
-- **Licencia:** CC-BY-NC-4.0
-- **Categoría:** voz""",
-        """Voxtral TTS is Mistral's text-to-speech model, March 2026 revision, about 4B. It starts from Ministral 3 3B and is meant for voice agents: expressive speech and reference voices. The weights and the voices are CC-BY-NC-4.0, so commercial use is outside that license.
-
-- **Author:** Mistral AI
-- **Base:** mistralai/Ministral-3-3B-Base-2512
-- **Languages on the card:** en, fr, es, pt, it, nl, de, ar, hi
-- **License:** CC-BY-NC-4.0
-- **Category:** speech""",
-    ),
     "mmp2055/Qwen3.5-35B-A3B-uncensored-bughunter-v8": _card(
         "vision", ("cyber",),
         """Primera versión MoE de la serie bughunter de mmp2055. Es un LoRA sobre el Qwen3.5-35B-A3B sin censura de llmfan46 (Heretic, con el MTP conservado), con el mismo conjunto y los mismos hiperparámetros que bughunter-v7. Cubre bug bounty, pentest web, análisis de tráfico, DFIR, forense de memoria y respuesta a incidentes. Unos 3B activos por token.

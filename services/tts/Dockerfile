@@ -26,6 +26,42 @@ COPY engines/omnivoice.* /opt/engine-requirements/
 RUN sh /opt/install-engine.sh omnivoice
 COPY engines/f5.* /opt/engine-requirements/
 RUN sh /opt/install-engine.sh f5
+COPY engines/cosyvoice.* /opt/engine-requirements/
+RUN python3 -m venv /opt/engines/cosyvoice \
+    && /opt/engines/cosyvoice/bin/pip install 'setuptools==69.5.1' wheel \
+    && echo /opt/torch/lib/python3.12/site-packages \
+      > /opt/engines/cosyvoice/lib/python3.12/site-packages/mydgx_torch.pth \
+    && /opt/engines/cosyvoice/bin/pip install --no-build-isolation -c /opt/constraints.txt \
+      -r /opt/engine-requirements/cosyvoice.txt \
+    && /opt/engines/cosyvoice/bin/python -c \
+      "import torch, torchaudio; assert torch.__version__.startswith('2.9.0'), torch.__version__" \
+    && git clone --depth 1 --recurse-submodules https://github.com/FunAudioLLM/CosyVoice.git /opt/engines/cosyvoice/src
+COPY engines/fish.* /opt/engine-requirements/
+RUN python3 -m venv /opt/engines/fish \
+    && /opt/engines/fish/bin/pip install 'setuptools==69.5.1' wheel \
+    && echo /opt/torch/lib/python3.12/site-packages \
+      > /opt/engines/fish/lib/python3.12/site-packages/mydgx_torch.pth \
+    && /opt/engines/fish/bin/pip install --no-build-isolation -c /opt/constraints.txt \
+      -r /opt/engine-requirements/fish.txt \
+    && /opt/engines/fish/bin/python -c \
+      "import torch, torchaudio; assert torch.__version__.startswith('2.9.0'), torch.__version__" \
+    && git clone --depth 1 https://github.com/fishaudio/fish-speech.git /opt/engines/fish/src
+# Matcha-TTS (CosyVoice) imports hydra, lightning, gdown, matplotlib and
+# modelscope when it loads YAML. Cheap follow-up layer so missing runtime
+# deps do not rebuild the engine venv. pyworld 0.3.4 does not build against
+# numpy 2 on aarch64; YAML only needs the module importable, so a stub is enough.
+COPY engines/cosyvoice-runtime.txt /opt/engine-requirements/
+RUN /opt/engines/cosyvoice/bin/pip install --no-build-isolation -c /opt/constraints.txt \
+      -r /opt/engine-requirements/cosyvoice-runtime.txt \
+    && printf '%s\n' \
+      '"""Stub: CosyVoice YAML imports pyworld; inference does not call it."""' \
+      'def harvest(*_args, **_kwargs):' \
+      '    raise RuntimeError("pyworld is not installed")' \
+      'def dio(*_args, **_kwargs):' \
+      '    raise RuntimeError("pyworld is not installed")' \
+      'def stonemask(*_args, **_kwargs):' \
+      '    raise RuntimeError("pyworld is not installed")' \
+      > /opt/engines/cosyvoice/lib/python3.12/site-packages/pyworld.py
 
 RUN python3 -m venv /opt/server \
     && /opt/server/bin/pip install fastapi==0.124.4 "uvicorn[standard]==0.33.0" httpx==0.28.1

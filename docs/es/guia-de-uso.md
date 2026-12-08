@@ -664,7 +664,7 @@ La pestaña **Plataforma** mantiene:
 
 La pestaña **Componentes**, después de Health Center, instala o actualiza lo que
 esta versión de MyDGX trae fijado: Open WebUI, SearXNG, Docling, ComfyUI,
-Whisper, TTS, Hashcat, tool-eval-bench, FAITH y **Skills de ejemplo**. Esa última
+Whisper, TTS, Hashcat, TensorFold, tool-eval-bench, FAITH y **Skills de ejemplo**. Esa última
 copia `opencode`, `claude-code` y `default-skills` tal cual a
 `~/opencode/.opencode/skills` y `~/claude-code/.claude/skills`. No los añade al
 catálogo ni a la bandeja. Sustituye una copia anterior de esas carpetas y pide

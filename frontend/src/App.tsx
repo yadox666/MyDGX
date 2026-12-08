@@ -12061,7 +12061,7 @@ type ComponentRequirement = "docker" | "systemd" | "helper";
 type InstallableComponent = {
   id: string;
   name: string;
-  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "benchmark" | "agent";
+  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "runtime" | "benchmark" | "agent";
   status: "missing" | "outdated" | "installed";
   installed_version: string;
   pinned_version: string;
@@ -12082,6 +12082,7 @@ const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> =
   transcription: Mic,
   voice: Volume2,
   security: KeyRound,
+  runtime: Cpu,
   benchmark: Wrench,
   agent: Terminal,
 };
@@ -12116,6 +12117,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     whisper: t("Transcripción de voz a texto en la GPU para Open WebUI, el chat y el Laboratorio IA."),
     tts: t("Runtime CUDA de síntesis de voz; los motores (F5, Chatterbox, OmniVoice, Qwen3) se añaden desde Modelos."),
     hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
+    tensorfold: t("Motor nativo TensorFold (CUDA en Linux, Metal en macOS) para packs TFQ/EXL3/EXLR8/NVFP4. Se actualiza con la versión fijada de MyDGX."),
     "tool-eval-bench": t("Benchmark de uso de herramientas para los modelos de chat locales: elección de herramienta, parámetros, cadenas de pasos, recuperación de errores y resistencia a inyecciones."),
     faith: t("FAITH de Cisco: mide el conocimiento de ciberseguridad de los modelos de chat locales con CyberMetric, CTIBench y SecBench, sin conexión."),
     "example-skills": t("Copia los skills de ejemplo tal como están: opencode y default-skills en OpenCode, claude-code y default-skills en Claude Code. No los añade al catálogo ni a la bandeja."),

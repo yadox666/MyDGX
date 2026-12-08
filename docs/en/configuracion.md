@@ -290,11 +290,12 @@ These are read by `start.sh deploy` on the Mac, not by the backend:
 | `OPENWEBUI_VERSION` | Open WebUI version (pinned by default). |
 | `SEARXNG_IMAGE` | SearXNG image, pinned by digest. |
 | `COMFYUI_REF` | ComfyUI commit. Its PyTorch, torchvision, torchaudio and their CUDA 13.0 index are pinned in `config/components.env` (`MYDGX_PIN_COMFYUI_TORCH*`). |
-| `MYDGX_INSTALL_OPENWEBUI`, `_SEARXNG`, `_DOCLING`, `_COMFYUI`, `_WHISPER`, `_TTS`, `_HASHCAT` | `0` skips that component (the setup wizard sets them from its checkboxes). Pinned versions live in `config/components.env`. |
+| `MYDGX_INSTALL_OPENWEBUI`, `_SEARXNG`, `_DOCLING`, `_COMFYUI`, `_WHISPER`, `_TTS`, `_HASHCAT`, `_TENSORFOLD` | `0` skips that component (the setup wizard sets them from its checkboxes). Pinned versions live in `config/components.env`. |
 | `MYDGX_KNOWN_HOSTS` | File of trusted SSH keys (default `~/.MyDGX/known_hosts`). |
 | `MYDGX_SSH_HOST_FINGERPRINT` | Expected DGX fingerprint (`SHA256:...`) for non-interactive deployments. |
 | `MYDGX_SSH_ACCEPT_NEW` | `1` accepts a new key without confirmation. Only for ephemeral machines. |
 | `MYDGX_HASHCAT_SHA256` | Expected SHA-256 if the hashcat version is changed. |
+| `MYDGX_TENSORFOLD_SHA256` | Expected SHA-256 if the TensorFold version or platform is changed. |
 | `MYDGX_CLAUDE_INSTALLER_SHA256` | SHA-256 of the native Claude Code installer. |
 
 See [Security](seguridad.md) for verification details.

@@ -255,10 +255,14 @@ the **Video profile**. They are static ComfyUI profiles: they cannot be edited
 or deleted and do not count toward the limit of four loaded. Each one lists its
 models with their size, time per image or clip and license:
 
-- **Use** chooses the model that answers as `comfyui-image` or `comfyui-video`
+- **Use** chooses the default that answers as `comfyui-image` or `comfyui-video`
   in the gateway, Open WebUI and the AI Lab. The choice is stored in the
   database and kept after the DGX restarts or shuts down; when ComfyUI starts,
   MyDGX preloads it if it fits in memory.
+- Every **installed** catalog workflow is also published as its own tool alias
+  (`comfyui-image:…` / `comfyui-video:…`), so you can pick Ref2VA, LTX, Qwen and
+  the others in chat without swapping the default. Cards show the alias and,
+  when the workflow accepts them, *Reference* (two photos) or *Image→video*.
 - **Download** fetches the pinned files of a catalog model.
 - **Free memory** unloads all of ComfyUI's models.
 - **Add model** opens the dialog to bring a model from Hugging Face. It also

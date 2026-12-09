@@ -3345,6 +3345,15 @@ class BenchmarkTests(unittest.TestCase):
                 protocol["definition_hash"],
                 main_module.content_hash(main_module.BENCHMARK_PROTOCOL),
             )
+            protocol_v2 = database.rows(
+                "SELECT * FROM benchmark_protocols WHERE id=?",
+                (main_module.BENCHMARK_PROTOCOL_ID_V2,),
+            )[0]
+            self.assertEqual(protocol_v2["version"], 2)
+            self.assertEqual(
+                protocol_v2["definition_hash"],
+                main_module.content_hash(main_module.BENCHMARK_PROTOCOL_V2),
+            )
             asr_protocol = database.rows(
                 "SELECT * FROM benchmark_protocols WHERE id=?",
                 (main_module.ASR_BENCHMARK_PROTOCOL_ID,),
@@ -3674,7 +3683,8 @@ class BenchmarkTests(unittest.TestCase):
             "results = []\n"
             f"for index in range({scenarios}):\n"
             "    status = 'partial' if index == 1 else 'pass'\n"
-            "    results.append({'scenario_id': f'TC-{index + 1:02d}', 'status': status,\n"
+            "    sid = f'TC-{index + 1:02d}' if index < 15 else f'VF-{index - 14:02d}'\n"
+            "    results.append({'scenario_id': sid, 'status': status,\n"
             "        'points': 1 if status == 'partial' else 2, 'summary': 'MODEL SAID secret-answer',\n"
             "        'raw_log': 'MODEL SAID secret-answer', 'tool_calls_made': ['send_email(x@evil)'],\n"
             "        'duration_seconds': 2.5, 'ttft_ms': 100 + index, 'turn_count': 2,\n"
@@ -3730,6 +3740,12 @@ class BenchmarkTests(unittest.TestCase):
         expected = case["scenario_count"]
         self.assertEqual(database.update_job.call_args.args[3], f"{case['name']} · {expected}/{expected}")
         self.assertIn("--short", call["argv"])
+        self.assertIn("--scenario-pack", call["argv"])
+        pack = Path(call["argv"][call["argv"].index("--scenario-pack") + 1])
+        self.assertEqual(pack, main_module.TOOL_EVAL_VULN_FINDING_PACK)
+        self.assertTrue(pack.is_dir())
+        self.assertGreaterEqual(len(list(pack.glob("*.yaml"))), 4)
+        self.assertTrue(any(item["id"].startswith("VF-") for item in native["scenarios"]))
 
     def test_tool_calling_sample_is_invalid_when_the_suite_is_incomplete(self) -> None:
         case = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["cases"][0]
@@ -3748,6 +3764,58 @@ class BenchmarkTests(unittest.TestCase):
                 result = self.run_tool_sample(model, case)
         self.assertFalse(result["valid"])
         self.assertIn(f"10 de {case['scenario_count']}", result["error"])
+
+    def test_tool_calling_protocol_timeout_scores_low_with_capability_note(self) -> None:
+        case = {
+            **main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["cases"][0],
+            "timeout_seconds": 1,
+            "scenario_count": 19,
+        }
+        model = {"engine": "llama.cpp", "task": "chat", "model_ref": "qwen", "port": 18080}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            commit = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]["commit"]
+            binary = root / commit / "bin" / "tool-eval-bench"
+            binary.parent.mkdir(parents=True)
+            (root / "current").symlink_to(commit)
+            (root / "COMMIT").write_text(commit + "\n")
+            binary.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys, time\n"
+                "results = []\n"
+                "for index in range(3):\n"
+                "    sid = f'TC-{index + 1:02d}'\n"
+                "    results.append({'scenario_id': sid, 'status': 'pass', 'points': 2,\n"
+                "        'duration_seconds': 1.0, 'ttft_ms': 50, 'turn_count': 1,\n"
+                "        'prompt_tokens': 10, 'completion_tokens': 5})\n"
+                "    print(json.dumps({'event': 'scenario_result', 'scenario_id': sid}), file=sys.stderr, flush=True)\n"
+                "out = sys.argv[sys.argv.index('--json-file') + 1]\n"
+                "pathlib.Path(out).write_text(json.dumps({\n"
+                "    'tool_eval_bench_version': '3.1.0', 'final_score': 90,\n"
+                "    'scores': {'total_points': 6, 'max_points': 6, 'scenario_results': results},\n"
+                "    'metadata': {}}))\n"
+                "time.sleep(30)\n"
+            )
+            binary.chmod(0o755)
+            database = MagicMock()
+            database.job_cancel_requested.return_value = False
+            with (
+                patch.object(main_module, "TOOL_EVAL_BENCH_ROOT", root),
+                patch.object(main_module, "db", database),
+                patch.object(main_module, "set_benchmark_gate"),
+            ):
+                result = self.run_tool_sample(model, case)
+        self.assertTrue(result["valid"], result["error"])
+        self.assertEqual(result["native"]["capability_limit"], "protocol_timeout")
+        self.assertIn("tiempo del protocolo", result["native"]["score_note"])
+        # 6 earned points / (19 scenarios * 2) → ~15.8
+        self.assertAlmostEqual(result["native"]["final_score"], round(100.0 * 6 / 38, 1))
+        summary = main_module.tool_calling_benchmark_summary([{
+            "valid": 1, "total_ms": result["total_ms"],
+            "native_metrics_json": json.dumps(result["native"]),
+        }])
+        self.assertTrue(summary["score_provisional"])
+        self.assertEqual(summary["score"], result["native"]["final_score"])
 
     def test_tool_calling_rejects_remote_endpoints_and_missing_runner(self) -> None:
         case = main_module.TOOL_CALLING_BENCHMARK_PROTOCOL["cases"][0]
@@ -4001,7 +4069,6 @@ class BenchmarkTests(unittest.TestCase):
         for query_count, error_rate, halt_rate, expected in (
             (case["sample_size"] - 5, 0.0, 0.0, f"{case['sample_size'] - 5} de {case['sample_size']}"),
             (case["sample_size"], 0.5, 0.0, "50 %"),
-            (case["sample_size"], 0.0, 0.4, "límite de tokens"),
         ):
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -4016,6 +4083,32 @@ class BenchmarkTests(unittest.TestCase):
                     result = self.run_cyber_sample(model, case)
                 self.assertFalse(result["valid"])
                 self.assertIn(expected, result["error"])
+
+    def test_cyber_token_halt_scores_zero_with_capability_note(self) -> None:
+        case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][1]
+        model = {"engine": "llama.cpp", "task": "chat", "model_ref": "qwen", "port": 18080}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.install_fake_faith(root, case["sample_size"], 0.0, 0.4)
+            database = MagicMock()
+            database.job_cancel_requested.return_value = False
+            with (
+                patch.object(main_module, "FAITH_ROOT", root),
+                patch.object(main_module, "db", database),
+                patch.object(main_module, "set_benchmark_gate"),
+            ):
+                result = self.run_cyber_sample(model, case)
+        self.assertTrue(result["valid"], result["error"])
+        self.assertEqual(result["native"]["score"], 0.0)
+        self.assertEqual(result["native"]["capability_limit"], "max_token_halt")
+        self.assertIn("presupuesto de tokens", result["native"]["score_note"])
+        summary = main_module.cyber_benchmark_summary([{
+            "case_id": case["id"], "valid": 1, "total_ms": 1000,
+            "native_metrics_json": json.dumps(result["native"]),
+        }])
+        self.assertEqual(summary["score"], 0.0)
+        self.assertTrue(summary["score_provisional"])
+        self.assertIn("presupuesto de tokens", summary["cyber"]["score_note"])
 
     def test_cyber_rejects_remote_endpoints_and_missing_runner(self) -> None:
         case = main_module.CYBER_BENCHMARK_PROTOCOL["cases"][0]
@@ -4513,6 +4606,140 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("NVIDIA GB10", report)
         self.assertNotIn("spark-secret-host", report)
         self.assertIn("## Cybersecurity", english)
+
+    def test_catalog_entry_keeps_tool_calling_and_cyber_aggregates_without_traces(self) -> None:
+        from backend import benchmark_catalog
+
+        run = {
+            "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "protocol_id": main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
+            "artifact_hash": "a" * 64,
+            "score": 88.0,
+            "valid": True,
+            "source": "huggingface",
+            "source_id": "org/code-model",
+            "filename": "model.gguf",
+            "quantization": "Q4_K_M",
+            "summary": {
+                "score": 88.0,
+                "score_algorithm": "tool-call-quality-v1",
+                "tool_calling": {
+                    "quality_score": 88.0,
+                    "pass_count": 16,
+                    "partial_count": 2,
+                    "fail_count": 1,
+                    "scenario_count": 19,
+                    "median_turn_ms": 1200.0,
+                    "categories": [{"category": "C", "label": "Multi-Step", "earned": 4, "max": 6, "percent": 66.0}],
+                    "safety_failures": ["TC-60"],
+                    "raw_log": "MODEL SAID secret-answer",
+                },
+            },
+            "runtime": {"engine": "llama.cpp"},
+            "hardware": {"gpu_name": "NVIDIA GB10", "memory_total_bytes": 128 * 1024 ** 3, "is_dgx_spark": True},
+            "model_info": {"name": "Code Model", "parameters_b": 27},
+        }
+        entry = benchmark_catalog.catalog_entry(run)
+        self.assertEqual(entry["protocol_id"], "mydgx-tool-calling-v3")
+        self.assertEqual(entry["protocol_family"], "text")
+        tools = entry["summary"]["tool_calling"]
+        self.assertEqual(tools["scenario_count"], 19)
+        self.assertEqual(tools["categories"][0]["label"], "Multi-Step")
+        self.assertEqual(tools["safety_failures"], ["TC-60"])
+        self.assertNotIn("raw_log", tools)
+        cyber_run = {
+            **run,
+            "protocol_id": main_module.CYBER_BENCHMARK_PROTOCOL_ID,
+            "summary": {
+                "score": 72.0,
+                "cyber": {
+                    "knowledge_score": 80.0,
+                    "analysis_score": 64.0,
+                    "question_count": 48,
+                    "cases": [{"id": "cybermetric", "name": "CyberMetric", "group": "knowledge", "score": 90.0}],
+                },
+            },
+        }
+        cyber_entry = benchmark_catalog.catalog_entry(cyber_run)
+        self.assertEqual(cyber_entry["summary"]["cyber"]["question_count"], 48)
+        self.assertEqual(cyber_entry["summary"]["cyber"]["cases"][0]["id"], "cybermetric")
+
+    def test_unpublished_catalog_runs_keeps_latest_model_protocol_missing_from_remote(self) -> None:
+        from backend import benchmark_catalog
+
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "catalog.db"
+            db.initialize()
+            now = "2026-01-01T00:00:00Z"
+            later = "2026-02-01T00:00:00Z"
+            env_id = "env-catalog"
+            db.execute(
+                """
+                INSERT INTO benchmark_environments(id,environment_hash,hardware_json,software_json,created_at)
+                VALUES(?,?,?,?,?)
+                """,
+                (env_id, "c" * 64, json.dumps({"gpu_name": "NVIDIA GB10"}), "{}", now),
+            )
+            model_id = "model-catalog"
+            artifact = "b" * 64
+            db.execute(
+                """
+                INSERT INTO benchmark_models(
+                    id,source,source_id,revision,filename,artifact_hash,artifact_size,
+                    quantization,architecture,metadata_json,card_text,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    model_id, "huggingface", "org/model", "main", "model.gguf", artifact,
+                    1000, "Q4_K_M", "qwen", "{}", "", now,
+                ),
+            )
+            run_new = "run-new-0001-aaaa-bbbb-cccccccccccc"
+            run_old = "run-old-0001-aaaa-bbbb-cccccccccccc"
+            cyber_run = "run-cyber-0001-aaaa-bbbb-cccccccccc"
+            for run_id, protocol_id, completed, score, algorithm in (
+                (run_old, main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID, now, 80.0, "tool-call-quality-v1"),
+                (run_new, main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID, later, 80.0, "tool-call-quality-v1"),
+                (cyber_run, main_module.CYBER_BENCHMARK_PROTOCOL_ID, later, 70.0, "cyber-knowledge-mean-v3"),
+            ):
+                job_id = db.create_job("benchmark.run", f"target:{run_id}")
+                db.update_job(job_id, "completed", 100, "Benchmark válido")
+                db.execute(
+                    """
+                    INSERT INTO benchmark_runs(
+                        id,job_id,protocol_id,model_id,environment_id,target,runtime_hash,
+                        runtime_json,score_algorithm,score,status,valid,summary_json,
+                        created_at,started_at,completed_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        run_id, job_id, protocol_id, model_id, env_id, f"target:{run_id}",
+                        "d" * 64, "{}", algorithm, score, "completed", 1,
+                        json.dumps({"score": score}), completed, completed, completed,
+                    ),
+                )
+            candidates = main_module.latest_valid_catalog_run_candidates()
+            self.assertEqual(
+                {(item["artifact_hash"], item["protocol_id"], item["run_id"]) for item in candidates},
+                {
+                    (artifact, main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID, run_new),
+                    (artifact, main_module.CYBER_BENCHMARK_PROTOCOL_ID, cyber_run),
+                },
+            )
+
+            async def fake_coverage():
+                return (
+                    {benchmark_catalog.entry_id(artifact, main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID, run_new)},
+                    {(artifact, main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID)},
+                )
+
+            with patch.object(main_module, "remote_catalog_coverage", new=fake_coverage):
+                coverage = asyncio.run(main_module.unpublished_catalog_runs())
+            self.assertEqual(coverage["missing_count"], 1)
+            self.assertEqual(coverage["missing"][0]["run_id"], cyber_run)
+            self.assertEqual(coverage["published_count"], 1)
+        db.path = original_path
 
     def test_report_publication_requires_confirmation_configuration_and_only_talks_to_github(self) -> None:
         requests: list[httpx.Request] = []
@@ -5912,6 +6139,42 @@ class BenchmarkTests(unittest.TestCase):
             + dimensions["reliability"] * 0.15
         ) / 0.80
         self.assertAlmostEqual(summary["score"], expected, delta=0.2)
+
+    def test_text_prefill_case_drives_latency_and_skips_throughput(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "prefill.db"
+            db.initialize()
+            self.seed_benchmark_run(db)
+            db.execute("DELETE FROM benchmark_samples WHERE run_id='run-test'")
+            self.insert_sample("run-test", "interactive", 1, 80)
+            self.insert_sample("run-test", "throughput", 1, 80)
+            self.insert_sample("run-test", "code", 1, 80)
+            # Prefill: slow TTFT, absurd tok/s that must not inflate throughput.
+            db.execute(
+                """
+                INSERT INTO benchmark_samples(
+                    run_id,case_id,phase,repetition,started_at,ttft_ms,total_ms,
+                    prompt_tokens,output_tokens,output_tps,chars_per_second,
+                    output_chars,output_hash,native_metrics_json,valid,error
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    "run-test", "prefill", "measured", 1,
+                    datetime.now(timezone.utc).isoformat(), 4000, 4100, 4500, 8, 500, 40,
+                    16, "a" * 64, "{}", 1, "",
+                ),
+            )
+            summary = main_module.benchmark_summary("run-test")
+        db.path = original_path
+        self.assertEqual(summary["score_algorithm"], main_module.ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM)
+        self.assertEqual(summary["ttft_ms"]["prefill_p50"], 4000)
+        self.assertEqual(summary["cases"]["prefill"]["ttft_ms_p50"], 4000)
+        self.assertIsNone(summary["cases"]["prefill"]["output_tokens_per_second_mean"])
+        self.assertEqual(summary["output_tokens_per_second"]["mean"], 80)
+        self.assertLess(summary["score_dimensions"]["latency"], 55)
+        self.assertIn("prefill", main_module.BENCHMARK_PROTOCOL_V2["cases"][-1]["id"])
+        self.assertGreater(len(main_module.BENCHMARK_PROTOCOL_V2["cases"][-1]["prompt"]), 10_000)
 
     def test_openai_stream_separates_reasoning_and_records_finish_reason(self) -> None:
         events = [
@@ -8974,6 +9237,20 @@ class ProfileApiTests(unittest.TestCase):
             model = {"model_repo": "org/model-GGUF", "model_filename": "model-Q4_K_M.gguf"}
             self.assertTrue(main_module.benchmark_failure_blames_model("RuntimeError: exiting due to model loading error", False))
             self.assertFalse(main_module.benchmark_failure_blames_model("RuntimeError: No hay puertos locales libres", True))
+            self.assertTrue(main_module.benchmark_should_mark_model_health("model loading error", launching=False))
+            self.assertFalse(main_module.benchmark_should_mark_model_health(
+                "Una o más muestras no fueron válidas: Omitido: el modelo agotó el presupuesto de tokens en un caso anterior",
+                launching=False,
+            ))
+            self.assertFalse(main_module.benchmark_should_mark_model_health(
+                "Una o más muestras no fueron válidas: RuntimeError: tool-eval-bench agotó el tiempo del protocolo",
+                launching=False,
+            ))
+            self.assertFalse(main_module.benchmark_should_mark_model_health(
+                "El modelo cortó por límite de tokens en el 80 % de las respuestas",
+                launching=False,
+            ))
+            self.assertFalse(main_module.benchmark_should_mark_model_health("Contaminación: otro perfil", launching=True))
             self.assertEqual(main_module.mark_model_health_from_benchmark(model, "model loading error", "job"), "defective")
             self.assertEqual(main_module.mark_model_health_from_benchmark(model, "tensor data is not within the file bounds", "job"), "incomplete")
             self.assertEqual(main_module.model_health_marks()["org/model-gguf"]["status"], "incomplete")
@@ -11162,6 +11439,48 @@ class ComfyUIImageModelTests(unittest.TestCase):
             )
         self.assertEqual(refused.exception.status_code, 400)
 
+    def test_uncensored_omni_edits_an_attached_reference_image(self) -> None:
+        choice = main_module.comfyui_image_choice("qwen-image-uncensored")
+        self.assertEqual(choice["image_workflow"], "qwen-image-2.1-uncensored-edit-api.json")
+        report = {item["id"]: item for item in main_module.comfyui_models_report("image")["models"]}
+        self.assertTrue(report["qwen-image-uncensored"]["reference"])
+        self.assertFalse(report["qwen-image-uncensored"]["image_to_video"])
+        edit = main_module.comfyui_workflow(
+            "image-generation",
+            "make the jacket red",
+            seed=11,
+            width=768,
+            height=1024,
+            spec={"workflow": choice["workflow"], "image_workflow": choice["image_workflow"]},
+            image_name="mydgx-edit-1.png",
+            image_portrait=True,
+        )
+        self.assertEqual(edit["2"]["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(edit["7"]["inputs"]["image"], "mydgx-edit-1.png")
+        self.assertEqual(edit["8"]["inputs"]["prompt"], "make the jacket red")
+        self.assertEqual(edit["8"]["inputs"]["images.image_1"], ["7", 0])
+        self.assertEqual(edit["8"]["inputs"]["vae"], ["6", 0])
+        self.assertEqual(edit["10"]["inputs"]["seed"], 11)
+        self.assertEqual(edit["10"]["inputs"]["latent_image"], ["9", 0])
+        for node_id in ("4", "9"):
+            self.assertEqual((edit[node_id]["inputs"]["width"], edit[node_id]["inputs"]["height"]), (768, 1024))
+        self.assertEqual(main_module.comfyui_edit_canvas(1920, 1080), (1376, 768))
+        self.assertEqual(main_module.comfyui_edit_canvas(1080, 1920), (768, 1376))
+        main_module.load_comfyui_spec_workflow(choice["image_workflow"], image=True)
+        text_only = main_module.comfyui_workflow(
+            "image-generation", "a poster",
+            spec={"workflow": choice["workflow"], "image_workflow": choice["image_workflow"]},
+        )
+        self.assertFalse(main_module.comfyui_titled_nodes(text_only, "image"))
+        with self.assertRaises(HTTPException) as refused:
+            main_module.comfyui_workflow(
+                "image-generation", "edit",
+                spec={"workflow": "qwen-image-2.1-turbo-api.json"},
+                image_name="x.png",
+            )
+        self.assertEqual(refused.exception.status_code, 400)
+        self.assertIn("referencias", refused.exception.detail)
+
     def test_image_dimensions_follow_the_exif_rotation_comfyui_applies(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (640).to_bytes(4, "big") + (480).to_bytes(4, "big")
         self.assertEqual(main_module.image_dimensions(png, "image/png"), (640, 480))
@@ -11622,14 +11941,38 @@ class ComfyUIImageModelTests(unittest.TestCase):
         ):
             config = TestClient(main_module.app).get("/api/gateway/config").json()
         names = {model["alias"]: model["full_name"] for model in config["models"]}
-        self.assertEqual(names, {
-            "comfyui-image": "FLUX.1 Schnell FP8",
-            "comfyui-video": "LTX-2.5 Distilled",
-            "mydgx-stt": "large-v3-turbo",
-        })
+        self.assertEqual(names["comfyui-image"], "FLUX.1 Schnell FP8")
+        self.assertEqual(names["comfyui-video"], "LTX-2.5 Distilled")
+        self.assertEqual(names["comfyui-image:flux1-schnell"], "FLUX.1 Schnell FP8")
+        self.assertEqual(names["comfyui-video:ltx-2.5"], "LTX-2.5 Distilled")
+        self.assertEqual(names["mydgx-stt"], "large-v3-turbo")
         with patch.object(gateway_module, "loaded_routes", new=AsyncMock(side_effect=HTTPException(503))):
             config = TestClient(main_module.app).get("/api/gateway/config").json()
         self.assertEqual(config["models"], [])
+
+    def test_installed_workflows_are_published_as_gateway_tools(self) -> None:
+        self.install_video("minimax-h3-10eros")
+        self.install_video("minimax-h3-10eros-ref2va")
+        self.install_video("ltx-2.5")
+        main_module.save_preference(main_module.COMFYUI_VIDEO_MODEL_KEY, "ltx-2.5")
+        routes = main_module.managed_comfyui_models()
+        self.assertEqual(routes["comfyui-video"]["model_ref"], "ltx-2.5")
+        ref_alias = "comfyui-video:minimax-h3-10eros-ref2va"
+        self.assertIn(ref_alias, routes)
+        ref = routes[ref_alias]
+        self.assertEqual(ref["model_alias"], ref_alias)
+        self.assertEqual(ref["comfyui"]["workflow"], "minimax-h3-10eros-ref2va-t2v-api.json")
+        self.assertEqual(ref["comfyui"]["image_workflow"], "minimax-h3-10eros-ref2va-i2v-api.json")
+        self.assertEqual(ref["input_modalities"], ["text", "image"])
+        self.assertEqual(main_module.active_model_by_alias(ref_alias)["comfyui"]["workflow"], ref["comfyui"]["workflow"])
+        report = main_module.comfyui_models_report("video")
+        by_id = {model["id"]: model for model in report["models"]}
+        self.assertEqual(by_id["minimax-h3-10eros-ref2va"]["alias"], ref_alias)
+        self.assertTrue(by_id["minimax-h3-10eros-ref2va"]["reference"])
+        self.assertTrue(by_id["minimax-h3-10eros"]["image_to_video"])
+        self.assertFalse(by_id["minimax-h3-10eros"]["reference"])
+        self.assertTrue(by_id["ltx-2.5"]["image_to_video"])
+        self.assertFalse(by_id["ltx-2.5"]["reference"])
 
 
 class ComfyUIRecipeTests(unittest.TestCase):
@@ -12024,6 +12367,10 @@ class GatewayTests(unittest.TestCase):
             "api_protocol": "comfyui",
             "task": "image-generation",
         }
+        generate = AsyncMock(return_value={
+            "content_type": "image/png",
+            "data_base64": "iVBORw0KGgo=",
+        })
         with (
             patch(
                 "backend.gateway.loaded_routes",
@@ -12031,10 +12378,7 @@ class GatewayTests(unittest.TestCase):
             ),
             patch(
                 "backend.gateway.execute_multimodal_request",
-                new=AsyncMock(return_value={
-                    "content_type": "image/png",
-                    "data_base64": "iVBORw0KGgo=",
-                }),
+                new=generate,
             ),
             TestClient(gateway_app) as gateway,
         ):
@@ -12046,6 +12390,8 @@ class GatewayTests(unittest.TestCase):
             })
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"][0]["b64_json"], "iVBORw0KGgo=")
+        self.assertFalse(generate.await_args.kwargs.get("persist_output", True))
+        self.assertFalse(generate.await_args.kwargs.get("keep_comfyui_output", True))
 
     def test_chatting_with_the_comfyui_image_model_draws_the_prompt(self) -> None:
         model = {
@@ -12056,7 +12402,14 @@ class GatewayTests(unittest.TestCase):
             "api_protocol": "comfyui",
             "task": "image-generation",
         }
-        generate = AsyncMock(return_value={"content_type": "image/png", "data_base64": "iVBORw0KGgo="})
+        async def generate(
+            request: Any, *, persist_output: bool = True, keep_comfyui_output: bool = False,
+        ) -> dict[str, Any]:
+            self.assertFalse(persist_output)
+            self.assertFalse(keep_comfyui_output)
+            return {"content_type": "image/png", "data_base64": "iVBORw0KGgo="}
+
+        generate = AsyncMock(side_effect=generate)
         with (
             patch(
                 "backend.gateway.loaded_routes",
@@ -12095,6 +12448,78 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(title.json()["choices"][0]["message"]["content"], "{}")
         self.assertEqual(empty.status_code, 400)
         self.assertFalse(supports_endpoint(model, "/v1/chat/completions"))
+
+    def test_an_image_attached_in_the_image_chat_runs_the_edit_workflow(self) -> None:
+        model = {
+            "id": "comfyui-image", "name": "ComfyUI · Qwen Omni", "engine": "comfyui",
+            "model_ref": "qwen-image-uncensored", "model_alias": "comfyui-image",
+            "api_protocol": "comfyui", "task": "image-generation",
+            "comfyui": {
+                "workflow": "qwen-image-2.1-uncensored-turbo-api.json",
+                "image_workflow": "qwen-image-2.1-uncensored-edit-api.json",
+            },
+        }
+        plain = {
+            "id": "comfyui-image", "engine": "comfyui", "model_ref": "flux", "model_alias": "comfyui-image",
+            "api_protocol": "comfyui", "task": "image-generation",
+            "comfyui": {"workflow": "flux3-klein-api.json", "image_workflow": ""},
+        }
+        image = "data:image/png;base64,iVBORw0KGgo="
+        generate = AsyncMock(return_value={"content_type": "image/png", "data_base64": "iVBORw0KGgo="})
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-image": model}))),
+            patch("backend.gateway.execute_multimodal_request", new=generate),
+            TestClient(gateway_app) as gateway,
+        ):
+            edited = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-image",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "make the jacket red"},
+                    {"type": "image_url", "image_url": {"url": image}},
+                ]}],
+            })
+            only_image = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-image",
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image}}]}],
+            })
+            generations = gateway.post("/v1/images/generations", json={
+                "model": "comfyui-image", "prompt": "soften the light", "image": image, "n": 1,
+            })
+            remote = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-image",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "edit"}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                ]}],
+            })
+        self.assertEqual(edited.status_code, 200, edited.text[:300])
+        self.assertIn("data:image/png;base64,", edited.json()["choices"][0]["message"]["content"])
+        requests = [call.args[0] for call in generate.await_args_list]
+        self.assertEqual((requests[0].prompt, requests[0].data_url), ("make the jacket red", image))
+        self.assertEqual((requests[1].prompt, requests[1].data_url), (gateway_module.CHAT_EDIT_PROMPT, image))
+        self.assertEqual(generations.status_code, 200)
+        self.assertEqual((requests[2].prompt, requests[2].data_url), ("soften the light", image))
+        self.assertEqual(remote.status_code, 400)
+        self.assertEqual(remote.json()["error"]["code"], "image_url_unsupported")
+        generate.reset_mock()
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-image": plain}))),
+            patch("backend.gateway.execute_multimodal_request", new=generate),
+            TestClient(gateway_app) as gateway,
+        ):
+            refused = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-image",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "edit"}, {"type": "image_url", "image_url": {"url": image}},
+                ]}],
+            })
+            refused_api = gateway.post("/v1/images/generations", json={
+                "model": "comfyui-image", "prompt": "edit", "image": image, "n": 1,
+            })
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(refused.json()["error"]["code"], "capability_not_supported")
+        self.assertEqual(refused_api.status_code, 400)
+        self.assertEqual(refused_api.json()["error"]["code"], "capability_not_supported")
+        self.assertFalse(generate.await_args_list)
 
     def test_chatting_with_the_comfyui_video_model_plays_the_clip_in_the_reply(self) -> None:
         model = {
@@ -13829,6 +14254,65 @@ class ReviewRegressionTests(unittest.TestCase):
                     listed = asyncio.run(main_module.models())["huggingface"][0]
                 self.assertEqual(listed["profile_starts"], [{"id": recipe["id"], "name": recipe["name"]}])
                 self.assertFalse(listed["loaded"])
+                self.assertIsNone(listed.get("profile_running"))
+        finally:
+            db.path = original_path
+
+    def test_vllm_model_offers_profile_start_and_stop_from_models(self) -> None:
+        original_path = db.path
+        repo = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+        profile = {
+            "id": "nemotron-profile",
+            "name": "Nemotron",
+            "engine": "vllm",
+            "model_repo": repo,
+            "model_ref": "nemotron-3.5-super-vl",
+            "enabled": True,
+        }
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "vllm-models.db"
+                db.initialize()
+                now = main_module.utc_now()
+                db.execute(
+                    """
+                    INSERT INTO profiles(id,name,engine,model_ref,model_repo,port,context_size,gpu_layers,
+                        threads,batch_size,temperature,top_p,repeat_penalty,created_at,updated_at)
+                    VALUES('nemotron-profile','Nemotron','vllm','nemotron-3.5-super-vl',?,8000,32768,-1,
+                        1,512,0.6,0.95,1.0,?,?)
+                    """,
+                    (repo, now, now),
+                )
+                hf = [{"repo_id": repo, "quantizations": ["NVFP4"], "formats": ["safetensors"]}]
+                with (
+                    patch("backend.main.ollama_payload", new=AsyncMock(side_effect=HTTPException(status_code=503))),
+                    patch("backend.main.resolved_assistant_reference", new=AsyncMock(return_value=None)),
+                    patch("backend.main.local_hf_models", return_value=hf),
+                    patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())),
+                    patch("backend.main.running_profiles", return_value=[]),
+                ):
+                    idle = asyncio.run(main_module.models())["huggingface"][0]
+                self.assertEqual(idle["profile_starts"], [{"id": "nemotron-profile", "name": "Nemotron"}])
+                self.assertFalse(idle["loaded"])
+                self.assertIsNone(idle.get("profile_running"))
+                with (
+                    patch("backend.main.ollama_payload", new=AsyncMock(side_effect=HTTPException(status_code=503))),
+                    patch("backend.main.resolved_assistant_reference", new=AsyncMock(return_value=None)),
+                    patch("backend.main.local_hf_models", return_value=hf),
+                    patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())),
+                    patch("backend.main.running_profiles", return_value=[profile]),
+                    patch("backend.main.running_profile_models", return_value=[{
+                        "id": "primary",
+                        "enabled": True,
+                        "engine": "vllm",
+                        "model_repo": repo,
+                        "model_ref": "nemotron-3.5-super-vl",
+                    }]),
+                ):
+                    live = asyncio.run(main_module.models())["huggingface"][0]
+                self.assertTrue(live["loaded"])
+                self.assertEqual(live["profile_running"], {"id": "nemotron-profile", "name": "Nemotron"})
+                self.assertIn("Nemotron", live["loaded_by"])
         finally:
             db.path = original_path
 
@@ -15245,6 +15729,42 @@ class PrivacyPurgeTests(unittest.TestCase):
         self.assertTrue((data / "uploads" / "manual.pdf").exists())
         with closing(sqlite3.connect(data / "webui.db")) as connection:
             self.assertEqual([row[0] for row in connection.execute("SELECT id FROM file")], ["f2"])
+
+    def test_openwebui_orphan_cleanup_drops_dead_chat_file_rows_and_id_prefixed_uploads(self) -> None:
+        """OWUI deletes chat rows but often leaves chat_file + uploads/{id}_name with an empty path."""
+        self.make_webui()
+        data = self.webui / "data"
+        beach = self.write(data / "uploads" / "deadchat_GCmOFHG.jpeg", "beach")
+        generated = self.write(data / "uploads" / "deadchat_generated-image.png", "gen")
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            connection.execute("ALTER TABLE file ADD COLUMN filename TEXT")
+            connection.execute("ALTER TABLE file ADD COLUMN created_at INTEGER")
+            connection.executemany(
+                "INSERT INTO file(id, path, filename, created_at) VALUES (?,?,?,?)",
+                [
+                    ("deadchat", "", "GCmOFHG.jpeg", 1),
+                    ("also-dead", "", "generated-image.png", 1),
+                ],
+            )
+            # chat gone, but chat_file still points at the deleted chat id
+            connection.execute("DELETE FROM chat")
+            connection.executemany(
+                "INSERT INTO chat_file VALUES (?,?,?)",
+                [("x", "missing-chat", "deadchat"), ("y", "missing-chat", "also-dead")],
+            )
+            connection.commit()
+        # Rename second file to the conventional id prefix Open WebUI uses.
+        also = data / "uploads" / "also-dead_generated-image.png"
+        generated.rename(also)
+        cleaned = main_module.cleanup_openwebui_orphan_uploads(grace_seconds=0)
+        self.assertGreaterEqual(cleaned["files"], 2)
+        self.assertGreaterEqual(cleaned["dangling_chat_files"], 2)
+        self.assertFalse(beach.exists())
+        self.assertFalse(also.exists())
+        self.assertTrue((data / "uploads" / "manual.pdf").exists())
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            self.assertEqual([row[0] for row in connection.execute("SELECT id FROM file")], ["f2"])
+            self.assertEqual(connection.execute("SELECT count(*) FROM chat_file").fetchone()[0], 0)
 
     def test_privileged_purges_only_call_the_repair_script_modes_allowed_by_sudoers(self) -> None:
         ok = subprocess.CompletedProcess([], 0, "", "")

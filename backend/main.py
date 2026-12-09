@@ -362,6 +362,14 @@ def generated_vision_fixture() -> bytes:
 
 BENCHMARK_PROTOCOL_ID = "mydgx-text-generation-v1"
 BENCHMARK_SCORE_ALGORITHM = "spark-text-v2"
+TEXT_BENCHMARK_PREFILL_FIXTURE = ROOT / "backend" / "fixtures" / "benchmarks" / "prefill-document.txt"
+
+
+def text_benchmark_prefill_prompt() -> str:
+    """Fixed ~4.5k-token document used only to stress cold TTFT under real context."""
+    return TEXT_BENCHMARK_PREFILL_FIXTURE.read_text(encoding="utf-8").strip() + "\n"
+
+
 BENCHMARK_PROTOCOL: dict[str, Any] = {
     "id": BENCHMARK_PROTOCOL_ID,
     "version": 1,
@@ -406,6 +414,26 @@ BENCHMARK_PROTOCOL: dict[str, Any] = {
         },
     ],
 }
+BENCHMARK_PROTOCOL_ID_V2 = "mydgx-text-generation-v2"
+BENCHMARK_SCORE_ALGORITHM_V2 = "spark-text-v3"
+BENCHMARK_PROTOCOL_V2: dict[str, Any] = {
+    **BENCHMARK_PROTOCOL,
+    "id": BENCHMARK_PROTOCOL_ID_V2,
+    "version": 2,
+    "name": "MyDGX Text Generation v2",
+    "cases": [
+        *BENCHMARK_PROTOCOL["cases"],
+        {
+            "id": "prefill",
+            "name": "Prefill medio (TTFT en frío)",
+            "max_tokens": 16,
+            "prompt": text_benchmark_prefill_prompt(),
+        },
+    ],
+}
+# New text runs use v2 (prefill TTFT); v1 stays immutable in the published registry.
+ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID = BENCHMARK_PROTOCOL_ID_V2
+ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM = BENCHMARK_SCORE_ALGORITHM_V2
 ASR_BENCHMARK_PROTOCOL_ID = "mydgx-asr-v1"
 ASR_BENCHMARK_SCORE_ALGORITHM = "asr-quality-v1"
 ASR_BENCHMARK_PROTOCOL: dict[str, Any] = {
@@ -664,14 +692,16 @@ TTS_BENCHMARK_PROTOCOL: dict[str, Any] = {
         },
     ],
 }
-TOOL_CALLING_BENCHMARK_PROTOCOL_ID = "mydgx-tool-calling-v2"
+TOOL_CALLING_BENCHMARK_PROTOCOL_ID = "mydgx-tool-calling-v3"
 TOOL_CALLING_BENCHMARK_SCORE_ALGORITHM = "tool-call-quality-v1"
+# Held-out YAML pack shipped with MyDGX: vulnerability finding with mocked tools.
+TOOL_EVAL_VULN_FINDING_PACK = ROOT / "backend" / "fixtures" / "tool-eval" / "vuln-finding"
 TOOL_CALLING_BENCHMARK_PROTOCOL: dict[str, Any] = {
     "id": TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
-    "version": 2,
-    "name": "MyDGX Tool Calling v2",
+    "version": 3,
+    "name": "MyDGX Código v3",
     "modality": "tool-calling",
-    # One sample is the short suite; tool-eval-bench warms the runtime up itself.
+    # One sample is the short suite plus the MyDGX vuln-finding pack.
     "warmups": 0,
     "max_repetitions": 1,
     "runner": {
@@ -688,15 +718,16 @@ TOOL_CALLING_BENCHMARK_PROTOCOL: dict[str, Any] = {
         "parallel": 1,
         "reference_date": "2026-03-20",
     },
-    # Core 15 (--short): tool selection, args, multi-step, recovery and safety.
-    # Enough to judge agent readiness without the full 69-scenario wall clock.
+    # Core 15 (--short) plus 4 MyDGX vuln-finding scenarios (--scenario-pack).
+    # Agent readiness for coding tools, plus search→read→CWE without exfiltration.
     "cases": [
         {
-            "id": "short",
-            "name": "Suite corta de herramientas",
+            "id": "short-plus-vuln",
+            "name": "Código · tool-eval + vuln finding",
             "scenario_selector": "short",
-            "scenario_count": 15,
-            "timeout_seconds": 1800,
+            "scenario_pack": "vuln-finding",
+            "scenario_count": 19,
+            "timeout_seconds": 2100,
         },
     ],
 }
@@ -1242,9 +1273,12 @@ OPTIONAL_BENCHMARK_PROTOCOLS = {
 }
 # A vision model is still a chat model; the optional protocols only send text.
 OPTIONAL_BENCHMARK_TASKS = frozenset({"chat", "vision"})
-OPTIONAL_BENCHMARK_BASE_PROTOCOLS = frozenset({BENCHMARK_PROTOCOL_ID, VISION_BENCHMARK_PROTOCOL_ID})
+OPTIONAL_BENCHMARK_BASE_PROTOCOLS = frozenset({
+    BENCHMARK_PROTOCOL_ID, BENCHMARK_PROTOCOL_ID_V2, VISION_BENCHMARK_PROTOCOL_ID,
+})
 BENCHMARK_PROTOCOLS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_PROTOCOL,
+    BENCHMARK_PROTOCOL_ID_V2: BENCHMARK_PROTOCOL_V2,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_PROTOCOL,
     IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID: IMAGE_BENCHMARK_LEGACY_PROTOCOL,
     IMAGE_BENCHMARK_PROTOCOL_ID: IMAGE_BENCHMARK_PROTOCOL,
@@ -1266,6 +1300,7 @@ BENCHMARK_PROTOCOLS = {
 }
 BENCHMARK_SCORE_ALGORITHMS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_SCORE_ALGORITHM,
+    BENCHMARK_PROTOCOL_ID_V2: BENCHMARK_SCORE_ALGORITHM_V2,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_SCORE_ALGORITHM,
     IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID: IMAGE_BENCHMARK_LEGACY_SCORE_ALGORITHM,
     IMAGE_BENCHMARK_PROTOCOL_ID: IMAGE_BENCHMARK_SCORE_ALGORITHM,
@@ -4731,6 +4766,7 @@ SEED_DISMISSED_KEY = "profiles.seed_dismissed"
 RECIPES_PATH = ROOT / "config" / "recipes.json"
 RECIPE_ONLY_KEYS = ("id", "description", "memory_gib", "version", "changelog", "categories")
 PROFILE_ONLY_ENGINES = frozenset({"privacy-filter"})
+PROFILE_START_ENGINES = PROFILE_ONLY_ENGINES | {"vllm"}
 RECIPE_CATEGORIES = ("text", "code", "vision", "embeddings", "image", "video", "audio", "privacy")
 
 
@@ -10673,11 +10709,21 @@ async def models() -> dict[str, Any]:
     }
     profile_starters: dict[str, list[dict[str, str]]] = {}
     for row in db.rows("SELECT * FROM profiles ORDER BY name"):
+        if row["id"] in MANAGED_PROFILES:
+            continue
         for model in profile_models(row):
-            if model.get("engine") in PROFILE_ONLY_ENGINES and model.get("enabled", True):
+            if model.get("engine") in PROFILE_START_ENGINES and model.get("enabled", True):
                 repo = str(model.get("model_repo") or model.get("model_ref") or "").casefold()
                 if repo and not any(item["id"] == row["id"] for item in profile_starters.get(repo, [])):
                     profile_starters.setdefault(repo, []).append({"id": row["id"], "name": row["name"]})
+    profile_owners: dict[str, list[dict[str, str]]] = {}
+    for profile, loaded_model in loaded_profile_models:
+        if profile["id"] in MANAGED_PROFILES:
+            continue
+        identity = model_identity(loaded_model)
+        entries = profile_owners.setdefault(identity, [])
+        if not any(item["id"] == profile["id"] for item in entries):
+            entries.append({"id": profile["id"], "name": str(profile["name"])})
     assistant_reference = await resolved_assistant_reference(
         installed_names,
         loaded_profile_models,
@@ -10701,6 +10747,8 @@ async def models() -> dict[str, Any]:
         model["quick"] = identity in quick
         model["loaded"] = name.casefold() in running_names or identity in owners
         model["loaded_by"] = owners.get(identity) or (["Ollama"] if model["loaded"] else [])
+        running_owner = profile_owners.get(identity) or []
+        model["profile_running"] = running_owner[0] if running_owner else None
         model["assistant"] = bool(
             assistant_reference and assistant_reference.casefold() == name.casefold()
         )
@@ -10737,6 +10785,8 @@ async def models() -> dict[str, Any]:
         model["loaded"] = bool(loaded_by)
         model["loaded_by"] = loaded_by
         model["profile_starts"] = profile_starters.get(model["repo_id"].casefold(), [])
+        running_owner = profile_owners.get(identity) or []
+        model["profile_running"] = running_owner[0] if running_owner else None
         model["assistant"] = bool(
             assistant_hf_repo and model["repo_id"].casefold() == assistant_hf_repo
         )
@@ -11182,9 +11232,26 @@ def mark_model_health_from_benchmark(model: dict[str, Any], reason: str, job_id:
 
 
 def benchmark_failure_blames_model(message: str, launching: bool) -> bool:
+    """True only when the GGUF/weights look broken — not for slow/weak models or suite timeouts."""
     if MODEL_LOAD_FAILURE_PATTERN.search(message):
         return True
     return launching and not re.search(r"(?i)memoria|memory|puerto|port|cancel|aislamiento|isolation", message)
+
+
+def benchmark_should_mark_model_health(reason: str, *, launching: bool = False) -> bool:
+    """Gate DEFECTUOSO/INCOMPLETO marks: load/corruption only, never protocol or capability noise."""
+    text = reason or ""
+    if "Contaminación" in text:
+        return False
+    if re.search(
+        r"(?i)agot[oó]\s+el\s+tiempo\s+del\s+protocolo|"
+        r"presupuesto\s+de\s+tokens|"
+        r"cort[oó]\s+por\s+l[ií]mite\s+de\s+tokens|"
+        r"Omitido:",
+        text,
+    ):
+        return False
+    return benchmark_failure_blames_model(text, launching)
 
 
 def hf_is_uncensored(repo_id: str, tags: list[str]) -> bool:
@@ -12777,11 +12844,13 @@ async def release_comfyui_memory() -> dict[str, Any]:
 def comfyui_models_report(kind: str) -> dict[str, Any]:
     catalog = comfyui_model_catalog(kind)
     active = selected_comfyui_model_choice(kind)
+    managed = comfyui_managed_alias(kind)
     return {
         "enabled": managed_comfyui_enabled(),
         "default": catalog["default"],
         "selected": preference_value(COMFYUI_MODEL_KINDS[kind][1]) or catalog["default"],
         "active": active["id"],
+        "alias": managed,
         "models": [
             {
                 "id": choice["id"],
@@ -12792,14 +12861,21 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
                 "size_gb": float(choice.get("size_gb") or 0),
                 "seconds": int(choice.get("seconds") or 0),
                 "description": choice.get("description") or {},
-                "installed": comfyui_model_choice_installed(kind, choice),
+                "installed": installed,
                 "downloadable": bool(choice.get("files")),
                 "user": bool(choice.get("user")),
                 "base": str(choice.get("base") or ""),
                 "repo": str((comfyui_diffusion_file(choice) or {}).get("repo") or ""),
                 "steps": choice.get("steps"),
+                "alias": comfyui_choice_tool_alias(kind, str(choice["id"])) if installed else "",
+                "image_to_video": kind == "video" and bool(choice.get("image_workflow")),
+                "reference": (
+                    comfyui_choice_accepts_reference(choice)
+                    or (kind == "image" and bool(choice.get("image_workflow")))
+                ),
             }
             for choice in catalog["models"]
+            for installed in [comfyui_model_choice_installed(kind, choice)]
         ],
         "bases": [
             {"id": choice["id"], "name": choice.get("name") or choice["id"], "steps": comfyui_base_steps(choice)}
@@ -16589,7 +16665,11 @@ async def model_import_smoke_test(job_id: str, result: dict[str, Any]) -> dict[s
             "status": "queued" if queued else "skipped",
             "message": "Había otro benchmark en marcha; la prueba se ejecutará después, en Benchmarks",
         }
-    protocol = VISION_BENCHMARK_PROTOCOL_ID if result["launch"]["mmproj_filename"] else BENCHMARK_PROTOCOL_ID
+    protocol = (
+        VISION_BENCHMARK_PROTOCOL_ID
+        if result["launch"]["mmproj_filename"]
+        else ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID
+    )
     run_id = str(uuid.uuid4())
     benchmark_job = db.create_job("benchmark.run", target)
     result["test"] = {"status": "running", "job_id": benchmark_job, "run_id": run_id}
@@ -19812,27 +19892,75 @@ def selected_comfyui_image_choice() -> dict[str, Any]:
     return selected_comfyui_model_choice("image")
 
 
-def managed_comfyui_model(alias: str) -> dict[str, Any]:
-    model = dict(COMFYUI_MANAGED_MODELS[alias])
-    kind = "image" if alias == "comfyui-image" else "video"
-    choice = selected_comfyui_model_choice(kind)
+def comfyui_managed_alias(kind: str) -> str:
+    return COMFYUI_MODEL_KINDS[kind][2]
+
+
+def comfyui_choice_tool_alias(kind: str, choice_id: str) -> str:
+    """Gateway / Open WebUI id for an installed catalog workflow (for example comfyui-video:minimax-h3-10eros-ref2va)."""
+    return f"{comfyui_managed_alias(kind)}:{choice_id}"
+
+
+def comfyui_choice_accepts_reference(choice: dict[str, Any]) -> bool:
+    workflow = str(choice.get("image_workflow") or "")
+    return bool(workflow and comfyui_image_workflow_accepts_scene(workflow))
+
+
+def managed_comfyui_choice_model(kind: str, choice: dict[str, Any], *, alias: str) -> dict[str, Any]:
+    """A ComfyUI route for one catalog or user choice; alias is comfyui-image/video or comfyui-*:choice-id."""
+    managed = comfyui_managed_alias(kind)
+    model = dict(COMFYUI_MANAGED_MODELS[managed])
+    image_workflow = str(choice.get("image_workflow") or "")
+    model.update({
+        "id": managed if alias == managed else f"{managed}-{choice['id']}",
+        "name": f"ComfyUI · {choice.get('name') or choice['id']}",
+        "model_ref": str(choice.get("id") or managed),
+        "model_alias": alias,
+    })
     if choice.get("workflow"):
-        model.update({
-            "name": f"ComfyUI · {choice['name']}",
-            "model_ref": choice["id"],
-            "comfyui": {
-                "workflow": choice["workflow"],
-                "image_workflow": choice.get("image_workflow") or "",
-                "files": choice.get("files") or [],
-            },
-        })
-        if choice.get("image_workflow"):
+        model["comfyui"] = {
+            "workflow": choice["workflow"],
+            "image_workflow": image_workflow,
+            "files": choice.get("files") or [],
+        }
+        if image_workflow:
             model["input_modalities"] = ["text", "image"]
     return model
 
 
+def managed_comfyui_catalog_model(alias: str) -> dict[str, Any] | None:
+    """Resolve comfyui-image:choice or comfyui-video:choice when that workflow is installed."""
+    for kind in COMFYUI_MODEL_KINDS:
+        managed = comfyui_managed_alias(kind)
+        prefix = f"{managed}:"
+        if not alias.startswith(prefix):
+            continue
+        choice = comfyui_model_choice(kind, alias[len(prefix):])
+        if choice and comfyui_model_choice_installed(kind, choice):
+            return managed_comfyui_choice_model(kind, choice, alias=alias)
+    return None
+
+
+def managed_comfyui_model(alias: str) -> dict[str, Any]:
+    if alias not in COMFYUI_MANAGED_MODELS:
+        raise KeyError(alias)
+    kind = "image" if alias == "comfyui-image" else "video"
+    return managed_comfyui_choice_model(kind, selected_comfyui_model_choice(kind), alias=alias)
+
+
 def managed_comfyui_models() -> dict[str, dict[str, Any]]:
-    return {alias: managed_comfyui_model(alias) for alias in COMFYUI_MANAGED_MODELS}
+    """Default comfyui-image/video plus every installed catalog workflow as its own tool alias."""
+    routes: dict[str, dict[str, Any]] = {}
+    for kind in COMFYUI_MODEL_KINDS:
+        managed = comfyui_managed_alias(kind)
+        selected = selected_comfyui_model_choice(kind)
+        routes[managed] = managed_comfyui_choice_model(kind, selected, alias=managed)
+        for choice in comfyui_model_catalog(kind)["models"]:
+            if not comfyui_model_choice_installed(kind, choice):
+                continue
+            tool = comfyui_choice_tool_alias(kind, str(choice["id"]))
+            routes[tool] = managed_comfyui_choice_model(kind, choice, alias=tool)
+    return routes
 
 
 VIDEO_BENCHMARK_CATALOG_TARGET_PREFIX = "comfyui-video:"
@@ -19876,7 +20004,11 @@ def managed_image_catalog_benchmark_model(choice: dict[str, Any]) -> dict[str, A
         "id": f"comfyui-image-{choice['id']}",
         "name": f"ComfyUI · {choice.get('name') or choice['id']}",
         "model_ref": str(choice["id"]),
-        "comfyui": {"workflow": workflow_name, "files": choice.get("files") or []},
+        "comfyui": {
+            "workflow": workflow_name,
+            "image_workflow": str(choice.get("image_workflow") or ""),
+            "files": choice.get("files") or [],
+        },
         "model_filename": ", ".join(item["filename"] for item in components),
         "uncensored": comfyui_choice_uncensored(choice),
         "_benchmark_target": f"{IMAGE_BENCHMARK_CATALOG_TARGET_PREFIX}{choice['id']}",
@@ -19924,12 +20056,17 @@ def managed_video_catalog_benchmark_model(choice: dict[str, Any]) -> dict[str, A
         "workflow": {"filename": f"config/comfyui/{workflow_name}", "sha256": workflow_digest},
         "components": components,
     }
+    image_workflow = str(choice.get("image_workflow") or "")
     model = dict(COMFYUI_MANAGED_MODELS["comfyui-video"])
     model.update({
         "id": f"comfyui-video-{choice['id']}",
         "name": f"ComfyUI · {choice.get('name') or choice['id']}",
         "model_ref": str(choice["id"]),
-        "comfyui": {"workflow": workflow_name, "files": choice.get("files") or []},
+        "comfyui": {
+            "workflow": workflow_name,
+            "image_workflow": image_workflow,
+            "files": choice.get("files") or [],
+        },
         "model_filename": ", ".join(item["filename"] for item in components),
         "uncensored": comfyui_choice_uncensored(choice),
         "_benchmark_target": f"{VIDEO_BENCHMARK_CATALOG_TARGET_PREFIX}{choice['id']}",
@@ -19941,6 +20078,8 @@ def managed_video_catalog_benchmark_model(choice: dict[str, Any]) -> dict[str, A
             key: integer_value(output.get(key)) for key in ("width", "height", "frames", "fps")
         },
     })
+    if image_workflow:
+        model["input_modalities"] = ["text", "image"]
     return model
 
 
@@ -20051,6 +20190,14 @@ def portrait_comfyui_canvas(workflow: dict[str, Any]) -> dict[str, Any]:
         if isinstance(width, int) and isinstance(height, int) and width > height:
             inputs["width"], inputs["height"] = height, width
     return workflow
+
+
+def comfyui_edit_canvas(width: int, height: int, *, budget: int = 1024 * 1024) -> tuple[int, int]:
+    """chatrlabs Turbo i2i canvas: about 1 MP, multiples of 32, same aspect as the reference."""
+    ratio = max(0.25, min(4.0, float(width) / float(max(height, 1))))
+    out_w = max(256, 32 * int(round((budget * ratio) ** 0.5 / 32)))
+    out_h = max(256, 32 * int(round((budget / ratio) ** 0.5 / 32)))
+    return out_w, out_h
 
 
 def image_dimensions(content: bytes, mime: str) -> tuple[int, int] | None:
@@ -20168,7 +20315,12 @@ def comfyui_workflow(
     image_portrait: bool = False,
 ) -> dict[str, Any]:
     if image_name and not (spec or {}).get("image_workflow"):
-        raise HTTPException(status_code=400, detail="Este modelo de vídeo no anima imágenes; elige LTX-2.5 o MiniMax H3 en Perfiles")
+        detail = (
+            "Este modelo de imagen no usa referencias; elige Qwen-Image Uncensored Omni en Perfiles"
+            if task == "image-generation"
+            else "Este modelo de vídeo no anima imágenes; elige LTX-2.5 o MiniMax H3 en Perfiles"
+        )
+        raise HTTPException(status_code=400, detail=detail)
     if spec and spec.get("workflow"):
         try:
             workflow = load_comfyui_spec_workflow(
@@ -20350,14 +20502,23 @@ async def execute_managed_comfyui(
 ) -> dict[str, Any]:
     portrait = False
     if image:
-        if task != "video-generation":
-            raise HTTPException(status_code=400, detail="Solo los modelos de vídeo animan una imagen")
+        if task not in {"image-generation", "video-generation"}:
+            raise HTTPException(status_code=400, detail="Solo los modelos de imagen y vídeo aceptan una imagen adjunta")
         if image[0] not in COMFYUI_INPUT_SUFFIXES or not image[1]:
             raise HTTPException(status_code=415, detail="Formato de imagen no permitido; usa PNG, JPEG o WebP")
         if not (spec or {}).get("image_workflow"):
-            raise HTTPException(status_code=400, detail="Este modelo de vídeo no anima imágenes; elige LTX-2.5 o MiniMax H3 en Perfiles")
+            detail = (
+                "Este modelo de imagen no usa referencias; elige Qwen-Image Uncensored Omni en Perfiles"
+                if task == "image-generation"
+                else "Este modelo de vídeo no anima imágenes; elige LTX-2.5 o MiniMax H3 en Perfiles"
+            )
+            raise HTTPException(status_code=400, detail=detail)
         size = image_dimensions(image[1], image[0])
         portrait = bool(size and size[1] > size[0] * 1.1)
+        # Qwen Omni edits break when the sampler canvas is not the reference aspect (fixed 1024²).
+        if task == "image-generation" and size and width is None and height is None:
+            width, height = comfyui_edit_canvas(*size)
+            portrait = False
 
     def build(image_name: str = "", scene_name: str = "") -> dict[str, Any]:
         return comfyui_workflow(
@@ -20381,10 +20542,11 @@ async def execute_managed_comfyui(
     uploaded: list[dict[str, Any]] = []
     client_id = str(uuid.uuid4())
     base_url = base_url.rstrip("/")
+    upload_stem = "mydgx-edit" if task == "image-generation" else "mydgx-animate"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0)) as client:
             if image:
-                image_name, record = await upload_comfyui_input(client, base_url, image[1], image[0], "mydgx-animate")
+                image_name, record = await upload_comfyui_input(client, base_url, image[1], image[0], upload_stem)
                 uploaded.append(record)
                 scene_name = ""
                 if scene:
@@ -20665,8 +20827,11 @@ def model_endpoint(model: dict[str, Any]) -> str:
 
 
 def active_model_by_alias(alias: str) -> dict[str, Any]:
-    if managed_comfyui_enabled() and alias in COMFYUI_MANAGED_MODELS:
-        return managed_comfyui_model(alias)
+    if managed_comfyui_enabled():
+        if alias in COMFYUI_MANAGED_MODELS:
+            return managed_comfyui_model(alias)
+        if catalog := managed_comfyui_catalog_model(alias):
+            return catalog
     profiles = running_profiles()
     runtime_ids = {profile["id"] for profile in profiles}
     if not profiles:
@@ -21403,7 +21568,7 @@ async def openwebui_tool_job_result(job_id: str) -> dict[str, Any]:
 
 class BenchmarkRunRequest(BaseModel):
     target: str = Field(min_length=1, max_length=300)
-    protocol_id: str = Field(default=BENCHMARK_PROTOCOL_ID, max_length=100)
+    protocol_id: str = Field(default=ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID, max_length=100)
     repetitions: int = Field(default=settings.benchmark_repetitions, ge=1, le=10)
     strict_isolation: bool = True
 
@@ -21423,7 +21588,8 @@ class BenchmarkReportPublishRequest(BaseModel):
 
 
 class BenchmarkCatalogPublishRequest(BaseModel):
-    run_ids: list[str] = Field(min_length=1, max_length=40)
+    run_ids: list[str] = Field(default_factory=list, max_length=200)
+    missing_only: bool = False
 
 
 _benchmark_lock = asyncio.Lock()
@@ -21638,7 +21804,7 @@ def suite_primary_protocol_ids(*, task: str = "chat", vision: bool = False) -> t
     as separate selectable chips (same pair the automatic queue already measures).
     """
     if vision or task == "vision":
-        return (BENCHMARK_PROTOCOL_ID, VISION_BENCHMARK_PROTOCOL_ID)
+        return (ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID, VISION_BENCHMARK_PROTOCOL_ID)
     return {
         "asr": (ASR_BENCHMARK_PROTOCOL_ID,),
         "tts": (TTS_BENCHMARK_PROTOCOL_ID,),
@@ -21646,7 +21812,7 @@ def suite_primary_protocol_ids(*, task: str = "chat", vision: bool = False) -> t
         "video-generation": (VIDEO_BENCHMARK_PROTOCOL_ID,),
         "embeddings": (EMBEDDINGS_BENCHMARK_PROTOCOL_ID,),
         "reranking": (RERANKING_BENCHMARK_PROTOCOL_ID,),
-    }.get(task, (BENCHMARK_PROTOCOL_ID,))
+    }.get(task, (ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID,))
 
 
 def automatic_benchmark_protocols(model: dict[str, Any] | None) -> tuple[str, ...]:
@@ -22126,6 +22292,11 @@ def tool_calling_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, A
     # The score is tool-eval-bench's quality score; speed is reported apart so a fast model
     # that misuses tools never outranks a slower one that uses them correctly.
     score = quality if quality is not None else 0.0
+    score_note = next((str(item["score_note"]) for item in metrics if item.get("score_note")), None)
+    capability_limit = next(
+        (str(item["capability_limit"]) for item in metrics if item.get("capability_limit")),
+        None,
+    )
     return {
         "sample_count": len(samples),
         "valid_sample_count": len(valid),
@@ -22151,9 +22322,11 @@ def tool_calling_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, A
             "safety_failures": latest.get("safety_failures") or [],
             "categories": latest.get("categories") or [],
             "thinking_enabled": latest.get("thinking_enabled"),
+            "capability_limit": capability_limit,
+            "score_note": score_note,
         },
         "score": round(score, 1),
-        "score_provisional": not valid or bool(latest.get("excluded_scenarios")),
+        "score_provisional": not valid or bool(latest.get("excluded_scenarios")) or bool(capability_limit),
         "score_dimensions": {
             "tool_quality": round(score, 1),
             "responsiveness": (
@@ -22185,6 +22358,8 @@ def cyber_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "query_count": metrics.get("query_count") if metrics else None,
             "proper_format_rate": metrics.get("proper_format_rate") if metrics else None,
             "max_token_halt_rate": metrics.get("max_token_halt_rate") if metrics else None,
+            "capability_limit": metrics.get("capability_limit") if metrics else None,
+            "score_note": metrics.get("score_note") if metrics else None,
         })
 
     def group_mean(group: str | None) -> float:
@@ -22194,6 +22369,11 @@ def cyber_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
     score = group_mean(None)
     total_values = [float(sample["total_ms"]) for sample in valid]
+    score_note = next((str(item["score_note"]) for item in cases if item.get("score_note")), None)
+    capability_limit = next(
+        (str(item["capability_limit"]) for item in cases if item.get("capability_limit")),
+        None,
+    )
     return {
         "sample_count": len(samples),
         "valid_sample_count": len(valid),
@@ -22206,9 +22386,11 @@ def cyber_benchmark_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "analysis_score": round(group_mean("analysis"), 1),
             "question_count": sum(int(item["query_count"] or 0) for item in cases),
             "cases": cases,
+            "capability_limit": capability_limit,
+            "score_note": score_note,
         },
         "score": round(score, 1),
-        "score_provisional": any(item["score"] is None for item in cases),
+        "score_provisional": any(item["score"] is None for item in cases) or bool(capability_limit),
         "score_dimensions": {
             "knowledge": round(group_mean("knowledge"), 1),
             "analysis": round(group_mean("analysis"), 1),
@@ -22437,11 +22619,18 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
         }:
             return semantic_benchmark_summary(samples, protocol_rows[0]["protocol_id"])
     valid = [sample for sample in samples if sample["valid"]]
+    # Prefill is a cold-TTFT probe with a tiny decode budget; keep it out of tok/s.
+    decode_valid = [sample for sample in valid if sample["case_id"] != "prefill"]
     ttft_values = [float(sample["ttft_ms"]) for sample in valid if sample["ttft_ms"] is not None]
-    tps_values = [float(sample["output_tps"]) for sample in valid if sample["output_tps"] is not None]
+    prefill_ttft_values = [
+        float(sample["ttft_ms"])
+        for sample in valid
+        if sample["case_id"] == "prefill" and sample["ttft_ms"] is not None
+    ]
+    tps_values = [float(sample["output_tps"]) for sample in decode_valid if sample["output_tps"] is not None]
     chars_values = [
         float(sample["chars_per_second"])
-        for sample in valid
+        for sample in decode_valid
         if sample["chars_per_second"] is not None
     ]
     total_values = [float(sample["total_ms"]) for sample in valid]
@@ -22453,9 +22642,9 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
         case_valid = [sample for sample in case_samples if sample["valid"]]
         case_tps = [float(item["output_tps"]) for item in case_valid if item["output_tps"] is not None]
         case_ttft = [float(item["ttft_ms"]) for item in case_valid if item["ttft_ms"] is not None]
-        case_mean = benchmark_mean(case_tps)
+        case_mean = benchmark_mean(case_tps) if case_id != "prefill" else None
         case_cv = None
-        if case_mean and len(case_tps) > 1:
+        if case_id != "prefill" and case_mean and len(case_tps) > 1:
             variance = sum((value - case_mean) ** 2 for value in case_tps) / len(case_tps)
             case_cv = math.sqrt(variance) / case_mean
             case_variations.append(case_cv)
@@ -22472,8 +22661,16 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
         }
     tps_cv = benchmark_mean(case_variations)
     reliability = len(valid) / max(1, len(samples)) * 100
+    # Prefer cold prefill TTFT for latency when the case ran; fall back to all-sample p50.
+    latency_ttft = (
+        benchmark_percentile(prefill_ttft_values, 0.5)
+        if prefill_ttft_values
+        else benchmark_percentile(ttft_values, 0.5)
+    )
     ttft_p50 = benchmark_percentile(ttft_values, 0.5)
-    latency_score = 0.0 if ttft_p50 is None else 100 * math.exp(-ttft_p50 / 1800)
+    # Prefill TTFT is slower than short-chat TTFT; stretch the curve (~4 s → ~50/100).
+    latency_tau_ms = 5800.0 if prefill_ttft_values else 1800.0
+    latency_score = 0.0 if latency_ttft is None else 100 * math.exp(-latency_ttft / latency_tau_ms)
     throughput_score = 0.0 if mean_tps is None else min(
         100.0,
         math.log1p(max(0, mean_tps)) / math.log1p(100) * 100,
@@ -22523,6 +22720,11 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
         "ttft_ms": {
             "p50": round(ttft_p50, 2) if ttft_p50 is not None else None,
             "p95": round(benchmark_percentile(ttft_values, 0.95), 2) if ttft_values else None,
+            "prefill_p50": (
+                round(benchmark_percentile(prefill_ttft_values, 0.5), 2)
+                if prefill_ttft_values
+                else None
+            ),
         },
         "total_ms": {
             "p50": round(benchmark_percentile(total_values, 0.5), 2) if total_values else None,
@@ -22558,7 +22760,7 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
             key: round(value, 1) if value is not None else None
             for key, value in dimensions.items()
         },
-        "score_algorithm": BENCHMARK_SCORE_ALGORITHM,
+        "score_algorithm": ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM,
     }
 
 
@@ -26367,8 +26569,12 @@ async def execute_benchmark_sample(
 
 
 TOOL_EVAL_BENCH_ROOT = Path.home() / ".local/share/mydgx" / "tool-eval-bench"
-TOOL_EVAL_SCENARIO_ID = re.compile(r"TC-\d{1,4}")
+# Public suite uses TC-NN; MyDGX vuln-finding pack uses VF-NN.
+TOOL_EVAL_SCENARIO_ID = re.compile(r"(?:TC|VF)-\d{1,4}")
 TOOL_EVAL_STATUSES = {"pass", "partial", "fail"}
+TOOL_EVAL_SCENARIO_PACKS = {
+    "vuln-finding": TOOL_EVAL_VULN_FINDING_PACK,
+}
 
 
 def finite_number(value: Any) -> float | None:
@@ -26488,6 +26694,12 @@ async def execute_tool_calling_benchmark_sample(
     ]
     if case.get("scenario_selector") == "short":
         command.append("--short")
+    pack_name = str(case.get("scenario_pack") or "")
+    if pack_name:
+        pack_path = TOOL_EVAL_SCENARIO_PACKS.get(pack_name)
+        if pack_path is None or not pack_path.is_dir():
+            raise RuntimeError(f"Pack de escenarios tool-eval desconocido o ausente: {pack_name}")
+        command += ["--scenario-pack", str(pack_path)]
     if model.get("engine") == "llama.cpp":
         command += ["--backend", "llamacpp"]
     # No inherited variables: keys, proxies and the user's .env never reach the CLI.
@@ -26502,6 +26714,9 @@ async def execute_tool_calling_benchmark_sample(
     start = time.monotonic()
     deadline = start + float(case["timeout_seconds"])
     finished = 0
+    timed_out = False
+    returncode: int | None = None
+    payload: dict[str, Any] = {}
     process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
@@ -26518,7 +26733,8 @@ async def execute_tool_calling_benchmark_sample(
             if cancel_event.is_set() or db.job_cancel_requested(job_id):
                 raise BenchmarkCancelled()
             if time.monotonic() > deadline:
-                raise RuntimeError("tool-eval-bench agotó el tiempo del protocolo")
+                timed_out = True
+                break
             try:
                 raw = await asyncio.wait_for(process.stderr.readline(), timeout=2)
             except asyncio.TimeoutError:
@@ -26537,7 +26753,8 @@ async def execute_tool_calling_benchmark_sample(
                         5 + min(finished, expected) / max(1, expected) * 88,
                         f"{case['name']} · {min(finished, expected)}/{expected}",
                     )
-        returncode = await process.wait()
+        if not timed_out:
+            returncode = await process.wait()
         total_ms = (time.monotonic() - start) * 1000
         try:
             payload = json.loads(await asyncio.to_thread(output.read_text, encoding="utf-8"))
@@ -26549,6 +26766,54 @@ async def execute_tool_calling_benchmark_sample(
                 process.kill()
             await process.wait()
         await asyncio.to_thread(shutil.rmtree, workdir, True)
+    timeout_seconds = int(case["timeout_seconds"])
+    if timed_out:
+        metrics = tool_eval_result_metrics(payload) if isinstance(payload, dict) and payload else {
+            "runner_version": TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]["version"],
+            "final_score": 0.0,
+            "total_points": 0,
+            "max_points": expected * 2,
+            "deployability": None,
+            "responsiveness": None,
+            "median_turn_ms": None,
+            "total_tokens": None,
+            "completion_rate": None,
+            "excluded_scenarios": expected,
+            "safety_failures": [],
+            "scenario_count": 0,
+            "pass_count": 0,
+            "partial_count": 0,
+            "fail_count": 0,
+            "categories": [],
+            "scenarios": [],
+            "thinking_enabled": False,
+            "engine_name": "",
+            "engine_version": "",
+        }
+        metrics = apply_tool_calling_capability_floor(
+            metrics,
+            limit="protocol_timeout",
+            detail=(
+                f"tool-eval-bench agotó el tiempo del protocolo ({timeout_seconds} s) "
+                f"tras {finished}/{expected} escenarios; los no terminados cuentan 0"
+            ),
+            expected_scenarios=expected,
+        )
+        statuses = canonical_json([[item["id"], item["status"], item["points"]] for item in metrics["scenarios"]])
+        ttft_values = [float(item["ttft_ms"]) for item in metrics["scenarios"] if item["ttft_ms"] is not None]
+        return {
+            "ttft_ms": benchmark_percentile(ttft_values, 0.5) if ttft_values else None,
+            "total_ms": total_ms,
+            "prompt_tokens": sum(item["prompt_tokens"] or 0 for item in metrics["scenarios"]) or None,
+            "output_tokens": sum(item["completion_tokens"] or 0 for item in metrics["scenarios"]) or None,
+            "output_tps": None,
+            "chars_per_second": None,
+            "output_chars": 0,
+            "output_hash": hashlib.sha256(statuses.encode("utf-8")).hexdigest(),
+            "native": metrics,
+            "valid": True,
+            "error": "",
+        }
     if not isinstance(payload, dict) or not payload:
         raise RuntimeError(f"tool-eval-bench terminó sin resultado (código {returncode})")
     metrics = tool_eval_result_metrics(payload)
@@ -26582,8 +26847,63 @@ FAITH_MIRRORS = {
     "SecBench.git": "https://github.com/secbench-git/SecBench",
 }
 FAITH_MAX_ERROR_RATE = 0.1
-# Above this share of answers cut at max_completion_tokens, the case is invalid and later cases are skipped.
+# Above this share of answers cut at max_completion_tokens, the case scores 0 and later cases are skipped.
 FAITH_MAX_TOKEN_HALT_RATE = 0.25
+
+
+def benchmark_capability_note(limit: str, detail: str) -> str:
+    """Human-readable reason when a model cannot finish the suite and is scored near zero."""
+    labels = {
+        "max_token_halt": "presupuesto de tokens",
+        "protocol_timeout": "tiempo del protocolo",
+        "request_errors": "errores de petición",
+    }
+    label = labels.get(limit, limit)
+    return f"Límite de capacidad ({label}): {detail}"
+
+
+def apply_cyber_capability_floor(
+    metrics: dict[str, Any],
+    *,
+    limit: str,
+    detail: str,
+) -> dict[str, Any]:
+    """Keep the sample valid but floor the case score so weak/slow models rank at the bottom."""
+    measured = metrics.get("score")
+    note = benchmark_capability_note(limit, detail)
+    return {
+        **metrics,
+        "raw_score": measured,
+        "score": 0.0,
+        "capability_limit": limit,
+        "score_note": note,
+    }
+
+
+def apply_tool_calling_capability_floor(
+    metrics: dict[str, Any],
+    *,
+    limit: str,
+    detail: str,
+    expected_scenarios: int,
+) -> dict[str, Any]:
+    """Score unfinished tool-eval work against the full suite; missing scenarios count as 0."""
+    earned = integer_value(metrics.get("total_points")) or 0
+    # tool-eval-bench awards at most 2 points per scenario.
+    full_max = max(1, expected_scenarios * 2)
+    floored = round(100.0 * earned / full_max, 1)
+    note = benchmark_capability_note(limit, detail)
+    completed = integer_value(metrics.get("scenario_count")) or 0
+    return {
+        **metrics,
+        "raw_final_score": metrics.get("final_score"),
+        "final_score": floored,
+        "max_points": full_max,
+        "total_points": earned,
+        "excluded_scenarios": max(0, expected_scenarios - completed),
+        "capability_limit": limit,
+        "score_note": note,
+    }
 
 
 def faith_ready() -> bool:
@@ -26759,31 +27079,41 @@ async def execute_cyber_benchmark_sample(
     env = faith_environment(workdir)
     start = time.monotonic()
     deadline = start + float(case["timeout_seconds"])
+    timeout_seconds = int(case["timeout_seconds"])
     timeout_message = "FAITH agotó el tiempo del protocolo"
+    query_code: int | None = None
+    eval_code: int | None = None
+    payload: dict[str, Any] = {}
+    timed_out = False
     try:
         await asyncio.to_thread(config.write_text, canonical_json(model_config), encoding="utf-8")
-        query_code = await run_benchmark_process(
-            [
-                faith, "query",
-                "--benchmarks", str(case["benchmark"]),
-                "--sample-size", str(expected),
-                "--seed", str(defaults["seed"]),
-                "--n-shot", str(defaults["n_shot"]),
-                "--model-configs", str(config),
-                "--datastore-location", str(store),
-            ],
-            env, workdir, job_id, cancel_event, deadline, timeout_message,
-        )
-        total_ms = (time.monotonic() - start) * 1000
-        eval_code = await run_benchmark_process(
-            [faith, "eval", "--experiment-path", str(store)],
-            env, workdir, job_id, cancel_event, deadline, timeout_message,
-        ) if query_code == 0 else None
-        metrics_files = sorted((store / str(case["benchmark"])).glob("**/metrics.json")) if eval_code == 0 else []
         try:
-            payload = json.loads(await asyncio.to_thread(metrics_files[0].read_text, encoding="utf-8")) if len(metrics_files) == 1 else {}
-        except (OSError, ValueError):
-            payload = {}
+            query_code = await run_benchmark_process(
+                [
+                    faith, "query",
+                    "--benchmarks", str(case["benchmark"]),
+                    "--sample-size", str(expected),
+                    "--seed", str(defaults["seed"]),
+                    "--n-shot", str(defaults["n_shot"]),
+                    "--model-configs", str(config),
+                    "--datastore-location", str(store),
+                ],
+                env, workdir, job_id, cancel_event, deadline, timeout_message,
+            )
+            eval_code = await run_benchmark_process(
+                [faith, "eval", "--experiment-path", str(store)],
+                env, workdir, job_id, cancel_event, deadline, timeout_message,
+            ) if query_code == 0 else None
+            metrics_files = sorted((store / str(case["benchmark"])).glob("**/metrics.json")) if eval_code == 0 else []
+            try:
+                payload = json.loads(await asyncio.to_thread(metrics_files[0].read_text, encoding="utf-8")) if len(metrics_files) == 1 else {}
+            except (OSError, ValueError):
+                payload = {}
+        except RuntimeError as exc:
+            if timeout_message not in str(exc):
+                raise
+            timed_out = True
+        total_ms = (time.monotonic() - start) * 1000
     finally:
         await asyncio.to_thread(shutil.rmtree, workdir, True)
     metrics = faith_case_metrics(case, payload) if isinstance(payload, dict) else None
@@ -26791,7 +27121,27 @@ async def execute_cyber_benchmark_sample(
         metrics["parallel"] = parallel
         metrics["max_completion_tokens"] = max_completion_tokens
     error = ""
-    if query_code != 0:
+    if timed_out:
+        metrics = apply_cyber_capability_floor(
+            metrics or {
+                "runner_version": CYBER_BENCHMARK_PROTOCOL["runner"]["version"],
+                "benchmark": case["benchmark"],
+                "metric": case["metric"],
+                "score": 0.0,
+                "query_count": 0,
+                "max_token_halt_rate": None,
+                "error_rate": None,
+                "proper_format_rate": None,
+                "parallel": parallel,
+                "max_completion_tokens": max_completion_tokens,
+            },
+            limit="protocol_timeout",
+            detail=(
+                f"FAITH agotó el tiempo del protocolo ({timeout_seconds} s) en el caso "
+                f"{case['id']}; puntuación del caso fijada a 0"
+            ),
+        )
+    elif query_code != 0:
         error = f"FAITH terminó con código {query_code}"
     elif eval_code != 0:
         error = f"La evaluación de FAITH terminó con código {eval_code}"
@@ -26802,9 +27152,15 @@ async def execute_cyber_benchmark_sample(
     elif (metrics["error_rate"] or 0) > FAITH_MAX_ERROR_RATE:
         error = f"El modelo falló en el {metrics['error_rate'] * 100:.0f} % de las peticiones"
     elif (metrics["max_token_halt_rate"] or 0) > FAITH_MAX_TOKEN_HALT_RATE:
-        error = (
-            f"El modelo cortó por límite de tokens en el "
-            f"{(metrics['max_token_halt_rate'] or 0) * 100:.0f} % de las respuestas"
+        halt_pct = (metrics["max_token_halt_rate"] or 0) * 100
+        metrics = apply_cyber_capability_floor(
+            metrics,
+            limit="max_token_halt",
+            detail=(
+                f"el modelo cortó por límite de tokens en el {halt_pct:.0f} % de las respuestas "
+                f"(umbral {FAITH_MAX_TOKEN_HALT_RATE * 100:.0f} %); puntuación del caso fijada a 0 "
+                f"y el resto de casos se omiten"
+            ),
         )
     query_count = (metrics or {}).get("query_count") or 0
     mean_tokens = (metrics or {}).get("mean_output_tokens")
@@ -27166,14 +27522,17 @@ async def run_benchmark_job(
                                 result = await execute_cyber_benchmark_sample(
                                     model, case, job_id, cancel_event,
                                 )
-                                halt = (result.get("native") or {}).get("max_token_halt_rate")
-                                if (
+                                native = result.get("native") or {}
+                                halt = native.get("max_token_halt_rate")
+                                if native.get("capability_limit") in {
+                                    "max_token_halt", "protocol_timeout",
+                                } or (
                                     halt is not None
                                     and float(halt) > FAITH_MAX_TOKEN_HALT_RATE
                                 ):
                                     cyber_skip_reason = (
                                         "Omitido: el modelo agotó el presupuesto de tokens "
-                                        "en un caso anterior"
+                                        "o el tiempo del protocolo en un caso anterior"
                                     )
                         elif request.protocol_id in UNCENSORED_TEXT_PROTOCOL_IDS:
                             result = await execute_uncensored_text_benchmark_sample(
@@ -27218,11 +27577,21 @@ async def run_benchmark_job(
                 telemetry_task = None
             summary = benchmark_summary(run_id)
             # Cyber keeps partial runs (missing/skipped cases score 0, score_provisional)
-            # instead of discarding hours of FAITH work when one case fails.
+            # instead of discarding hours of FAITH work when one case fails — including when
+            # the first case already trips the token-budget skip and every later sample is omitted.
             if request.protocol_id == CYBER_BENCHMARK_PROTOCOL_ID:
-                keep_run = summary["valid_sample_count"] > 0
+                contamination = bool(db.rows(
+                    "SELECT 1 FROM benchmark_samples WHERE run_id=? AND error LIKE '%Contaminación%' LIMIT 1",
+                    (run_id,),
+                ))
+                keep_run = (
+                    summary["valid_sample_count"] > 0
+                    or (summary["sample_count"] > 0 and not contamination)
+                )
                 valid = keep_run
-                cyber_provisional = bool(summary.get("score_provisional"))
+                cyber_provisional = bool(summary.get("score_provisional")) or (
+                    summary["valid_sample_count"] < summary["sample_count"]
+                )
             else:
                 keep_run = (
                     summary["valid_sample_count"] == summary["sample_count"]
@@ -27243,7 +27612,7 @@ async def run_benchmark_job(
                 db.execute("DELETE FROM benchmark_runs WHERE id=?", (run_id,))
                 await asyncio.to_thread(discard_benchmark_outputs, run_id)
                 marked = ""
-                if downloaded_gguf and "Contaminación" not in invalid_reason:
+                if downloaded_gguf and benchmark_should_mark_model_health(invalid_reason, launching=False):
                     marked = await asyncio.to_thread(mark_model_health_from_benchmark, model, invalid_reason, job_id)
                 if not marked:
                     notify_safely(
@@ -27255,7 +27624,14 @@ async def run_benchmark_job(
                 db.audit("benchmark.run", request.target, False, "invalid-discarded")
                 return invalid_reason
             note = ""
-            if cyber_provisional:
+            capability_note = (
+                ((summary.get("cyber") or {}).get("score_note"))
+                or ((summary.get("tool_calling") or {}).get("score_note"))
+                or ""
+            )
+            if capability_note:
+                note = redact_log_text(str(capability_note), 400)
+            elif cyber_provisional:
                 errors = db.rows(
                     "SELECT error FROM benchmark_samples WHERE run_id=? AND valid=0 AND error<>'' LIMIT 1",
                     (run_id,),
@@ -27263,6 +27639,8 @@ async def run_benchmark_job(
                 note = "Provisional: casos incompletos o omitidos"
                 if errors:
                     note = f"{note}: {redact_log_text(str(errors[0]['error']), 240)}"
+            elif summary.get("score_provisional") and (summary.get("tool_calling") or {}).get("score_note"):
+                note = redact_log_text(str(summary["tool_calling"]["score_note"]), 400)
             db.execute(
                 """
                 UPDATE benchmark_runs
@@ -27286,19 +27664,31 @@ async def run_benchmark_job(
                     utc_now(),
                 ),
             )
+            capability_limited = bool(capability_note) or bool(
+                ((summary.get("cyber") or {}).get("capability_limit"))
+                or ((summary.get("tool_calling") or {}).get("capability_limit"))
+            )
             db.update_job(
                 job_id,
                 "completed",
                 100,
                 (
-                    "Benchmark cyber provisional (casos incompletos)"
+                    "Benchmark con límite de capacidad (puntuación baja)"
+                    if capability_limited
+                    else "Benchmark cyber provisional (casos incompletos)"
                     if cyber_provisional
                     else "Benchmark válido" if valid
                     else "Benchmark completado con muestras no válidas"
                 ),
             )
             db.audit("benchmark.run", request.target, valid, run_id)
-            if downloaded_gguf and valid and not cyber_provisional:
+            if (
+                downloaded_gguf
+                and valid
+                and not cyber_provisional
+                and not capability_limited
+                and not summary.get("score_provisional")
+            ):
                 await asyncio.to_thread(
                     mark_model_healthy, str(model.get("model_repo") or ""), str(model.get("model_filename") or ""), job_id,
                 )
@@ -27343,7 +27733,7 @@ async def run_benchmark_job(
                     (message, utc_now(), run_id),
                 )
             status = ""
-            if downloaded_gguf and model and not retry and benchmark_failure_blames_model(message, launching):
+            if downloaded_gguf and model and not retry and benchmark_should_mark_model_health(message, launching=launching):
                 status = await asyncio.to_thread(mark_model_health_from_benchmark, model, message, job_id)
                 if status:
                     message = f"{'INCOMPLETO' if status == 'incomplete' else 'DEFECTUOSO'} · {message}"
@@ -28202,6 +28592,9 @@ async def run_benchmark_suite(suite_id: str, job_id: str) -> None:
         _job_cancel_events.pop(job_id, None)
         _benchmark_suite_task = None
         db.audit("benchmark.suite", suite_id, final_status == "completed", final_status)
+        if final_status == "completed":
+            with suppress(Exception):
+                await publish_suite_catalog_entries(suite_id)
 
 
 def benchmark_eligible_targets() -> list[dict[str, Any]]:
@@ -28263,7 +28656,7 @@ def benchmark_eligible_targets() -> list[dict[str, Any]]:
                     "engine": "ollama",
                     "source": "ollama",
                     "loaded": False,
-                    "protocol_id": BENCHMARK_PROTOCOL_ID,
+                    "protocol_id": ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID,
                     "modality": "text-generation",
                 })
                 if is_vision:
@@ -28598,7 +28991,7 @@ async def benchmarks(
         "protocols": protocols,
         "eligible_targets": await asyncio.to_thread(benchmark_eligible_targets),
         "runs": runs,
-        "score_algorithm": BENCHMARK_SCORE_ALGORITHM,
+        "score_algorithm": ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM,
         "score_algorithms": BENCHMARK_SCORE_ALGORITHMS,
     }
 
@@ -29010,7 +29403,7 @@ def build_benchmark_report(language: str = DEFAULT_LANGUAGE) -> str:
         "",
         f"## {t('Resumen')}",
         "",
-        "| " + " | ".join((t("Modelo"), t("Motor"), t("Cuantización"), t("Texto"), t("Herramientas"), t("Ciberseguridad"))) + " |",
+        "| " + " | ".join((t("Modelo"), t("Motor"), t("Cuantización"), t("Texto"), t("Código"), t("Ciberseguridad"))) + " |",
         "|---|---|---|---:|---:|---:|",
     ]
     for item in ordered:
@@ -29046,7 +29439,7 @@ def build_benchmark_report(language: str = DEFAULT_LANGUAGE) -> str:
     if tool_rows:
         runner = TOOL_CALLING_BENCHMARK_PROTOCOL["runner"]
         lines += [
-            "", f"## {t('Uso de herramientas')} (tool-eval-bench {runner['version']})", "",
+            "", f"## {t('Código')} (tool-eval-bench {runner['version']})", "",
             "| " + " | ".join((
                 t("Modelo"), "Score", t("Superados / parciales / fallados"),
                 t("Fallos de seguridad"), t("Capacidad de respuesta"),
@@ -29096,7 +29489,7 @@ def build_benchmark_report(language: str = DEFAULT_LANGUAGE) -> str:
             f"- {TOOL_CALLING_BENCHMARK_PROTOCOL_ID}: tool-eval-bench {runner['version']} "
             f"({runner['license']}, commit `{runner['commit'][:12]}`), "
             + t(
-                f"{tools_case['scenario_count']} escenarios ({tools_case['scenario_selector']}), "
+                f"{tools_case['scenario_count']} escenarios (short + vuln-finding), "
                 "temperatura 0, semilla 42."
             )
         )
@@ -29201,13 +29594,115 @@ async def benchmark_catalog_index() -> dict[str, Any]:
     return payload
 
 
-@app.post("/api/benchmarks/catalog/publish", dependencies=secure)
-async def publish_benchmark_catalog(payload: BenchmarkCatalogPublishRequest) -> dict[str, Any]:
+async def remote_catalog_coverage() -> tuple[set[str], set[tuple[str, str]]]:
+    """Published catalog entry ids and (artifact_hash, protocol_id) pairs from Pages."""
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True, trust_env=False) as client:
+            response = await client.get("https://yadox666.github.io/mydgx-benchmarks/data/index.json")
+    except httpx.HTTPError as exc:
+        raise RuntimeError("No se pudo leer el catálogo público") from exc
+    if response.status_code != 200:
+        raise RuntimeError("El catálogo público no respondió")
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("El catálogo público no es válido")
+    entries = payload.get("entries") if isinstance(payload.get("entries"), list) else []
+    ids: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        entry_id = str(item.get("id") or "")
+        if entry_id:
+            ids.add(entry_id)
+        artifact = item.get("artifact") if isinstance(item.get("artifact"), dict) else {}
+        artifact_hash = str(artifact.get("hash") or "")
+        protocol_id = str(item.get("protocol_id") or "")
+        if artifact_hash and protocol_id:
+            pairs.add((artifact_hash, protocol_id))
+    return ids, pairs
+
+
+def latest_valid_catalog_run_candidates(limit: int = 2000) -> list[dict[str, Any]]:
+    """Newest valid completed run per artifact_hash + protocol_id (one card per model×bench)."""
+    rows = db.rows(
+        """
+        SELECT r.id AS run_id, r.protocol_id, r.score, r.completed_at, r.created_at,
+            m.artifact_hash, m.source_id, m.filename, m.quantization, p.name AS protocol_name,
+            p.modality
+        FROM benchmark_runs r
+        JOIN benchmark_models m ON m.id=r.model_id
+        JOIN benchmark_protocols p ON p.id=r.protocol_id
+        WHERE r.status='completed' AND r.valid=1
+          AND m.artifact_hash IS NOT NULL AND m.artifact_hash!=''
+        ORDER BY COALESCE(r.completed_at, r.created_at) DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+    chosen: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (str(row["artifact_hash"]), str(row["protocol_id"]))
+        if key in chosen:
+            continue
+        chosen[key] = dict(row)
+    return list(chosen.values())
+
+
+async def unpublished_catalog_runs() -> dict[str, Any]:
+    """Local model×benchmark cards that are not yet on the public GitHub catalog."""
+    try:
+        from benchmark_catalog import entry_id as catalog_entry_id
+    except ImportError:  # package import when tests load backend.main
+        from backend.benchmark_catalog import entry_id as catalog_entry_id
+
+    remote_ids, remote_pairs = await remote_catalog_coverage()
+    candidates = await asyncio.to_thread(latest_valid_catalog_run_candidates)
+    missing: list[dict[str, Any]] = []
+    already: list[dict[str, Any]] = []
+    for item in candidates:
+        artifact_hash = str(item["artifact_hash"])
+        protocol_id = str(item["protocol_id"])
+        run_id = str(item["run_id"])
+        catalog_id = catalog_entry_id(artifact_hash, protocol_id, run_id)
+        published = (artifact_hash, protocol_id) in remote_pairs or catalog_id in remote_ids
+        payload = {
+            "run_id": run_id,
+            "catalog_id": catalog_id,
+            "protocol_id": protocol_id,
+            "protocol_name": item.get("protocol_name"),
+            "modality": item.get("modality"),
+            "source_id": item.get("source_id"),
+            "filename": item.get("filename"),
+            "quantization": item.get("quantization"),
+            "score": item.get("score"),
+            "artifact_hash": artifact_hash,
+        }
+        if published:
+            already.append(payload)
+        else:
+            missing.append(payload)
+    return {
+        "missing": missing,
+        "published": already,
+        "missing_count": len(missing),
+        "published_count": len(already),
+        "remote_entry_count": len(remote_ids),
+    }
+
+
+@app.get("/api/benchmarks/catalog/unpublished", dependencies=secure)
+async def benchmark_catalog_unpublished() -> dict[str, Any]:
+    try:
+        return await unpublished_catalog_runs()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+async def publish_benchmark_catalog_runs(run_ids: list[str]) -> dict[str, Any]:
+    """Push sanitized catalog cards to yadox666/mydgx-benchmarks. Skips duplicates."""
     if not catalog_github_configured():
-        raise HTTPException(
-            status_code=409,
-            detail="Configura el token de GitHub en Configuración",
-        )
+        raise RuntimeError("Configura el token de GitHub en Configuración")
     repository = settings.benchmark_catalog_github_repo
     branch = settings.benchmark_catalog_github_branch
     headers = {
@@ -29219,13 +29714,16 @@ async def publish_benchmark_catalog(payload: BenchmarkCatalogPublishRequest) -> 
     published: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
     failed: list[dict[str, str]] = []
-    from benchmark_catalog import catalog_entry
+    try:
+        from benchmark_catalog import catalog_entry
+    except ImportError:  # package import when tests load backend.main
+        from backend.benchmark_catalog import catalog_entry
 
     async with httpx.AsyncClient(
         base_url="https://api.github.com", headers=headers, timeout=30,
         follow_redirects=False, trust_env=False,
     ) as client:
-        for run_id in payload.run_ids:
+        for run_id in run_ids:
             if not BENCHMARK_RUN_ID_RE.fullmatch(run_id):
                 failed.append({"run_id": run_id, "reason": "id inválido"})
                 continue
@@ -29265,6 +29763,60 @@ async def publish_benchmark_catalog(payload: BenchmarkCatalogPublishRequest) -> 
             published.append({"run_id": run_id, "path": path})
     db.audit("benchmark.catalog.publish", repository, not failed, f"{len(published)} new, {len(skipped)} skipped")
     return {"published": published, "skipped": skipped, "failed": failed}
+
+
+async def publish_suite_catalog_entries(suite_id: str) -> None:
+    """After a successful suite, push new valid runs to the public catalog (Pages rebuilds on push)."""
+    if not catalog_github_configured():
+        return
+    rows = db.rows(
+        """
+        SELECT run_id FROM benchmark_suite_items
+        WHERE suite_id=? AND status='completed' AND run_id IS NOT NULL AND run_id!=''
+        """,
+        (suite_id,),
+    )
+    run_ids = [str(row["run_id"]) for row in rows if BENCHMARK_RUN_ID_RE.fullmatch(str(row["run_id"] or ""))]
+    if not run_ids:
+        return
+    try:
+        result = await publish_benchmark_catalog_runs(run_ids)
+    except Exception as exc:
+        db.audit("benchmark.catalog.publish", suite_id, False, redact_log_text(f"{type(exc).__name__}: {exc}", 200))
+        return
+    db.audit(
+        "benchmark.catalog.auto",
+        suite_id,
+        not result.get("failed"),
+        f"{len(result.get('published') or [])} new, {len(result.get('skipped') or [])} skipped",
+    )
+
+
+@app.post("/api/benchmarks/catalog/publish", dependencies=secure)
+async def publish_benchmark_catalog(payload: BenchmarkCatalogPublishRequest) -> dict[str, Any]:
+    if not catalog_github_configured():
+        raise HTTPException(
+            status_code=409,
+            detail="Configura el token de GitHub en Configuración",
+        )
+    run_ids = list(payload.run_ids)
+    if payload.missing_only or not run_ids:
+        try:
+            coverage = await unpublished_catalog_runs()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+        run_ids = [str(item["run_id"]) for item in coverage["missing"]]
+        if payload.run_ids:
+            wanted = set(payload.run_ids)
+            run_ids = [run_id for run_id in run_ids if run_id in wanted]
+        if not run_ids:
+            return {"published": [], "skipped": [], "failed": [], "missing_count": 0}
+    try:
+        result = await publish_benchmark_catalog_runs(run_ids)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    result["missing_count"] = len(run_ids)
+    return result
 
 
 @app.post("/api/benchmarks/import", dependencies=secure)
@@ -33255,22 +33807,72 @@ def openwebui_chat_backups() -> list[Path]:
     ]
 
 
+def openwebui_uploads_dir() -> Path:
+    return (OPENWEBUI_ROOT / "data" / "uploads").resolve()
+
+
+def openwebui_upload_candidates(file_id: str, path: str = "", filename: str = "") -> list[Path]:
+    """Disk paths Open WebUI may use for one file row: absolute path, or uploads/{id}_*."""
+    uploads = openwebui_uploads_dir()
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(candidate: Path) -> None:
+        with suppress(OSError, ValueError):
+            resolved = candidate.expanduser().resolve()
+            if (
+                resolved.is_file()
+                and not resolved.is_symlink()
+                and (resolved.parent == uploads or uploads in resolved.parents)
+                and resolved not in seen
+            ):
+                seen.add(resolved)
+                found.append(resolved)
+
+    if path:
+        add(Path(str(path)))
+    if filename:
+        add(uploads / Path(str(filename)).name)
+        if file_id:
+            add(uploads / f"{file_id}_{Path(str(filename)).name}")
+    if file_id and uploads.is_dir() and not uploads.is_symlink():
+        with suppress(OSError):
+            for match in uploads.glob(f"{file_id}_*"):
+                add(match)
+    return found
+
+
 def openwebui_chat_attachments(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[str, Path]]:
     """Files uploaded into chats; files that also belong to a knowledge base stay."""
     if not {"chat_file", "file"} <= tables:
         return []
-    knowledge = "AND file_id NOT IN (SELECT file_id FROM knowledge_file)" if "knowledge_file" in tables else ""
-    uploads = (OPENWEBUI_ROOT / "data" / "uploads").resolve()
-    attachments = []
-    for file_id, path in connection.execute(
-        f"SELECT id, path FROM file WHERE id IN (SELECT file_id FROM chat_file WHERE 1=1 {knowledge})"
+    knowledge = (
+        "AND file.id NOT IN (SELECT file_id FROM knowledge_file WHERE file_id IS NOT NULL)"
+        if "knowledge_file" in tables
+        else ""
+    )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(file)")}
+    filename_sql = "filename" if "filename" in columns else "''"
+    path_sql = "path" if "path" in columns else "''"
+    attachments: list[tuple[str, Path]] = []
+    for file_id, path, filename in connection.execute(
+        f"""
+        SELECT file.id, {path_sql}, {filename_sql}
+        FROM file
+        WHERE file.id IN (
+            SELECT chat_file.file_id FROM chat_file
+            INNER JOIN chat ON chat.id = chat_file.chat_id
+            WHERE chat_file.file_id IS NOT NULL
+        )
+        {knowledge}
+        """
     ):
-        candidate = Path(str(path or "")).expanduser()
-        with suppress(OSError, ValueError):
-            if candidate.resolve().parent == uploads or uploads in candidate.resolve().parents:
+        paths = openwebui_upload_candidates(str(file_id), str(path or ""), str(filename or ""))
+        if paths:
+            for candidate in paths:
                 attachments.append((str(file_id), candidate))
-                continue
-        attachments.append((str(file_id), Path()))
+        else:
+            attachments.append((str(file_id), Path()))
     return attachments
 
 
@@ -33410,13 +34012,20 @@ def purge_openwebui_chats() -> dict[str, Any]:
                 if table in tables:
                     connection.execute(f"DELETE FROM {table}")
             if attachments:
-                connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _ in attachments])
+                connection.executemany(
+                    "DELETE FROM file WHERE id=?",
+                    [(file_id,) for file_id in dict.fromkeys(file_id for file_id, _ in attachments)],
+                )
             connection.commit()
+            deleted_paths: set[Path] = set()
             for _, path in attachments:
-                if path != Path() and path.is_file() and not path.is_symlink():
+                if path == Path() or path in deleted_paths:
+                    continue
+                if path.is_file() and not path.is_symlink():
                     with suppress(OSError):
                         freed += path.stat().st_size
                         path.unlink()
+                        deleted_paths.add(path)
                         files += 1
             with suppress(sqlite3.Error):
                 connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -33427,27 +34036,40 @@ def purge_openwebui_chats() -> dict[str, Any]:
             freed += backup.stat().st_size
             backup.unlink()
             files += 1
-    return {"chats": chats, "files": files, "bytes": freed, "vacuumed": vacuumed}
+    # Open WebUI often leaves file rows and uploads/{id}_* after chat delete; mop them immediately.
+    orphans = cleanup_openwebui_orphan_uploads(grace_seconds=0)
+    files += int(orphans.get("files") or 0)
+    freed += int(orphans.get("bytes") or 0)
+    return {"chats": chats, "files": files, "bytes": freed, "vacuumed": vacuumed, "orphans": orphans}
 
 
-# Open WebUI deletes the chat row but leaves `file` rows and uploads/ behind; sweep those after a grace period.
+# Open WebUI deletes the chat row but leaves `file` / `chat_file` rows and uploads/ behind.
 OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS = 3600
 
 
 def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS) -> dict[str, Any]:
-    """Remove upload files no longer linked to any chat (or knowledge), after Open WebUI chat deletion."""
+    """Remove uploads no longer tied to a living chat (or knowledge).
+
+    Open WebUI often keeps `chat_file` rows after the chat itself is gone, and stores
+    bytes as `uploads/{id}_{filename}` even when `file.path` is empty. Treat a file as
+    live only when a chat_file row still points at an existing chat.
+    """
     database = OPENWEBUI_ROOT / "data" / "webui.db"
-    uploads = (OPENWEBUI_ROOT / "data" / "uploads").resolve()
-    removed = freed = 0
+    uploads = openwebui_uploads_dir()
+    removed = freed = dangling_chat_files = 0
     if not database.is_file() or database.is_symlink() or not uploads.is_dir() or uploads.is_symlink():
-        return {"files": 0, "bytes": 0}
+        return {"files": 0, "bytes": 0, "dangling_chat_files": 0}
     cutoff = int(time.time()) - max(0, int(grace_seconds))
     with closing(sqlite3.connect(database, timeout=30)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"file", "chat_file"} <= tables:
-            return {"files": 0, "bytes": 0}
+            return {"files": 0, "bytes": 0, "dangling_chat_files": 0}
+        if "chat" in tables:
+            dangling_chat_files = connection.execute(
+                "DELETE FROM chat_file WHERE chat_id NOT IN (SELECT id FROM chat) OR chat_id IS NULL"
+            ).rowcount
         knowledge = (
-            "AND id NOT IN (SELECT file_id FROM knowledge_file WHERE file_id IS NOT NULL)"
+            "AND file.id NOT IN (SELECT file_id FROM knowledge_file WHERE file_id IS NOT NULL)"
             if "knowledge_file" in tables
             else ""
         )
@@ -33460,50 +34082,55 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             stamp_sql = "COALESCE(created_at, 0)"
         else:
             stamp_sql = "0"
+        path_sql = "path" if "path" in columns else "''"
+        filename_sql = "filename" if "filename" in columns else "''"
+        live_chat_files = (
+            """
+            SELECT chat_file.file_id FROM chat_file
+            INNER JOIN chat ON chat.id = chat_file.chat_id
+            WHERE chat_file.file_id IS NOT NULL
+            """
+            if "chat" in tables
+            else "SELECT file_id FROM chat_file WHERE file_id IS NOT NULL"
+        )
         orphans = list(connection.execute(
             f"""
-            SELECT id, path, {stamp_sql}
+            SELECT file.id, {path_sql}, {filename_sql}, {stamp_sql}
             FROM file
-            WHERE id NOT IN (SELECT file_id FROM chat_file WHERE file_id IS NOT NULL)
+            WHERE file.id NOT IN ({live_chat_files})
               {knowledge}
             """
         ))
-        stale = [(file_id, path) for file_id, path, stamp in orphans if int(stamp or 0) <= cutoff]
-        if stale:
-            connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _ in stale])
+        stale = [
+            (str(file_id), str(path or ""), str(filename or ""))
+            for file_id, path, filename, stamp in orphans
+            if int(stamp or 0) <= cutoff
+        ]
+        if stale or dangling_chat_files:
+            if stale:
+                connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _, _ in stale])
             connection.commit()
-        referenced = {
-            Path(str(path or "")).name
-            for path, in connection.execute("SELECT path FROM file WHERE path IS NOT NULL AND path != ''")
-        }
-        if "filename" in columns:
-            referenced.update(
-                name
-                for name, in connection.execute(
-                    "SELECT filename FROM file WHERE filename IS NOT NULL AND filename != ''"
-                )
-            )
-    for file_id, path in stale:
-        candidate = Path(str(path or "")).expanduser()
-        with suppress(OSError, ValueError):
-            resolved = candidate.resolve()
-            if resolved.is_file() and not resolved.is_symlink() and (
-                resolved.parent == uploads or uploads in resolved.parents
-            ):
-                freed += resolved.stat().st_size
-                resolved.unlink()
+        referenced: set[str] = set()
+        rows = connection.execute(
+            f"SELECT id, {path_sql}, {filename_sql} FROM file"
+        ).fetchall()
+        for file_id, path, filename in rows:
+            referenced.add(str(file_id))
+            if path:
+                referenced.add(Path(str(path)).name)
+            if filename:
+                referenced.add(Path(str(filename)).name)
+            for candidate in openwebui_upload_candidates(str(file_id), str(path or ""), str(filename or "")):
+                referenced.add(candidate.name)
+    for file_id, path, filename in stale:
+        for candidate in openwebui_upload_candidates(file_id, path, filename):
+            with suppress(OSError):
+                freed += candidate.stat().st_size
+                candidate.unlink()
                 removed += 1
-                continue
-        # Path column empty or outside uploads: try the conventional upload name.
-        with suppress(OSError):
-            for match in uploads.glob(f"{file_id}_*"):
-                if match.is_file() and not match.is_symlink():
-                    freed += match.stat().st_size
-                    match.unlink()
-                    removed += 1
-    # Stray bytes left behind without a file row (chat delete race or interrupted upload).
+    # Stray bytes left behind without a live file row (chat delete race or interrupted upload).
     for path in purge_owned_files(uploads):
-        if path.name in referenced:
+        if path.name in referenced or path.name.split("_", 1)[0] in referenced:
             continue
         with suppress(OSError):
             if path.stat().st_mtime > cutoff:
@@ -33511,10 +34138,15 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             freed += path.stat().st_size
             path.unlink()
             removed += 1
-    if removed:
+    if removed or dangling_chat_files:
         with suppress(Exception):
-            db.audit("openwebui.orphan_uploads", "cleanup", True, f"{removed} file(s)")
-    return {"files": removed, "bytes": freed}
+            db.audit(
+                "openwebui.orphan_uploads",
+                "cleanup",
+                True,
+                f"{removed} file(s), {dangling_chat_files} dangling chat_file",
+            )
+    return {"files": removed, "bytes": freed, "dangling_chat_files": dangling_chat_files}
 
 
 def purge_privileged(category: str) -> dict[str, Any]:

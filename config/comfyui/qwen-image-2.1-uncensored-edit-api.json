@@ -1,0 +1,108 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "qwen-image-2.1-step90000-INT8-ConvRot-comfy.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader"
+  },
+  "2": {
+    "inputs": {
+      "model": ["1", 0],
+      "lora_name": "chatrlabs-omni-turbo-8step-fp32.safetensors",
+      "strength_model": 1.0
+    },
+    "class_type": "LoraLoaderModelOnly"
+  },
+  "3": {
+    "inputs": {
+      "model": ["2", 0],
+      "device": "auto",
+      "dtype": "default"
+    },
+    "class_type": "QwenImage21Cache"
+  },
+  "4": {
+    "inputs": {
+      "model": ["3", 0],
+      "max_shift": 0.6935483870967742,
+      "base_shift": 0.5,
+      "width": 1024,
+      "height": 1024
+    },
+    "class_type": "ModelSamplingFlux",
+    "_meta": {"title": "MyDGX Size"}
+  },
+  "5": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "type": "qwen_image",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader"
+  },
+  "6": {
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    },
+    "class_type": "VAELoader"
+  },
+  "7": {
+    "inputs": {
+      "image": "mydgx-edit.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {"title": "MyDGX Image"}
+  },
+  "8": {
+    "inputs": {
+      "clip": ["5", 0],
+      "prompt": "A detailed image",
+      "negative_prompt": " ",
+      "resolution": 1024,
+      "vae": ["6", 0],
+      "images.image_1": ["7", 0]
+    },
+    "class_type": "TextEncodeQwenImage21",
+    "_meta": {"title": "MyDGX Prompt"}
+  },
+  "9": {
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {"title": "MyDGX Size"}
+  },
+  "10": {
+    "inputs": {
+      "model": ["4", 0],
+      "positive": ["8", 0],
+      "negative": ["8", 1],
+      "latent_image": ["9", 0],
+      "seed": 0,
+      "steps": 8,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "class_type": "KSampler",
+    "_meta": {"title": "MyDGX Seed"}
+  },
+  "11": {
+    "inputs": {
+      "samples": ["10", 0],
+      "vae": ["6", 0]
+    },
+    "class_type": "VAEDecode"
+  },
+  "12": {
+    "inputs": {
+      "filename_prefix": "MyDGX-QwenImage-Uncensored-Edit",
+      "images": ["11", 0]
+    },
+    "class_type": "SaveImage"
+  }
+}

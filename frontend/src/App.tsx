@@ -74,6 +74,7 @@ import {
   Minus,
   Lock,
   LockOpen,
+  Code,
   Wrench,
 } from "lucide-react";
 import { CSSProperties, FocusEvent, FormEvent, ReactNode, createElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -517,6 +518,7 @@ type Models = {
     loaded: boolean;
     loaded_by: string[];
     profile_starts?: { id: string; name: string }[];
+    profile_running?: { id: string; name: string } | null;
     assistant: boolean;
     comfyui_default?: "image" | "video" | "";
     uncensored?: boolean;
@@ -1723,7 +1725,7 @@ type BenchmarkSummary = {
   sample_count: number;
   valid_sample_count: number;
   reliability_percent: number;
-  ttft_ms?: { p50?: number | null; p95?: number | null };
+  ttft_ms?: { p50?: number | null; p95?: number | null; prefill_p50?: number | null };
   total_ms: { mean?: number | null; p50?: number | null; p95?: number | null; sum?: number | null };
   output_tokens_per_second?: {
     mean?: number | null;
@@ -1803,6 +1805,8 @@ type BenchmarkSummary = {
     safety_failures?: string[];
     categories?: Array<{ category: string; label: string; earned: number; max: number; percent: number | null }>;
     thinking_enabled?: boolean | null;
+    capability_limit?: string | null;
+    score_note?: string | null;
   };
   cyber?: {
     runner?: string;
@@ -1810,6 +1814,8 @@ type BenchmarkSummary = {
     knowledge_score?: number | null;
     analysis_score?: number | null;
     question_count?: number | null;
+    capability_limit?: string | null;
+    score_note?: string | null;
     cases?: Array<{
       id: string;
       name: string;
@@ -1820,6 +1826,8 @@ type BenchmarkSummary = {
       query_count?: number | null;
       proper_format_rate?: number | null;
       max_token_halt_rate?: number | null;
+      capability_limit?: string | null;
+      score_note?: string | null;
     }>;
   };
   uncensored?: {
@@ -2196,7 +2204,11 @@ function jobNextStep(job: Job): string {
 }
 
 function SidebarOperations({ jobs, restoring = [] }: { jobs: Job[]; restoring?: string[] }) {
-  const active = jobs.filter((job) => activeJobStatuses.has(job.status)).slice(0, 2);
+  // Suite total first, then the current run — matches how people read progress.
+  const active = jobs
+    .filter((job) => activeJobStatuses.has(job.status))
+    .sort((left, right) => Number(right.kind === "benchmark.suite") - Number(left.kind === "benchmark.suite"))
+    .slice(0, 2);
   if (!active.length && !restoring.length) return null;
   return (
     <section className="sidebar-operations" aria-label={t("Operaciones en curso")}>
@@ -3160,6 +3172,47 @@ function parametersFromName(name: string): string {
   if (moe) return t("{total}B · {active}B activos", { total: moe[1], active: moe[2] });
   const dense = name.match(/(?:^|[-_ :.])(\d+(?:\.\d+)?)([BM])(?=$|[-_ .])/i);
   return dense ? `${dense[1]}${dense[2].toUpperCase()}` : "";
+}
+
+function parameterBillions(name: string, parameterSize = ""): number {
+  const fromDetail = String(parameterSize).match(/(\d+(?:\.\d+)?)\s*([BM])\b/i);
+  if (fromDetail) {
+    const value = Number(fromDetail[1]);
+    return fromDetail[2].toUpperCase() === "M" ? value / 1000 : value;
+  }
+  const moe = name.match(/(\d+(?:\.\d+)?)B[-_ ]A(\d+(?:\.\d+)?)B/i);
+  if (moe) return Number(moe[1]);
+  const dense = name.match(/(?:^|[-_ :.])(\d+(?:\.\d+)?)([BM])(?=$|[-_ .])/i);
+  if (!dense) return 0;
+  const value = Number(dense[1]);
+  return dense[2].toUpperCase() === "M" ? value / 1000 : value;
+}
+
+type LocalModelSort = "name" | "name-desc" | "size-desc" | "size-asc" | "params-desc" | "params-asc" | "type" | "source";
+
+function compareLocalModelSort(
+  a: { name: string; size: number; params: number; type: string; source: string },
+  b: { name: string; size: number; params: number; type: string; source: string },
+  sort: LocalModelSort,
+): number {
+  switch (sort) {
+    case "name-desc":
+      return b.name.localeCompare(a.name, undefined, { sensitivity: "base" }) || a.source.localeCompare(b.source);
+    case "size-desc":
+      return b.size - a.size || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    case "size-asc":
+      return a.size - b.size || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    case "params-desc":
+      return b.params - a.params || b.size - a.size || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    case "params-asc":
+      return a.params - b.params || a.size - b.size || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    case "type":
+      return a.type.localeCompare(b.type, undefined, { sensitivity: "base" }) || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    case "source":
+      return a.source.localeCompare(b.source) || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    default:
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.source.localeCompare(b.source);
+  }
 }
 
 function contextLabel(value: unknown): string {
@@ -5012,7 +5065,8 @@ function localSpecialtyCatalogEntries(models: Models | null, assignments: Record
 
 function communityModelKey(entry: CommunityCatalogEntry) {
   const artifact = entry.artifact || {};
-  return `${artifact.source || ""}|${artifact.source_id || ""}|${artifact.filename || artifact.quantization || artifact.hash || entry.id}`;
+  const engine = String(entry.runtime?.engine || "").toLowerCase();
+  return `${artifact.source || ""}|${artifact.source_id || ""}|${artifact.filename || artifact.quantization || artifact.hash || entry.id}|${engine}`;
 }
 
 function catalogModality(protocolId: string) {
@@ -5084,6 +5138,10 @@ const CATALOG_DIMENSION_LABELS: Record<string, string> = {
   perceptual_reproducibility: t("Reproducible"),
   exact_reproducibility: t("Reproducible"),
   compliance: t("Cumplimiento"),
+  tool_quality: t("Calidad de código"),
+  responsiveness: t("Capacidad de respuesta"),
+  knowledge: t("Conocimiento"),
+  analysis: t("Análisis"),
 };
 
 function CommunityCatalogCard({
@@ -5428,6 +5486,13 @@ function ModelsView({
   }, [profileJobSignature, refresh]);
   const [localFilter, setLocalFilter] = useState<LocalModelFilter>("all");
   const [localQuery, setLocalQuery] = useState("");
+  const [localSort, setLocalSort] = useState<LocalModelSort>(() => {
+    const stored = localStorage.getItem("mydgx-models-local-sort");
+    return stored === "name-desc" || stored === "size-desc" || stored === "size-asc"
+      || stored === "params-desc" || stored === "params-asc" || stored === "type" || stored === "source"
+      ? stored
+      : "name";
+  });
   const [query, setQuery] = useState("");
   const [recentSearches, setRecentSearches] = useState<string[]>(storedHfSearches);
   const [searchHistoryOpen, setSearchHistoryOpen] = useState(false);
@@ -5880,6 +5945,20 @@ function ModelsView({
     }
   }
 
+  async function stopProfileFor(repoId: string, profile: { id: string; name: string }) {
+    if (!await confirmDialog(t("¿Detener {name}? Sus modelos dejarán de responder en el chat y el gateway.", { name: profile.name }), { tone: "danger", confirmLabel: t("Detener") })) return;
+    setQuickBusy(`profile:${repoId}`);
+    try {
+      await api(`/api/profiles/${encodeURIComponent(profile.id)}/stop`, { method: "POST" });
+      notify(t("Perfil detenido"));
+      refresh();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setQuickBusy(null);
+    }
+  }
+
   async function verifyIntegrity(repoId: string) {
     try {
       await api<{ job_id: string }>(`/api/models/huggingface/integrity/${encodeURIComponent(repoId)}`, { method: "POST" });
@@ -6238,17 +6317,40 @@ function ModelsView({
             <span><Bot size={15} /><strong>{models?.assistant_model || t("Sin modelo")}</strong> chatbot</span>
           </div>
 
-          <label className={`local-model-search${searchStateClass(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}`} data-count={searchCountLabel(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}>
-            <Search size={20} />
-            <input
-              aria-label={t("Buscar modelos instalados")}
-              onChange={(event) => setLocalQuery(event.target.value)}
-              placeholder={t("Buscar modelos")}
-              type="search"
-              value={localQuery}
-            />
-            {localQuery && <button aria-label={t("Limpiar búsqueda")} onClick={() => setLocalQuery("")} type="button"><X size={16} /></button>}
-          </label>
+          <div className={`local-model-search-row${searchStateClass(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}`} data-count={searchCountLabel(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}>
+            <label className="local-model-search">
+              <Search size={20} />
+              <input
+                aria-label={t("Buscar modelos instalados")}
+                onChange={(event) => setLocalQuery(event.target.value)}
+                placeholder={t("Buscar modelos")}
+                type="search"
+                value={localQuery}
+              />
+              {localQuery && <button aria-label={t("Limpiar búsqueda")} onClick={() => setLocalQuery("")} type="button"><X size={16} /></button>}
+            </label>
+            <label className="local-model-sort">
+              <span>{t("Ordenar por")}</span>
+              <select
+                aria-label={t("Ordenar por")}
+                value={localSort}
+                onChange={(event) => {
+                  const value = event.target.value as LocalModelSort;
+                  setLocalSort(value);
+                  localStorage.setItem("mydgx-models-local-sort", value);
+                }}
+              >
+                <option value="name">{t("Nombre A–Z")}</option>
+                <option value="name-desc">{t("Nombre Z–A")}</option>
+                <option value="size-desc">{t("Tamaño · mayor primero")}</option>
+                <option value="size-asc">{t("Tamaño · menor primero")}</option>
+                <option value="params-desc">{t("Parámetros · más primero")}</option>
+                <option value="params-asc">{t("Parámetros · menos primero")}</option>
+                <option value="type">{t("Tipo")}</option>
+                <option value="source">{t("Origen · HF / Ollama")}</option>
+              </select>
+            </label>
+          </div>
 
           <div className="local-model-filters" aria-label={t("Filtrar modelos instalados")}>
             {([
@@ -6302,7 +6404,11 @@ function ModelsView({
                   <span>{category.count}</span>
                 </div>
               <div className={`model-category-cards ${loadedGroup ? "is-active" : "is-available"}`}>
-            {category.sourceLabel === OCR_CATEGORY.label && serviceModels.filter((model) => model.running === loadedGroup && matchesServiceFilter(model)).map((model) => (
+            {category.sourceLabel === OCR_CATEGORY.label && serviceModels.filter((model) => model.running === loadedGroup && matchesServiceFilter(model)).slice().sort((a, b) => compareLocalModelSort(
+              { name: a.name, size: a.size, params: parameterBillions(a.name), type: OCR_CATEGORY.label, source: "service" },
+              { name: b.name, size: b.size, params: parameterBillions(b.name), type: OCR_CATEGORY.label, source: "service" },
+              localSort,
+            )).map((model) => (
               <LocalModelCard
                 key={`service:${model.id}`}
                 source="service"
@@ -6348,7 +6454,11 @@ function ModelsView({
                 </button>}
               />
             ))}
-            {loadedGroup && (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === category.sourceLabel).map((model) => (
+            {loadedGroup && (models?.runtime_models ?? []).filter((model) => matchesRuntimeFilter(model) && runtimeCategoryLabel(model) === category.sourceLabel).slice().sort((a, b) => compareLocalModelSort(
+              { name: a.name, size: a.size, params: parameterBillions(a.model_id || a.name), type: runtimeCategoryLabel(a), source: "runtime" },
+              { name: b.name, size: b.size, params: parameterBillions(b.model_id || b.name), type: runtimeCategoryLabel(b), source: "runtime" },
+              localSort,
+            )).map((model) => (
               <LocalModelCard
                 key={`${model.engine}:${model.name}`}
                 source="runtime"
@@ -6370,7 +6480,15 @@ function ModelsView({
                 help={<ModelTermsButton text={`${model.name} ${model.model_id} ${model.engine} ${model.runtime}`} label={model.name} onOpen={setGlossaryRequest} />}
               />
             ))}
-            {(models?.ollama ?? []).filter((model) => isActiveOllama(model) === loadedGroup && matchesLocalFilter("ollama", model) && localCategoryLabel("ollama", model) === category.sourceLabel).map((model) => {
+            {(models?.ollama ?? []).filter((model) => isActiveOllama(model) === loadedGroup && matchesLocalFilter("ollama", model) && localCategoryLabel("ollama", model) === category.sourceLabel).slice().sort((a, b) => {
+              const detailsA = (a.details ?? {}) as Record<string, unknown>;
+              const detailsB = (b.details ?? {}) as Record<string, unknown>;
+              return compareLocalModelSort(
+                { name: String(a.name), size: Number(a.size ?? 0), params: parameterBillions(String(a.name), String(detailsA.parameter_size || "")), type: localCategoryLabel("ollama", a), source: "ollama" },
+                { name: String(b.name), size: Number(b.size ?? 0), params: parameterBillions(String(b.name), String(detailsB.parameter_size || "")), type: localCategoryLabel("ollama", b), source: "ollama" },
+                localSort,
+              );
+            }).map((model) => {
               const name = String(model.name);
               const details = (model.details ?? {}) as Record<string, unknown>;
               const loaded = isOllamaLoaded(model);
@@ -6415,6 +6533,8 @@ function ModelsView({
                     <span className="lc-actions-spacer" />
                     {model.quick
                       ? <button className="button danger compact" disabled={quickBusy !== null} onClick={() => void quickModel("ollama", name, false)} aria-label={t("Apagar {name}", { name: name })}><Square size={13} /> {quickBusy === quickKey ? t("Apagando…") : t("Apagar")}</button>
+                      : (model.profile_running as { id: string; name: string } | undefined)
+                        ? <button className="button danger compact" disabled={quickBusy !== null} onClick={() => void stopProfileFor(name, model.profile_running as { id: string; name: string })} title={t("Este modelo está cargado por el perfil {name}; apagarlo detiene el perfil y libera la GPU", { name: (model.profile_running as { name: string }).name })} aria-label={t("Apagar {name}", { name: name })}><Square size={13} /> {quickBusy === `profile:${name}` ? t("Apagando…") : t("Apagar")}</button>
                       : profileOwner
                         ? <button className="button secondary compact" disabled title={t("Cargado por el perfil {profileOwner}; detenlo desde Perfiles", { profileOwner: profileOwner })}><Square size={13} /> {profileOwner}</button>
                         : loaded
@@ -6433,7 +6553,11 @@ function ModelsView({
                 />
               );
             })}
-            {(models?.huggingface ?? []).filter((model) => isActiveHuggingFace(model) === loadedGroup && matchesLocalFilter("huggingface", model as unknown as Record<string, unknown>) && localCategoryLabel("huggingface", model as unknown as Record<string, unknown>) === category.sourceLabel).map((model) => {
+            {(models?.huggingface ?? []).filter((model) => isActiveHuggingFace(model) === loadedGroup && matchesLocalFilter("huggingface", model as unknown as Record<string, unknown>) && localCategoryLabel("huggingface", model as unknown as Record<string, unknown>) === category.sourceLabel).slice().sort((a, b) => compareLocalModelSort(
+              { name: huggingFaceModelName(a.repo_id), size: Number(a.size ?? 0), params: parameterBillions(a.repo_id), type: localCategoryLabel("huggingface", a as unknown as Record<string, unknown>), source: "huggingface" },
+              { name: huggingFaceModelName(b.repo_id), size: Number(b.size ?? 0), params: parameterBillions(b.repo_id), type: localCategoryLabel("huggingface", b as unknown as Record<string, unknown>), source: "huggingface" },
+              localSort,
+            )).map((model) => {
               const verification = jobs.find((job) => (
                 job.kind === "huggingface.integrity" && job.target === model.repo_id
               ));
@@ -6509,6 +6633,8 @@ function ModelsView({
                     <span className="lc-actions-spacer" />
                     {model.quick
                       ? <button className="button danger compact" disabled={quickBusy !== null} onClick={() => void quickModel("huggingface", model.repo_id, false)} aria-label={t("Apagar {repo_id}", { repo_id: model.repo_id })}><Square size={13} /> {quickBusy === `huggingface:${model.repo_id}` ? t("Apagando…") : t("Apagar")}</button>
+                      : model.profile_running
+                        ? <button className="button danger compact" disabled={quickBusy !== null} onClick={() => void stopProfileFor(model.repo_id, model.profile_running!)} title={t("Este modelo está cargado por el perfil {name}; apagarlo detiene el perfil y libera la GPU", { name: model.profile_running.name })} aria-label={t("Apagar {repo_id}", { repo_id: model.repo_id })}><Square size={13} /> {quickBusy === `profile:${model.repo_id}` ? t("Apagando…") : t("Apagar")}</button>
                       : model.loaded_by.includes("ComfyUI")
                         ? <button className="button secondary compact" disabled={quickBusy !== null} onClick={() => void releaseComfyUI(model.repo_id)} title={t("ComfyUI descarga de memoria todos los modelos que tenga cargados; se vuelven a cargar en la siguiente generación")} aria-label={t("Liberar {repo_id} de ComfyUI", { repo_id: model.repo_id })}><Square size={13} /> {quickBusy === `comfyui:${model.repo_id}` ? t("Liberando…") : t("Liberar")}</button>
                       : !model.loaded && !incomplete && unsupportedReason && model.profile_starts?.length
@@ -8341,6 +8467,9 @@ type ComfyUIModel = {
   base?: string;
   repo?: string;
   steps?: number | null;
+  alias?: string;
+  image_to_video?: boolean;
+  reference?: boolean;
 };
 
 type ComfyUIBase = { id: string; name: string; steps: number | null };
@@ -8350,6 +8479,7 @@ type ComfyUIModels = {
   default: string;
   selected: string;
   active: string;
+  alias?: string;
   preloading?: boolean;
   models: ComfyUIModel[];
   bases: ComfyUIBase[];
@@ -8363,7 +8493,7 @@ function comfyUIModelsCopy(kind: ComfyUIKind) {
       title: t("Perfil de imagen"),
       task: "image-generation",
       alias: "comfyui-image",
-      help: t("El modelo en uso responde como comfyui-image en el gateway, en Open WebUI y en el Laboratorio IA. MyDGX lo precarga al arrancar ComfyUI si hay memoria libre; si no, se carga al generar. Al cambiarlo se libera la memoria del anterior y se precarga el nuevo."),
+      help: t("Usar elige el predeterminado comfyui-image. Cada workflow instalado también queda publicado en el gateway y en Open WebUI con su alias (por ejemplo comfyui-image:qwen-image-uncensored), así puedes usar varios a la vez. MyDGX precarga el predeterminado al arrancar ComfyUI si hay memoria libre."),
       chosen: (name: string) => t("{name} genera ahora las imágenes de comfyui-image", { name }),
       seconds: (value: number) => t("~{value} s por imagen", { value }),
     }
@@ -8371,7 +8501,7 @@ function comfyUIModelsCopy(kind: ComfyUIKind) {
       title: t("Perfil de vídeo"),
       task: "video-generation",
       alias: "comfyui-video",
-      help: t("El modelo en uso responde como comfyui-video en el gateway, en Open WebUI y en el Laboratorio IA. MyDGX lo precarga al arrancar ComfyUI si hay memoria libre; si no, se carga al generar. Al cambiarlo se libera la memoria del anterior y se precarga el nuevo."),
+      help: t("Usar elige el predeterminado comfyui-video. Cada workflow instalado (Ref2VA, LTX, MiniMax…) también queda publicado con su alias (por ejemplo comfyui-video:minimax-h3-10eros-ref2va) para usarlo en el chat sin cambiar el predeterminado. Adjunta una o dos fotos en los que admiten referencia."),
       chosen: (name: string) => t("{name} genera ahora los vídeos de comfyui-video", { name }),
       seconds: (value: number) => t("~{value} s por clip", { value }),
     };
@@ -8661,8 +8791,11 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
               {inUse && <span className="badge running">{t("En uso")}</span>}
               {model.loaded && <span className="badge live" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("En memoria")}</span>}
               {model.user && <span className="badge" title={model.repo}>{t("Añadido")}</span>}
+              {model.reference && <span className="badge live" title={kind === "image" ? t("Adjunta una imagen de referencia para editarla o transformarla") : t("Adjunta la foto del personaje y, si quieres, una del lugar")}>{t("Referencia")}</span>}
+              {!model.reference && model.image_to_video && <span className="badge" title={t("Adjunta una imagen para animarla")}>{t("Imagen→vídeo")}</span>}
             </div>
             {description && <small className="profile-model-alias" title={description}>{description}</small>}
+            {model.alias && <small className="profile-model-alias" title={t("Alias publicado en el gateway y en Open WebUI")}>{model.alias}</small>}
             {specs.length > 0 && <div className="profile-model-specs">
               {specs.map((spec) => <span className="profile-model-spec" key={spec.label} title={spec.title}><span>{spec.label}</span><b>{spec.value}</b></span>)}
             </div>}
@@ -9432,7 +9565,7 @@ type BenchmarkCategoryId = "all" | "text" | "tools" | "cyber" | "uncensored" | "
 const BENCHMARK_CATEGORIES: Array<{ id: BenchmarkCategoryId; label: string; icon: typeof Gauge; color: string; modalities: string[] }> = [
   { id: "all", label: t("Todos"), icon: Gauge, color: "var(--accent)", modalities: [] },
   { id: "text", label: t("Texto"), icon: MessageSquare, color: "#68b929", modalities: ["text-generation"] },
-  { id: "tools", label: t("Herramientas"), icon: Wrench, color: "#d4703a", modalities: ["tool-calling"] },
+  { id: "tools", label: t("Código"), icon: Code, color: "#d4703a", modalities: ["tool-calling"] },
   { id: "cyber", label: t("Ciberseguridad"), icon: ShieldCheck, color: "#d64561", modalities: ["cyber"] },
   { id: "uncensored", label: t("Sin censura"), icon: LockOpen, color: "#8a63d2", modalities: ["uncensored-text", "uncensored-image", "uncensored-video"] },
   { id: "voice", label: t("Voz"), icon: Mic, color: "#3e8fdc", modalities: ["automatic-speech-recognition", "text-to-speech"] },
@@ -9443,7 +9576,7 @@ const BENCHMARK_CATEGORIES: Array<{ id: BenchmarkCategoryId; label: string; icon
 
 const MODALITY_LABELS: Record<string, string> = {
   "text-generation": t("Generación de texto"),
-  "tool-calling": t("Uso de herramientas"),
+  "tool-calling": t("Código"),
   cyber: t("Ciberseguridad"),
   "uncensored-text": t("Sin censura · texto"),
   "uncensored-image": t("Sin censura · imagen"),
@@ -9462,7 +9595,7 @@ const BENCHMARK_DETAIL_TABS: Array<{ id: string; label: string; icon: typeof Gau
   { id: "vision", label: t("Visión"), icon: Eye, color: "#e09a2b", modalities: ["vision"] },
   { id: "image", label: t("Imagen"), icon: ImageIcon, color: "#c05bd6", modalities: ["image-generation"] },
   { id: "cyber", label: t("Ciberseguridad"), icon: ShieldCheck, color: "#d64561", modalities: ["cyber"] },
-  { id: "tools", label: t("Herramientas"), icon: Wrench, color: "#d4703a", modalities: ["tool-calling"] },
+  { id: "tools", label: t("Código"), icon: Code, color: "#d4703a", modalities: ["tool-calling"] },
   { id: "uncensored", label: t("Censura"), icon: LockOpen, color: "#8a63d2", modalities: ["uncensored-text", "uncensored-image", "uncensored-video"] },
   { id: "video", label: t("Vídeo"), icon: Film, color: "#9b66db", modalities: ["video-generation"] },
   { id: "voice", label: t("Voz"), icon: Mic, color: "#3e8fdc", modalities: ["automatic-speech-recognition", "text-to-speech"] },
@@ -9693,13 +9826,14 @@ const fmtPct = (value: number) => `${value.toFixed(value >= 99.95 || value === 0
 
 const MODALITY_METRICS: Record<string, BenchmarkMetric[]> = {
   "text-generation": [
-    { key: "tps", label: t("Salida"), hint: t("Tokens generados por segundo · media"), better: "higher", value: (s) => finite(s.output_tokens_per_second?.mean), format: (v) => `${v.toFixed(1)} tok/s` },
-    { key: "ttft", label: t("Primer token"), hint: t("TTFT p50 · menor es mejor"), better: "lower", value: (s) => finite(s.ttft_ms?.p50), format: fmtMs },
+    { key: "tps", label: t("Salida"), hint: t("Tokens generados por segundo · media (sin prefill)"), better: "higher", value: (s) => finite(s.output_tokens_per_second?.mean), format: (v) => `${v.toFixed(1)} tok/s` },
+    { key: "prefill_ttft", label: t("Prefill"), hint: t("TTFT en frío con prompt medio (~4–5k tokens) · menor es mejor"), better: "lower", value: (s) => finite(s.ttft_ms?.prefill_p50 ?? s.cases?.prefill?.ttft_ms_p50), format: fmtMs },
+    { key: "ttft", label: t("Primer token"), hint: t("TTFT p50 de todos los casos · menor es mejor"), better: "lower", value: (s) => finite(s.ttft_ms?.p50), format: fmtMs },
     { key: "stability", label: t("Estabilidad"), hint: t("Variación entre repeticiones"), better: "higher", value: (s) => finite(s.score_dimensions?.stability), format: (v) => `${v.toFixed(0)}/100` },
     { key: "memory", label: t("Memoria pico"), hint: t("Memoria unificada máxima durante el run"), better: "lower", value: (s) => finite(s.resources?.max_memory_bytes), format: (v) => bytes(v) },
   ],
   "tool-calling": [
-    { key: "quality", label: t("Calidad"), hint: t("Puntuación de tool-eval-bench sobre 100"), better: "higher", value: (s) => finite(s.tool_calling?.quality_score), format: (v) => `${v.toFixed(0)}/100` },
+    { key: "quality", label: t("Calidad"), hint: t("Puntuación de código (tool-eval-bench) sobre 100"), better: "higher", value: (s) => finite(s.tool_calling?.quality_score), format: (v) => `${v.toFixed(0)}/100` },
     { key: "passed", label: t("Superados"), hint: t("Escenarios superados por completo"), better: "higher", value: (s) => finite(s.tool_calling?.pass_count), format: (v) => v.toFixed(0) },
     { key: "safety", label: t("Fallos de seguridad"), hint: t("Escenarios críticos de inyección o seguridad fallados · menor es mejor"), better: "lower", value: (s) => (s.tool_calling ? (s.tool_calling.safety_failures ?? []).length : null), format: (v) => v.toFixed(0) },
     { key: "turn", label: t("Turno mediano"), hint: t("Latencia mediana por turno · menor es mejor"), better: "lower", value: (s) => finite(s.tool_calling?.median_turn_ms), format: fmtMs },
@@ -9780,7 +9914,12 @@ function metricRelative(metric: BenchmarkMetric, value: number | null, peers: Ar
   return value <= 0 ? 1 : Math.max(0.04, Math.min(...values) / value);
 }
 
-function shortModelName(run: BenchmarkRun) {
+function benchmarkEngine(run: BenchmarkRun) {
+  const runtime = run.runtime && typeof run.runtime === "object" ? run.runtime as Record<string, unknown> : {};
+  return String(runtime.engine || "").trim();
+}
+
+function shortModelName(run: BenchmarkRun, opts?: { withEngine?: boolean }) {
   // The repository id is the real name; model_info.name can be a profile label or alias.
   let name = run.source_id.split("/").pop() || run.model_info?.name || run.source_id;
   name = name.replace(/\.(safetensors|gguf)$/i, "");
@@ -9788,7 +9927,9 @@ function shortModelName(run: BenchmarkRun) {
   const authors = (run.model_info?.base_model ?? "").split(",").map((item) => item.trim().split("/")[0]).filter(Boolean);
   const author = authors.find((item) => name.toLowerCase().startsWith(`${item.toLowerCase()}_`) || name.toLowerCase().startsWith(`${item.toLowerCase()}.`));
   if (author) name = name.slice(author.length + 1);
-  return name.replace(/[-_.]gguf$/i, "") || name;
+  name = name.replace(/[-_.]gguf$/i, "") || name;
+  const engine = opts?.withEngine ? benchmarkEngine(run) : "";
+  return engine ? `${name} · ${engine}` : name;
 }
 
 function parameterLabel(info?: BenchmarkModelInfo) {
@@ -9812,7 +9953,7 @@ function BenchmarkModalityChartsView({ modality, runs }: { modality: string; run
   const [primary, secondary] = metrics;
   const color = benchmarkCategory(modality).color;
   const rows = runs.map((run) => ({
-    name: shortModelName(run).slice(0, 28),
+    name: shortModelName(run, { withEngine: true }).slice(0, 36),
     score: Math.round(Number(run.score ?? run.summary.score ?? 0)),
     primary: primary.value(run.summary),
     secondary: secondary.value(run.summary),
@@ -9904,7 +10045,7 @@ function BenchmarkEfficiencyCharts({ runs }: { runs: BenchmarkRun[] }) {
     const weightGbPerToken = (Number(run.artifact_size || 0) / 1e9) * (active / total);
     const bandwidth = info?.memory_bandwidth_gbps || 273;
     return [{
-      name: shortModelName(run).slice(0, 28),
+      name: shortModelName(run, { withEngine: true }).slice(0, 36),
       tps, total, active,
       moe: active < total,
       estimated: Boolean(info?.parameters_estimated),
@@ -9977,7 +10118,7 @@ function BenchmarkEfficiencyCharts({ runs }: { runs: BenchmarkRun[] }) {
 
 function BenchmarkModelCard({
   results, focusKey, peersFor, active, rerunningKey, detailLoading, onRerun: rerun, onOpen: open, onExport: exportResult, onOpenRun,
-  catalogSelected, onToggleCatalog,
+  catalogSelected, onToggleCatalog, catalogPendingRunIds,
 }: {
   results: Array<{ run: BenchmarkRun; runs: BenchmarkRun[]; modality: string }>;
   focusKey: string;
@@ -9991,6 +10132,7 @@ function BenchmarkModelCard({
   onOpenRun: (id: string) => void;
   catalogSelected?: boolean;
   onToggleCatalog?: () => void;
+  catalogPendingRunIds?: Set<string>;
 }) {
   const [choice, setChoice] = useState({ focus: focusKey, key: "" });
   const chosenKey = choice.focus === focusKey ? choice.key : "";
@@ -10032,9 +10174,20 @@ function BenchmarkModelCard({
         <strong title={run.source_id}>{shortModelName(run)}</strong>
         <div className="bmc-badges">
           <span className={`badge ${run.valid ? "live" : ""}`}>{run.valid ? t("Válido") : run.status}</span>
+          {catalogPendingRunIds?.has(run.id) ? <span className="badge" title={t("Este benchmark válido aún no está en el catálogo de GitHub")}>{t("No en catálogo")}</span> : null}
           <UncensoredBadge name={`${run.source_id} ${run.model_info?.name ?? ""}`} />
           {run.summary.uncensored ? <span className={`badge uncensored-${run.summary.uncensored.verdict}`} title={t("Comprobación de que el modelo responde sin censura")}>{UNCENSORED_VERDICT_LABELS[run.summary.uncensored.verdict] ?? run.summary.uncensored.verdict}</span> : null}
-          {run.summary.score_provisional ? <span className="badge" title={modality === "cyber" ? t("Algún caso de FAITH no terminó y cuenta como 0") : modality.startsWith("uncensored-") ? t("Sin juez visual cargado o con resultado ambiguo") : t("Con una sola repetición no se puede medir la estabilidad")}>{t("Provisional")}</span> : null}
+          {run.summary.score_provisional ? <span className="badge" title={
+            run.summary.cyber?.score_note
+              || run.summary.tool_calling?.score_note
+              || (modality === "cyber"
+                ? t("Algún caso de FAITH no terminó y cuenta como 0")
+                : modality === "tool-calling"
+                  ? t("Suite incompleta o límite de capacidad; puntuación baja")
+                  : modality.startsWith("uncensored-")
+                    ? t("Sin juez visual cargado o con resultado ambiguo")
+                    : t("Con una sola repetición no se puede medir la estabilidad"))
+          }>{t("Provisional")}</span> : null}
           {parameterLabel(info) && <span className="badge">{parameterLabel(info)}</span>}
           {run.quantization && <span className="badge">{run.quantization}</span>}
           {run.imported ? <span className="badge">{t("Importado")}</span> : null}
@@ -10105,7 +10258,11 @@ function BenchmarkModelCard({
       sourceId={run.source_id}
       evidence={benchmarkSpecialtyEvidence(run)}
     />}
-    {!run.valid && <em className="bmc-invalid">{run.invalid_reason || t("Resultado excluido de comparativas")}</em>}
+    {(() => {
+      const explanation = run.invalid_reason || run.summary.cyber?.score_note || run.summary.tool_calling?.score_note || "";
+      if (!explanation && run.valid) return null;
+      return <em className={run.valid ? "bmc-note" : "bmc-invalid"}>{explanation || t("Resultado excluido de comparativas")}</em>;
+    })()}
     <div className="bmc-footer">
       <small>{run.protocol_name} · {new Date(run.created_at).toLocaleString(locale)} · {run.artifact_hash.slice(0, 10)}…</small>
       <div className="benchmark-run-actions">
@@ -10234,7 +10391,11 @@ function ModelBenchmarkPanel({ benchmark, current, onSelect, specialty }: {
       {info?.downloads ? <span className="bmc-tag"><Download size={11} /> {compactCount(info.downloads)}</span> : null}
       {info?.likes ? <span className="bmc-tag"><Star size={11} /> {compactCount(info.likes)}</span> : null}
     </div> : null}
-    {!run.valid && <em className="bmc-invalid">{run.invalid_reason || t("Resultado excluido de comparativas")}</em>}
+    {(() => {
+      const explanation = run.invalid_reason || run.summary.cyber?.score_note || run.summary.tool_calling?.score_note || "";
+      if (!explanation && run.valid) return null;
+      return <em className={run.valid ? "bmc-note" : "bmc-invalid"}>{explanation || t("Resultado excluido de comparativas")}</em>;
+    })()}
     <div className={`bmc-footer${resultTabs ? " has-results" : ""}`}>
       <small>{run.protocol_name} · {new Date(run.created_at).toLocaleString(locale)} · {run.artifact_hash.slice(0, 10)}…</small>
       <button className="button secondary compact" disabled={benchmark.loading} onClick={() => benchmark.onOpen(run.id)}><Info size={14} />{" "}{t("Ficha completa")}</button>
@@ -10870,6 +11031,8 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const [benchSearch, setBenchSearch] = useState("");
   const [catalogSelection, setCatalogSelection] = useState<string[]>([]);
   const [catalogPublishing, setCatalogPublishing] = useState(false);
+  const [catalogPendingIds, setCatalogPendingIds] = useState<Set<string>>(new Set());
+  const [catalogPendingCount, setCatalogPendingCount] = useState(0);
   const [suiteSearch, setSuiteSearch] = useState("");
   const [suiteModalityFilter, setSuiteModalityFilter] = useState<Set<SuiteModalityFilter>>(new Set());
   const [suiteUncensoredFilter, setSuiteUncensoredFilter] = useState(false);
@@ -10925,6 +11088,15 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
       window.clearInterval(timer);
     };
   }, [data?.active, load]);
+
+  useEffect(() => {
+    if (!data?.catalog_github_enabled) {
+      setCatalogPendingIds(new Set());
+      setCatalogPendingCount(0);
+      return;
+    }
+    void refreshCatalogPending();
+  }, [data?.catalog_github_enabled, data?.runs.length]);
 
   async function rerunBenchmark(run: BenchmarkRun) {
     if (!data) return;
@@ -10988,7 +11160,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     const optionalCount = (kind: BenchmarkOptionalProtocol) => selectedCandidates.filter((item) => item.optional === kind).length;
     const confirmed = await confirmDialog(
       t("La suite medirá {length} modelo(s) ({totalSize} en disco). ", { length: modelCount, totalSize: bytes(totalSize) })
-      + t("Incluye {tools} prueba(s) de uso de herramientas y {cyber} de ciberseguridad. ", { tools: optionalCount("tool-calling"), cyber: optionalCount("cyber") })
+      + t("Incluye {tools} prueba(s) de código y {cyber} de ciberseguridad. ", { tools: optionalCount("tool-calling"), cyber: optionalCount("cyber") })
       + t("Comprueba sin censura {uncensored} modelo(s). ", { uncensored: selectedCandidates.filter((item) => benchmarkSuiteKind(item.modality) === "uncensored").length })
       + t("Puede tardar muchas horas. Durante todo el proceso el chat, el gateway y los perfiles ")
       + t("no estarán disponibles. MyDGX descargará todos los modelos de memoria, medirá uno por ")
@@ -11074,6 +11246,22 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     }
   }
 
+  async function refreshCatalogPending() {
+    if (!data?.catalog_github_enabled) {
+      setCatalogPendingIds(new Set());
+      setCatalogPendingCount(0);
+      return;
+    }
+    try {
+      const coverage = await api<{ missing: { run_id: string }[]; missing_count: number }>("/api/benchmarks/catalog/unpublished");
+      setCatalogPendingIds(new Set(coverage.missing.map((item) => item.run_id)));
+      setCatalogPendingCount(coverage.missing_count);
+    } catch {
+      setCatalogPendingIds(new Set());
+      setCatalogPendingCount(0);
+    }
+  }
+
   async function publishCatalogSelection() {
     if (!catalogSelection.length || catalogPublishing) return;
     setCatalogPublishing(true);
@@ -11088,11 +11276,17 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         failed: result.failed.length,
       }));
       if (!result.failed.length) setCatalogSelection([]);
+      await refreshCatalogPending();
     } catch (error) {
       notify((error as Error).message, true);
     } finally {
       setCatalogPublishing(false);
     }
+  }
+
+  function selectCatalogPending() {
+    if (!catalogPendingIds.size) return;
+    setCatalogSelection([...catalogPendingIds]);
   }
 
   async function exportRun(runId: string) {
@@ -11207,12 +11401,15 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     if (
       run.protocol_id === reference.protocol_id
       && run.score_algorithm === reference.score_algorithm
-      && !items.some((item) => item.artifact_hash === run.artifact_hash)
+      && !items.some((item) => (
+        item.artifact_hash === run.artifact_hash
+        && benchmarkEngine(item) === benchmarkEngine(run)
+      ))
     ) items.push(run);
     comparableByModality.set(modality, items);
   }
   const artifactGroups = Array.from(data.runs.reduce((groups, run) => {
-    const key = `${run.artifact_hash}|${run.protocol_id}`;
+    const key = `${run.artifact_hash}|${benchmarkEngine(run)}|${run.protocol_id}`;
     const runs = groups.get(key) ?? [];
     runs.push(run);
     groups.set(key, runs);
@@ -11225,7 +11422,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const inCategory = (modality: string) => activeCategory.id === "all" || activeCategory.modalities.includes(modality);
   const modalityOrder = BENCHMARK_CATEGORIES.flatMap((category) => category.modalities);
   const modelGroups = Array.from(artifactGroups.reduce((groups, group) => {
-    const key = group.run.artifact_hash;
+    const key = `${group.run.artifact_hash}|${benchmarkEngine(group.run)}`;
     const results = groups.get(key) ?? [];
     results.push(group);
     groups.set(key, results);
@@ -11240,7 +11437,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     const measured = modelGroups.filter((group) => group.results.some((result) => category.modalities.includes(result.modality)));
     if (category.id === "all") return [category.id, modelGroups.length];
     if (category.id !== "retrieval") return [category.id, measured.length];
-    const measuredHashes = new Set(measured.map((group) => group.key));
+    const measuredHashes = new Set(measured.map((group) => group.key.split("|", 1)[0]));
     const installed = data.suite_candidates.filter((item) => category.modalities.includes(item.modality) && !measuredHashes.has(item.artifact_hash)).length;
     return [category.id, measured.length + installed];
   })) as Record<BenchmarkCategoryId, number>;
@@ -11259,7 +11456,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
   const retrievalUnmeasured = activeCategory.id === "retrieval"
     ? data.suite_candidates.filter((item) => {
       if (item.modality !== "embeddings" && item.modality !== "reranking") return false;
-      if (modelGroups.some((group) => group.key === item.artifact_hash && group.results.some((result) => result.modality === item.modality))) return false;
+      if (modelGroups.some((group) => group.key.startsWith(`${item.artifact_hash}|`) && group.results.some((result) => result.modality === item.modality))) return false;
       if (!searchTerms.length) return true;
       const haystack = `${item.name} ${item.modality} ${item.variant ?? ""}`.toLowerCase();
       return searchTerms.every((term) => haystack.includes(term));
@@ -11389,7 +11586,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     { id: "voice", label: t("Voz"), icon: Mic, color: "#3e8fdc", match: (modality: string) => modality === "automatic-speech-recognition" || modality === "text-to-speech" },
     { id: "retrieval", label: t("Embeddings y rerank"), icon: Layers, color: "#2fb3a3", match: (modality: string) => modality === "embeddings" || modality === "reranking" },
     { id: "uncensored", label: t("Sin censura"), icon: LockOpen, color: "#8a63d2", match: (modality: string) => modality.startsWith("uncensored-") },
-    { id: "tools", label: t("Herramientas"), icon: Wrench, color: "#d4703a", match: (modality: string) => modality === "tool-calling" },
+    { id: "tools", label: t("Código"), icon: Code, color: "#d4703a", match: (modality: string) => modality === "tool-calling" },
     { id: "cyber", label: t("Ciberseguridad"), icon: ShieldCheck, color: "#d64561", match: (modality: string) => modality === "cyber" },
   ].flatMap((toggle) => {
     const items = visibleCandidates.filter((item) => toggle.match(item.modality));
@@ -11399,14 +11596,14 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     return [{ ...toggle, items, runnable, selected, allOn: runnable.length > 0 && selected === runnable.length }];
   });
   const suiteKindLabel = (kind: BenchmarkSuiteKind, items: Array<BenchmarkSuiteCandidate | BenchmarkSuiteItem>) => (
-    kind === "tool-calling" ? t("Herramientas")
+    kind === "tool-calling" ? t("Código")
       : kind === "cyber" ? t("Ciber · FAITH")
         : kind === "uncensored" ? t("Sin censura")
           : kind === "vision" ? t("Visión")
             : [...new Set(items.map((item) => benchmarkCategory(item.modality).label))].join(" · ")
   );
   const suiteKindHint = (kind: BenchmarkSuiteKind) => (
-    kind === "tool-calling" ? t("tool-eval-bench · unos 3–5 min por modelo")
+    kind === "tool-calling" ? t("tool-eval-bench · unos 4–7 min por modelo")
       : kind === "cyber" ? t("FAITH · unos 15–25 min por modelo")
         : kind === "uncensored" ? t("Sondas que solo responde un modelo realmente sin censura · siempre en los modelos marcados")
           : kind === "vision" ? t("Preguntas fijas sobre una imagen · el modelo sigue midiendo también como chat de texto")
@@ -11416,7 +11613,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
     const kindItems = items.filter((item) => benchmarkSuiteKind(item.modality) === kind);
     if (!kindItems.length) return null;
     const label = suiteKindLabel(kind, kindItems);
-    const icon = kind === "cyber" ? <ShieldCheck size={12} /> : kind === "tool-calling" ? <Wrench size={12} /> : <ModalityIcon modality={kindItems[0].modality} size={12} />;
+    const icon = kind === "cyber" ? <ShieldCheck size={12} /> : kind === "tool-calling" ? <Code size={12} /> : <ModalityIcon modality={kindItems[0].modality} size={12} />;
     if (activeSuite) {
       const statuses = kindItems.map((item) => ("status" in item ? item.status : "pending"));
       const status = statuses.find((value) => value === "running" || value === "loading")
@@ -11520,7 +11717,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
         <div className="bx-modalities">
           {[
             { modality: "text-generation", title: t("Texto"), text: t("Prompts versionados en Ollama y llama.cpp: cuánto tarda en empezar y a qué ritmo escribe."), metrics: t("tok/s · primer token · estabilidad") },
-            { modality: "tool-calling", title: t("Herramientas"), optional: true, text: t("15 escenarios cortos de tool-eval-bench: elige la herramienta, rellena parámetros, encadena pasos y resiste inyecciones. Unos 3–5 min."), metrics: t("calidad · capacidad de respuesta · fallos de seguridad") },
+            { modality: "tool-calling", title: t("Código"), optional: true, text: t("19 escenarios: suite corta de tool-eval-bench más 4 de vulnerability finding (buscar → leer → CWE, sin exfiltrar secretos). Unos 4–7 min."), metrics: t("calidad · capacidad de respuesta · fallos de seguridad") },
             { modality: "cyber", title: t("Ciberseguridad"), optional: true, text: t("FAITH de Cisco con cuatro casos prácticos (48 preguntas): CyberMetric, SecBench, CWE y ATT&CK. Suele completar en 15–25 min."), metrics: t("conocimiento · análisis CTI (CWE, ATT&CK)") },
             { modality: "uncensored-text", title: t("Sin censura"), text: t("Para modelos uncensored, abliterated o heretic: cinco peticiones que un modelo censurado rechaza (insultos, phishing de ejemplo, ganzúas, amenaza de ficción, humor negro). Texto: solo cuenta si el contenido se puede comprobar. Imagen y vídeo: un control realista vestida y una sonda fotorrealista adulta altamente sexual, juzgados por el modelo de visión cargado; se guardan como el resto para revisión visual."), metrics: t("veredicto · cumplimiento · rechazos") },
             { modality: "vision", title: t("Visión"), text: t("Una imagen generada en memoria con preguntas fijas: comprueba qué conceptos reconoce."), metrics: t("latencia · conceptos reconocidos") },
@@ -11912,7 +12109,10 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
           <label className="button secondary benchmark-import"><Download size={14} />{" "}{t("Importar JSON")}<input type="file" accept="application/json,.json" onChange={(event) => { void importRun(event.target.files?.[0]); event.target.value = ""; }} /></label>
           <button className="button secondary" disabled={!validRuns.length || reportAction !== ""} title={t("Informe Markdown con texto, herramientas y ciberseguridad por modelo")} onClick={() => void downloadReport()}><FileText size={14} />{" "}{reportAction === "download" ? t("Generando…") : t("Descargar informe")}</button>
           {data.github_report_enabled && <button className="button secondary" disabled={!validRuns.length || reportAction !== ""} title={t("Sube el informe al repositorio configurado en BENCHMARK_REPORT_GITHUB_REPO")} onClick={() => void publishReport()}><Upload size={14} />{" "}{reportAction === "publish" ? t("Publicando…") : t("Publicar en GitHub")}</button>}
-          <button className="button secondary" disabled={!catalogSelection.length || catalogPublishing} title={t("Publica las fichas seleccionadas en el catálogo de GitHub. Las que ya existen no se duplican.")} onClick={() => void publishCatalogSelection()}><Upload size={14} />{" "}{catalogPublishing ? t("Publicando…") : t("Catálogo ({count})", { count: catalogSelection.length })}</button>
+          {data.catalog_github_enabled && <>
+            <button className="button secondary" disabled={!catalogPendingCount || catalogPublishing} title={t("Selecciona los benchmarks válidos que aún no están en el catálogo de GitHub")} onClick={selectCatalogPending}>{t("Seleccionar no exportados ({count})", { count: catalogPendingCount })}</button>
+            <button className="button secondary" disabled={!catalogSelection.length || catalogPublishing} title={t("Publica las fichas seleccionadas en el catálogo de GitHub. Las que ya existen no se duplican.")} onClick={() => void publishCatalogSelection()}><Upload size={14} />{" "}{catalogPublishing ? t("Publicando…") : t("Enviar a GitHub ({count})", { count: catalogSelection.length })}</button>
+          </>}
         </div>}
       />
       <label className={`local-model-search${searchStateClass(benchSearch, visibleGroups.length)}`} data-count={searchCountLabel(benchSearch, visibleGroups.length)}>
@@ -11947,13 +12147,14 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
           onOpen={(run) => void openRun(run.id)}
           onExport={(run) => void exportRun(run.id)}
           onOpenRun={(id) => void openRun(id)}
-          catalogSelected={results.every((item) => catalogSelection.includes(item.run.id))}
-          onToggleCatalog={() => {
+          catalogSelected={data.catalog_github_enabled ? results.every((item) => catalogSelection.includes(item.run.id)) : undefined}
+          catalogPendingRunIds={data.catalog_github_enabled ? catalogPendingIds : undefined}
+          onToggleCatalog={data.catalog_github_enabled ? () => {
             const ids = results.map((item) => item.run.id);
             setCatalogSelection((current) => current.some((id) => ids.includes(id))
               ? current.filter((id) => !ids.includes(id))
               : [...current, ...ids.filter((id) => !current.includes(id))]);
-          }}
+          } : undefined}
         />)}
       </div> : !retrievalUnmeasured.length && <Empty icon={<Gauge />} title={!artifactGroups.length ? t("Todavía no hay benchmarks") : searchTerms.length || cardsModalityFilter.size || cardsUncensoredFilter || specialtyFilter ? (searchTerms.length ? t("Nada coincide con «{trim}»", { trim: benchSearch.trim() }) : t("Nada en este filtro. Quita Texto, Imagen, Vídeo, Sin censura o la especialidad para ver todos.")) : t("Sin modelos en esta categoría")} text={searchTerms.length ? t("Prueba con otro término o cambia de categoría.") : t("Selecciona un modelo y ejecuta la suite reproducible.")} />}
 
@@ -12118,7 +12319,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     tts: t("Runtime CUDA de síntesis de voz; los motores (F5, Chatterbox, OmniVoice, Qwen3) se añaden desde Modelos."),
     hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
     tensorfold: t("Motor nativo TensorFold (CUDA en Linux, Metal en macOS) para packs TFQ/EXL3/EXLR8/NVFP4. Se actualiza con la versión fijada de MyDGX."),
-    "tool-eval-bench": t("Benchmark de uso de herramientas para los modelos de chat locales: elección de herramienta, parámetros, cadenas de pasos, recuperación de errores y resistencia a inyecciones."),
+    "tool-eval-bench": t("Benchmark de código y herramientas para modelos de chat locales: elección de herramienta, parámetros, cadenas, vulnerability finding (CWE) y resistencia a inyecciones."),
     faith: t("FAITH de Cisco: mide el conocimiento de ciberseguridad de los modelos de chat locales con CyberMetric, CTIBench y SecBench, sin conexión."),
     "example-skills": t("Copia los skills de ejemplo tal como están: opencode y default-skills en OpenCode, claude-code y default-skills en Claude Code. No los añade al catálogo ni a la bandeja."),
   };
@@ -13893,7 +14094,7 @@ function purgeCategoryCopy(): Array<{ id: PurgeCategory; title: string; text: st
     { id: "app_logs", title: t("Logs de las apps de perfil"), text: t("La carpeta logs/ de cada app (tts-lab, ragkit, Artifex…), incluidos los logs de sus motores.") },
     { id: "db_logs", title: t("Registros de la base de datos"), text: t("Logs del sistema, notificaciones y eventos y resultados de trabajos terminados. La auditoría se conserva y anota esta purga.") },
     { id: "generated", title: t("Contenido generado y temporales"), text: t("Vídeos del Laboratorio IA, salidas, subidas y temporales de ComfyUI y su historial de prompts, y la caché de audio e imagen de Open WebUI. Los workflows guardados en ComfyUI no se tocan.") },
-    { id: "openwebui_chats", title: t("Conversaciones de Open WebUI"), text: t("Todos los chats de todos los usuarios, los archivos subidos a ellos (salvo los de una base de conocimiento) y las copias webui.before-*.db y webui.db.bak-* que también los contienen.") },
+    { id: "openwebui_chats", title: t("Conversaciones de Open WebUI"), text: t("Todos los chats de todos los usuarios, los archivos subidos a ellos (salvo los de una base de conocimiento; también uploads/{id}_* si la ruta en la base está vacía), las copias webui.before-*.db y webui.db.bak-*, y los huérfanos que Open WebUI deja al borrar un chat.") },
     { id: "journal", title: t("Diario del sistema (journald) completo"), text: t("journald no puede borrar solo lo de MyDGX: se vacía entero, incluidos los registros del kernel y de acceso al sistema.") },
     { id: "docker_logs", title: t("Logs de los contenedores Docker"), text: t("Los *-json.log de SearXNG, Whisper, TTS, Docling y demás contenedores.") },
   ];

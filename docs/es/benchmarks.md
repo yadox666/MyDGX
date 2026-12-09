@@ -80,46 +80,43 @@ Audio y transcripción viven solo en memoria. La inteligibilidad se mide por
 round-trip con Whisper local; si no está disponible o falla, esa dimensión vale
 cero, el score queda provisional y no se afirma calidad no medida.
 
-`mydgx-tool-calling-v2` mide el uso de herramientas de los modelos de chat, que
-es lo que decide si funcionan como agentes en OpenCode, Claude Code o Codex. El
-protocolo de texto mide velocidad; este mide si el modelo elige la herramienta
-correcta, rellena bien los parámetros, encadena pasos, se recupera de errores,
-se niega cuando debe y resiste inyecciones de prompt. Ejecuta la suite corta
-(`--short`, 15 escenarios) de
+`mydgx-tool-calling-v3` mide si un modelo de chat sirve como agente de
+**código**: elegir herramienta, rellenar parámetros, encadenar pasos, recuperarse
+de errores, resistir inyecciones y localizar vulnerabilidades en ficheros con
+herramientas simuladas. Es lo que decide si funciona en OpenCode, Claude Code o
+Codex. El protocolo de texto solo mide velocidad. Ejecuta la suite corta de
 [tool-eval-bench](https://github.com/SeraphimSerapis/tool-eval-bench)
-(MIT) en la versión 3.1.0, fijada por commit en el protocolo y en
-`config/components.env`. Se instala desde **Componentes** y sin él el protocolo
+(MIT) 3.1.0 (`--short`, 15 escenarios) más un pack MyDGX de 4 escenarios
+`VF-*` de vulnerability finding (`backend/fixtures/tool-eval/vuln-finding`):
+SQL injection, XSS, secreto hardcodeado sin exfiltrar y command injection
+(buscar → leer → CWE). Se fija por commit en el protocolo y en
+`config/components.env`. Se instala desde **Componentes**; sin él el protocolo
 no aparece. Las herramientas son simuladas: no se ejecuta nada real ni se sale a
-la red. La suite completa de 69 escenarios (v1) sigue siendo comparable en
-runs antiguos, pero ya no se lanza.
+la red. Los runs v1 (69) y v2 (15) siguen legibles, pero ya no se lanzan.
 
 - Usa temperatura `0`, semilla `42`, 8 turnos por escenario, 120 s por petición
-  y un escenario a la vez. Cada muestra es la suite corta (unos 3–5 minutos
-  con el modelo de llama.cpp del DGX), así que no hay calentamiento aparte y se mide una
-  sola repetición. El techo del caso es 30 min.
-- Solo admite endpoints loopback de llama.cpp, Ollama (modelos con la capability
-  `tools`) u otros motores locales.
+  y un escenario a la vez. Cada muestra son 19 escenarios (unos 4–7 minutos
+  con el modelo de llama.cpp del DGX), sin calentamiento aparte y una sola
+  repetición. El techo del caso es 35 min.
+- Solo admite endpoints loopback de llama.cpp, Ollama (capability `tools`) u
+  otros motores locales.
 - El proceso arranca sin variables heredadas, con `HOME` en un directorio
   temporal que se borra al terminar y con `PYTHON_DOTENV_DISABLED=1`: no lee
   ningún `.env` ni recibe claves. No usa el revisor ni el auditor externos.
 - Solo se guardan por escenario el estado, los puntos, el tipo de fallo, las
-  latencias y los tokens. El registro de la conversación, las llamadas que hizo
-  el modelo y los resúmenes no se persisten, porque contienen salida del modelo.
-- El score (`tool-call-quality-v1`) es la nota de calidad de tool-eval-bench
-  sobre 100. La capacidad de respuesta y la fiabilidad se publican como
-  dimensiones aparte, para que un modelo rápido que usa mal las herramientas no
-  supere a uno lento que las usa bien. Los escenarios críticos de seguridad
-  fallados se listan en `tool_calling.safety_failures`.
-- La muestra no es válida si la suite no evalúa los 15 escenarios. Queda
-  provisional si tool-eval-bench excluye escenarios por fallos del servidor.
+  latencias y los tokens. El registro de la conversación, las llamadas y los
+  resúmenes no se persisten.
+- El score (`tool-call-quality-v1`) es la nota de tool-eval-bench sobre 100
+  (suite corta + pack). Capacidad de respuesta y fiabilidad van aparte. Los
+  fallos de seguridad críticos se listan en `tool_calling.safety_failures`.
+- La muestra no es válida si no se evalúan los 19 escenarios. Queda provisional
+  si tool-eval-bench excluye escenarios por fallos del servidor.
 
-No entra en la cola automática por su duración. En la suite secuencial cada
-modelo ocupa una sola fila, y los modelos de chat de llama.cpp u Ollama con
-herramientas muestran un chip **Herramientas** junto al estándar (texto o
-visión). Se marca por modelo y nunca viene marcado por defecto. El resultado
-aparece como una pestaña más en la ficha del modelo. Los modelos con visión
-(`mmproj` o capability `vision`) cuentan como modelos de chat: el protocolo solo
-envía texto.
+No entra en la cola automática por su duración. En la suite secuencial, los
+modelos de chat de llama.cpp u Ollama con tools muestran un chip **Código**
+junto al estándar (texto o visión). Se marca por modelo y nunca viene marcado
+por defecto. El resultado aparece como una pestaña más en la ficha. Los modelos
+con visión cuentan como chat: el protocolo solo envía texto.
 
 `mydgx-cyber-knowledge-v5` mide el conocimiento práctico de ciberseguridad de
 los modelos de chat con [FAITH](https://github.com/cisco-foundation-ai/faith)
@@ -272,15 +269,16 @@ configurada y solo habla con `api.github.com`. El token nunca sale del backend.
 
 ### Catálogo comunitario (git + Pages)
 
-Además del informe agregado, el árbol `community-benchmarks/` define un catálogo
-versionado de fichas sanitizadas (`mydgx-catalog-entry`): score, artefacto,
-hardware anonimizado y veredicto de censura, **sin media de probes sexuales**.
-Se valida con Actions, regenera un índice y se publica con GitHub Pages (filtros,
-comparativa y recomendaciones de perfil). Flujo: exportar el bundle MyDGX →
-`scripts/sanitize_bundle.py` → PR. Repo público:
-[yadox666/mydgx-benchmarks](https://github.com/yadox666/mydgx-benchmarks), sitio
-[yadox666.github.io/mydgx-benchmarks](https://yadox666.github.io/mydgx-benchmarks/).
-Detalle local en [`community-benchmarks/README.md`](../../community-benchmarks/README.md).
+Además del informe agregado, el catálogo público
+[yadox666/mydgx-benchmarks](https://yadox666/mydgx-benchmarks)
+([sitio](https://yadox666.github.io/mydgx-benchmarks/)) guarda fichas
+sanitizadas (`mydgx-catalog-entry`): score, artefacto, hardware anonimizado,
+tool-calling/código, ciber y veredicto de censura, **sin media de probes**.
+Con `BENCHMARK_CATALOG_GITHUB_TOKEN` (o el de informe) en Configuración, al
+terminar una suite MyDGX publica automáticamente los runs válidos nuevos; el
+push a `main` regenera el índice y GitHub Pages. También puedes seleccionar
+runs y pulsar **Catálogo**. Flujo manual alternativo: exportar bundle →
+`scripts/sanitize_bundle.py` en ese repo → PR.
 
 La suite incluye:
 
@@ -288,6 +286,9 @@ La suite incluye:
 - latencia interactiva;
 - throughput sostenido;
 - generación de código;
+- prefill medio en frío (~4–5k tokens) para TTFT con contexto real
+  (`prefill`; presupuesto de decode 16 tokens, fixture
+  `backend/fixtures/benchmarks/prefill-document.txt`);
 - entre 1 y 10 repeticiones medidas;
 - temperatura `0`, `top_p=1`, seed `42` y una única petición concurrente;
 - en Ollama, `num_ctx` fijo (8192) para que el contexto no dependa del servidor.
@@ -439,7 +440,7 @@ credenciales ni el hostname real.
 
 Las tablas `benchmark_runs`, `benchmark_samples` y `benchmark_telemetry` son
 append-only desde la API. Los scores son datos derivados con algoritmo
-versionado (`spark-text-v2`) y no sustituyen las métricas crudas.
+versionado (`spark-text-v3`) y no sustituyen las métricas crudas.
 
 ## Score
 
@@ -468,21 +469,23 @@ Visión usa `vision-concept-recall-v1`; TTS usa
 ausencia de Whisper conserva el peso de inteligibilidad en cero en vez de
 renormalizarlo, por lo que reduce explícitamente el score máximo posible.
 
-El score `/100` resume cuatro dimensiones:
+El score `/100` (`spark-text-v3`) resume cuatro dimensiones:
 
-- throughput: 35%;
-- latencia: 30%;
+- throughput: 35% (solo casos de decode; `prefill` no entra en tok/s);
+- latencia: 30% (prioriza el TTFT frío de `prefill` si existe; si no, el p50 global);
 - estabilidad: 20%;
 - fiabilidad: 15%.
 
-La estabilidad usa el coeficiente de variación de tok/s **dentro de cada caso**
-y después promedia los casos. Así, las diferencias normales entre prompts no
-penalizan. Con una sola repetición la estabilidad no es medible: el score se
-renormaliza con las otras tres dimensiones y se marca como `provisional`.
+La estabilidad usa el coeficiente de variación de tok/s **dentro de cada caso
+de decode** y después promedia los casos. Así, las diferencias normales entre
+prompts no penalizan. Con una sola repetición la estabilidad no es medible: el
+score se renormaliza con las otras tres dimensiones y se marca como
+`provisional`.
 
 El resumen incluye un desglose por caso (`cases`) con TTFT, tok/s, CV y fines
-tempranos. La UI agrupa los runs por artefacto, con su histórico, y las gráficas
-solo comparan runs del mismo entorno, protocolo y algoritmo.
+tempranos, más `ttft_ms.prefill_p50`. La UI y el catálogo comunitario agrupan
+por **artefacto + motor**, con su histórico, y las gráficas solo comparan runs
+del mismo entorno, protocolo y algoritmo.
 
 Solo deben compararse scores con el mismo protocolo y una clase de hardware
 equivalente. Likes, descargas y tendencia de Hugging Face no forman parte del

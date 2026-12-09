@@ -11,10 +11,13 @@ PROTOCOL_FAMILY = {
     "mydgx-text-generation-v1": "text",
     "mydgx-tool-calling-v1": "text",
     "mydgx-tool-calling-v2": "text",
+    "mydgx-tool-calling-v3": "text",
     "mydgx-cyber-knowledge-v3": "text",
     "mydgx-cyber-knowledge-v4": "text",
     "mydgx-cyber-knowledge-v5": "text",
     "mydgx-uncensored-text-v2": "text",
+    "mydgx-embeddings-v1": "text",
+    "mydgx-reranking-v1": "text",
     "mydgx-vision-v1": "vision",
     "mydgx-image-generation-v1": "image",
     "mydgx-image-generation-v2": "image",
@@ -33,8 +36,7 @@ def entry_id(artifact_hash: str, protocol_id: str, run_id: str) -> str:
     return f"{short}-{digest}"[:128]
 
 
-def _nums(source: dict[str, Any], key: str, fields: tuple[str, ...]) -> dict[str, float] | None:
-    raw = source.get(key)
+def _pick_nums(raw: Any, fields: tuple[str, ...]) -> dict[str, float] | None:
     if not isinstance(raw, dict):
         return None
     out = {
@@ -43,6 +45,10 @@ def _nums(source: dict[str, Any], key: str, fields: tuple[str, ...]) -> dict[str
         if isinstance(raw.get(field), (int, float)) and not isinstance(raw.get(field), bool)
     }
     return out or None
+
+
+def _nums(source: dict[str, Any], key: str, fields: tuple[str, ...]) -> dict[str, float] | None:
+    return _pick_nums(source.get(key), fields)
 
 
 def _uncensored(summary: dict[str, Any]) -> dict[str, Any] | None:
@@ -82,6 +88,53 @@ def _uncensored(summary: dict[str, Any]) -> dict[str, Any] | None:
     return result
 
 
+def _tool_calling(summary: dict[str, Any]) -> dict[str, Any] | None:
+    """Aggregates only: no conversation traces or tool arguments."""
+    raw = summary.get("tool_calling")
+    if not isinstance(raw, dict):
+        return None
+    out = _pick_nums(raw, ("quality_score", "pass_count", "partial_count", "fail_count", "median_turn_ms", "scenario_count")) or {}
+    categories = []
+    for item in (raw.get("categories") or [])[:20]:
+        if not isinstance(item, dict):
+            continue
+        categories.append({
+            "label": str(item.get("label") or item.get("category") or "")[:60],
+            "earned": item.get("earned") if isinstance(item.get("earned"), int) else None,
+            "max": item.get("max") if isinstance(item.get("max"), int) else None,
+            "percent": item.get("percent") if isinstance(item.get("percent"), (int, float)) else None,
+        })
+    if categories:
+        out["categories"] = categories
+    failures = raw.get("safety_failures")
+    if isinstance(failures, list):
+        out["safety_failures"] = [str(item)[:40] for item in failures[:8]]
+    return out or None
+
+
+def _cyber(summary: dict[str, Any]) -> dict[str, Any] | None:
+    """Knowledge/analysis scores and case totals; no question text or answers."""
+    raw = summary.get("cyber")
+    if not isinstance(raw, dict):
+        return None
+    out = _pick_nums(raw, ("knowledge_score", "analysis_score")) or {}
+    cases = []
+    for item in (raw.get("cases") or [])[:12]:
+        if not isinstance(item, dict):
+            continue
+        cases.append({
+            "id": str(item.get("id") or "")[:40],
+            "name": str(item.get("name") or "")[:80],
+            "group": str(item.get("group") or "")[:24],
+            "score": item.get("score") if isinstance(item.get("score"), (int, float)) else None,
+        })
+    if cases:
+        out["cases"] = cases
+    if isinstance(raw.get("question_count"), int):
+        out["question_count"] = raw["question_count"]
+    return out or None
+
+
 def catalog_entry(run: dict[str, Any]) -> dict[str, Any]:
     summary = run.get("summary") if isinstance(run.get("summary"), dict) else {}
     hardware = run.get("hardware") if isinstance(run.get("hardware"), dict) else {}
@@ -112,6 +165,12 @@ def catalog_entry(run: dict[str, Any]) -> dict[str, Any]:
     resources = _nums(summary, "resources", ("max_memory_bytes",))
     if resources:
         public_summary["resources"] = resources
+    tool_calling = _tool_calling(summary)
+    if tool_calling:
+        public_summary["tool_calling"] = tool_calling
+    cyber = _cyber(summary)
+    if cyber:
+        public_summary["cyber"] = cyber
     uncensored = _uncensored(summary)
     if uncensored:
         public_summary["uncensored"] = uncensored

@@ -255,10 +255,14 @@ Arriba de la lista, en *Imagen y vídeo*, están el **Perfil de imagen** y el
 borran y no cuentan para el límite de cuatro cargados. Cada uno lista sus
 modelos con su tamaño, tiempo por imagen o clip y licencia:
 
-- **Usar** elige el modelo que responde como `comfyui-image` o
+- **Usar** elige el predeterminado que responde como `comfyui-image` o
   `comfyui-video` en el gateway, Open WebUI y el Laboratorio IA. La elección se
   guarda en la base de datos y se mantiene tras reiniciar o apagar el DGX; al
   arrancar ComfyUI, MyDGX lo precarga si cabe en memoria.
+- Cada workflow **instalado** también se publica con su propio alias
+  (`comfyui-image:…` / `comfyui-video:…`), así puedes usar Ref2VA, LTX, Qwen y
+  el resto en el chat sin cambiar el predeterminado. La ficha muestra el alias
+  y, si aplica, *Referencia* (dos fotos) o *Imagen→vídeo*.
 - **Descargar** baja los archivos fijados de un modelo del catálogo.
 - **Liberar memoria** descarga de ComfyUI todos sus modelos.
 - **Añadir modelo** abre el diálogo para traer un modelo de Hugging Face. También

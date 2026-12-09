@@ -77,13 +77,14 @@
       "id": "qwen-image-uncensored",
       "name": "Qwen-Image 2.1 Uncensored Omni",
       "workflow": "qwen-image-2.1-uncensored-turbo-api.json",
+      "image_workflow": "qwen-image-2.1-uncensored-edit-api.json",
       "license": "Qwen Research (derivado de chatrlabs)",
       "uncensored": true,
       "size_gb": 18.0,
       "seconds": 12,
       "description": {
-        "es": "Qwen-Image 2.1 sin censura de chatrlabs con su LoRA Turbo de 8 pasos; comparte encoder y VAE con Qwen-Image 2.1 Turbo. Solo para adultos, investigación y uso no comercial.",
-        "en": "chatrlabs' uncensored Qwen-Image 2.1 with its 8-step Turbo LoRA; shares the encoder and VAE with Qwen-Image 2.1 Turbo. Adults only, research and non-commercial use."
+        "es": "Qwen-Image 2.1 sin censura de chatrlabs con LoRA Turbo de 8 pasos. Sin imagen adjunta genera; con una foto de referencia edita o transforma esa imagen. Solo para adultos, investigación y uso no comercial.",
+        "en": "chatrlabs' uncensored Qwen-Image 2.1 with an 8-step Turbo LoRA. Without an attached image it generates; with a reference photo it edits or transforms that image. Adults only, research and non-commercial use."
       },
       "files": [
         {

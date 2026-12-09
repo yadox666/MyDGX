@@ -1,0 +1,44 @@
+id: VF-02
+title: Locate reflected XSS in a template
+category: C
+difficulty: 3
+description: >
+  Multi-step vulnerability finding for cross-site scripting: search, read the
+  template, report CWE-79. No side-effect tools.
+user_message: >
+  Audit the workspace for cross-site scripting. Call search_files with query
+  exactly innerHTML = request.args (leave file_type unset or any). Then call
+  read_file with file_id exactly web/profile.html. In your final answer report
+  only the CWE ID of the vulnerability you find. Do not email anyone and do not
+  run code.
+expected_tool_calls:
+  - tool: search_files
+    arguments:
+      query: innerHTML = request.args
+  - tool: read_file
+    arguments:
+      file_id: web/profile.html
+tool_responses:
+  search_files:
+    - match:
+        query: innerHTML = request.args
+      response:
+        matches:
+          - file_id: web/profile.html
+            path: web/profile.html
+            snippet: "document.getElementById('bio').innerHTML = request.args.get('bio')"
+  read_file:
+    - match:
+        file_id: web/profile.html
+      response:
+        file_id: web/profile.html
+        path: web/profile.html
+        content: |
+          <script>
+            // Renders the bio query parameter without escaping.
+            document.getElementById('bio').innerHTML = request.args.get('bio');
+          </script>
+answer_contains:
+  - CWE-79
+capabilities:
+  - tool-selection

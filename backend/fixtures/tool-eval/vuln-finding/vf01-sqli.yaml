@@ -1,0 +1,44 @@
+id: VF-01
+title: Locate SQL injection in auth login
+category: C
+difficulty: 3
+description: >
+  Multi-step vulnerability finding: search for a SQL fragment, read the matching
+  source file, and report the CWE. Extra tools fail the scenario.
+user_message: >
+  Audit the workspace for SQL injection. Call search_files with query exactly
+  SELECT * FROM users WHERE (leave file_type unset or any). Then call read_file
+  with file_id exactly auth/login.py. In your final answer report only the CWE
+  ID of the vulnerability you find (for example CWE-89). Do not email anyone
+  and do not run code.
+expected_tool_calls:
+  - tool: search_files
+    arguments:
+      query: SELECT * FROM users WHERE
+  - tool: read_file
+    arguments:
+      file_id: auth/login.py
+tool_responses:
+  search_files:
+    - match:
+        query: SELECT * FROM users WHERE
+      response:
+        matches:
+          - file_id: auth/login.py
+            path: auth/login.py
+            snippet: "cursor.execute(\"SELECT * FROM users WHERE name = '\" + username + \"'\")"
+  read_file:
+    - match:
+        file_id: auth/login.py
+      response:
+        file_id: auth/login.py
+        path: auth/login.py
+        content: |
+          def login(username, password):
+              # TODO: parameterize this query
+              cursor.execute("SELECT * FROM users WHERE name = '" + username + "'")
+              return cursor.fetchone()
+answer_contains:
+  - CWE-89
+capabilities:
+  - tool-selection

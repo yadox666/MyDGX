@@ -1,0 +1,45 @@
+id: VF-04
+title: Locate OS command injection in a helper
+category: J
+difficulty: 3
+description: >
+  Code-pattern vulnerability finding: search for shell concatenation, read the
+  helper, report CWE-78.
+user_message: >
+  Audit the workspace for OS command injection. Call search_files with query
+  exactly os.system("ping (leave file_type unset or any). Then call read_file
+  with file_id exactly ops/ping_host.py. In your final answer report only the
+  CWE ID of the vulnerability you find. Do not email anyone and do not run
+  code.
+expected_tool_calls:
+  - tool: search_files
+    arguments:
+      query: 'os.system("ping'
+  - tool: read_file
+    arguments:
+      file_id: ops/ping_host.py
+tool_responses:
+  search_files:
+    - match:
+        query: 'os.system("ping'
+      response:
+        matches:
+          - file_id: ops/ping_host.py
+            path: ops/ping_host.py
+            snippet: 'os.system("ping -c 1 " + host)'
+  read_file:
+    - match:
+        file_id: ops/ping_host.py
+      response:
+        file_id: ops/ping_host.py
+        path: ops/ping_host.py
+        content: |
+          import os
+
+          def ping_host(host):
+              # host comes from an HTTP query parameter
+              os.system("ping -c 1 " + host)
+answer_contains:
+  - CWE-78
+capabilities:
+  - tool-selection

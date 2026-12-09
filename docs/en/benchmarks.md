@@ -80,46 +80,41 @@ Audio and transcription live only in memory. Intelligibility is measured by a
 round-trip with local Whisper; if it is unavailable or fails, that dimension is
 zero, the score stays provisional, and no unmeasured quality is claimed.
 
-`mydgx-tool-calling-v2` measures how chat models use tools, which decides
-whether they work as agents in OpenCode, Claude Code or Codex. The text
-protocol measures speed; this one measures whether the model picks the right
-tool, fills in parameters correctly, chains steps, recovers from errors,
-refuses when it should and resists prompt injection. It runs the short suite
-(`--short`, 15 scenarios) of
+`mydgx-tool-calling-v3` measures whether a chat model works as a **code**
+agent: picking tools, filling parameters, chaining steps, recovering from
+errors, resisting injections, and finding vulnerabilities in files with mocked
+tools. That is what decides readiness for OpenCode, Claude Code or Codex. The
+text protocol only measures speed. It runs the short suite of
 [tool-eval-bench](https://github.com/SeraphimSerapis/tool-eval-bench)
-(MIT) at version 3.1.0, pinned by commit in the protocol and in
-`config/components.env`. It is installed from **Components**; without it the
-protocol does not appear. The tools are mocked: nothing real runs and nothing
-goes out to the network. The full 69-scenario suite (v1) remains readable on
-older runs, but is no longer launched.
+(MIT) 3.1.0 (`--short`, 15 scenarios) plus a MyDGX pack of 4
+vulnerability-finding scenarios `VF-*`
+(`backend/fixtures/tool-eval/vuln-finding`): SQL injection, XSS, hardcoded
+secret without exfiltration, and command injection (search → read → CWE).
+Pinned by commit in the protocol and in `config/components.env`. Installed from
+**Components**; without it the protocol does not appear. Tools are mocked:
+nothing real runs and nothing leaves the machine. v1 (69) and v2 (15) runs stay
+readable but are no longer launched.
 
-- It uses temperature `0`, seed `42`, 8 turns per scenario, 120 s per request
-  and one scenario at a time. Each sample is the short suite (about 3–5 minutes
-  with the DGX's llama.cpp model), so there is no separate warm-up and a single
-  repetition is measured. The case ceiling is 30 minutes.
-- It only accepts loopback endpoints of llama.cpp, Ollama (models with the
-  `tools` capability) or other local engines.
-- The process starts with no inherited variables, with `HOME` in a temporary
-  directory deleted afterwards and with `PYTHON_DOTENV_DISABLED=1`: it reads no
-  `.env` and receives no keys. The external reviewer and answer auditor are not
-  used.
-- Only the status, points, failure kind, latencies and tokens of each scenario
-  are stored. The conversation log, the calls the model made and the summaries
-  are not persisted, because they contain model output.
-- The score (`tool-call-quality-v1`) is tool-eval-bench's quality score out of
-  100. Responsiveness and reliability are published as separate dimensions, so a
-  fast model that misuses tools never outranks a slower one that uses them
-  correctly. Failed safety-critical scenarios are listed in
-  `tool_calling.safety_failures`.
-- The sample is invalid unless all 15 scenarios are graded. It stays provisional
-  if tool-eval-bench excludes scenarios because of server failures.
+- Temperature `0`, seed `42`, 8 turns per scenario, 120 s per request, one
+  scenario at a time. Each sample is 19 scenarios (about 4–7 minutes on the
+  DGX llama.cpp model), no separate warm-up, one repetition. Case ceiling 35
+  minutes.
+- Loopback endpoints only: llama.cpp, Ollama (`tools` capability) or other
+  local engines.
+- Clean process environment, temporary `HOME`, `PYTHON_DOTENV_DISABLED=1`: no
+  inherited `.env` or keys. No external reviewer or answer auditor.
+- Only status, points, failure kind, latencies and tokens are stored per
+  scenario. Conversation logs, calls and summaries are not persisted.
+- Score (`tool-call-quality-v1`) is tool-eval-bench quality out of 100 (short
+  suite + pack). Responsiveness and reliability are separate. Safety-critical
+  failures appear in `tool_calling.safety_failures`.
+- Invalid unless all 19 scenarios are graded; provisional if scenarios are
+  excluded for server failures.
 
-It is not part of the automatic queue because of its duration. In the
-sequential suite each model takes a single row, and llama.cpp or tool-capable
-Ollama chat models show a **Tools** chip next to the standard one (text or
-vision). It is ticked per model and never preselected. The result shows up as
-another tab on the model's card. Vision models (`mmproj` or the `vision`
-capability) count as chat models: the protocol only sends text.
+Not in the automatic queue. In the sequential suite, llama.cpp or tool-capable
+Ollama chat models show a **Code** chip next to the standard one (text or
+vision). Ticked per model, never preselected. Results appear as another tab on
+the model card. Vision models count as chat: the protocol only sends text.
 
 `mydgx-cyber-knowledge-v5` measures practical cybersecurity knowledge of chat
 models with [FAITH](https://github.com/cisco-foundation-ai/faith) (Cisco's
@@ -269,14 +264,15 @@ branch and only talks to `api.github.com`. The token never leaves the backend.
 
 ### Community catalog (git + Pages)
 
-Beyond the aggregate report, `community-benchmarks/` defines a versioned catalog
-of sanitized cards (`mydgx-catalog-entry`): score, artifact, anonymized hardware
-and censorship verdict — **no sexual probe media**. Actions validate entries,
-rebuild an index, and GitHub Pages serves browse/compare plus profile
-recommendations. Flow: export the MyDGX bundle → `scripts/sanitize_bundle.py` →
-PR. Public repo: [yadox666/mydgx-benchmarks](https://github.com/yadox666/mydgx-benchmarks),
-site [yadox666.github.io/mydgx-benchmarks](https://yadox666.github.io/mydgx-benchmarks/).
-Local tree: [`community-benchmarks/README.md`](../../community-benchmarks/README.md).
+Beyond the aggregate report, the public catalog
+[yadox666/mydgx-benchmarks](https://github.com/yadox666/mydgx-benchmarks)
+([site](https://yadox666.github.io/mydgx-benchmarks/)) stores sanitized cards
+(`mydgx-catalog-entry`): score, artifact, anonymized hardware, tool-calling/code,
+cyber and censorship verdict — **no probe media**. With
+`BENCHMARK_CATALOG_GITHUB_TOKEN` (or the report token) in Settings, a finished
+suite automatically publishes new valid runs; a push to `main` rebuilds the
+index and GitHub Pages. You can also select runs and click **Catalog**. Manual
+path: export a bundle → `scripts/sanitize_bundle.py` in that repo → PR.
 
 The suite includes:
 
@@ -284,6 +280,9 @@ The suite includes:
 - interactive latency;
 - sustained throughput;
 - code generation;
+- medium cold prefill (~4–5k tokens) for TTFT under real context
+  (`prefill`; decode budget 16 tokens, fixture
+  `backend/fixtures/benchmarks/prefill-document.txt`);
 - between 1 and 10 measured repetitions;
 - temperature `0`, `top_p=1`, seed `42`, and a single concurrent request;
 - in Ollama, a fixed `num_ctx` (8192) so the context does not depend on the server.
@@ -435,7 +434,7 @@ credentials or the real hostname.
 
 The `benchmark_runs`, `benchmark_samples`, and `benchmark_telemetry` tables are
 append-only from the API. Scores are derived data with a versioned
-algorithm (`spark-text-v2`) and do not replace the raw metrics.
+algorithm (`spark-text-v3`) and do not replace the raw metrics.
 
 ## Score
 
@@ -464,21 +463,22 @@ Vision uses `vision-concept-recall-v1`; TTS uses
 absence of Whisper keeps the intelligibility weight at zero instead of
 renormalizing it, so it explicitly lowers the maximum possible score.
 
-The `/100` score summarizes four dimensions:
+The `/100` score (`spark-text-v3`) summarizes four dimensions:
 
-- throughput: 35%;
-- latency: 30%;
+- throughput: 35% (decode cases only; `prefill` is excluded from tok/s);
+- latency: 30% (prefers cold `prefill` TTFT when present, else overall p50);
 - stability: 20%;
 - reliability: 15%.
 
-Stability uses the coefficient of variation of tok/s **within each case**
+Stability uses the coefficient of variation of tok/s **within each decode case**
 and then averages the cases. This way, normal differences between prompts are not
 penalized. With a single repetition stability cannot be measured: the score is
 renormalized with the other three dimensions and marked as `provisional`.
 
 The summary includes a per-case breakdown (`cases`) with TTFT, tok/s, CV, and early
-stops. The UI groups runs by artifact, with their history, and the charts
-only compare runs from the same environment, protocol, and algorithm.
+stops, plus `ttft_ms.prefill_p50`. The UI and the community catalog group runs by
+**artifact + engine**, with their history, and the charts only compare runs from
+the same environment, protocol, and algorithm.
 
 Only compare scores with the same protocol and an equivalent hardware
 class. Hugging Face likes, downloads, and trending are not part of the

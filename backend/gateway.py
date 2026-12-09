@@ -1492,15 +1492,42 @@ def chat_completion_response(payload: dict[str, Any], model_alias: str, content:
     })
 
 
+CHAT_EDIT_PROMPT = "Improve and refine the reference image while keeping the subject and composition."
+
+
 async def managed_comfyui_chat_response(model: dict[str, Any], payload: dict[str, Any]) -> Response:
     alias = str(model.get("model_alias") or model["model_ref"])
     prompt, background_task = chat_image_prompt(payload)
     if background_task:
         return chat_completion_response(payload, alias, "{}")
-    if not prompt:
+    images = [item for item in chat_image_attachments(payload) if item]
+    if any(not item.startswith("data:") for item in images):
+        return openai_error("Adjunta la imagen al mensaje; no se descargan imágenes por URL", 400, "image_url_unsupported")
+    workflow = str((model.get("comfyui") or {}).get("image_workflow") or "")
+    if images and not workflow:
+        return openai_error(
+            "Este modelo de imagen no usa referencias; elige Qwen-Image Uncensored Omni en Perfiles",
+            400,
+            "capability_not_supported",
+        )
+    if images and workflow and comfyui_image_workflow_accepts_scene(workflow):
+        image, scene = images[0], images[1] if len(images) > 1 else ""
+    else:
+        image, scene = (images[-1] if images else ""), ""
+    if not prompt and not image:
         return openai_error("Describe en el mensaje la imagen que quieres", 400, "prompt_required")
+    # Same ephemeral contract as video chat: return base64 in the reply and delete ComfyUI's copy.
     result = await execute_multimodal_request(
-        MultimodalRunRequest(model=alias, task="image-generation", prompt=prompt, response_format="b64_json")
+        MultimodalRunRequest(
+            model=alias,
+            task="image-generation",
+            prompt=prompt or CHAT_EDIT_PROMPT,
+            data_url=image,
+            scene_data_url=scene,
+            response_format="b64_json",
+        ),
+        persist_output=False,
+        keep_comfyui_output=False,
     )
     encoded = str(result.get("data_base64") or "")
     if not encoded:
@@ -1691,11 +1718,11 @@ async def managed_comfyui_response(
     if chat_films_video(model, endpoint):
         return await managed_comfyui_video_chat_response(model, payload)
     prompt = payload.get("prompt")
-    image = payload.get("image") if endpoint == "/v1/videos/generations" else None
+    image = payload.get("image") if endpoint in {"/v1/videos/generations", "/v1/images/generations"} else None
     if image is not None and not (isinstance(image, str) and image.startswith("data:image/")):
         return openai_error("El campo image debe ser una imagen en data URL (PNG, JPEG o WebP)", 400, "invalid_image")
     if image and prompt is None:
-        prompt = CHAT_ANIMATE_PROMPT
+        prompt = CHAT_EDIT_PROMPT if endpoint == "/v1/images/generations" else CHAT_ANIMATE_PROMPT
     if not isinstance(prompt, str) or not prompt.strip():
         return openai_error("El campo prompt es obligatorio", 400, "prompt_required")
     if endpoint == "/v1/videos/generations":
@@ -1711,6 +1738,12 @@ async def managed_comfyui_response(
             400,
             "capability_not_supported",
         )
+    if image and not (model.get("comfyui") or {}).get("image_workflow"):
+        return openai_error(
+            "Este modelo de imagen no usa referencias; elige Qwen-Image Uncensored Omni en Perfiles",
+            400,
+            "capability_not_supported",
+        )
     if int(payload.get("n") or 1) != 1:
         return openai_error("ComfyUI genera una imagen por solicitud", 400, "unsupported_n")
     result = await execute_multimodal_request(
@@ -1718,8 +1751,11 @@ async def managed_comfyui_response(
             model=str(model.get("model_alias") or model["model_ref"]),
             task="image-generation",
             prompt=prompt,
+            data_url=image or "",
             response_format="b64_json",
-        )
+        ),
+        persist_output=False,
+        keep_comfyui_output=False,
     )
     encoded = str(result.get("data_base64") or "")
     if not encoded:

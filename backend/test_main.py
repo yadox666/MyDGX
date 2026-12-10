@@ -5339,9 +5339,9 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(runtime["name"], "llama-server · bughunter (fuera de MyDGX)")
         self.assertFalse(runtime["managed"])
         self.assertEqual(memory["cache_bytes"], 60 * gib)
-        # GB10 driver residual is folded into CUDA runtimes instead of an anonymous bucket.
-        self.assertEqual(memory["driver_bytes"], 0)
-        self.assertGreater(runtime["bytes"], 35 * gib)
+        # Modest GB10 residual can fold into CUDA runtimes (at most double measured).
+        self.assertLessEqual(runtime["bytes"], 70 * gib)
+        self.assertGreaterEqual(runtime["bytes"], 35 * gib)
         self.assertEqual(
             memory["free"] + memory["cache_bytes"] + memory["system_bytes"]
             + memory["driver_bytes"] + sum(item["bytes"] for item in memory["runtimes"]),
@@ -5386,14 +5386,43 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(by_kind["llama-server"]["name"], "RAGKit · Paramita")
         self.assertTrue(by_kind["llama-server"]["managed"])
         self.assertEqual(by_kind["ragkit"]["name"], "RAGKit")
-        self.assertEqual(memory["driver_bytes"], 0)
-        # Driver residual goes to CUDA holders, not to the gateway.
+        # Gateway is not a CUDA holder; CUDA fold is capped to measured footprint.
         self.assertEqual(by_kind["gateway"]["bytes"], 1 * gib)
-        self.assertGreater(by_kind["llama-server"]["bytes"], 10 * gib)
-        self.assertGreater(by_kind["ragkit"]["bytes"], 5 * gib)
+        self.assertLessEqual(by_kind["llama-server"]["bytes"], 20 * gib)
+        self.assertLessEqual(by_kind["ragkit"]["bytes"], 10 * gib)
+        self.assertEqual(memory["cache_bytes"], 20 * gib)
+
+    def test_memory_breakdown_does_not_blame_comfy_for_reclaimable_gap_after_free(self) -> None:
+        """After Comfy /free, MemFree stays low but MemAvailable is high; that gap is cache, not models."""
+        gib = 1024**3
+        meminfo = {
+            "MemTotal": 122 * gib, "MemFree": 2 * gib, "MemAvailable": 114 * gib,
+            "Buffers": 0, "Cached": 48 * gib, "SReclaimable": 1 * gib, "Shmem": 0,
+            "AnonPages": 4 * gib,
+        }
+        processes = [{
+            "pid": 99, "kind": "comfyui", "name": "ComfyUI", "alias": "",
+            "started_at": 1.0, "anon_bytes": 2 * gib, "file_bytes": 1 * gib,
+            "shared_bytes": 0, "device_bytes": 0, "bytes": 3 * gib,
+        }]
+        with (
+            patch("backend.main.meminfo_bytes", return_value=meminfo),
+            patch("backend.main.memory_runtime_processes", return_value=processes),
+            patch("backend.main.profile_model_names_by_alias", return_value={}),
+            patch("backend.main.whisper_runtime_snapshot", new=AsyncMock(return_value={"loaded_models": []})),
+            patch("backend.main.managed_tts_health", new=AsyncMock(return_value=None)),
+            patch("backend.main.benchmark_ollama_residents", new=AsyncMock(return_value=set())),
+            patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())),
+        ):
+            memory = asyncio.run(main_module.memory_breakdown())
+        comfy = memory["runtimes"][0]
+        self.assertEqual(comfy["kind"], "comfyui")
+        self.assertLessEqual(comfy["bytes"], 6 * gib)
+        self.assertGreaterEqual(memory["cache_bytes"], 100 * gib)
         self.assertEqual(
-            by_kind["llama-server"]["driver_share_bytes"] + by_kind["ragkit"]["driver_share_bytes"],
-            (by_kind["llama-server"]["bytes"] - 10 * gib) + (by_kind["ragkit"]["bytes"] - 5 * gib),
+            memory["free"] + memory["cache_bytes"] + memory["system_bytes"]
+            + memory["driver_bytes"] + sum(item["bytes"] for item in memory["runtimes"]),
+            memory["total"],
         )
 
     def test_cuda_process_label_prefers_uvicorn_app_module(self) -> None:
@@ -11745,6 +11774,15 @@ class ComfyUIImageModelTests(unittest.TestCase):
         loaded = {item["id"]: item["loaded"] for item in report["models"]}
         self.assertTrue(loaded["z-image-turbo"])
         self.assertFalse(loaded["qwen-image-turbo"])
+        self.assertTrue(report["releasable"])
+
+    def test_comfyui_report_stays_releasable_when_history_is_empty_but_gpu_is_held(self) -> None:
+        with patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
+                patch("backend.main.memory_runtime_processes", return_value=[]), \
+                patch("backend.main.comfyui_holding_gpu", return_value=True):
+            report = asyncio.run(main_module.comfyui_models_report_with_memory("image"))
+        self.assertFalse(any(item["loaded"] for item in report["models"]))
+        self.assertTrue(report["releasable"])
 
     def test_boot_preload_runs_beside_the_benchmark_scheduler_and_retries_until_memory_frees(self) -> None:
         process = {"kind": "comfyui", "pid": 4242, "started_at": 1700.9}

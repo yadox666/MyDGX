@@ -2530,6 +2530,7 @@
   "Precargando los modelos en uso de ComfyUI…": "Preloading the ComfyUI models in use…",
   "En memoria": "In memory",
   "ComfyUI tiene sus pesos cargados y responde sin esperar a la carga": "ComfyUI holds its weights and answers without waiting for a load",
+  "ComfyUI sigue ocupando memoria unificada aunque el historial no nombre el modelo": "ComfyUI is still using unified memory even though history does not name the model",
   "chatbot en espera, se carga al usarlo": "chatbot on standby, loads when used",
   "Este mes": "This month",
   "Mes anterior": "Last month",

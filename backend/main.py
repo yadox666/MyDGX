@@ -10212,7 +10212,7 @@ def profile_model_names_by_alias() -> dict[str, str]:
 def attribute_driver_bytes_to_runtimes(
     runtimes: list[dict[str, Any]], driver_bytes: int,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Fold GB10 driver residual into CUDA runtimes in proportion to their measured footprint."""
+    """Fold a modest GB10 CUDA residual into holders; never invent tens of GB from page cache gaps."""
     if driver_bytes <= 0:
         return runtimes, 0
     holders = [
@@ -10222,13 +10222,18 @@ def attribute_driver_bytes_to_runtimes(
     weight = sum(int(runtime["bytes"]) for runtime in holders)
     if not holders or weight <= 0:
         return runtimes, driver_bytes
-    remaining = driver_bytes
+    # Cap: at most double the measured CUDA footprint. After /free, MemAvailable is high and the
+    # residual is reclaimable kernel/CUDA pool, not ComfyUI "holding" 50 GB of models.
+    foldable = min(int(driver_bytes), weight)
+    if foldable <= 0:
+        return runtimes, driver_bytes
+    remaining = foldable
     for index, runtime in enumerate(holders):
-        share = remaining if index == len(holders) - 1 else driver_bytes * int(runtime["bytes"]) // weight
+        share = remaining if index == len(holders) - 1 else foldable * int(runtime["bytes"]) // weight
         remaining -= share
         runtime["bytes"] = int(runtime["bytes"]) + share
         runtime["driver_share_bytes"] = share
-    return runtimes, max(0, remaining)
+    return runtimes, max(0, int(driver_bytes) - foldable)
 
 
 def runtime_memory_entry(
@@ -10515,12 +10520,17 @@ async def memory_breakdown() -> dict[str, Any]:
         })
     total = meminfo.get("MemTotal", 0)
     free = meminfo.get("MemFree", 0)
+    available = meminfo.get("MemAvailable", 0)
     runtime_bytes = sum(item["bytes"] for item in runtimes)
     cache = max(0, (
         meminfo.get("Buffers", 0) + meminfo.get("Cached", 0) + meminfo.get("SReclaimable", 0)
         - meminfo.get("Shmem", 0) - sum(item["file_bytes"] for item in runtimes)
     ))
-    cache = min(cache, max(0, total - free - runtime_bytes))
+    # On GB10, freed CUDA often leaves MemFree low while MemAvailable stays high; that gap is
+    # reclaimable, not a model still loaded in ComfyUI.
+    reclaimable = max(0, available - free)
+    room = max(0, total - free - runtime_bytes)
+    cache = min(max(cache, reclaimable), room)
     runtime_anon = sum(
         process["anon_bytes"] + process["shared_bytes"] for process in processes
     )
@@ -10535,7 +10545,7 @@ async def memory_breakdown() -> dict[str, Any]:
     return {
         "total": total,
         "free": free,
-        "available": meminfo.get("MemAvailable", 0),
+        "available": available,
         "runtimes": runtimes,
         "cache_bytes": cache,
         "system_bytes": system,
@@ -10852,17 +10862,24 @@ async def models() -> dict[str, Any]:
         model["assistant"] = bool(
             assistant_reference and assistant_reference.casefold() == name.casefold()
         )
-    huggingface, comfyui_files, runtime_models, docling, tts = await asyncio.gather(
+    huggingface, comfyui_files, runtime_models, docling, tts, comfyui_processes = await asyncio.gather(
         asyncio.to_thread(local_hf_models),
         comfyui_loaded_model_files(),
         whisper_loaded_runtime_models(),
         docling_service_model(),
         managed_tts_health(),
+        asyncio.to_thread(memory_runtime_processes),
     )
     tts_loaded = str((tts or {}).get("loaded") or "")
     comfyui_tasks = comfyui_repo_tasks()
     comfyui_defaults = await asyncio.to_thread(comfyui_default_repos)
     comfyui_uncensored = await asyncio.to_thread(comfyui_uncensored_repos)
+    _, comfyui_resident = comfyui_resident_footprint(comfyui_processes)
+    comfyui_holding = bool(
+        comfyui_files
+        or comfyui_resident >= 512 * 1024**2
+        or await asyncio.to_thread(comfyui_holding_gpu)
+    )
     assistant_hf_repo = ""
     if assistant_reference and assistant_reference.startswith("profile:"):
         assistant_profile = assistant_profile_model(assistant_reference)
@@ -10880,6 +10897,14 @@ async def models() -> dict[str, Any]:
             loaded_by.append("Perfil")
         if hf_repo_contains_any_file(model, comfyui_files):
             loaded_by.append("ComfyUI")
+        model["comfyui_default"] = comfyui_defaults.get(model["repo_id"].casefold(), "")
+        # History can miss warm-ups: still attribute the active ComfyUI default while it holds GPU/RAM.
+        if (
+            comfyui_holding
+            and model["comfyui_default"]
+            and "ComfyUI" not in loaded_by
+        ):
+            loaded_by.append("ComfyUI")
         if tts_loaded and model["repo_id"].casefold() == tts_loaded.casefold():
             loaded_by.append(OPTIONAL_SERVICES["tts"]["name"])
         model["loaded"] = bool(loaded_by)
@@ -10890,7 +10915,6 @@ async def models() -> dict[str, Any]:
         model["assistant"] = bool(
             assistant_hf_repo and model["repo_id"].casefold() == assistant_hf_repo
         )
-        model["comfyui_default"] = comfyui_defaults.get(model["repo_id"].casefold(), "")
         model["uncensored"] = bool(model.get("uncensored")) or model["repo_id"].casefold() in comfyui_uncensored
     if tts_loaded and not any(model["repo_id"].casefold() == tts_loaded.casefold() for model in huggingface):
         runtime_models.append({
@@ -13079,6 +13103,18 @@ async def comfyui_models_report_with_memory(kind: str) -> dict[str, Any]:
         weights = comfyui_choice_weight_files(kind, comfyui_model_choice(kind, item["id"]))
         item["loaded"] = bool(weights) and weights <= loaded
     report["preloading"] = bool(_comfyui_preload_lock and _comfyui_preload_lock.locked())
+    # History can miss warm-ups or stuck CUDA contexts; still offer /free when ComfyUI holds GPU/RAM.
+    processes = await asyncio.to_thread(memory_runtime_processes) if report["enabled"] else []
+    _, resident = comfyui_resident_footprint(processes)
+    report["releasable"] = bool(
+        report["enabled"]
+        and (
+            any(item["loaded"] for item in report["models"])
+            or loaded
+            or resident >= 512 * 1024**2
+            or await asyncio.to_thread(comfyui_holding_gpu)
+        )
+    )
     return report
 
 

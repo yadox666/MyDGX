@@ -8486,6 +8486,7 @@ type ComfyUIModels = {
   active_ids?: string[];
   alias?: string;
   preloading?: boolean;
+  releasable?: boolean;
   models: ComfyUIModel[];
   bases: ComfyUIBase[];
 };
@@ -8758,6 +8759,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
   if (query && ![copy.title, copy.alias, copy.task, "comfyui", ...data.models.flatMap((model) => [model.name, model.repo ?? ""])]
     .some((value) => value.toLocaleLowerCase().includes(query))) return null;
   const anyLoaded = data.models.some((model) => model.loaded);
+  const canRelease = Boolean(data.releasable || anyLoaded);
   const activeIds = data.active_ids?.length ? data.active_ids : [data.active];
   const activeModels = activeIds
     .map((id) => data.models.find((model) => model.id === id))
@@ -8769,13 +8771,14 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
   const memoryGb = activeModels.reduce((total, model) => total + (model.size_gb || 0), 0);
   const baseName = (id?: string) => data.bases.find((item) => item.id === id)?.name ?? data.models.find((item) => item.id === id)?.name ?? id ?? "";
   const activeLabel = activeModels.map((model) => model.name).join(" · ") || "—";
-  return <Card className={`profile-card static-profile${primary?.loaded ? " running" : ""}`}>
+  return <Card className={`profile-card static-profile${primary?.loaded || canRelease ? " running" : ""}`}>
     <div className="profile-card-head">
       <div className="model-icon">{kind === "image" ? <ImageIcon /> : <Film />}</div>
       <div><ProfileName name={copy.title} /><small title={`comfyui · ${copy.task} · ${copy.alias}`}>comfyui · {copy.task} · {copy.alias}</small><CategoryBadges categories={[kind]} /></div>
       <div className="profile-badges">
         <span className="badge" title={t("Perfil fijo de MyDGX: no se edita ni se borra, y conserva el modelo elegido tras reiniciar o apagar el DGX")}>{t("Estático")}</span>
         {primary?.loaded ? <span className="badge running" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("Cargado")}</span> : null}
+        {!primary?.loaded && canRelease ? <span className="badge warning" title={t("ComfyUI sigue ocupando memoria unificada aunque el historial no nombre el modelo")}>{t("En memoria")}</span> : null}
         {preloading ? <span className="badge warning"><RefreshCw className="spin" size={11} />{" "}{t("Precargando…")}</span> : null}
       </div>
     </div>
@@ -8840,7 +8843,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
     </div>
     <div className="profile-actions">
       <button onClick={() => onAdd(kind)} title={t("Añadir un modelo de Hugging Face de una familia compatible")}><Plus size={14} />{" "}{t("Añadir modelo")}</button>
-      {anyLoaded && <button disabled={busy !== null} onClick={() => void release()} title={t("ComfyUI solo puede liberar todos sus modelos a la vez")}><Square size={13} />{" "}{busy === "release" ? t("Procesando…") : t("Liberar memoria")}</button>}
+      {canRelease && <button disabled={busy !== null} onClick={() => void release()} title={t("ComfyUI solo puede liberar todos sus modelos a la vez")}><Square size={13} />{" "}{busy === "release" ? t("Procesando…") : t("Liberar memoria")}</button>}
       <button onClick={() => void load()}><RefreshCw size={14} />{" "}{t("Comprobar estado")}</button>
       <small className="profile-readonly-hint">{t("Se mantiene tras reiniciar")}</small>
     </div>

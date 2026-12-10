@@ -661,3 +661,11 @@
 "¿Sobrescribir los archivos cloud-init?" = "Overwrite the cloud-init files?";
 "¿Tienes otro Spark? Abre Preferencias y pulsa el botón del asistente." = "Have another Spark? Open Settings and click the assistant button.";
 "¿Tu Spark es nuevo y aún no lo has encendido?" = "Is your Spark new and not started yet?";
+"SEO" = "SEO";
+"El usuario %@ no existe en %@. La cuenta que sí entra con clave es %@." = "User %@ does not exist on %@. The account that can sign in with a key is %@.";
+"%@@%@ no acepta contraseña, solo clave pública. No pude instalar la clave nueva con los accesos ya guardados (%@)." = "%@@%@ does not accept a password, only a public key. Couldn’t install the new key with the saved logins (%@).";
+"Se actualizará el perfil «%@», no se creará otro." = "Profile “%@” will be updated; another one will not be created.";
+"Destino" = "Target";
+"El perfil ya está en Preferencias. MyDGX ya funciona en este Spark. Pulsa Conectar para empezar a usarlo, o Reinstalar para actualizarlo con la versión de esta app." = "The profile is already in Preferences. MyDGX is already running on this Spark. Tap Connect to start using it, or Reinstall to update it with this app’s version.";
+"El perfil ya está guardado en Preferencias. Ahora se instala el panel MyDGX en el equipo de arriba. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el escritorio; no apagues el Spark." = "The profile is already saved in Preferences. Now MyDGX is installed on the device above. The first time takes 20 to 40 minutes. You can keep using the desktop; don’t power off the Spark.";
+"El perfil ya está guardado en Preferencias. Ahora se instala el panel MyDGX en el equipo de arriba. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el Mac; no apagues el Spark." = "The profile is already saved in Preferences. Now MyDGX is installed on the device above. The first time takes 20 to 40 minutes. You can keep using the Mac; don’t power off the Spark.";

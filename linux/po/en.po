@@ -162,8 +162,8 @@ msgstr "The device's models and services will be stopped. The app will then chec
 msgid "¿Reiniciar %s?"
 msgstr "Restart %s?"
 
-msgid "Se detendrán los modelos y servicios del equipo y se reiniciará. La aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?"
-msgstr "The device's models and services will be stopped and it will restart. The app will wait for it to respond again and reconnect the tunnel. Are you sure you want to continue?"
+msgid "Se detendrán los modelos y servicios del equipo y se reiniciará. Si la GPU está caliente o bajo carga, primero espera el enfriamiento (hasta unos minutos) para reducir el riesgo de latch en GB10. Luego la aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?"
+msgstr "The device's models and services will be stopped and it will restart. If the GPU is hot or under load, it waits to cool down first (up to a few minutes) to reduce the GB10 latch risk. Then the app will wait for it to respond again and reconnect the tunnel. Are you sure you want to continue?"
 
 msgid "Reiniciar equipo"
 msgstr "Restart device"
@@ -402,6 +402,9 @@ msgstr "Cyber"
 msgid "Redacción"
 msgstr "Writing"
 
+msgid "SEO"
+msgstr "SEO"
+
 msgid "Vídeo"
 msgstr "Video"
 
@@ -525,8 +528,8 @@ msgstr "Local project"
 msgid "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh."
 msgstr "In Local project, select a MyDGX folder that contains start.sh."
 
-msgid "Esta instalación no incluye el código de MyDGX: indica en Proyecto local un clon con start.sh."
-msgstr "This installation does not include the MyDGX code: set Local project to a clone with start.sh."
+msgid "Esta extensión no incluye el proyecto MyDGX. Reinstálala con el paquete que embebe start.sh, o indica Proyecto local en Preferencias."
+msgstr "This extension does not include the MyDGX project. Reinstall it with the package that embeds start.sh, or set Local project in Preferences."
 
 msgid "No se pudo preparar el código de MyDGX incluido."
 msgstr "The bundled MyDGX code could not be prepared."
@@ -876,14 +879,23 @@ msgstr "Shutdown not confirmed"
 msgid "%s continúa respondiendo por SSH."
 msgstr "%s is still responding over SSH."
 
+msgid "Enfriando GPU antes de reiniciar…"
+msgstr "Cooling GPU before restart…"
+
+msgid "Reinicio solicitado"
+msgstr "Restart requested"
+
+msgid "Si la GPU está caliente, %s espera el enfriamiento y luego reinicia."
+msgstr "If the GPU is hot, %s waits to cool down and then restarts."
+
 msgid "Error al reiniciar"
 msgstr "Couldn’t restart"
 
 msgid "Reiniciando…"
 msgstr "Restarting…"
 
-msgid "Reinicio solicitado"
-msgstr "Restart requested"
+msgid "Reinicio en curso"
+msgstr "Restart in progress"
 
 msgid "Esperando a que %s vuelva a responder."
 msgstr "Waiting for %s to respond again."
@@ -1002,8 +1014,11 @@ msgstr "%s is running out of memory; stop a model or cancel the ComfyUI job."
 msgid "%s responde por SSH, pero la API de MyDGX no contesta a tiempo."
 msgstr "%s answers over SSH, but the MyDGX API is not replying in time."
 
-msgid "No se pudo contactar con el Spark. Comprueba que está encendido y en la misma red."
-msgstr "Couldn’t reach the Spark. Make sure it’s on and on the same network."
+msgid "No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo."
+msgstr "Couldn’t reach the Spark over SSH. Check that it’s on, that the port is correct, and that the address (local or remote) is reachable from this computer."
+
+msgid "La autorización por SSH agotó el tiempo de espera. Si el Spark está en otra red o detrás de un firewall, comprueba el reenvío del puerto y vuelve a intentar."
+msgstr "SSH authorization timed out. If the Spark is on another network or behind a firewall, check port forwarding and try again."
 
 msgid "La identidad del equipo no coincide con la guardada y no se ha sustituido. Si es un alquiler nuevo o lo has reinstalado, vuelve a conectar y confirma la huella nueva."
 msgstr "The machine's identity does not match the stored one and was not replaced. If this is a new rental or you reinstalled it, connect again and confirm the new fingerprint."
@@ -1014,8 +1029,8 @@ msgstr "Incorrect user name or password."
 msgid "Escribe la contraseña del Spark para autorizar este equipo la primera vez."
 msgstr "Enter the Spark password to authorize this computer the first time."
 
-msgid "El Spark no acepta contraseña por SSH. Elige tu clave SSH en «Ya tengo una clave»."
-msgstr "The Spark doesn’t accept SSH passwords. Choose your SSH key under “I already have a key.”"
+msgid "Este SSH no acepta contraseña, solo una clave que ya esté autorizada. Revisa el usuario o elige «Ya tengo una clave SSH»."
+msgstr "This SSH does not accept a password, only a key that is already authorized. Check the user or choose “I already have an SSH key.”"
 
 msgid "El Spark no aceptó la clave SSH. Escribe la contraseña para instalar una nueva."
 msgstr "The Spark didn’t accept the SSH key. Enter the password to install a new one."
@@ -1073,6 +1088,15 @@ msgstr "GPU password auditing"
 
 msgid "Escribe una IP (192.168.1.50) o un nombre (spark-1a2b.local)."
 msgstr "Enter an IP (192.168.1.50) or a name (spark-1a2b.local)."
+
+msgid "El usuario %s no existe en %s. La cuenta que sí entra con clave es %s."
+msgstr "User %s does not exist on %s. The account that can sign in with a key is %s."
+
+msgid "ninguna"
+msgstr "none"
+
+msgid "%s@%s no acepta contraseña, solo clave pública. No pude instalar la clave nueva con los accesos ya guardados (%s)."
+msgstr "%s@%s does not accept a password, only a public key. Couldn’t install the new key with the saved logins (%s)."
 
 msgid "La contraseña del panel debe tener entre 12 y 128 caracteres visibles, sin espacios, comillas, \\, $ ni `."
 msgstr "The dashboard password must have 12 to 128 visible characters, without spaces, quotes, \\, $ or `."
@@ -1566,6 +1590,15 @@ msgstr "OEMDATA USB drive ready"
 msgid "Conecta el USB al Spark antes del primer arranque. Conserva el asistente oficial de NVIDIA y no crea usuarios ni contraseñas."
 msgstr "Plug the USB stick into the Spark before its first boot. It keeps NVIDIA's official setup and creates no users or passwords."
 
+msgid "usuario"
+msgstr "user"
+
+msgid "Se actualizará el perfil «%s», no se creará otro."
+msgstr "Profile “%s” will be updated; another one will not be created."
+
+msgid "Destino"
+msgstr "Target"
+
 msgid "Cuenta del Spark"
 msgstr "Spark account"
 
@@ -1586,6 +1619,9 @@ msgstr "I already have a key"
 
 msgid "Si no, se crea una clave ed25519 nueva para este equipo en ~/.MyDGX/keys."
 msgstr "Otherwise a new ed25519 key for this computer is created in ~/.MyDGX/keys."
+
+msgid "Clave"
+msgstr "Key"
 
 msgid "Ninguna elegida"
 msgstr "None chosen"
@@ -1680,11 +1716,11 @@ msgstr "Installation"
 msgid "MyDGX ya está instalado y funcionando"
 msgstr "MyDGX is already installed and running"
 
-msgid "Solo se enlaza este equipo con el Spark; no se despliega nada."
-msgstr "Only links this computer to the Spark; nothing is deployed."
+msgid "El perfil ya está en Preferencias. MyDGX ya funciona en este Spark. Pulsa Conectar para empezar a usarlo, o Reinstalar para actualizarlo con la versión de esta app."
+msgstr "The profile is already in Preferences. MyDGX is already running on this Spark. Tap Connect to start using it, or Reinstall to update it with this app’s version."
 
-msgid "Instala controladores, el motor de IA, Open WebUI, ComfyUI y los servicios. Tarda entre 20 y 45 minutos y sigue aunque cierres Preferencias."
-msgstr "Installs drivers, the AI engine, Open WebUI, ComfyUI and the services. Takes 20 to 45 minutes and keeps going if you close Preferences."
+msgid "El perfil ya está guardado en Preferencias. Ahora se instala el panel MyDGX en el equipo de arriba. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el escritorio; no apagues el Spark."
+msgstr "The profile is already saved in Preferences. Now MyDGX is installed on the device above. The first time takes 20 to 40 minutes. You can keep using the desktop; don’t power off the Spark."
 
 msgid "El panel pedirá esta contraseña al entrar: entre 12 y 128 caracteres, sin espacios, comillas, \\, $ ni `."
 msgstr "The dashboard will ask for this password at sign-in: 12 to 128 characters, without spaces, quotes, \\, $ or `."

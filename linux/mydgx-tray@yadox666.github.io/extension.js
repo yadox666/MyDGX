@@ -226,7 +226,7 @@ class MyDGXIndicator extends PanelMenu.Button {
         }
 
         if (model.connections.length > 1) {
-            const devices = this._submenu(_('Cambiar equipo'), 'network-server-symbolic', !model.operationInProgress);
+            const devices = this._submenu(_('Cambiar equipo'), 'network-server-symbolic', !model.blocksDeviceSwitch);
             for (const c of model.connections) {
                 const availability = model.connectionAvailability.get(c.id);
                 const active = c.id === model.config.activeConnectionID;

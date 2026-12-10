@@ -121,7 +121,7 @@ struct MenuContentView: View {
             } label: {
                 Label("Cambiar equipo", systemImage: "server.rack")
             }
-            .disabled(model.operationInProgress)
+            .disabled(model.blocksDeviceSwitch)
         }
 
         if !model.tunnelRunning {
@@ -404,6 +404,10 @@ struct MenuContentView: View {
         Task {
             if await model.reboot() {
                 model.startConnection()
+            } else {
+                // Timed out waiting for SSH, or wait was cancelled — still try when the
+                // host is reachable again instead of staying "No conectado" forever.
+                model.requestRefresh()
             }
         }
     }

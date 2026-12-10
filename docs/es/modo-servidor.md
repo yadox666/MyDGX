@@ -63,12 +63,21 @@ cambio.
 Para reactivar el escritorio sin reinstalar nada:
 
 ```bash
+sudo ./start.sh serverize \
+  --enable \
+  --confirm ENABLE-DESKTOP-SERVICES
+```
+
+También desde el panel: **Sistema → Componentes → Escritorio Linux → Reactivar**.
+Eso restaura `graphical.target` y los servicios de UI que `--disable` había
+guardado en `enabled-services-before.txt`.
+
+A mano, el mínimo equivalente es:
+
+```bash
 sudo systemctl set-default graphical.target
 sudo systemctl enable --now gdm3.service
 ```
-
-Los demás servicios deshabilitados pueden restaurarse selectivamente consultando
-`enabled-services-before.txt` en el directorio de estado creado por la operación.
 
 ## Aplicación
 

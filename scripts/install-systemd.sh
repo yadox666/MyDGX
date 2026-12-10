@@ -50,13 +50,15 @@ DUCKDNS_UPDATER="$ROOT/scripts/duckdns-update.sh"
 CLOCK_CAP="$ROOT/scripts/gb10-clock-cap.sh"
 SOCKET_OWNERS="$ROOT/scripts/socket-owners.sh"
 COMPONENT_INSTALLER="$ROOT/scripts/component-installer.sh"
+SERVERIZE_OS="$ROOT/scripts/serverize-os.sh"
+SERVERIZE_DESKTOP="$ROOT/scripts/mydgx-serverize-desktop.sh"
 ROOT_INSTALLERS=(
   "$ROOT/scripts/install-whisper.sh"
   "$ROOT/scripts/install-tts.sh"
   "$ROOT/scripts/install-systemd.sh"
   "$ROOT/scripts/lib/language.sh"
 )
-for root_file in "$COMPONENT_INSTALLER" "${ROOT_INSTALLERS[@]}"; do
+for root_file in "$COMPONENT_INSTALLER" "$SERVERIZE_OS" "$SERVERIZE_DESKTOP" "${ROOT_INSTALLERS[@]}"; do
   [[ -f "$root_file" && ! -L "$root_file" ]] ||
     fail "No se encontró el instalador de componentes: $root_file" "The component installer was not found: $root_file"
 done
@@ -98,6 +100,8 @@ systemd_fingerprint="$(
       "$CLOCK_CAP" \
       "$SOCKET_OWNERS" \
       "$COMPONENT_INSTALLER" \
+      "$SERVERIZE_OS" \
+      "$SERVERIZE_DESKTOP" \
       "$ROOT/scripts/install-whisper.sh" \
       "$ROOT/scripts/install-tts.sh" \
       "$ROOT/scripts/lib/language.sh"; do
@@ -157,6 +161,8 @@ install -o root -g root -m 0755 "$DUCKDNS_UPDATER" /usr/local/libexec/mydgx-duck
 install -o root -g root -m 0755 "$CLOCK_CAP" /usr/local/libexec/mydgx-gb10-clock-cap
 install -o root -g root -m 0755 "$SOCKET_OWNERS" /usr/local/libexec/mydgx-socket-owners
 install -o root -g root -m 0755 "$COMPONENT_INSTALLER" /usr/local/libexec/mydgx-components
+install -o root -g root -m 0755 "$SERVERIZE_OS" /usr/local/libexec/mydgx-serverize-os
+install -o root -g root -m 0755 "$SERVERIZE_DESKTOP" /usr/local/libexec/mydgx-serverize-desktop
 install -d -o root -g root -m 0755 /usr/local/libexec/mydgx-installers /usr/local/libexec/mydgx-installers/lib
 install -o root -g root -m 0755 "$ROOT/scripts/install-whisper.sh" "$ROOT/scripts/install-tts.sh" \
   "$ROOT/scripts/install-systemd.sh" /usr/local/libexec/mydgx-installers/
@@ -170,6 +176,10 @@ apt_get="$(command -v apt-get || true)"
 systemctl_bin="$(command -v systemctl || true)"
 env_bin="$(command -v env || true)"
 [[ -n "$apt_get" && -n "$systemctl_bin" && -n "$env_bin" ]] || fail "APT, env o systemctl no están disponibles." "APT, env, or systemctl is not available."
+# sudoers treats '=' and ':' as special in arguments; escape both.
+sudoers_eq() {
+  printf '%s' "$1" | sed -e 's/:/\\:/g' -e 's/=/\\=/g'
+}
 fwupdmgr_bin="$(command -v fwupdmgr || true)"
 firmware_alias=""
 firmware_grant=""
@@ -177,16 +187,18 @@ if [[ -n "$fwupdmgr_bin" ]]; then
   firmware_alias="Cmnd_Alias MYDGX_FIRMWARE = $fwupdmgr_bin update -y --no-reboot-check"
   firmware_grant=", MYDGX_FIRMWARE"
 fi
+apt_upgrade_cmd="$env_bin $(sudoers_eq 'DEBIAN_FRONTEND=noninteractive') $(sudoers_eq 'NEEDRESTART_MODE=a') $(sudoers_eq 'NEEDRESTART_SUSPEND=1') $(sudoers_eq 'DEBCONF_NONINTERACTIVE_SEEN=true') $apt_get -o $(sudoers_eq 'DPkg::Lock::Timeout=600') -o $(sudoers_eq 'Dpkg::Options::=--force-confdef') -o $(sudoers_eq 'Dpkg::Options::=--force-confold') upgrade --with-new-pkgs -y"
 cat >/etc/sudoers.d/mydgx <<EOF
-Cmnd_Alias MYDGX_APT = $apt_get check, $apt_get update, $env_bin DEBIAN_FRONTEND=noninteractive $apt_get upgrade --with-new-pkgs -y
-Cmnd_Alias MYDGX_REPAIR = /usr/local/libexec/mydgx-system-repair --repair, /usr/local/libexec/mydgx-system-repair --update-llama, /usr/local/libexec/mydgx-system-repair --drop-caches, /usr/local/libexec/mydgx-system-repair --purge-journal, /usr/local/libexec/mydgx-system-repair --purge-docker-logs
+Cmnd_Alias MYDGX_APT = $apt_get check, $apt_get update, $apt_upgrade_cmd
+Cmnd_Alias MYDGX_REPAIR = /usr/local/libexec/mydgx-system-repair --repair, /usr/local/libexec/mydgx-system-repair --fix-apt, /usr/local/libexec/mydgx-system-repair --update-llama, /usr/local/libexec/mydgx-system-repair --drop-caches, /usr/local/libexec/mydgx-system-repair --purge-journal, /usr/local/libexec/mydgx-system-repair --purge-docker-logs
 Cmnd_Alias MYDGX_SERVICES = $systemctl_bin start mydgx, $systemctl_bin stop mydgx, $systemctl_bin restart mydgx, $systemctl_bin start mydgx-gateway, $systemctl_bin stop mydgx-gateway, $systemctl_bin restart mydgx-gateway, $systemctl_bin start mydgx-repair, $systemctl_bin stop mydgx-repair, $systemctl_bin restart mydgx-repair, $systemctl_bin start mydgx-searxng, $systemctl_bin stop mydgx-searxng, $systemctl_bin restart mydgx-searxng, $systemctl_bin enable --now mydgx-searxng, $systemctl_bin disable --now mydgx-searxng, $systemctl_bin start mydgx-comfyui, $systemctl_bin stop mydgx-comfyui, $systemctl_bin restart mydgx-comfyui, $systemctl_bin enable --now mydgx-comfyui, $systemctl_bin disable --now mydgx-comfyui, $systemctl_bin start mydgx-whisper, $systemctl_bin stop mydgx-whisper, $systemctl_bin restart mydgx-whisper, $systemctl_bin enable --now mydgx-whisper, $systemctl_bin disable --now mydgx-whisper, $systemctl_bin start mydgx-tts, $systemctl_bin stop mydgx-tts, $systemctl_bin start open-webui, $systemctl_bin stop open-webui, $systemctl_bin restart open-webui, $systemctl_bin start ollama, $systemctl_bin stop ollama, $systemctl_bin restart ollama, $systemctl_bin start docker, $systemctl_bin stop docker, $systemctl_bin restart docker
 Cmnd_Alias MYDGX_POWER = /usr/sbin/shutdown -h now, /usr/sbin/shutdown -r now
 Cmnd_Alias MYDGX_CLOCK_CAP = /usr/local/libexec/mydgx-gb10-clock-cap apply, /usr/local/libexec/mydgx-gb10-clock-cap apply-efficient, /usr/local/libexec/mydgx-gb10-clock-cap clear
 Cmnd_Alias MYDGX_SOCKETS = /usr/local/libexec/mydgx-socket-owners ""
 Cmnd_Alias MYDGX_COMPONENTS = /usr/local/libexec/mydgx-components whisper, /usr/local/libexec/mydgx-components tts, /usr/local/libexec/mydgx-components units
+Cmnd_Alias MYDGX_SERVERIZE = /usr/local/libexec/mydgx-serverize-desktop disable, /usr/local/libexec/mydgx-serverize-desktop enable
 $firmware_alias
-$SERVICE_USER ALL=(root) NOPASSWD: MYDGX_APT, MYDGX_REPAIR, MYDGX_SERVICES, MYDGX_POWER, MYDGX_CLOCK_CAP, MYDGX_SOCKETS, MYDGX_COMPONENTS$firmware_grant
+$SERVICE_USER ALL=(root) NOPASSWD: MYDGX_APT, MYDGX_REPAIR, MYDGX_SERVICES, MYDGX_POWER, MYDGX_CLOCK_CAP, MYDGX_SOCKETS, MYDGX_COMPONENTS, MYDGX_SERVERIZE$firmware_grant
 EOF
 chmod 0440 /etc/sudoers.d/mydgx
 visudo -cf /etc/sudoers.d/mydgx >/dev/null || {

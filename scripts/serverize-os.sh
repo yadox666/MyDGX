@@ -1,12 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/language.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/language.sh"
+if [[ -f "$SCRIPT_DIR/lib/language.sh" ]]; then
+  source "$SCRIPT_DIR/lib/language.sh"
+elif [[ -f /usr/local/libexec/mydgx-installers/lib/language.sh ]]; then
+  source /usr/local/libexec/mydgx-installers/lib/language.sh
+else
+  pick() { if [[ "${MYDGX_LANGUAGE:-en}" == "es" ]]; then printf '%s' "$1"; else printf '%s' "${2:-$1}"; fi; }
+fi
 
 MODE="--audit"
 CONFIRMATION=""
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# When installed under /usr/local/libexec, take the live MyDGX tree from components.env.
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -r /etc/mydgx/components.env ]]; then
+  configured_root="$(sed -nE 's/^MYDGX_ROOT=([/A-Za-z0-9._-]+)$/\1/p' /etc/mydgx/components.env | head -n1)"
+  if [[ -n "$configured_root" && -x "$configured_root/start.sh" ]]; then
+    ROOT="$configured_root"
+  fi
+fi
 STATE_ROOT="/var/lib/mydgx/serverize"
 REPORT_DIR="$ROOT/data"
 DEPLOY_SCRIPT="$ROOT/deploy.sh"
@@ -36,10 +50,12 @@ usage() {
 Uso:
   ./start.sh serverize [--audit]
   sudo ./start.sh serverize --disable --confirm DISABLE-DESKTOP-SERVICES
+  sudo ./start.sh serverize --enable --confirm ENABLE-DESKTOP-SERVICES
   sudo ./start.sh serverize --apply --confirm CONVERT-TO-HEADLESS-SERVER
 
 --audit  Solo inventaría paquetes/servicios y simula APT. Es el modo predeterminado.
 --disable Desactiva el escritorio y servicios prescindibles sin borrar paquetes.
+--enable Reactiva el escritorio y los servicios guardados por --disable.
 --apply  Aplica el plan verificado, cambia a multi-user.target y elimina el escritorio.
 --keep PAQUETE  Conserva además ese paquete APT. Se puede repetir.
 
@@ -54,10 +70,12 @@ EOF
 Usage:
   ./start.sh serverize [--audit]
   sudo ./start.sh serverize --disable --confirm DISABLE-DESKTOP-SERVICES
+  sudo ./start.sh serverize --enable --confirm ENABLE-DESKTOP-SERVICES
   sudo ./start.sh serverize --apply --confirm CONVERT-TO-HEADLESS-SERVER
 
 --audit  Only inventories packages/services and simulates APT. This is the default mode.
 --disable Disables the desktop and dispensable services without removing packages.
+--enable Re-enables the desktop and services saved by --disable.
 --apply  Applies the verified plan, switches to multi-user.target, and removes the desktop.
 --keep PACKAGE  Also keeps this APT package. Can be repeated.
 
@@ -87,6 +105,10 @@ while (($#)); do
       ;;
     --disable|--disable-only)
       MODE="--disable"
+      shift
+      ;;
+    --enable|--enable-only)
+      MODE="--enable"
       shift
       ;;
     --confirm)
@@ -792,6 +814,10 @@ verify_preserved_services() {
 
 require_text_session() {
   local session type=""
+  # Dashboard helper sets this after the user confirmed in the UI (no local graphical TTY).
+  if [[ "${MYDGX_SERVERIZE_DASHBOARD:-0}" == "1" ]]; then
+    return 0
+  fi
   # sudo descarta XDG_SESSION_TYPE; el id de sesión de auditoría sí se hereda.
   session="$(cat /proc/self/sessionid 2>/dev/null || true)"
   if [[ "$session" =~ ^[0-9]+$ && "$session" != "4294967295" ]] &&
@@ -828,6 +854,40 @@ disable_desktop_services() {
   done
   systemctl daemon-reload
   systemctl reset-failed >/dev/null 2>&1 || true
+}
+
+latest_disable_state_dir() {
+  ls -1dt "$STATE_ROOT"/*-disable 2>/dev/null | head -n1 || true
+}
+
+enable_desktop_services() {
+  local state_dir unit restored=0
+  state_dir="$(latest_disable_state_dir)"
+  systemctl set-default graphical.target
+  if [[ -n "$state_dir" && -f "$state_dir/enabled-services-before.txt" ]]; then
+    for unit in "${SERVICE_CANDIDATES[@]}"; do
+      if awk -v u="$unit" '($1 == u) { found=1 } END { exit !found }' \
+          "$state_dir/enabled-services-before.txt"; then
+        systemctl enable --now "$unit" >/dev/null 2>&1 || true
+        restored=1
+      fi
+    done
+  fi
+  if ! systemctl is-active --quiet display-manager.service &&
+     ! systemctl is-active --quiet gdm.service &&
+     ! systemctl is-active --quiet gdm3.service; then
+    for unit in gdm3.service gdm.service display-manager.service; do
+      if systemctl enable --now "$unit" >/dev/null 2>&1; then
+        restored=1
+        break
+      fi
+    done
+  fi
+  systemctl daemon-reload
+  systemctl reset-failed >/dev/null 2>&1 || true
+  [[ "$restored" == "1" || "$(systemctl get-default)" == "graphical.target" ]] ||
+    fail "No se pudo reactivar un gestor de escritorio; ¿se eliminaron los paquetes con --apply?" \
+      "Could not re-enable a display manager; were desktop packages removed with --apply?"
 }
 
 memory_available_bytes() {
@@ -1076,6 +1136,43 @@ disable_only() {
     'No reboot needed: memory from stopped services is already free.\n')"
 }
 
+enable_only() {
+  [[ "$EUID" -eq 0 ]] ||
+    fail "--enable requiere root; usa sudo." "--enable requires root; use sudo."
+  [[ "$CONFIRMATION" == "ENABLE-DESKTOP-SERVICES" ]] ||
+    fail "Falta la confirmación literal: --confirm ENABLE-DESKTOP-SERVICES" \
+      "Missing literal confirmation: --confirm ENABLE-DESKTOP-SERVICES"
+  require_text_session
+  collect_candidates
+  collect_kernel_cleanup
+  capture_before_metrics
+
+  local timestamp state_dir
+  timestamp="$(date -u +'%Y%m%dT%H%M%SZ')"
+  state_dir="$STATE_ROOT/$timestamp-enable"
+  save_state "$state_dir"
+  record_preserved_services "$state_dir/preserved-active-services.txt"
+  record_mydgx_packages
+  printf '%s\n' "enable-only" >"$state_dir/mode.txt"
+
+  enable_desktop_services
+  verify_mydgx_packages
+  command -v nvidia-smi >/dev/null 2>&1 ||
+    fail "nvidia-smi dejó de estar disponible." "nvidia-smi is no longer available."
+  [[ "$(systemctl get-default)" == "graphical.target" ]] ||
+    fail "El target de arranque no quedó en modo gráfico." \
+      "The boot target is not in graphical mode."
+  capture_after_metrics
+  kernel_report_fields 0
+  write_change_report "enable" "$timestamp" "$state_dir"
+  printf "$(pick 'Escritorio y servicios seleccionados reactivados.\n' \
+    'Desktop and selected services re-enabled.\n')"
+  print_change_summary
+  printf "$(pick 'Estado previo guardado en %s\n' 'Prior state saved in %s\n')" "$state_dir"
+  printf "$(pick 'Cambios de disco y memoria guardados en %s\n' \
+    'Disk and memory changes saved in %s\n')" "$CHANGE_REPORT_FILE"
+}
+
 apply_plan() {
   [[ "$EUID" -eq 0 ]] ||
     fail "--apply requiere root; usa sudo." "--apply requires root; use sudo."
@@ -1189,5 +1286,6 @@ load_mydgx_packages
 case "$MODE" in
   --audit) audit ;;
   --disable) disable_only ;;
+  --enable) enable_only ;;
   --apply) apply_plan ;;
 esac

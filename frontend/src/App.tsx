@@ -32,6 +32,7 @@ import {
   Menu,
   MessageSquare,
   Mic,
+  MonitorOff,
   Moon,
   PackageCheck,
   Pencil,
@@ -2151,9 +2152,11 @@ function jobLabel(kind: string): string {
     "benchmark.suite": t("Suite de benchmarks"),
     "benchmark.import": t("Importando benchmark"),
     "system.update": t("Actualizando el sistema"),
+    "system.desktop_ui": t("Escritorio Linux"),
     "system.repair": t("Verificando y reparando el sistema"),
     "system.llama_update": t("Actualizando llama.cpp"),
     "system.firmware": t("Instalando firmware"),
+    "system.reboot": t("Reiniciando el equipo"),
     "component.install": t("Instalando componente"),
   } as Record<string, string>)[kind] || kind.replaceAll(".", " · ");
 }
@@ -2192,6 +2195,9 @@ function jobNextStep(job: Job): string {
   if (job.kind.startsWith("huggingface") || job.kind.startsWith("ollama")) {
     return t("Al terminar, MyDGX verificará que el modelo haya quedado disponible.");
   }
+  if (job.kind === "system.reboot") {
+    return job.target ? t("Reinicio de {host}", { host: job.target }) : t("Reinicio del equipo");
+  }
   if (job.kind === "system.update" || job.kind === "system.repair") {
     return t("Después comprobará la integridad de paquetes, kernel y runtimes.");
   }
@@ -2202,6 +2208,31 @@ function jobNextStep(job: Job): string {
     return t("No apagues el equipo; al terminar indicará si hace falta reiniciar.");
   }
   return t("MyDGX continuará con la siguiente etapa y registrará aquí el resultado.");
+}
+
+/** Collapse apport spam and duplicate lines from APT/job failure messages for the Updates panel. */
+function formatMaintenanceErrorMessage(raw: string): { headline: string; details: string[] } {
+  const noise = /maxreports|apport|no se escribió ningún informe|no apport report written/i;
+  const parts = raw
+    .split(/\r?\n|(?<=[»"'])(?=No se escribió)|(?<=[»"'])(?=No apport)/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const part of parts) {
+    if (noise.test(part)) continue;
+    // Drop mid-line truncation leftovers like "rts»" left by old 1500-char cuts.
+    if (part.length <= 8 && /[»«]/.test(part)) continue;
+    const key = part.replace(/\s+/g, " ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(part);
+  }
+  if (!cleaned.length) {
+    return { headline: t("La actualización falló"), details: [] };
+  }
+  const [headline, ...details] = cleaned;
+  return { headline, details: details.slice(0, 12) };
 }
 
 function SidebarOperations({ jobs, restoring = [] }: { jobs: Job[]; restoring?: string[] }) {
@@ -12293,17 +12324,19 @@ type ComponentRequirement = "docker" | "systemd" | "helper";
 type InstallableComponent = {
   id: string;
   name: string;
-  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "runtime" | "benchmark" | "agent";
-  status: "missing" | "outdated" | "installed";
+  category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "runtime" | "benchmark" | "agent" | "system";
+  kind?: "install" | "toggle";
+  status: "missing" | "outdated" | "installed" | "enabled" | "disabled";
   installed_version: string;
   pinned_version: string;
   version_checked: boolean;
   unmet: ComponentRequirement[];
+  default_target?: string;
 };
 type ComponentsReport = {
   components: InstallableComponent[];
   requirements: Record<ComponentRequirement, boolean>;
-  job: { id: string; target: string; status: string; progress: number; message: string } | null;
+  job: { id: string; kind?: string; target: string; status: string; progress: number; message: string } | null;
 };
 
 const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> = {
@@ -12317,6 +12350,7 @@ const COMPONENT_ICONS: Record<InstallableComponent["category"], typeof Server> =
   runtime: Cpu,
   benchmark: Wrench,
   agent: Terminal,
+  system: MonitorOff,
 };
 
 function shortComponentVersion(value: string): string {
@@ -12334,13 +12368,15 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
   }, [notify]);
   useEffect(load, [load]);
   const jobState = jobs
-    .filter((job) => job.kind === "component.install")
+    .filter((job) => job.kind === "component.install" || job.kind === "system.desktop_ui")
     .map((job) => `${job.id}:${job.status}`)
     .join("|");
   useEffect(() => { if (jobState) load(); }, [jobState, load]);
 
-  const activeJob = jobs.find((job) => job.kind === "component.install" && ["queued", "running"].includes(job.status)) ?? report?.job ?? null;
-  const maintenanceActive = jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind) && ["queued", "running"].includes(job.status));
+  const activeJob = jobs.find((job) =>
+    (job.kind === "component.install" || job.kind === "system.desktop_ui") && ["queued", "running"].includes(job.status)
+  ) ?? report?.job ?? null;
+  const maintenanceActive = jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "system.desktop_ui"].includes(job.kind) && ["queued", "running"].includes(job.status));
   const descriptions: Record<string, string> = {
     openwebui: t("Chat web multiusuario conectado al gateway de MyDGX; usa la búsqueda, el OCR y la generación de imágenes que estén instalados."),
     searxng: t("Búsqueda web privada y local para Open WebUI y el asistente de MyDGX."),
@@ -12353,6 +12389,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     "tool-eval-bench": t("Benchmark de código y herramientas para modelos de chat locales: elección de herramienta, parámetros, cadenas, vulnerability finding (CWE) y resistencia a inyecciones."),
     faith: t("FAITH de Cisco: mide el conocimiento de ciberseguridad de los modelos de chat locales con CyberMetric, CTIBench y SecBench, sin conexión."),
     "example-skills": t("Copia los skills de ejemplo tal como están: opencode y default-skills en OpenCode, claude-code y default-skills en Claude Code. No los añade al catálogo ni a la bandeja."),
+    "desktop-ui": t("Desactiva GDM y servicios de interfaz (Bluetooth, impresión, etc.) sin borrar paquetes, como serverize --disable. Libera RAM de inmediato; se puede reactivar después."),
   };
   const requirementLabels: Record<ComponentRequirement, string> = {
     docker: t("Docker con acceso para el usuario de MyDGX"),
@@ -12379,6 +12416,26 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     }
   }
 
+  async function toggleDesktopUi(component: InstallableComponent) {
+    const disable = component.status !== "disabled";
+    const action = disable ? "disable" : "enable";
+    const label = disable ? t("Desactivar") : t("Reactivar");
+    const message = disable
+      ? t("Se desactivarán GDM y servicios de interfaz (Bluetooth, impresión, etc.) sin borrar paquetes. El arranque pasará a consola (multi-user). MyDGX, SSH, red y NVIDIA se conservan.")
+      : t("Se reactivará el escritorio Linux y los servicios que serverize guardó al desactivar. El arranque volverá a graphical.target.");
+    if (!await confirmDialog(message, { confirmLabel: label, tone: disable ? "danger" : "default" })) return;
+    try {
+      await api(`/api/components/desktop-ui/${action}`, {
+        method: "POST",
+        body: JSON.stringify({ confirm: disable ? "DESACTIVAR ESCRITORIO" : "ACTIVAR ESCRITORIO" }),
+      });
+      notify(disable ? t("Desactivación del escritorio iniciada") : t("Reactivación del escritorio iniciada"));
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
+
   return <div className="components-panel">
     <Card className="components-hero">
       <div className="backup-hero-icon"><PackageCheck size={26} /></div>
@@ -12391,16 +12448,21 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
         <span className="ok">{t("{count} al día", { count: counts.installed ?? 0 })}</span>
         {(counts.outdated ?? 0) > 0 && <span className="warn">{t("{count} por actualizar", { count: counts.outdated })}</span>}
         {(counts.missing ?? 0) > 0 && <span>{t("{count} sin instalar", { count: counts.missing })}</span>}
+        {(counts.disabled ?? 0) > 0 && <span className="warn">{t("{count} escritorio off", { count: counts.disabled })}</span>}
       </div>
       {report && !report.requirements.helper && report.requirements.systemd && <div className="components-helper-note">
         <ShieldAlert size={15} />
-        <span>{t("Whisper, la voz y los servicios nuevos necesitan el instalador con permisos. Despliega una vez desde el Mac con --repair --interactive; después todo se instala desde aquí sin contraseña.")}</span>
+        <span>{t("Whisper, la voz, el escritorio Linux y los servicios nuevos necesitan el instalador con permisos. Despliega una vez desde el Mac con --repair --interactive; después todo se gestiona desde aquí sin contraseña.")}</span>
       </div>}
     </Card>
     {activeJob && <Card className="components-job">
       <RefreshCw className="spin" size={16} />
       <div>
-        <strong>{t("Instalando {name}", { name: t(report?.components.find((item) => item.id === activeJob.target)?.name ?? activeJob.target) })}</strong>
+        <strong>{
+          activeJob.kind === "system.desktop_ui"
+            ? (activeJob.target === "disable" ? t("Desactivando escritorio Linux") : t("Reactivando escritorio Linux"))
+            : t("Instalando {name}", { name: t(report?.components.find((item) => item.id === activeJob.target)?.name ?? activeJob.target) })
+        }</strong>
         <small>{activeJob.message}</small>
       </div>
       <div className="components-job-bar"><span style={{ width: `${Math.max(2, activeJob.progress)}%` }} /></div>
@@ -12409,31 +12471,61 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
       {(report?.components ?? []).map((component) => {
         const Icon = COMPONENT_ICONS[component.category] ?? Boxes;
         const blocked = component.unmet.length > 0;
-        const busy = activeJob?.target === component.id;
+        const isToggle = component.kind === "toggle" || component.id === "desktop-ui";
+        const busy = isToggle
+          ? Boolean(activeJob && activeJob.kind === "system.desktop_ui")
+          : activeJob?.target === component.id;
+        const statusLabel = component.status === "installed"
+          ? (component.version_checked ? t("Al día") : t("Instalado"))
+          : component.status === "outdated"
+            ? t("Por actualizar")
+            : component.status === "enabled"
+              ? t("Activo")
+              : component.status === "disabled"
+                ? t("Desactivado")
+                : t("Sin instalar");
         return <Card className={`component-card status-${component.status}`} key={component.id}>
           <div className="component-card-head">
             <span className="component-icon"><Icon size={18} /></span>
             <div>
               <strong>{t(component.name)}</strong>
-              <b className={`component-status ${component.status}`}>
-                {component.status === "installed" ? (component.version_checked ? t("Al día") : t("Instalado")) : component.status === "outdated" ? t("Por actualizar") : t("Sin instalar")}
-              </b>
+              <b className={`component-status ${component.status}`}>{statusLabel}</b>
             </div>
           </div>
           <p>{descriptions[component.id]}</p>
-          <dl>
-            <dt>{t("Fijado")}</dt><dd title={component.pinned_version}>{shortComponentVersion(component.pinned_version) || "—"}</dd>
-            {component.installed_version && component.status !== "missing" && <><dt>{t("Instalado")}</dt><dd title={component.installed_version}>{shortComponentVersion(component.installed_version)}</dd></>}
-          </dl>
+          {isToggle ? (
+            <dl>
+              <dt>{t("Arranque")}</dt>
+              <dd title={component.default_target || component.installed_version}>
+                {component.status === "disabled" ? "multi-user.target" : "graphical.target"}
+              </dd>
+            </dl>
+          ) : (
+            <dl>
+              <dt>{t("Fijado")}</dt><dd title={component.pinned_version}>{shortComponentVersion(component.pinned_version) || "—"}</dd>
+              {component.installed_version && component.status !== "missing" && <><dt>{t("Instalado")}</dt><dd title={component.installed_version}>{shortComponentVersion(component.installed_version)}</dd></>}
+            </dl>
+          )}
           {blocked && <small className="component-blocked"><TriangleAlert size={13} /> {t("Requiere {items}", { items: component.unmet.map((item) => requirementLabels[item]).join(", ") })}</small>}
-          {component.status !== "installed" || !component.version_checked ? null : <small className="component-current"><CheckCircle2 size={13} /> {t("Coincide con la versión fijada")}</small>}
-          {component.status !== "installed" && <button
-            className={`button ${component.status === "missing" ? "primary" : "secondary"}`}
-            disabled={blocked || Boolean(activeJob) || maintenanceActive}
-            onClick={() => void install(component)}
-          >
-            {busy ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}{component.status === "missing" ? t("Instalar") : t("Actualizar")}
-          </button>}
+          {!isToggle && component.status === "installed" && component.version_checked ? <small className="component-current"><CheckCircle2 size={13} /> {t("Coincide con la versión fijada")}</small> : null}
+          {isToggle ? (
+            <button
+              className={`button ${component.status === "disabled" ? "primary" : "secondary"}`}
+              disabled={blocked || Boolean(activeJob) || maintenanceActive}
+              onClick={() => void toggleDesktopUi(component)}
+            >
+              {busy ? <RefreshCw className="spin" size={15} /> : <MonitorOff size={15} />}{" "}
+              {component.status === "disabled" ? t("Reactivar") : t("Desactivar")}
+            </button>
+          ) : component.status !== "installed" ? (
+            <button
+              className={`button ${component.status === "missing" ? "primary" : "secondary"}`}
+              disabled={blocked || Boolean(activeJob) || maintenanceActive}
+              onClick={() => void install(component)}
+            >
+              {busy ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}{component.status === "missing" ? t("Instalar") : t("Actualizar")}
+            </button>
+          ) : null}
         </Card>;
       })}
     </div>
@@ -13144,7 +13236,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
     return () => window.clearInterval(timer);
   }, [systemTab, fetchHealth]);
   const maintenanceStatus = jobs
-    .filter((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind))
+    .filter((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "component.install"].includes(job.kind))
     .map((job) => `${job.id}:${job.status}`)
     .join("|");
   useEffect(() => {
@@ -13158,6 +13250,23 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
       onFocusLlamaConsumed?.();
     }, 80);
   }, [focusLlama, onFocusLlamaConsumed]);
+
+  async function rebootHost() {
+    const host = overview?.host.hostname || t("este equipo");
+    if (!await confirmDialog(
+      t("Hay un reinicio pendiente en {host}. ¿Reiniciar ahora? Si la GPU está caliente, primero espera el enfriamiento. Guarda tu trabajo: la conexión se cortará hasta que vuelva.", { host }),
+      { tone: "danger", confirmLabel: t("Reiniciar ahora") },
+    )) return;
+    try {
+      const started = await api<{ job_id: string; hostname: string }>("/api/system/reboot", {
+        method: "POST",
+        body: JSON.stringify({ confirm: "REINICIAR EQUIPO" }),
+      });
+      notify(t("Reinicio de {host} iniciado", { host: started.hostname || host }));
+    } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
 
   async function applyFirmware() {
     const reboot = firmware?.updates.some((item) => item.needs_reboot);
@@ -13243,9 +13352,10 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   }
 
   const maintenanceActive = jobs.some((job) =>
-    ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind) &&
+    ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "component.install"].includes(job.kind) &&
     ["queued", "running"].includes(job.status)
   );
+  const rebootPending = Boolean(updates?.reboot_required || firmware?.reboot_pending || integrity?.reboot_required);
   const llamaUpdateJob = jobs.find((job) => (
     llamaUpdateLock && llamaUpdateLock !== "pending"
       ? job.id === llamaUpdateLock
@@ -13317,9 +13427,27 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
               <small className="updates-checked">{updates?.checked_at ? t("Comprobado {date}", { date: new Date(updates.checked_at).toLocaleString(locale) }) : t("Comprobando APT…")}</small>
             </div>
             <div className="update-actions">
-              {updates?.reboot_required && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Hay un reinicio pendiente")}</span>}
-              <button className="button primary" disabled={!config?.system_updates_enabled || !updates?.packages.length || maintenanceActive} onClick={applyUpdates}>{maintenanceActive ? t("Mantenimiento en curso") : t("Actualizar sistema")}</button>
-              {!config?.system_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
+              {rebootPending && (
+                <span className="update-reboot">
+                  <TriangleAlert size={15} />{" "}
+                  {t("Hay un reinicio pendiente")}
+                  {overview?.host.hostname ? ` · ${overview.host.hostname}` : ""}
+                </span>
+              )}
+              {rebootPending ? (
+                <button className="button primary" disabled={maintenanceActive} onClick={() => void rebootHost()}>
+                  <RotateCw size={15} />{" "}{maintenanceActive ? t("Mantenimiento en curso") : t("Reiniciar ahora")}
+                </button>
+              ) : (
+                <button
+                  className="button primary"
+                  disabled={!config?.system_updates_enabled || !updates?.packages.length || maintenanceActive}
+                  onClick={applyUpdates}
+                >
+                  {maintenanceActive ? t("Mantenimiento en curso") : t("Actualizar sistema")}
+                </button>
+              )}
+              {!rebootPending && !config?.system_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
             </div>
           </div>
           {updates?.message && <div className="update-message">{updates.message}</div>}
@@ -13350,12 +13478,24 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
               <small className="updates-checked">{firmwareChecking ? t("Comprobando firmware…") : firmware?.checked_at ? t("Comprobado {date}", { date: new Date(firmware.checked_at).toLocaleString(locale) }) : t("fwupd no disponible")}</small>
             </div>
             <div className="update-actions">
-              {firmware?.reboot_pending && <span className="update-reboot"><TriangleAlert size={15} />{" "}{t("Firmware preparado; reinicia para aplicarlo")}</span>}
+              {firmware?.reboot_pending && (
+                <span className="update-reboot">
+                  <TriangleAlert size={15} />{" "}
+                  {t("Hay un reinicio pendiente")}
+                  {overview?.host.hostname ? ` · ${overview.host.hostname}` : ""}
+                </span>
+              )}
               <div className="update-action-row">
                 <button className="button secondary" disabled={firmwareChecking} onClick={() => loadFirmware(true)}>{t("Buscar firmware")}</button>
-                <button className="button primary" disabled={!config?.firmware_updates_enabled || !firmware?.updates.length || maintenanceActive} onClick={applyFirmware}>{maintenanceActive ? t("Mantenimiento en curso") : t("Instalar firmware")}</button>
+                {firmware?.reboot_pending ? (
+                  <button className="button primary" disabled={maintenanceActive} onClick={() => void rebootHost()}>
+                    <RotateCw size={15} />{" "}{maintenanceActive ? t("Mantenimiento en curso") : t("Reiniciar ahora")}
+                  </button>
+                ) : (
+                  <button className="button primary" disabled={!config?.firmware_updates_enabled || !firmware?.updates.length || maintenanceActive} onClick={applyFirmware}>{maintenanceActive ? t("Mantenimiento en curso") : t("Instalar firmware")}</button>
+                )}
               </div>
-              {!config?.firmware_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
+              {!firmware?.reboot_pending && !config?.firmware_updates_enabled && <small>{t("Actívalo en Configuración → Mantenimiento del sistema")}</small>}
             </div>
           </div>
           {firmware?.supported && !firmware.updates.length && <p className="updates-status"><CheckCircle2 size={16} />{" "}{t("No hay firmware pendiente en fwupd.")}</p>}
@@ -13425,7 +13565,49 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
             ))}
           </div>
         </details>
-        {jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind)) && <Card className="notice"><Terminal /><span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span></Card>}
+        {(() => {
+          const maintenanceJobs = jobs.filter((job) =>
+            ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind)
+          );
+          const activeMaintenance = maintenanceJobs.find((job) => ["queued", "running"].includes(job.status));
+          const lastMaintenance = activeMaintenance || maintenanceJobs[0];
+          if (!lastMaintenance) return null;
+          if (activeMaintenance) {
+            return (
+              <Card className="notice">
+                <Terminal />
+                <span>
+                  {t("En curso ({progress}%): {message}", {
+                    progress: Math.round(Number(activeMaintenance.progress) || 0),
+                    message: activeMaintenance.message || t("Mantenimiento del sistema"),
+                  })}
+                </span>
+              </Card>
+            );
+          }
+          if (lastMaintenance.status === "failed") {
+            const formatted = formatMaintenanceErrorMessage(
+              lastMaintenance.message || t("Mantenimiento del sistema")
+            );
+            return (
+              <Card className="notice warning maintenance-failure">
+                <TriangleAlert />
+                <div className="maintenance-failure-body">
+                  <strong>{t("Falló: {message}", { message: formatted.headline })}</strong>
+                  {formatted.details.length > 0 && (
+                    <pre className="maintenance-failure-detail">{formatted.details.join("\n")}</pre>
+                  )}
+                </div>
+              </Card>
+            );
+          }
+          return (
+            <Card className="notice">
+              <Terminal />
+              <span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span>
+            </Card>
+          );
+        })()}
         </>
         : systemTab === "components"
         ? <ComponentsPanel jobs={jobs} notify={notify} />
@@ -13560,7 +13742,15 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
               </div>
               <div className="integrity-actions">
                 <small>{integrity.last_repair ? t("Última comprobación {date}", { date: new Date(integrity.last_repair).toLocaleString(locale) }) : t("Sin reparación registrada")}</small>
-                <button className="button secondary" disabled={!config?.system_updates_enabled || !integrity.repair_available || maintenanceActive} onClick={repairSystem}>{t("Comprobar y reparar")}</button>
+                <div className="update-action-row">
+                  {integrity.reboot_required ? (
+                    <button className="button primary" disabled={maintenanceActive} onClick={() => void rebootHost()}>
+                      <RotateCw size={15} />{" "}{maintenanceActive ? t("Mantenimiento en curso") : t("Reiniciar ahora")}
+                    </button>
+                  ) : (
+                    <button className="button secondary" disabled={!config?.system_updates_enabled || !integrity.repair_available || maintenanceActive} onClick={repairSystem}>{t("Comprobar y reparar")}</button>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -15078,7 +15268,10 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
         <div className="sidebar-bottom">
           <div className="device-mini">
             <div className="device-image"><Cpu /></div>
-            <div><strong>{overview ? (overview.host.is_dgx_spark ? overview.host.device_model : overview.host.hostname) : t("Detectando equipo")}</strong><span><StatusDot online={Boolean(overview) && connection.online} /> {!connection.online ? t("DGX desconectado") : overview ? `${overview.host.is_dgx_spark ? "DGX Spark / GB10" : t("No DGX Spark")} · ${overview.host.is_dgx_os ? "DGX OS" : overview.host.os_family}` : t("Conectando")}</span></div>
+            <div>
+              <strong title={overview?.host.hostname || undefined}>{overview ? overview.host.hostname : t("Detectando equipo")}</strong>
+              <span><StatusDot online={Boolean(overview) && connection.online} /> {!connection.online ? t("DGX desconectado") : overview ? `${overview.host.is_dgx_spark ? overview.host.device_model : t("No DGX Spark")} · ${overview.host.is_dgx_os ? "DGX OS" : overview.host.os_family}` : t("Conectando")}</span>
+            </div>
             {overview?.running_profiles?.length ? (
               <button className="device-profiles" onClick={() => { setView("profiles"); setMenuOpen(false); }} title={t("Ver perfiles")}>
                 <small>{overview.running_profiles.length === 1 ? t("Perfil activo") : t("Perfiles activos")}</small>
@@ -15103,7 +15296,14 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
       <main>
         <header>
           <button className="menu-button" onClick={() => setMenuOpen(true)}><Menu /></button>
-          <span>{currentLabel}</span>
+          <span className="header-title">{currentLabel}</span>
+          {overview?.host.hostname ? (
+            <span className="header-host" title={t("Equipo conectado: {host}", { host: overview.host.hostname })}>
+              <Server size={14} />
+              <b>{overview.host.hostname}</b>
+              {overview.host.is_dgx_spark ? <small>DGX Spark</small> : null}
+            </span>
+          ) : null}
           <div className="appearance-row">
             {hasActiveModels && <StopAllModelsButton notify={notify} onDone={() => { void refreshOverview(); void refreshModels(); }} />}
             <HealthBadge health={healthSummary} onOpen={() => { setMenuOpen(false); openHealthCenter(); }} />

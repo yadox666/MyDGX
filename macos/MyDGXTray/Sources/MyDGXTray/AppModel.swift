@@ -125,6 +125,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var managedTunnelRunning = false
     @Published private(set) var launchAtLoginEnabled = false
     @Published private(set) var operationInProgress = false
+    /// Profile currently waiting through reboot/shutdown confirmation. Does not lock "Cambiar equipo".
+    @Published private(set) var powerWaitProfileID: String?
     @Published private(set) var profileJobInProgress = false
     @Published private(set) var machineActivity: String? {
         didSet { machineActivityIsError = false }
@@ -414,7 +416,12 @@ final class AppModel: ObservableObject {
     }
 
     var canShutdown: Bool {
-        canUseSSH && !operationInProgress
+        canUseSSH && !operationInProgress && powerWaitProfileID == nil
+    }
+
+    /// Device picker stays usable while a remote reboot/shutdown wait is in progress.
+    var blocksDeviceSwitch: Bool {
+        operationInProgress && powerWaitProfileID == nil
     }
 
     func startPolling(autoConnect: Bool = true) {
@@ -440,22 +447,27 @@ final class AppModel: ObservableObject {
         var profile = configuration.activeConnection
         // Unresponsive/saturated means SSH still works and the tunnel is fine — MyDGX is just busy
         // (Comfy install, GPU load). Rebuilding the tunnel only flaps “Conexión restaurada”.
-        if lastConnectionState == .unresponsive || lastConnectionState == .saturated {
+        // If the tunnel died (remote reboot from the dashboard, ControlPersist expiry), recover.
+        if (lastConnectionState == .unresponsive || lastConnectionState == .saturated)
+            && (tunnelRunning || managedTunnelRunning) {
+            return
+        }
+        // A reboot/shutdown wait owns this profile; do not steal it with reconnect loops.
+        if let waiting = powerWaitProfileID, waiting == profile.id {
             return
         }
         guard !apiReachable,
               overview == nil,
               !operationInProgress,
+              powerWaitProfileID == nil,
               Date() >= nextAutomaticReconnectAt else {
             return
         }
         let unusable = !profile.isEnabled || !profile.tunnel.enabled || profile.ssh.host.isEmpty || profile.ssh.user.isEmpty
-        // An open SSH port is not a working connection (wrong key, other server), so while
-        // disconnected a reachable LAN device also wins over a remote one that answers.
-        // A problem only the user can fix belongs to the current profile, so it must not stop
-        // the move back to a LAN device that came online again.
-        let offLAN = selectedSSHEndpoints[profile.id]?.isLocalNetwork != true
-        if (unusable || connectionAvailability[profile.id] != true || offLAN) && Date() >= manualSelectionUntil {
+        // Switch profiles only when the active one is unusable or its SSH does not answer.
+        // Do not abandon a selected internet rental (Cliq, VPS, …) just because a LAN Spark
+        // is also online — that prevented the tray from ever opening the remote tunnel.
+        if (unusable || connectionAvailability[profile.id] != true) && Date() >= manualSelectionUntil {
             let previous = profile
             if selectReachableProfile() {
                 await discardStaleTunnel(previous)
@@ -515,7 +527,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Picks the profile to use: LAN first (current one preferred), then whatever answers over the internet.
+    /// Picks another profile only when the current one does not answer.
+    /// Keeps a selected internet rental (Cliq, VPS, …) even if a LAN Spark is also online.
     /// Relies on `selectedSSHEndpoints` from the last `refreshConnectionAvailability()`.
     @discardableResult
     private func selectReachableProfile(preferCurrent: Bool = true) -> Bool {
@@ -529,10 +542,8 @@ final class AppModel: ObservableObject {
         func online(_ profile: ConnectionProfile) -> Bool {
             selectedSSHEndpoints[profile.id] != nil
         }
-        if preferCurrent, current.isEnabled, onLAN(current) { return false }
-        let target = usable.first(where: onLAN)
-            ?? (preferCurrent && current.isEnabled && online(current) ? current : nil)
-            ?? usable.first(where: online)
+        if preferCurrent, current.isEnabled, online(current) { return false }
+        let target = usable.first(where: onLAN) ?? usable.first(where: online)
         guard let target, target.id != current.id else { return false }
         var updated = configuration
         updated.activeConnectionID = target.id
@@ -620,7 +631,7 @@ final class AppModel: ObservableObject {
                     ["queued", "running", "cancelling"].contains($0.status)
                         && [
                             "component.install", "comfyui.download", "profile.download",
-                            "system.update", "system.repair", "system.llama_update",
+                            "system.update", "system.repair", "system.llama_update", "system.reboot",
                         ].contains($0.kind)
                 }
             }
@@ -799,7 +810,11 @@ final class AppModel: ObservableObject {
                     ) {
                         return (
                             target.id,
-                            SSHEndpoint(host: target.host, port: target.port, isPublic: false)
+                            SSHEndpoint(
+                                host: target.host,
+                                port: target.port,
+                                isPublic: !SSHEndpoint.isLocalNetworkHost(target.host)
+                            )
                         )
                     }
                     if !target.publicHost.isEmpty,
@@ -906,6 +921,11 @@ final class AppModel: ObservableObject {
     }
 
     func activateConnection(id: String) {
+        // Switching devices abandons reboot/shutdown confirmation on the previous one.
+        if let waiting = powerWaitProfileID, waiting != id {
+            powerWaitProfileID = nil
+            statusMessage = String(localized: "Espera de reinicio cancelada")
+        }
         do {
             var updated = configuration
             try updated.setActiveConnection(id: id)
@@ -963,25 +983,43 @@ final class AppModel: ObservableObject {
         operationInProgress = true
         operationTask = Task {
             defer { operationInProgress = false }
-            do {
-                let profile = configuration.activeConnection
-                if profile.tunnel.enabled {
-                    try await startTunnel(profile)
+            let profile = configuration.activeConnection
+            // After a remote reboot MyDGX/sshd can take a few seconds; retry like wake.
+            let delays: [UInt64] = profile.tunnel.enabled ? [0, 2, 5, 10] : [0]
+            var lastFailure: Error?
+            for (attempt, delay) in delays.enumerated() {
+                if delay > 0 {
+                    statusMessage = String(localized: "Esperando servicios · intento \(attempt + 1)/\(delays.count)")
+                    try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
                 }
-                if let device = try? await SSHBootstrap.detectDevice(profile: profile) {
-                    cacheDetectedDevice(
-                        HostInformation(
-                            hostname: profile.ssh.host,
-                            deviceModel: device.model,
-                            deviceVariant: device.variant
+                guard !Task.isCancelled, configuration.activeConnectionID == profile.id else { return }
+                do {
+                    if profile.tunnel.enabled {
+                        try await startTunnel(profile)
+                    }
+                    if let device = try? await SSHBootstrap.detectDevice(profile: profile) {
+                        cacheDetectedDevice(
+                            HostInformation(
+                                hostname: profile.ssh.host,
+                                deviceModel: device.model,
+                                deviceVariant: device.variant
+                            )
                         )
-                    )
+                    }
+                    await refresh()
+                    if apiReachable || overview != nil || (profile.tunnel.enabled && tunnelRunning) {
+                        return
+                    }
+                } catch {
+                    lastFailure = error
+                    lastError = error.localizedDescription
+                    await discardStaleTunnel(profile)
                 }
-                await refresh()
-            } catch {
-                lastError = error.localizedDescription
-                statusMessage = String(localized: "Conexión fallida")
             }
+            if let lastFailure {
+                lastError = lastFailure.localizedDescription
+            }
+            statusMessage = String(localized: "Conexión fallida")
         }
     }
 
@@ -1979,57 +2017,83 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() async {
-        guard !operationInProgress else { return }
-        operationInProgress = true
-        defer { operationInProgress = false }
+        guard !operationInProgress, powerWaitProfileID == nil else { return }
+        let profile = configuration.activeConnection
+        let profileID = profile.id
+        let alias = profile.alias
+        // Keep "Cambiar equipo" usable: other online devices must stay selectable.
+        powerWaitProfileID = profileID
+        defer {
+            if powerWaitProfileID == profileID {
+                powerWaitProfileID = nil
+            }
+        }
         do {
-            let result = try await self.runSSH(arguments: ["sudo", "-n", "/usr/sbin/shutdown", "-h", "now"])
+            let result = try await self.runSSH(
+                profile: profile,
+                arguments: ["sudo", "-n", "/usr/sbin/shutdown", "-h", "now"]
+            )
+            guard powerWaitProfileID == profileID else { return }
             guard result == 0 else {
                 throw RemoteActionError.commandFailed(result)
             }
             statusMessage = String(localized: "Apagando…")
             AppNotifications.send(
                 title: String(localized: "Apagado solicitado"),
-                body: String(localized: "Esperando confirmación de \(configuration.activeConnection.alias).")
+                body: String(localized: "Esperando confirmación de \(alias).")
             )
             for _ in 0..<40 {
+                guard powerWaitProfileID == profileID else { return }
                 try await Task.sleep(nanoseconds: 3_000_000_000)
-                let sshStatus = (try? await runSSH(arguments: ["true"])) ?? -1
+                guard powerWaitProfileID == profileID else { return }
+                let sshStatus = (try? await runSSH(profile: profile, arguments: ["true"])) ?? -1
                 if sshStatus != 0 {
-                    overview = nil
-                    profiles = []
-                    runtime = nil
-                    statusMessage = String(localized: "Apagado")
-                    lastError = nil
-                    notifyConnectionState(.disconnected)
+                    if configuration.activeConnectionID == profileID {
+                        overview = nil
+                        profiles = []
+                        runtime = nil
+                        statusMessage = String(localized: "Apagado")
+                        lastError = nil
+                        notifyConnectionState(.disconnected)
+                    }
                     AppNotifications.send(
                         title: String(localized: "Equipo apagado"),
-                        body: String(localized: "\(configuration.activeConnection.alias) dejó de responder por SSH.")
+                        body: String(localized: "\(alias) dejó de responder por SSH.")
                     )
                     return
                 }
             }
+            guard powerWaitProfileID == profileID else { return }
             statusMessage = String(localized: "Apagado no confirmado")
             AppNotifications.send(
                 title: String(localized: "Apagado no confirmado"),
-                body: String(localized: "\(configuration.activeConnection.alias) continúa respondiendo por SSH.")
+                body: String(localized: "\(alias) continúa respondiendo por SSH.")
             )
         } catch {
+            guard powerWaitProfileID == profileID else { return }
             lastError = error.localizedDescription
             statusMessage = String(localized: "Error al apagar")
             AppNotifications.send(
                 title: String(localized: "Error al apagar"),
-                body: String(localized: "No se pudo confirmar la orden para \(configuration.activeConnection.alias).")
+                body: String(localized: "No se pudo confirmar la orden para \(alias).")
             )
         }
     }
 
     /// Returns true once SSH answers again, so the caller can rebuild the tunnel.
     func reboot() async -> Bool {
-        guard !operationInProgress else { return false }
-        operationInProgress = true
-        defer { operationInProgress = false }
-        let alias = configuration.activeConnection.alias
+        guard !operationInProgress, powerWaitProfileID == nil else { return false }
+        let profile = configuration.activeConnection
+        let profileID = profile.id
+        let alias = profile.alias
+        // Do not hold operationInProgress across cool-down + wait: that greys out every
+        // other device in "Cambiar equipo", including a local DGX that is already online.
+        powerWaitProfileID = profileID
+        defer {
+            if powerWaitProfileID == profileID {
+                powerWaitProfileID = nil
+            }
+        }
         do {
             statusMessage = String(localized: "Enfriando GPU antes de reiniciar…")
             AppNotifications.send(
@@ -2037,9 +2101,11 @@ final class AppModel: ObservableObject {
                 body: String(localized: "Si la GPU está caliente, \(alias) espera el enfriamiento y luego reinicia.")
             )
             let result = try await self.runSSH(
+                profile: profile,
                 arguments: [Self.gb10SafeRebootRemoteCommand],
                 timeout: Self.sshPowerCommandTimeout
             )
+            guard powerWaitProfileID == profileID else { return false }
             guard result == 0 else {
                 throw RemoteActionError.commandFailed(result)
             }
@@ -2050,12 +2116,15 @@ final class AppModel: ObservableObject {
             )
             var wentDown = false
             for _ in 0..<40 {
+                guard powerWaitProfileID == profileID else { return false }
                 try await Task.sleep(nanoseconds: 3_000_000_000)
-                if ((try? await runSSH(arguments: ["true"])) ?? -1) != 0 {
+                guard powerWaitProfileID == profileID else { return false }
+                if ((try? await runSSH(profile: profile, arguments: ["true"])) ?? -1) != 0 {
                     wentDown = true
                     break
                 }
             }
+            guard powerWaitProfileID == profileID else { return false }
             guard wentDown else {
                 statusMessage = String(localized: "Reinicio no confirmado")
                 AppNotifications.send(
@@ -2064,28 +2133,45 @@ final class AppModel: ObservableObject {
                 )
                 return false
             }
-            overview = nil
-            profiles = []
-            runtime = nil
-            notifyConnectionState(.disconnected)
+            if configuration.activeConnectionID == profileID {
+                overview = nil
+                profiles = []
+                runtime = nil
+                notifyConnectionState(.disconnected)
+            }
             for _ in 0..<60 {
+                guard powerWaitProfileID == profileID else { return false }
                 try await Task.sleep(nanoseconds: 5_000_000_000)
-                if ((try? await runSSH(arguments: ["true"])) ?? -1) == 0 {
+                guard powerWaitProfileID == profileID else { return false }
+                if ((try? await runSSH(profile: profile, arguments: ["true"])) ?? -1) == 0 {
                     statusMessage = String(localized: "Reiniciado")
                     lastError = nil
+                    // Clear degraded API states so recoverConnectionIfNeeded can rebuild
+                    // the tunnel if startConnection() below races with a slow MyDGX boot.
+                    if configuration.activeConnectionID == profileID {
+                        lastConnectionState = .disconnected
+                        apiReachable = false
+                        overview = nil
+                        tunnelRunning = false
+                        managedTunnelRunning = false
+                        tunnelStateKnown = false
+                        nextAutomaticReconnectAt = .distantPast
+                    }
                     AppNotifications.send(
                         title: String(localized: "Equipo reiniciado"),
                         body: String(localized: "\(alias) vuelve a responder por SSH.")
                     )
-                    return true
+                    return configuration.activeConnectionID == profileID
                 }
             }
+            guard powerWaitProfileID == profileID else { return false }
             statusMessage = String(localized: "Sin respuesta tras reiniciar")
             AppNotifications.send(
                 title: String(localized: "Sin respuesta tras reiniciar"),
                 body: String(localized: "\(alias) no ha vuelto a responder por SSH en 5 minutos.")
             )
         } catch {
+            guard powerWaitProfileID == profileID else { return false }
             lastError = error.localizedDescription
             statusMessage = String(localized: "Error al reiniciar")
             AppNotifications.send(
@@ -2341,7 +2427,7 @@ final class AppModel: ObservableObject {
             selectedSSHEndpoints[profile.id] = SSHEndpoint(
                 host: profile.ssh.host,
                 port: profile.ssh.port,
-                isPublic: false
+                isPublic: !SSHEndpoint.isLocalNetworkHost(profile.ssh.host)
             )
             return true
         }
@@ -3379,7 +3465,18 @@ final class AppModel: ObservableObject {
         arguments remoteArguments: [String],
         timeout: TimeInterval = 30
     ) async throws -> Int32 {
-        let profile = configuration.activeConnection
+        try await runSSH(
+            profile: configuration.activeConnection,
+            arguments: remoteArguments,
+            timeout: timeout
+        )
+    }
+
+    private func runSSH(
+        profile: ConnectionProfile,
+        arguments remoteArguments: [String],
+        timeout: TimeInterval = 30
+    ) async throws -> Int32 {
         guard !profile.ssh.host.isEmpty, !profile.ssh.user.isEmpty else {
             throw RemoteActionError.incompleteSSH
         }

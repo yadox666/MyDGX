@@ -54,6 +54,7 @@ from backend.gateway import (
     supports_gateway_protocol,
 )
 from backend.main import (
+    _command_failure_detail,
     docker_storage_bytes,
     exclusive_directory_sizes,
     Database,
@@ -2437,8 +2438,148 @@ class CollectorTests(unittest.TestCase):
 
         self.assertEqual(job["status"], "completed")
         self.assertEqual(json.loads(result["result_json"]), integrity)
+        self.assertTrue(any(command[-1] == "--fix-apt" for command in commands))
         self.assertTrue(any("--with-new-pkgs" in command for command in commands))
+        self.assertTrue(any("NEEDRESTART_MODE=a" in command for command in commands))
+        self.assertTrue(any("NEEDRESTART_SUSPEND=1" in command for command in commands))
         self.assertTrue(any(command[-1] == "--repair" for command in commands))
+
+    def test_system_update_failure_keeps_step_and_apt_detail(self) -> None:
+        original_path = db.path
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "updates-fail.db"
+                db.initialize()
+                job_id = db.create_job("system.update", "apt")
+
+                def run(command: list[str], _: int = 30) -> SimpleNamespace:
+                    if any(part == "upgrade" for part in command):
+                        return SimpleNamespace(
+                            returncode=1,
+                            stdout="Desempaquetando foo\nE: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                with (
+                    patch("backend.main.run_command", side_effect=run),
+                    patch(
+                        "backend.main.SYSTEM_REPAIR_SCRIPT",
+                        Path(__file__).resolve().parents[1] / "scripts" / "system-repair.sh",
+                    ),
+                ):
+                    asyncio.run(run_system_update(job_id))
+                job = db.rows("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
+        finally:
+            db.path = original_path
+
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["progress"], 45.0)
+        self.assertIn("Instalando actualizaciones", job["message"])
+        self.assertIn("dpkg returned an error code", job["message"])
+
+    def test_system_update_retries_upgrade_after_partial_failure(self) -> None:
+        original_path = db.path
+        commands: list[list[str]] = []
+        upgrade_calls = {"n": 0}
+        integrity = {
+            "healthy": True,
+            "reboot_required": True,
+            "current_kernel": "test",
+        }
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "updates-retry.db"
+                db.initialize()
+                job_id = db.create_job("system.update", "apt")
+
+                def run(command: list[str], _: int = 30) -> SimpleNamespace:
+                    commands.append(command)
+                    if any(part == "upgrade" for part in command):
+                        upgrade_calls["n"] += 1
+                        if upgrade_calls["n"] == 1:
+                            return SimpleNamespace(
+                                returncode=1,
+                                stdout="",
+                                stderr="E: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+                            )
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                with (
+                    patch("backend.main.run_command", side_effect=run),
+                    patch("backend.main.system_integrity", return_value=integrity),
+                    patch(
+                        "backend.main.SYSTEM_REPAIR_SCRIPT",
+                        Path(__file__).resolve().parents[1] / "scripts" / "system-repair.sh",
+                    ),
+                ):
+                    asyncio.run(run_system_update(job_id))
+                job = db.rows("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
+        finally:
+            db.path = original_path
+
+        self.assertEqual(job["status"], "completed")
+        self.assertIn("reinicio", job["message"].casefold())
+        self.assertEqual(upgrade_calls["n"], 2)
+        self.assertEqual(sum(1 for command in commands if command[-1] == "--fix-apt"), 2)
+
+    def test_command_failure_detail_drops_apport_duplicates(self) -> None:
+        spam = "\n".join(
+            ["No se escribió ningún informe «apport» porque ya se ha alcanzado el valor de «MaxReports»"] * 20
+        )
+        result = SimpleNamespace(
+            returncode=1,
+            stdout=spam,
+            stderr=(
+                "dpkg: error al procesar el paquete gvfs-backends (--configure):\n"
+                " problemas de dependencias - se deja sin configurar\n"
+                f"{spam}\n"
+                "E: Sub-process /usr/bin/dpkg returned an error code (1)\n"
+            ),
+        )
+        detail = _command_failure_detail(result, "Instalando actualizaciones")
+        self.assertNotIn("apport", detail.casefold())
+        self.assertNotIn("maxreports", detail.casefold())
+        self.assertIn("gvfs-backends", detail)
+        self.assertIn("dpkg returned an error code", detail)
+        self.assertEqual(detail.count("gvfs-backends"), 1)
+        # Character truncation must not invent mid-line fragments.
+        self.assertNotIn("rts»", detail)
+
+    def test_command_failure_detail_apport_only_uses_fallback(self) -> None:
+        spam = "\n".join(
+            ["No se escribió ningún informe «apport» porque ya se ha alcanzado el valor de «MaxReports»"] * 12
+        )
+        result = SimpleNamespace(returncode=1, stdout=spam, stderr=spam)
+        detail = _command_failure_detail(result, "Instalando actualizaciones")
+        self.assertEqual(detail, "Instalando actualizaciones")
+
+    def test_system_reboot_endpoint_queues_job(self) -> None:
+        original_path = db.path
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "reboot.db"
+                db.initialize()
+                request = main_module.RebootRequest(confirm="REINICIAR EQUIPO")
+                background = main_module.BackgroundTasks()
+                with patch.object(
+                    main_module,
+                    "GB10_SAFE_REBOOT_SCRIPT",
+                    Path(__file__).resolve().parents[1] / "scripts" / "gb10-safe-reboot.sh",
+                ):
+                    payload = asyncio.run(main_module.reboot_system(request, background))
+                self.assertIn("job_id", payload)
+                self.assertTrue(payload.get("hostname"))
+                job = db.rows("SELECT kind, target, status FROM jobs WHERE id=?", (payload["job_id"],))[0]
+                self.assertEqual(job["kind"], "system.reboot")
+                self.assertEqual(job["status"], "queued")
+                busy_id = db.create_job("system.update", "apt")
+                db.update_job(busy_id, "running", 10, "actualizando")
+                with self.assertRaises(HTTPException) as busy:
+                    asyncio.run(main_module.reboot_system(request, main_module.BackgroundTasks()))
+                self.assertEqual(busy.exception.status_code, 409)
+        finally:
+            db.path = original_path
 
     def test_inactive_profile_templates_do_not_make_system_unready(self) -> None:
         model = {
@@ -11291,8 +11432,9 @@ class ComponentInstallerTests(unittest.TestCase):
             self.assertIn(dataset.get("revision") or dataset["commit"], faith_script, name)
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
             "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tensorfold",
-            "tool-eval-bench", "faith", "example-skills",
+            "tool-eval-bench", "faith", "example-skills", "desktop-ui",
         })
+        self.assertEqual(main_module.COMPONENT_CATALOG["desktop-ui"]["kind"], "toggle")
         tensorfold_script = (scripts / "install-tensorfold.sh").read_text(encoding="utf-8")
         self.assertIn(f"{pins['tensorfold_version']}:linux-aarch64", tensorfold_script)
         self.assertIn("sha256sum --check --status", tensorfold_script)
@@ -11448,6 +11590,53 @@ class ComponentInstallerTests(unittest.TestCase):
         )
         runner.assert_awaited_once_with(started.json()["job_id"], "hashcat")
 
+    def test_desktop_ui_toggle_queues_disable_and_enable_jobs(self) -> None:
+        state = {
+            "disabled": False,
+            "default_target": "graphical.target",
+            "display_manager_active": True,
+            "helper_ok": True,
+            "label": "graphical",
+        }
+        background = main_module.BackgroundTasks()
+        with (
+            patch("backend.main.systemd_is_running", return_value=True),
+            patch("backend.main.serverize_desktop_helper_allowed", return_value=True),
+            patch("backend.main.desktop_ui_runtime_state", return_value=state),
+        ):
+            with self.assertRaises(HTTPException) as wrong:
+                asyncio.run(main_module.desktop_ui_action(
+                    "disable",
+                    main_module.DesktopUiActionRequest(confirm="NO"),
+                    background,
+                ))
+            self.assertEqual(wrong.exception.status_code, 400)
+            started = asyncio.run(main_module.desktop_ui_action(
+                "disable",
+                main_module.DesktopUiActionRequest(confirm="DESACTIVAR ESCRITORIO"),
+                background,
+            ))
+            db.execute("UPDATE jobs SET status='running' WHERE id=?", (started["job_id"],))
+            with self.assertRaises(HTTPException) as busy:
+                asyncio.run(main_module.desktop_ui_action(
+                    "enable",
+                    main_module.DesktopUiActionRequest(confirm="ACTIVAR ESCRITORIO"),
+                    main_module.BackgroundTasks(),
+                ))
+            self.assertEqual(busy.exception.status_code, 409)
+            with self.assertRaises(HTTPException) as toggle_install:
+                asyncio.run(main_module.install_component(
+                    "desktop-ui",
+                    main_module.ComponentInstallRequest(confirm="INSTALAR DESKTOP-UI"),
+                    main_module.BackgroundTasks(),
+                ))
+            self.assertEqual(toggle_install.exception.status_code, 400)
+        job = db.rows("SELECT kind,target,status FROM jobs WHERE id=?", (started["job_id"],))[0]
+        self.assertEqual((job["kind"], job["target"], job["status"]), ("system.desktop_ui", "disable", "running"))
+        self.assertTrue(any(
+            getattr(item, "func", None) is main_module.run_desktop_ui_action
+            for item in background.tasks
+        ))
     def test_install_job_reports_script_progress_and_redacted_failures(self) -> None:
         script = self.root / "install-component.sh"
         script.write_text(
@@ -11853,7 +12042,8 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertIn("puede reanudarse", status["comfyui.download"]["message"])
         self.assertEqual(status["profile.download"]["status"], "failed")
         self.assertEqual(status["multimodal.video"]["status"], "failed")
-        self.assertEqual(status["system.update"]["status"], "running")
+        self.assertEqual(status["system.update"]["status"], "failed")
+        self.assertIn("interrumpido al reiniciar", status["system.update"]["message"])
 
     def test_component_install_recovers_when_pin_already_matches_after_restart(self) -> None:
         done = db.create_job("component.install", "comfyui")

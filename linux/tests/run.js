@@ -216,6 +216,22 @@ function testDisabledDevices() {
     model._selectedEndpoints.set(spark.id, {host: '192.168.1.200', port: 65022, isPublic: false});
     check('a rejected key on the fallback does not block the LAN device', model._selectReachableProfile() &&
         model.config.activeConnectionID === spark.id && model.connectionIssue === null);
+
+    // Reboot/shutdown wait must not grey out other devices in "Cambiar equipo".
+    model.powerWaitProfileID = rented.id;
+    model.operationInProgress = false;
+    check('power wait does not block device switch', !model.blocksDeviceSwitch);
+    model.powerWaitProfileID = null;
+    model.operationInProgress = true;
+    check('plain operation still blocks device switch', model.blocksDeviceSwitch);
+    model.operationInProgress = false;
+    model.config.activeConnectionID = rented.id;
+    model._saveConfig(model.config);
+    model.powerWaitProfileID = rented.id;
+    model.activateConnection(spark.id);
+    check('switching during power wait cancels it', model.powerWaitProfileID === null &&
+        model.config.activeConnectionID === spark.id, model.statusMessage);
+
     model.destroy();
 }
 

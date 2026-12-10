@@ -2907,11 +2907,39 @@ async def require_openwebui_tool_key(
         raise HTTPException(status_code=401, detail="Credencial de herramienta inválida")
 
 
-def run_command(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+def run_command(
+    args: list[str],
+    timeout: int = 15,
+    *,
+    kill_on_timeout: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run a process with a hard deadline.
+
+    When ``kill_on_timeout`` is true the child starts in its own session so a
+    timeout can SIGKILL the whole process group (apt/dpkg helpers included).
+    """
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=kill_on_timeout,
+        )
+    except OSError as exc:
         return subprocess.CompletedProcess(args, 127, "", type(exc).__name__)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if kill_on_timeout:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            process.kill()
+        stdout, stderr = process.communicate()
+        detail = f"TimeoutExpired: se agotó el tiempo ({timeout}s); proceso detenido"
+        return subprocess.CompletedProcess(args, 124, stdout or "", detail)
+    return subprocess.CompletedProcess(args, process.returncode, stdout or "", stderr or "")
 
 
 def nvidia_metrics() -> dict[str, float | int | None]:
@@ -7930,7 +7958,7 @@ async def boot_restore_runtime(legacy_profile: dict[str, Any] | None) -> None:
 
 
 def close_jobs_interrupted_by_restart() -> None:
-    """Downloads and videos run inside this process, so a restart leaves their jobs without a worker."""
+    """In-process jobs lose their worker on restart; mark them failed instead of leaving them running forever."""
     stale_download_jobs = db.rows(
         """
         SELECT id,status,cancel_requested FROM jobs
@@ -7959,6 +7987,23 @@ def close_jobs_interrupted_by_restart() -> None:
     )
     for stale in stale_video_jobs:
         db.update_job(stale["id"], "failed", 0, "Vídeo interrumpido al reiniciar MyDGX; vuelve a lanzarlo")
+    # Maintenance jobs also run in this process (BackgroundTasks); a restart orphans them.
+    for stale in db.rows(
+        """
+        SELECT id, kind FROM jobs
+        WHERE kind IN (
+            'system.update','system.repair','system.llama_update','system.firmware','system.reboot',
+            'system.desktop_ui'
+        )
+          AND status IN ('queued','running')
+        """
+    ):
+        db.update_job(
+            stale["id"],
+            "failed",
+            0,
+            "Mantenimiento interrumpido al reiniciar MyDGX; vuelve a lanzarlo",
+        )
 
 
 def close_component_installs_interrupted_by_restart() -> None:
@@ -35100,6 +35145,66 @@ class UpdateRequest(BaseModel):
     confirm: Literal["ACTUALIZAR MYDGX"]
 
 
+class RebootRequest(BaseModel):
+    confirm: Literal["REINICIAR EQUIPO"]
+
+
+GB10_SAFE_REBOOT_SCRIPT = ROOT / "scripts" / "gb10-safe-reboot.sh"
+
+
+async def run_system_reboot(job_id: str) -> None:
+    """Cool the GPU if needed, then ask systemd to reboot. The process usually dies on success."""
+    hostname = os.uname().nodename
+    try:
+        if not GB10_SAFE_REBOOT_SCRIPT.is_file():
+            raise RuntimeError("No está disponible el reinicio seguro de MyDGX")
+        db.update_job(
+            job_id,
+            "running",
+            20,
+            f"Enfriando GPU si hace falta antes de reiniciar {hostname}…",
+        )
+        mark_clean_stop()
+        db.update_job(job_id, "running", 70, f"Solicitando reinicio de {hostname}…")
+        result = await asyncio.to_thread(run_command, [str(GB10_SAFE_REBOOT_SCRIPT)], 600)
+        if result.returncode != 0:
+            raise RuntimeError(
+                _command_failure_detail(result, "No se pudo solicitar el reinicio")
+            )
+        db.update_job(job_id, "completed", 100, f"Reinicio de {hostname} solicitado")
+        db.audit("system.reboot", hostname, True)
+    except Exception as exc:
+        detail = str(exc).strip() or f"{type(exc).__name__}: reinicio no completado"
+        if not isinstance(exc, RuntimeError):
+            detail = f"{type(exc).__name__}: {detail}"
+        db.update_job(job_id, "failed", 0, detail[-2000:])
+        db.audit("system.reboot", hostname, False, type(exc).__name__)
+
+
+@app.post("/api/system/reboot", dependencies=secure)
+async def reboot_system(payload: RebootRequest, background: BackgroundTasks) -> dict[str, str]:
+    if payload.confirm != "REINICIAR EQUIPO":
+        raise HTTPException(status_code=400, detail="Confirmación incorrecta")
+    if not GB10_SAFE_REBOOT_SCRIPT.is_file():
+        raise HTTPException(status_code=503, detail="No está disponible el reinicio seguro")
+    busy = db.rows(
+        """
+        SELECT id FROM jobs
+        WHERE kind IN (
+            'system.update','system.repair','system.llama_update','system.firmware',
+            'system.reboot','component.install'
+        ) AND status IN ('queued','running')
+        LIMIT 1
+        """
+    )
+    if busy:
+        raise HTTPException(status_code=409, detail="Hay un mantenimiento en curso; espera a que termine")
+    hostname = os.uname().nodename
+    job_id = db.create_job("system.reboot", hostname)
+    background.add_task(run_system_reboot, job_id)
+    return {"job_id": job_id, "hostname": hostname}
+
+
 COMPONENT_PINS_FILE = ROOT / "config" / "components.env"
 COMPONENT_INSTALL_SCRIPT = ROOT / "scripts" / "install-component.sh"
 COMPONENT_HELPER = Path("/usr/local/libexec/mydgx-components")
@@ -35109,6 +35214,8 @@ COMPONENT_INSTALL_TIMEOUT_SECONDS = 4 * 3600
 COMPONENT_PROGRESS = re.compile(r"::progress (\d{1,3}) (.+)")
 COMPONENT_WHISPER_IMAGE = "mydgx-whisper:20250625"
 COMPONENT_TTS_IMAGE = "mydgx-tts:1"
+SERVERIZE_DESKTOP_HELPER = Path("/usr/local/libexec/mydgx-serverize-desktop")
+DESKTOP_UI_DISPLAY_UNITS = ("display-manager.service", "gdm.service", "gdm3.service")
 # needs: what the installer requires on the DGX ("helper" is the root helper installed by a
 # privileged deploy; the units of the other services are created through it when systemd runs).
 COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
@@ -35123,10 +35230,20 @@ COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "tool-eval-bench": {"name": "tool-eval-bench", "category": "benchmark", "needs": ()},
     "faith": {"name": "FAITH", "category": "benchmark", "needs": ()},
     "example-skills": {"name": "Skills de ejemplo", "category": "agent", "needs": ()},
+    "desktop-ui": {
+        "name": "Escritorio Linux",
+        "category": "system",
+        "kind": "toggle",
+        "needs": ("systemd", "helper"),
+    },
 }
 
 
 class ComponentInstallRequest(BaseModel):
+    confirm: str = Field(min_length=1, max_length=40)
+
+
+class DesktopUiActionRequest(BaseModel):
     confirm: str = Field(min_length=1, max_length=40)
 
 
@@ -35184,9 +35301,51 @@ def docker_image_fingerprint(image: str) -> str | None:
     return value if re.fullmatch(r"[0-9a-f]{64}", value) else ""
 
 
+def systemd_is_running() -> bool:
+    return Path("/run/systemd/system").is_dir()
+
+
+def serverize_desktop_helper_allowed(action: str) -> bool:
+    if action not in {"disable", "enable"}:
+        return False
+    if not SERVERIZE_DESKTOP_HELPER.is_file() or not shutil.which("sudo"):
+        return False
+    return run_command(["sudo", "-n", "-l", str(SERVERIZE_DESKTOP_HELPER), action], 10).returncode == 0
+
+
+def desktop_ui_runtime_state() -> dict[str, Any]:
+    """Whether Linux desktop/UI services are currently disabled (serverize --disable)."""
+    systemd = systemd_is_running()
+    helper_ok = serverize_desktop_helper_allowed("disable") and serverize_desktop_helper_allowed("enable")
+    if not systemd:
+        return {
+            "disabled": False,
+            "default_target": "",
+            "display_manager_active": False,
+            "helper_ok": helper_ok,
+            "label": "unavailable",
+        }
+    default = run_command(["systemctl", "get-default"], 10).stdout.strip()
+    dm_active = any(
+        run_command(["systemctl", "is-active", "--quiet", unit], 5).returncode == 0
+        for unit in DESKTOP_UI_DISPLAY_UNITS
+    )
+    disabled = default == "multi-user.target" and not dm_active
+    return {
+        "disabled": disabled,
+        "default_target": default,
+        "display_manager_active": dm_active,
+        "helper_ok": helper_ok,
+        "label": "multi-user" if disabled else "graphical",
+    }
+
+
 def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, str, str, bool | None]:
     """(installed, installed version, pinned version, up to date; None when it can't be checked)."""
     data = COMPONENT_DATA_ROOT
+    if component_id == "desktop-ui":
+        state = desktop_ui_runtime_state()
+        return True, state["label"], "toggle", True
     if component_id == "openwebui":
         version = openwebui_installed_version()
         pinned = pins.get("openwebui_version", "")
@@ -35273,8 +35432,19 @@ def component_requirements() -> dict[str, bool]:
 def active_component_job() -> dict[str, Any] | None:
     rows = db.rows(
         """
-        SELECT id,target,status,progress,message FROM jobs
+        SELECT id,kind,target,status,progress,message FROM jobs
         WHERE kind='component.install' AND status IN ('queued','running')
+        ORDER BY created_at DESC LIMIT 1
+        """
+    )
+    return dict(rows[0]) if rows else None
+
+
+def active_desktop_ui_job() -> dict[str, Any] | None:
+    rows = db.rows(
+        """
+        SELECT id,kind,target,status,progress,message FROM jobs
+        WHERE kind='system.desktop_ui' AND status IN ('queued','running')
         ORDER BY created_at DESC LIMIT 1
         """
     )
@@ -35286,11 +35456,30 @@ def components_report() -> dict[str, Any]:
     requirements = component_requirements()
     components = []
     for component_id, spec in COMPONENT_CATALOG.items():
+        kind = str(spec.get("kind") or "install")
         installed, version, pinned, current = component_versions(component_id, pins)
         missing = [need for need in spec["needs"] if not requirements[need]]
         # Services that run under systemd get their unit through the helper.
         if component_id in {"openwebui", "searxng", "comfyui"} and requirements["systemd"] and not requirements["helper"]:
             missing.append("helper")
+        if kind == "toggle" and component_id == "desktop-ui":
+            state = desktop_ui_runtime_state()
+            missing = [need for need in spec["needs"] if need == "systemd" and not requirements["systemd"]]
+            if not state["helper_ok"]:
+                missing.append("helper")
+            components.append({
+                "id": component_id,
+                "name": spec["name"],
+                "category": spec["category"],
+                "kind": "toggle",
+                "status": "disabled" if state["disabled"] else "enabled",
+                "installed_version": version,
+                "pinned_version": pinned,
+                "version_checked": True,
+                "unmet": missing,
+                "default_target": state["default_target"],
+            })
+            continue
         if not installed:
             status = "missing"
         elif current is False:
@@ -35301,13 +35490,15 @@ def components_report() -> dict[str, Any]:
             "id": component_id,
             "name": spec["name"],
             "category": spec["category"],
+            "kind": "install",
             "status": status,
             "installed_version": version,
             "pinned_version": pinned,
             "version_checked": current is not None,
             "unmet": missing,
         })
-    return {"components": components, "requirements": requirements, "job": active_component_job()}
+    job = active_component_job() or active_desktop_ui_job()
+    return {"components": components, "requirements": requirements, "job": job}
 
 
 async def run_component_install(job_id: str, component_id: str) -> None:
@@ -35459,7 +35650,9 @@ async def run_system_repair(job_id: str) -> None:
             7200,
         )
         if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or "La reparación no terminó correctamente")
+            raise RuntimeError(
+                _command_failure_detail(result, "La reparación no terminó correctamente")
+            )
         integrity = await asyncio.to_thread(system_integrity)
         db.execute(
             "INSERT OR REPLACE INTO job_results(job_id,result_json,created_at) VALUES(?,?,?)",
@@ -35471,31 +35664,146 @@ async def run_system_repair(job_id: str) -> None:
         db.update_job(job_id, "completed", 100, message)
         db.audit("system.repair", "runtime", True)
     except Exception as exc:
-        db.update_job(job_id, "failed", 0, f"{type(exc).__name__}: reparación no completada")
+        detail = str(exc).strip() or f"{type(exc).__name__}: reparación no completada"
+        db.update_job(job_id, "failed", 10, detail[-2000:])
         db.audit("system.repair", "runtime", False, type(exc).__name__)
+
+
+def _command_failure_noise_line(line: str) -> bool:
+    folded = line.casefold()
+    return any(
+        token in folded
+        for token in (
+            "maxreports",
+            "apport",
+            "no se escribió ningún informe",
+            "no apport report written",
+        )
+    )
+
+
+def _dedupe_failure_lines(lines: list[str]) -> list[str]:
+    """Keep order but collapse identical consecutive lines and global duplicates."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        key = line.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out
+
+
+def _command_failure_detail(result: subprocess.CompletedProcess[str], fallback: str) -> str:
+    """Prefer apt/dpkg stderr, then the last useful stdout lines, then the step name."""
+    combined = "\n".join(
+        part for part in ((result.stderr or "").strip(), (result.stdout or "").strip()) if part
+    )
+    if not combined:
+        return fallback
+    lines = [line for line in combined.splitlines() if line.strip()]
+    clean = [line for line in lines if not _command_failure_noise_line(line)]
+    useful = [
+        line
+        for line in clean
+        if (
+            line.startswith(("E:", "Err", "W:", "dpkg:", "N:"))
+            or "error" in line.casefold()
+            or "fallo" in line.casefold()
+            or "failed" in line.casefold()
+            or "solo lectura" in line.casefold()
+            or "read-only" in line.casefold()
+            or "dependenc" in line.casefold()
+            or "no está instalado" in line.casefold()
+            or "half-installed" in line.casefold()
+            or "reinst" in line.casefold()
+        )
+    ]
+    # Prefer filesystem / dpkg hard failures over generic unpack noise.
+    priority = [
+        line
+        for line in useful
+        if "solo lectura" in line.casefold()
+        or "read-only" in line.casefold()
+        or "no está instalado" in line.casefold()
+        or "half-installed" in line.casefold()
+        or line.startswith(("E:", "dpkg:"))
+    ]
+    # Never fall back to apport spam; prefer any clean line, then the step name.
+    chosen = _dedupe_failure_lines(priority or useful or clean)[-12:]
+    if not chosen:
+        return fallback
+    # Truncate by whole lines so a mid-line cut cannot invent fragments like "rts»".
+    text = ""
+    for line in chosen:
+        candidate = f"{text}\n{line}".strip() if text else line
+        if len(candidate) > 1500:
+            break
+        text = candidate
+    return text or chosen[-1][:1500]
 
 
 async def run_system_update(job_id: str) -> None:
     repair_script = SYSTEM_REPAIR_SCRIPT
+    # Recover interrupted dpkg first — apt-get check alone fails and leaves the UI
+    # looking idle. Every step has a hard timeout; overrun kills the process group.
+    fix_apt_command = ["sudo", "-n", str(repair_script), "--fix-apt"]
+    upgrade_command = [
+        "sudo",
+        "-n",
+        "/usr/bin/env",
+        "DEBIAN_FRONTEND=noninteractive",
+        "NEEDRESTART_MODE=a",
+        "NEEDRESTART_SUSPEND=1",
+        "DEBCONF_NONINTERACTIVE_SEEN=true",
+        "/usr/bin/apt-get",
+        "-o",
+        "DPkg::Lock::Timeout=600",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "upgrade",
+        "--with-new-pkgs",
+        "-y",
+    ]
     commands = [
-        (5, "Comprobando integridad de APT", ["sudo", "-n", "apt-get", "check"], 300),
-        (15, "Actualizando índices de paquetes", ["sudo", "-n", "apt-get", "update"], 1800),
-        (
-            45,
-            "Instalando actualizaciones y nuevos paquetes necesarios",
-            ["sudo", "-n", "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "/usr/bin/apt-get", "upgrade", "--with-new-pkgs", "-y"],
-            7200,
-        ),
+        (5, "Reparando paquetes interrumpidos", fix_apt_command, 1800),
+        (20, "Actualizando índices de paquetes", ["sudo", "-n", "apt-get", "update"], 1800),
+        (45, "Instalando actualizaciones y nuevos paquetes necesarios", upgrade_command, 7200),
         (80, "Reparando runtimes tras la actualización", ["sudo", "-n", str(repair_script), "--repair"], 7200),
     ]
+    last_progress = 0
+    last_step = "Actualización del sistema"
     try:
         if not repair_script.is_file():
             raise RuntimeError("No está disponible el verificador post-actualización")
         for progress, message, command, timeout in commands:
+            last_progress = progress
+            last_step = message
             db.update_job(job_id, "running", progress, message)
             result = await asyncio.to_thread(run_command, command, timeout)
-            if result.returncode != 0:
-                raise RuntimeError(result.stderr.strip() or message)
+            if result.returncode != 0 and command is upgrade_command:
+                # Partial upgrades leave iHR/DKMS traps; one automatic repair+retry
+                # recovers the cases that used to stop the UI at 45%.
+                detail = _command_failure_detail(result, message)
+                db.update_job(
+                    job_id,
+                    "running",
+                    50,
+                    "Reparando APT tras un fallo parcial y reintentando la actualización",
+                )
+                repair = await asyncio.to_thread(run_command, fix_apt_command, 1800)
+                if repair.returncode == 0:
+                    db.update_job(job_id, "running", 55, message)
+                    result = await asyncio.to_thread(run_command, command, timeout)
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        _command_failure_detail(result, detail if repair.returncode != 0 else message)
+                    )
+            elif result.returncode != 0:
+                raise RuntimeError(_command_failure_detail(result, message))
         integrity = await asyncio.to_thread(system_integrity)
         db.execute(
             "INSERT OR REPLACE INTO job_results(job_id,result_json,created_at) VALUES(?,?,?)",
@@ -35509,7 +35817,15 @@ async def run_system_update(job_id: str) -> None:
         db.update_job(job_id, "completed", 100, message)
         db.audit("system.update", "apt", True)
     except Exception as exc:
-        db.update_job(job_id, "failed", 0, f"{type(exc).__name__}: operación no completada")
+        detail = str(exc).strip() if str(exc).strip() else f"{type(exc).__name__}: operación no completada"
+        if not isinstance(exc, RuntimeError):
+            detail = f"{type(exc).__name__}: {detail}"
+        db.update_job(
+            job_id,
+            "failed",
+            last_progress,
+            f"{last_step}: {detail}"[-2000:],
+        )
         db.audit("system.update", "apt", False, type(exc).__name__)
 
 
@@ -35549,12 +35865,14 @@ async def install_component(
     spec = COMPONENT_CATALOG.get(component_id)
     if spec is None:
         raise HTTPException(status_code=404, detail="Componente desconocido")
+    if spec.get("kind") == "toggle":
+        raise HTTPException(status_code=400, detail="Este componente se activa o desactiva; no se instala")
     if payload.confirm != f"INSTALAR {component_id.upper()}":
         raise HTTPException(status_code=400, detail="Confirmación incorrecta")
     busy = db.rows(
         """
         SELECT id FROM jobs
-        WHERE kind IN ('component.install','system.update','system.repair','system.llama_update')
+        WHERE kind IN ('component.install','system.update','system.repair','system.llama_update','system.desktop_ui')
           AND status IN ('queued','running')
         LIMIT 1
         """
@@ -35568,6 +35886,82 @@ async def install_component(
     job_id = db.create_job("component.install", component_id)
     db.audit("component.install.requested", component_id, True)
     background.add_task(run_component_install, job_id, component_id)
+    return {"job_id": job_id}
+
+
+async def run_desktop_ui_action(job_id: str, action: str) -> None:
+    label = "Desactivando escritorio Linux" if action == "disable" else "Reactivando escritorio Linux"
+    try:
+        db.update_job(job_id, "running", 10, label)
+        if not serverize_desktop_helper_allowed(action):
+            raise RuntimeError(
+                "Falta el helper de escritorio; vuelve a desplegar con --repair --interactive"
+            )
+        result = await asyncio.to_thread(
+            run_command,
+            ["sudo", "-n", str(SERVERIZE_DESKTOP_HELPER), action],
+            900,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(_command_failure_detail(result, label))
+        state = await asyncio.to_thread(desktop_ui_runtime_state)
+        expected_disabled = action == "disable"
+        if state["disabled"] != expected_disabled:
+            raise RuntimeError(
+                "La operación terminó, pero el estado del escritorio no coincide; revisa los logs"
+            )
+        done = (
+            "Escritorio y servicios de UI desactivados (multi-user)"
+            if action == "disable"
+            else "Escritorio y servicios de UI reactivados (graphical)"
+        )
+        db.update_job(job_id, "completed", 100, done)
+        db.audit("system.desktop_ui", action, True)
+    except Exception as exc:
+        detail = str(exc).strip() or f"{type(exc).__name__}: operación no completada"
+        db.update_job(job_id, "failed", 10, detail[-2000:])
+        db.audit("system.desktop_ui", action, False, type(exc).__name__)
+
+
+@app.post("/api/components/desktop-ui/{action}", dependencies=secure)
+async def desktop_ui_action(
+    action: str,
+    payload: DesktopUiActionRequest,
+    background: BackgroundTasks,
+) -> dict[str, str]:
+    if action not in {"disable", "enable"}:
+        raise HTTPException(status_code=404, detail="Acción desconocida")
+    expected = "DESACTIVAR ESCRITORIO" if action == "disable" else "ACTIVAR ESCRITORIO"
+    if payload.confirm != expected:
+        raise HTTPException(status_code=400, detail="Confirmación incorrecta")
+    if not systemd_is_running():
+        raise HTTPException(status_code=409, detail="systemd no está disponible en este equipo")
+    if not serverize_desktop_helper_allowed(action):
+        raise HTTPException(
+            status_code=403,
+            detail="El helper de escritorio no está instalado; vuelve a desplegar con --repair --interactive",
+        )
+    state = await asyncio.to_thread(desktop_ui_runtime_state)
+    if action == "disable" and state["disabled"]:
+        raise HTTPException(status_code=409, detail="El escritorio ya está desactivado")
+    if action == "enable" and not state["disabled"]:
+        raise HTTPException(status_code=409, detail="El escritorio ya está activo")
+    busy = db.rows(
+        """
+        SELECT id FROM jobs
+        WHERE kind IN (
+            'component.install','system.update','system.repair','system.llama_update',
+            'system.firmware','system.desktop_ui','system.reboot'
+        )
+          AND status IN ('queued','running')
+        LIMIT 1
+        """
+    )
+    if busy:
+        raise HTTPException(status_code=409, detail="Ya hay una instalación o un mantenimiento en curso")
+    job_id = db.create_job("system.desktop_ui", action)
+    db.audit("system.desktop_ui.requested", action, True)
+    background.add_task(run_desktop_ui_action, job_id, action)
     return {"job_id": job_id}
 
 

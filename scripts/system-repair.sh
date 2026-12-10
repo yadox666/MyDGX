@@ -2,6 +2,12 @@
 set -euo pipefail
 
 export PATH="/usr/local/cuda-13.0/bin:/usr/local/cuda-13/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Never block on debconf/needrestart prompts during unattended repair.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE="${NEEDRESTART_MODE:-a}"
+export NEEDRESTART_SUSPEND="${NEEDRESTART_SUSPEND:-1}"
+export DEBCONF_NONINTERACTIVE_SEEN=true
+export UCF_FORCE_CONFFOLD=1
 
 MODE="${1:---check}"
 # Built-in target for --update-llama; keep in sync with backend LLAMA_CPP_TARGET_REF.
@@ -21,6 +27,9 @@ LLAMA_SRC="/var/cache/mydgx/llama.cpp"
 LLAMA_BUILD="/var/cache/mydgx/llama-build"
 LLAMA_REF_STATE="/var/cache/mydgx/llama-ref"
 LLAMA_TOOLS=(llama-server llama-cli llama-quantize llama-gguf-split)
+# Hard caps so a hung dpkg/apt never leaves the UI "running" forever.
+APT_FIX_TIMEOUT_SECS="${MYDGX_APT_FIX_TIMEOUT_SECS:-900}"
+APT_CHECK_TIMEOUT_SECS="${MYDGX_APT_CHECK_TIMEOUT_SECS:-120}"
 
 log() {
   printf 'mydgx-repair: %s\n' "$*"
@@ -29,6 +38,133 @@ log() {
 fail() {
   printf 'mydgx-repair: ERROR: %s\n' "$*" >&2
   exit 1
+}
+
+run_bounded() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    # Kill the whole process group if apt/dpkg spawn helpers that ignore SIGTERM.
+    timeout --foreground -k 20 "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
+
+ensure_rootfs_writable() {
+  # Mid-upgrade I/O errors remount / with errors=remount-ro; apt then leaves iHR packages.
+  local opts probe="/var/lib/dpkg/.mydgx-write-probe"
+  opts="$(findmnt -no OPTIONS / 2>/dev/null || true)"
+  if [[ ",${opts}," == *",ro,"* ]] || [[ "$opts" == ro ]]; then
+    log "Remontando / en lectura-escritura (estaba en solo lectura)"
+    mount -o remount,rw / || fail "no se pudo remontar / en lectura-escritura"
+  fi
+  if ! touch "$probe" 2>/dev/null; then
+    log "Reintentando remount rw: no se pudo escribir en /var/lib/dpkg"
+    mount -o remount,rw / || fail "no se pudo remontar / en lectura-escritura"
+    touch "$probe" || fail "/ sigue sin aceptar escritura; revisa el disco"
+  fi
+  rm -f "$probe"
+}
+
+reinst_required_packages() {
+  # dpkg Status-Abbrev: 3rd char R = reinst-required; 2nd char H = half-installed.
+  # After remount-ro mid-upgrade these stay broken: apt-get -f alone will not fetch them.
+  dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null |
+    awk '$1 ~ /R/ || $1 ~ /^.H/ { print $2 }'
+}
+
+# DGX kernels ship prebuilt nvidia*.ko; dkms autoinstall then aborts with
+# "already installed … override by specifying --force" and leaves linux-image iF.
+finish_dkms_already_installed() {
+  command -v dkms >/dev/null 2>&1 || return 0
+  local module version kernel
+  while IFS=$'\t' read -r module version kernel; do
+    [[ -n "$module" && -n "$version" && -n "$kernel" ]] || continue
+    log "DKMS: instalando $module/$version en $kernel (estaba built)"
+    dkms install "$module/$version" -k "$kernel" --force >/dev/null 2>&1 ||
+      dkms install "$module/$version" -k "$kernel" >/dev/null 2>&1 || true
+  done < <(
+    dkms status 2>/dev/null |
+      awk -F'[,/:]' '
+        tolower($0) ~ /: *built/ {
+          gsub(/^ +| +$/, "", $1); gsub(/^ +| +$/, "", $2); gsub(/^ +| +$/, "", $3);
+          if ($1 != "" && $2 != "" && $3 != "") print $1 "\t" $2 "\t" $3
+        }'
+  )
+
+  # If modules are installed for a half-configured linux-image-*, skip the hook that
+  # re-runs autoinstall without --force and finish dpkg configure.
+  local -a stuck_images=()
+  mapfile -t stuck_images < <(
+    dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null |
+      awk '$1 ~ /^i[FHU]/ && $2 ~ /^linux-image-/ { print $2 }'
+  )
+  ((${#stuck_images[@]})) || return 0
+  local img ver hook="/etc/kernel/postinst.d/dkms" disabled=0
+  for img in "${stuck_images[@]}"; do
+    ver="${img#linux-image-}"
+    if ! dkms status 2>/dev/null | grep -F "$ver" | grep -qi 'installed'; then
+      continue
+    fi
+    if [[ -x "$hook" && "$disabled" -eq 0 ]]; then
+      mv "$hook" "${hook}.mydgx-disabled"
+      disabled=1
+      log "DKMS ya instalado para $ver; se omite el hook postinst que falla sin --force"
+    fi
+    dpkg --configure "$img" >/dev/null 2>&1 || true
+  done
+  if [[ "$disabled" -eq 1 && -f "${hook}.mydgx-disabled" ]]; then
+    mv "${hook}.mydgx-disabled" "$hook"
+  fi
+}
+
+fix_interrupted_apt() {
+  log "Reparando configuración de paquetes interrumpida (límite ${APT_FIX_TIMEOUT_SECS}s)"
+  ensure_rootfs_writable
+  # Apport MaxReports spam hides the real dpkg error in captured logs.
+  if [[ -f /etc/default/apport ]]; then
+    sed -i 's/^enabled=.*/enabled=0/' /etc/default/apport 2>/dev/null || true
+  fi
+  local -a reinstate=()
+  mapfile -t reinstate < <(reinst_required_packages || true)
+  if ((${#reinstate[@]})); then
+    log "Reinstalando ${#reinstate[@]} paquetes half-installed/reinst-required"
+    # Prefer cache; network fetch is fine if the archive is incomplete.
+    run_bounded "$APT_FIX_TIMEOUT_SECS" apt-get -o DPkg::Lock::Timeout=60 install --reinstall -y \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+      "${reinstate[@]}" ||
+      log "reinstall parcial; se continúa con dpkg/apt -f"
+  fi
+  # configure -a often fails on dependency order after a partial upgrade; apt -f is the real fix.
+  if ! run_bounded "$APT_FIX_TIMEOUT_SECS" dpkg --configure -a; then
+    log "dpkg --configure -a incompleto; se continúa con apt-get -f install"
+  fi
+  run_bounded "$APT_FIX_TIMEOUT_SECS" apt-get -o DPkg::Lock::Timeout=60 -f install -y \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold ||
+    fail "apt-get -f install falló o agotó el tiempo (${APT_FIX_TIMEOUT_SECS}s)"
+  # Second pass: -f can leave new reinst-required edges after unpacking.
+  mapfile -t reinstate < <(reinst_required_packages || true)
+  if ((${#reinstate[@]})); then
+    log "Segunda pasada: reinstall de ${#reinstate[@]} paquetes pendientes"
+    run_bounded "$APT_FIX_TIMEOUT_SECS" apt-get -o DPkg::Lock::Timeout=60 install --reinstall -y \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+      "${reinstate[@]}" ||
+      fail "no se pudieron reinstalar paquetes half-installed"
+    run_bounded "$APT_FIX_TIMEOUT_SECS" dpkg --configure -a || true
+    run_bounded "$APT_FIX_TIMEOUT_SECS" apt-get -o DPkg::Lock::Timeout=60 -f install -y \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold ||
+      fail "apt-get -f install falló tras reinstalar"
+  fi
+  finish_dkms_already_installed
+  if ! run_bounded "$APT_FIX_TIMEOUT_SECS" dpkg --configure -a; then
+    log "dpkg --configure -a tras DKMS incompleto; se continúa"
+  fi
+  run_bounded "$APT_FIX_TIMEOUT_SECS" apt-get -o DPkg::Lock::Timeout=60 -f install -y \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold ||
+    fail "apt-get -f install falló tras reparar DKMS"
+  run_bounded "$APT_CHECK_TIMEOUT_SECS" apt-get check ||
+    fail "apt-get check sigue fallando tras reparar dpkg"
 }
 
 if [[ "$MODE" == "--update-llama" ]]; then
@@ -41,6 +177,13 @@ if [[ "$MODE" == "--update-llama" ]]; then
   mv -f "$CONFIG_FILE.new" "$CONFIG_FILE"
   rm -f "$LLAMA_REF_STATE"
   MODE="--repair"
+fi
+
+if [[ "$MODE" == "--fix-apt" ]]; then
+  [[ "$EUID" -eq 0 ]] || fail "Reparar APT interrumpido requiere root."
+  fix_interrupted_apt
+  log "APT recuperado"
+  exit 0
 fi
 
 if [[ "$MODE" == "--drop-caches" ]]; then
@@ -73,7 +216,7 @@ if [[ "$MODE" == "--purge-docker-logs" ]]; then
   exit 0
 fi
 
-[[ "$MODE" == "--check" || "$MODE" == "--repair" || "$MODE" == "--boot" || "$MODE" == "--update-llama" ]] ||
+[[ "$MODE" == "--check" || "$MODE" == "--repair" || "$MODE" == "--boot" || "$MODE" == "--update-llama" || "$MODE" == "--fix-apt" ]] ||
   fail "Modo no permitido: $MODE"
 [[ "$LLAMA_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Revisión llama.cpp inválida."
 [[ "$FORCE_LLAMA_BUILD" =~ ^[01]$ ]] || fail "MYDGX_FORCE_LLAMA_CPP_BUILD debe valer 0 o 1."
@@ -114,10 +257,7 @@ if command -v dpkg >/dev/null 2>&1; then
 fi
 
 if [[ "$MODE" == "--repair" && ("$apt_ok" == "0" || "$dpkg_ok" == "0") ]]; then
-  log "Reparando configuración de paquetes interrumpida"
-  dpkg --configure -a
-  DEBIAN_FRONTEND=noninteractive apt-get -f install -y
-  apt-get check
+  fix_interrupted_apt
   apt_ok=1
   dpkg_ok=1
 fi
@@ -126,7 +266,11 @@ dkms_ok=1
 if command -v dkms >/dev/null 2>&1; then
   if [[ "$MODE" != "--check" ]]; then
     log "Verificando módulos DKMS para los kernels instalados ($current_kernel → $latest_kernel)"
-    dkms autoinstall || dkms_ok=0
+    if ! dkms autoinstall; then
+      # Same "already installed" trap as apt upgrade on DGX NVIDIA kernels.
+      finish_dkms_already_installed
+      dkms autoinstall || dkms_ok=0
+    fi
   elif dkms status 2>/dev/null | grep -qiE 'added|built'; then
     dkms_ok=0
   fi

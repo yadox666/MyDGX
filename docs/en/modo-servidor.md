@@ -63,6 +63,18 @@ change.
 To re-enable the desktop without reinstalling anything:
 
 ```bash
+sudo ./start.sh serverize \
+  --enable \
+  --confirm ENABLE-DESKTOP-SERVICES
+```
+
+Or from the panel: **System → Components → Linux desktop → Re-enable**.
+That restores `graphical.target` and the UI services `--disable` saved in
+`enabled-services-before.txt`.
+
+Manually, the minimum equivalent is:
+
+```bash
 sudo systemctl set-default graphical.target
 sudo systemctl enable --now gdm3.service
 ```

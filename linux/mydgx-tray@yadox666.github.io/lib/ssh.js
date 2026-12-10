@@ -54,7 +54,7 @@ export function tcpReachable(host, port, timeoutSeconds = 2) {
 export async function selectEndpoint(connection) {
     const ssh = connection.ssh;
     if (ssh.host && await tcpReachable(ssh.host, ssh.port))
-        return {host: ssh.host, port: ssh.port, isPublic: false};
+        return {host: ssh.host, port: ssh.port, isPublic: !isLocalNetworkHost(ssh.host)};
     if (ssh.publicHost && await tcpReachable(ssh.publicHost, ssh.publicPort))
         return {host: ssh.publicHost, port: ssh.publicPort, isPublic: true};
     return null;

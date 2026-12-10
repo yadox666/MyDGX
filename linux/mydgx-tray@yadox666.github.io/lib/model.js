@@ -186,6 +186,8 @@ export class TrayModel {
         this.apiReachable = false;
         this.managedTunnelRunning = false;
         this.operationInProgress = false;
+        /** Profile id waiting through reboot/shutdown confirmation; does not lock "Cambiar equipo". */
+        this.powerWaitProfileID = null;
         this.profileJobInProgress = false;
         this.machineActivity = null;
         this.machineActivityIsError = false;
@@ -469,7 +471,12 @@ export class TrayModel {
     }
 
     get canShutdown() {
-        return this.canUseSSH && !this.operationInProgress;
+        return this.canUseSSH && !this.operationInProgress && !this.powerWaitProfileID;
+    }
+
+    /** Device picker stays usable while a remote reboot/shutdown wait is in progress. */
+    get blocksDeviceSwitch() {
+        return this.operationInProgress && !this.powerWaitProfileID;
     }
 
     get canToggleConnection() {
@@ -782,7 +789,7 @@ export class TrayModel {
                     ['queued', 'running', 'cancelling'].includes(job.status) &&
                     [
                         'component.install', 'comfyui.download', 'profile.download',
-                        'system.update', 'system.repair', 'system.llama_update',
+                        'system.update', 'system.repair', 'system.llama_update', 'system.reboot', 'system.desktop_ui',
                     ].includes(job.kind));
             }
             if (!this.pendingProfileName && this.runtime.running && this.machineActivityIsError) {
@@ -923,7 +930,7 @@ export class TrayModel {
     }
 
     async _runSSH(remoteArguments, options = {}) {
-        const connection = this.connection;
+        const connection = options.connection ?? this.connection;
         if (!Ssh.hasSSH(connection))
             throw new Error(_('Completa host, usuario y puerto SSH del perfil.'));
         const endpoint = await this._selectSSHEndpoint(connection);
@@ -932,9 +939,9 @@ export class TrayModel {
         return Ssh.runRemote(connection, endpoint, remoteArguments, options);
     }
 
-    async _sshStatus(remoteArguments) {
+    async _sshStatus(remoteArguments, options = {}) {
         try {
-            return (await this._runSSH(remoteArguments)).status;
+            return (await this._runSSH(remoteArguments, options)).status;
         } catch {
             return -1;
         }
@@ -980,17 +987,15 @@ export class TrayModel {
         return Config.isEnabled(connection) && connection.tunnel.enabled && Ssh.hasSSH(connection);
     }
 
-    /** LAN first (the current device preferred), then whatever answers over the internet. */
+    /** Another profile only when the current one does not answer; keeps internet rentals. */
     _selectReachableProfile(preferCurrent = true) {
         const current = this.connection;
         const usable = this.config.connections.filter(c => this._usable(c));
         const onLAN = c => Ssh.endpointIsLocal(this._selectedEndpoints.get(c.id));
         const online = c => this._selectedEndpoints.has(c.id);
-        if (preferCurrent && Config.isEnabled(current) && onLAN(current))
+        if (preferCurrent && Config.isEnabled(current) && online(current))
             return false;
-        const target = usable.find(onLAN) ??
-            (preferCurrent && Config.isEnabled(current) && online(current) ? current : null) ??
-            usable.find(online);
+        const target = usable.find(onLAN) ?? usable.find(online);
         if (!target || target.id === current.id)
             return false;
         const config = cloneConfig(this.config);
@@ -1037,13 +1042,16 @@ export class TrayModel {
         // (Comfy install, GPU load). Rebuilding the tunnel only flaps “Conexión restaurada”.
         if ([State.UNRESPONSIVE, State.SATURATED].includes(this._lastConnectionState))
             return;
-        if (this._userStopped || this.apiReachable || this.overview || this.operationInProgress ||
-            Date.now() < this._nextAutoReconnectAt)
+        // A reboot/shutdown wait owns this profile; do not steal it with reconnect loops.
+        if (this.powerWaitProfileID === connection.id)
             return;
-        // A problem only the user can fix belongs to the current device, so it must not stop
-        // the move back to a LAN device that came online again.
-        const offLAN = !Ssh.endpointIsLocal(this._selectedEndpoints.get(connection.id));
-        if ((!this._usable(connection) || this.connectionAvailability.get(connection.id) !== true || offLAN) &&
+        if (this._userStopped || this.apiReachable || this.overview || this.operationInProgress ||
+            this.powerWaitProfileID || Date.now() < this._nextAutoReconnectAt)
+            return;
+        // Switch profiles only when the active one is unusable or its SSH does not answer.
+        // Do not abandon a selected internet rental (Cliq, VPS, …) just because a LAN Spark
+        // is also online — that prevented the tray from ever opening the remote tunnel.
+        if ((!this._usable(connection) || this.connectionAvailability.get(connection.id) !== true) &&
             Date.now() >= this._manualSelectionUntil) {
             const previous = connection;
             if (this._selectReachableProfile()) {
@@ -1636,12 +1644,17 @@ export class TrayModel {
     }
 
     async activateConnection(id) {
-        if (this.operationInProgress || id === this.config.activeConnectionID)
+        if (this.blocksDeviceSwitch || id === this.config.activeConnectionID)
             return;
         if (!Config.isEnabled(this.config.connections.find(c => c.id === id))) {
             this.lastError = _('Ese equipo está desactivado. Actívalo en Preferencias para usarlo.');
             this._changed();
             return;
+        }
+        // Switching devices abandons reboot/shutdown confirmation on the previous one.
+        if (this.powerWaitProfileID && this.powerWaitProfileID !== id) {
+            this.powerWaitProfileID = null;
+            this.statusMessage = _('Espera de reinicio cancelada');
         }
         const previous = this.connection;
         if (this.managedTunnelRunning) {
@@ -2012,42 +2025,78 @@ exec sudo -n /usr/sbin/shutdown -r now
         return `echo ${encoded} | base64 -d | bash`;
     }
 
-    shutdown() {
-        const alias = this.connection.alias;
-        return this._runOperation(async () => {
+    async shutdown() {
+        if (this.operationInProgress || this.powerWaitProfileID)
+            return false;
+        const profile = this.connection;
+        const profileID = profile.id;
+        const alias = profile.alias;
+        // Keep "Cambiar equipo" usable: other online devices must stay selectable.
+        this.powerWaitProfileID = profileID;
+        this._changed();
+        try {
             try {
-                const {status} = await this._runSSH(['sudo', '-n', '/usr/sbin/shutdown', '-h', 'now']);
+                const {status} = await this._runSSH(['sudo', '-n', '/usr/sbin/shutdown', '-h', 'now'], {
+                    connection: profile,
+                });
+                if (this.powerWaitProfileID !== profileID)
+                    return false;
                 if (status !== 0)
                     throw new Error(fmt(_('La operación SSH falló (código %d). Comprueba la clave y la regla sudoers limitada.'), status));
             } catch (error) {
+                if (this.powerWaitProfileID !== profileID)
+                    return false;
                 this.statusMessage = _('Error al apagar');
                 this._notify(_('Error al apagar'), fmt(_('No se pudo confirmar la orden para %s.'), alias));
-                throw error;
+                this.lastError = errorMessage(error);
+                return false;
             }
             this.statusMessage = _('Apagando…');
             this._notify(_('Apagado solicitado'), fmt(_('Esperando confirmación de %s.'), alias));
             this._changed();
             for (let i = 0; i < 40 && !this._destroyed; i++) {
+                if (this.powerWaitProfileID !== profileID)
+                    return false;
                 await sleep(3000);
-                if (await this._sshStatus(['true']) !== 0) {
-                    this._clearRemoteState();
-                    this.poweredOff = true;
-                    this.statusMessage = _('Apagado');
-                    this.lastError = null;
-                    this._notifyConnectionState(State.DISCONNECTED);
+                if (this.powerWaitProfileID !== profileID)
+                    return false;
+                if (await this._sshStatus(['true'], {connection: profile}) !== 0) {
+                    if (this.connection.id === profileID) {
+                        this._clearRemoteState();
+                        this.poweredOff = true;
+                        this.statusMessage = _('Apagado');
+                        this.lastError = null;
+                        this._notifyConnectionState(State.DISCONNECTED);
+                    }
                     this._notify(_('Equipo apagado'), fmt(_('%s dejó de responder por SSH.'), alias));
-                    return;
+                    return true;
                 }
             }
+            if (this.powerWaitProfileID !== profileID)
+                return false;
             this.statusMessage = _('Apagado no confirmado');
             this._notify(_('Apagado no confirmado'), fmt(_('%s continúa respondiendo por SSH.'), alias));
-        });
+            return false;
+        } finally {
+            if (this.powerWaitProfileID === profileID)
+                this.powerWaitProfileID = null;
+            this._changed();
+        }
     }
 
     async reboot() {
-        const alias = this.connection.alias;
+        if (this.operationInProgress || this.powerWaitProfileID)
+            return false;
+        const profile = this.connection;
+        const profileID = profile.id;
+        const alias = profile.alias;
         let cameBack = false;
-        await this._runOperation(async () => {
+        let cancelled = false;
+        // Do not hold operationInProgress across cool-down + wait: that greys out every
+        // other device in "Cambiar equipo", including a local DGX that is already online.
+        this.powerWaitProfileID = profileID;
+        this._changed();
+        try {
             try {
                 this.statusMessage = _('Enfriando GPU antes de reiniciar…');
                 this._notify(
@@ -2055,54 +2104,96 @@ exec sudo -n /usr/sbin/shutdown -r now
                     fmt(_('Si la GPU está caliente, %s espera el enfriamiento y luego reinicia.'), alias));
                 this._changed();
                 const {status} = await this._runSSH([this._gb10SafeRebootRemoteCommand()], {
+                    connection: profile,
                     timeoutSeconds: Ssh.SSH_POWER_COMMAND_TIMEOUT,
                 });
+                if (this.powerWaitProfileID !== profileID) {
+                    cancelled = true;
+                    return false;
+                }
                 if (status !== 0)
                     throw new Error(fmt(_('La operación SSH falló (código %d). Comprueba la clave y la regla sudoers limitada.'), status));
             } catch (error) {
+                if (this.powerWaitProfileID !== profileID) {
+                    cancelled = true;
+                    return false;
+                }
                 this.statusMessage = _('Error al reiniciar');
                 this._notify(_('Error al reiniciar'), fmt(_('No se pudo confirmar la orden para %s.'), alias));
-                throw error;
+                this.lastError = errorMessage(error);
+                return false;
             }
             this.statusMessage = _('Reiniciando…');
             this._notify(_('Reinicio en curso'), fmt(_('Esperando a que %s vuelva a responder.'), alias));
             this._changed();
             let wentDown = false;
             for (let i = 0; i < 40 && !this._destroyed; i++) {
+                if (this.powerWaitProfileID !== profileID) {
+                    cancelled = true;
+                    return false;
+                }
                 await sleep(3000);
-                if (await this._sshStatus(['true']) !== 0) {
+                if (this.powerWaitProfileID !== profileID) {
+                    cancelled = true;
+                    return false;
+                }
+                if (await this._sshStatus(['true'], {connection: profile}) !== 0) {
                     wentDown = true;
                     break;
                 }
             }
+            if (this.powerWaitProfileID !== profileID) {
+                cancelled = true;
+                return false;
+            }
             if (!wentDown) {
                 this.statusMessage = _('Reinicio no confirmado');
                 this._notify(_('Reinicio no confirmado'), fmt(_('%s continúa respondiendo por SSH.'), alias));
-                return;
+                return false;
             }
-            this._clearRemoteState();
-            this._notifyConnectionState(State.DISCONNECTED);
+            if (this.connection.id === profileID) {
+                this._clearRemoteState();
+                this._notifyConnectionState(State.DISCONNECTED);
+            }
             this._changed();
             for (let i = 0; i < 60 && !this._destroyed; i++) {
+                if (this.powerWaitProfileID !== profileID) {
+                    cancelled = true;
+                    return false;
+                }
                 await sleep(5000);
-                if (await this._sshStatus(['true']) === 0) {
+                if (this.powerWaitProfileID !== profileID) {
+                    cancelled = true;
+                    return false;
+                }
+                if (await this._sshStatus(['true'], {connection: profile}) === 0) {
                     this.statusMessage = _('Reiniciado');
                     this.lastError = null;
                     this._notify(_('Equipo reiniciado'), fmt(_('%s vuelve a responder por SSH.'), alias));
-                    cameBack = true;
-                    return;
+                    cameBack = this.connection.id === profileID;
+                    break;
                 }
             }
-            this.statusMessage = _('Sin respuesta tras reiniciar');
-            this._notify(_('Sin respuesta tras reiniciar'),
-                fmt(_('%s no ha vuelto a responder por SSH en 5 minutos.'), alias));
-        });
-        if (cameBack) {
+            if (cancelled || this.powerWaitProfileID !== profileID) {
+                cancelled = true;
+                return false;
+            }
+            if (!cameBack) {
+                this.statusMessage = _('Sin respuesta tras reiniciar');
+                this._notify(_('Sin respuesta tras reiniciar'),
+                    fmt(_('%s no ha vuelto a responder por SSH en 5 minutos.'), alias));
+            }
+        } finally {
+            if (this.powerWaitProfileID === profileID)
+                this.powerWaitProfileID = null;
+            this._changed();
+        }
+        if (cameBack && !cancelled) {
             const connection = this.connection;
             await this._discardStaleTunnel(connection);
             await this.startConnection();
         }
-        return cameBack;
+        return cameBack && !cancelled;
     }
 
     // ---- profiles -----------------------------------------------------------------------------

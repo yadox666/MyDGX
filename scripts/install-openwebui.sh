@@ -98,6 +98,10 @@ fi
   fail "La instalación no creó el ejecutable open-webui." "The installation did not create the open-webui executable."
 "$VENV/bin/python" -c 'import open_webui'
 
+PROMPTER_FILTER_FILE="$ROOT/config/openwebui/mydgx-prompter-filter.py"
+[[ -f "$PROMPTER_FILTER_FILE" && ! -L "$PROMPTER_FILTER_FILE" ]] ||
+  fail "No se encontró el Filter Enhance prompt de Open WebUI." "The Open WebUI Enhance prompt Filter was not found."
+
 MYDGX_APP_ENV="$ROOT/.env" "$ROOT/.venv/bin/python" - \
   "$ENV_FILE" \
   "$DATA_DIR" \
@@ -110,7 +114,8 @@ MYDGX_APP_ENV="$ROOT/.env" "$ROOT/.venv/bin/python" - \
   "$DOCLING_URL" \
   "$DOCLING_KEY_FILE" \
   "$SPEECH_TO_TEXT" \
-  "$TEXT_TO_SPEECH" <<'PY'
+  "$TEXT_TO_SPEECH" \
+  "$PROMPTER_FILTER_FILE" <<'PY'
 import json
 import os
 import pathlib
@@ -130,6 +135,9 @@ VIDEO_DEFAULTS_VERSION = "1"
 DOCUMENT_DEFAULTS_VERSION = "1"
 # Bump when the audio defaults below change.
 AUDIO_DEFAULTS_VERSION = "1"
+# Bump when the managed Enhance prompt Filter changes.
+PROMPTER_FILTER_VERSION = "7"
+PROMPTER_FILTER_ID = "mydgx-prompter"
 # Fixed gateway aliases for the resident Whisper and TTS services (AUDIO_STT_ALIAS / AUDIO_TTS_ALIAS in backend/gateway.py).
 STT_MODEL = "mydgx-stt"
 TTS_MODEL = "mydgx-tts"
@@ -182,6 +190,128 @@ def apply_chat_defaults(database: pathlib.Path, web_search: bool) -> None:
                 settings["ui"] = with_tool_approval(ui)
                 connection.execute("UPDATE user SET settings=? WHERE id=?", (json.dumps(settings), user_id))
         connection.commit()
+
+
+def with_prompter_default_filter(metadata: dict) -> dict:
+    """New chats start with Enhance prompt selected; users can still disconnect it in the + menu."""
+    defaults = metadata.get("defaultFilterIds")
+    defaults = [item for item in defaults if isinstance(item, str)] if isinstance(defaults, list) else []
+    if PROMPTER_FILTER_ID not in defaults:
+        defaults = [*defaults, PROMPTER_FILTER_ID]
+    return {**metadata, "defaultFilterIds": defaults}
+
+
+def apply_prompter_filter(database: pathlib.Path, gateway_url: str, source: str) -> bool:
+    """Install or refresh the managed Filter that rewrites multimedia prompts via /v1/prompter."""
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "function" not in tables:
+            return False
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(function)")}
+        required = {"id", "user_id", "name", "type", "content", "meta", "valves", "is_active", "is_global", "updated_at", "created_at"}
+        if not required <= columns:
+            return False
+        user_id = ""
+        if "user" in tables:
+            row = connection.execute(
+                "SELECT id FROM user WHERE role='admin' ORDER BY created_at ASC LIMIT 1"
+            ).fetchone()
+            if row:
+                user_id = str(row[0])
+        now = int(__import__("time").time())
+        meta = {
+            "description": "Enhance multimedia prompts through the MyDGX gateway /v1/prompter endpoint.",
+            "manifest": {"mydgx": True, "version": PROMPTER_FILTER_VERSION},
+        }
+        valves = {
+            "enabled": True,
+            "target": "auto",
+            "preserve_identity": True,
+            "show_thinking": True,
+            "gateway_url": gateway_url.rstrip("/"),
+        }
+        existing = connection.execute("SELECT id FROM function WHERE id=?", (PROMPTER_FILTER_ID,)).fetchone()
+        if existing:
+            connection.execute(
+                """
+                UPDATE function
+                SET user_id=?, name=?, type=?, content=?, meta=?, valves=?, is_active=1, is_global=1, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    user_id,
+                    "MyDGX Enhance prompt",
+                    "filter",
+                    source,
+                    json.dumps(meta, ensure_ascii=False),
+                    json.dumps(valves, ensure_ascii=False),
+                    now,
+                    PROMPTER_FILTER_ID,
+                ),
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO function(
+                    id, user_id, name, type, content, meta, valves, is_active, is_global, updated_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+                """,
+                (
+                    PROMPTER_FILTER_ID,
+                    user_id,
+                    "MyDGX Enhance prompt",
+                    "filter",
+                    source,
+                    json.dumps(meta, ensure_ascii=False),
+                    json.dumps(valves, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        # Seed "start enabled in new chats" so toggleable Enhance prompt still defaults ON.
+        if "config" in tables and {"key", "value"} <= {
+            row[1] for row in connection.execute("PRAGMA table_info(config)")
+        }:
+            row = connection.execute(
+                "SELECT value FROM config WHERE key=?", ("models.default_metadata",)
+            ).fetchone()
+            if row is not None:
+                connection.execute(
+                    "UPDATE config SET value=? WHERE key=?",
+                    (
+                        json.dumps(with_prompter_default_filter(json_object(row[0]))),
+                        "models.default_metadata",
+                    ),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO config(key, value) VALUES (?, ?)",
+                    (
+                        "models.default_metadata",
+                        json.dumps(with_prompter_default_filter({})),
+                    ),
+                )
+        if "model" in tables and {"id", "meta"} <= {
+            row[1] for row in connection.execute("PRAGMA table_info(model)")
+        }:
+            for model_id, raw_meta in connection.execute("SELECT id, meta FROM model").fetchall():
+                connection.execute(
+                    "UPDATE model SET meta=? WHERE id=?",
+                    (
+                        json.dumps(
+                            with_prompter_default_filter(json_object(raw_meta)),
+                            ensure_ascii=False,
+                        ),
+                        model_id,
+                    ),
+                )
+        connection.commit()
+    print(
+        "MyDGX Enhance prompt Filter instalado."
+        if os.environ.get("MYDGX_LANGUAGE") == "es"
+        else "MyDGX Enhance prompt Filter installed."
+    )
+    return True
 
 
 def gateway_image_connection(gateway_url: str) -> dict:
@@ -466,7 +596,9 @@ docling_url = sys.argv[9]
 docling_key = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8").strip() if docling_url else ""
 speech_to_text = sys.argv[11] == "1"
 text_to_speech = sys.argv[12] == "1"
+prompter_filter_file = pathlib.Path(sys.argv[13])
 existing = env_values(env_path)
+prompter_filter_source = prompter_filter_file.read_text(encoding="utf-8")
 secret = existing.get("WEBUI_SECRET_KEY", "").strip()
 if not secret:
     secret = secrets.token_urlsafe(48)
@@ -624,6 +756,12 @@ if existing.get("MYDGX_CHAT_DEFAULTS") != CHAT_DEFAULTS_VERSION and database.is_
     apply_chat_defaults(database, bool(searxng_query_url))
 values["MYDGX_CHAT_DEFAULTS"] = CHAT_DEFAULTS_VERSION
 gateway_url = f"http://127.0.0.1:{gateway_port}/v1"
+if database.is_file() and apply_prompter_filter(database, gateway_url, prompter_filter_source):
+    # Marker only when the Filter actually landed in webui.db (schema ready).
+    values["MYDGX_PROMPTER_FILTER"] = PROMPTER_FILTER_VERSION
+else:
+    # Open WebUI creates webui.db / function table on first start; deploy rewires afterwards.
+    values.pop("MYDGX_PROMPTER_FILTER", None)
 # The TTS service speaks English unless told otherwise.
 tts_params = {"language": SPARK_LANGUAGE}
 audio = (

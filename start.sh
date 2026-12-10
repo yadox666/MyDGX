@@ -734,6 +734,29 @@ stop_process() {
   rm -f "$file"
 }
 
+# Orphans from a failed install/rollback can keep 8088/4000 without a PID file; systemd then
+# loops on "address already in use" and the tray reports MyDGX as not running.
+stop_port_listeners() {
+  local port="$1" label="$2"
+  [[ "$port" =~ ^[0-9]+$ ]] || return 0
+  local pids=""
+  if command -v fuser >/dev/null 2>&1; then
+    pids="$(fuser "${port}/tcp" 2>/dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' || true)"
+  elif command -v ss >/dev/null 2>&1; then
+    pids="$(ss -ltnp "sport = :${port}" 2>/dev/null | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | sort -u || true)"
+  fi
+  [[ -n "$pids" ]] || return 0
+  local pid
+  for pid in $pids; do
+    kill "$pid" 2>/dev/null || true
+  done
+  sleep 0.5
+  for pid in $pids; do
+    kill -9 "$pid" 2>/dev/null || true
+  done
+  say "$label liberó el puerto $port." "$label freed port $port."
+}
+
 stop() {
   stop_process "$DEV_WEB_PID" "Frontend"
   stop_process "$WHISPER_PID" "Whisper"
@@ -745,6 +768,13 @@ stop() {
   stop_process "$GATEWAY_PID" "Gateway OpenAI"
   stop_process "$OLLAMA_PID" "Ollama"
   stop_process "$PID_FILE" "MyDGX"
+  local panel_port=8088 gateway_port=4000
+  if [[ -x "$PYTHON" ]]; then
+    panel_port="$(cd "$ROOT" && runtime_value port 2>/dev/null || printf '%s' "$panel_port")"
+    gateway_port="$(cd "$ROOT" && gateway_value port 2>/dev/null || printf '%s' "$gateway_port")"
+  fi
+  stop_port_listeners "$panel_port" "MyDGX"
+  stop_port_listeners "$gateway_port" "Gateway OpenAI"
 }
 
 system_identity() {

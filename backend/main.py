@@ -144,6 +144,7 @@ class Settings(BaseSettings):
     gateway_max_request_mb: int = 32
     gateway_litellm_port: int = 4001
     gateway_cors_origins: str = ""
+    gateway_prompter_enabled: bool = True
     spark_cluster_size: int = 1
     spark_memory_bandwidth_gbps: int = 273
     vllm_url: str = "http://127.0.0.1:8000"
@@ -8406,6 +8407,7 @@ EDITABLE_ENV_SETTINGS: dict[str, dict[str, Any]] = {
     "BENCHMARK_QUIET_SECONDS": {"attr": "benchmark_quiet_seconds", "type": "int", "min": 0, "max": 3600, "restart": False},
     "ASSISTANT_ENABLED": {"attr": "assistant_enabled", "type": "bool", "restart": False},
     "ASSISTANT_MODEL": {"attr": "assistant_model", "type": "str", "pattern": r"^[A-Za-z0-9._:/-]{1,120}$", "restart": False},
+    "GATEWAY_PROMPTER_ENABLED": {"attr": "gateway_prompter_enabled", "type": "bool", "restart": True},
     "ENABLE_PROFILE_AUTOSTART": {"attr": "enable_profile_autostart", "type": "bool", "restart": True},
     "DEFAULT_PROFILE_ID": {"attr": "default_profile_id", "type": "str", "pattern": r"^[A-Za-z0-9._-]{0,120}$", "restart": True},
     "PROFILE_START_TIMEOUT_SECONDS": {"attr": "profile_start_timeout_seconds", "type": "int", "min": 30, "max": 1800, "restart": False},
@@ -20370,6 +20372,46 @@ def apply_comfyui_prompt_prefix(prompt: str, prefix: Any) -> str:
     return f"{trigger} {text}"
 
 
+def ideogram_edit_instruction_caption(prompt: str) -> str:
+    """Build the JSON caption Ideogram 4.6 edit expects, without MagicPrompt softening the request."""
+    text = str(prompt or "").strip() or "Edit the reference image."
+    payload = {
+        "instruction_caption": {
+            "high_level_instruction": text,
+            "content_change_instructions": [{"type": "edit", "desc": text}],
+            "content_that_stay_the_same": [
+                {
+                    "type": "subject",
+                    "desc": (
+                        "Keep people, faces, clothing, pose, camera framing, and background unchanged "
+                        "unless the edit request requires otherwise."
+                    ),
+                }
+            ],
+            "style_change_instructions": [],
+            "style_that_stay_the_same": [],
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def format_comfyui_prompt_for_workflow(workflow: dict[str, Any], prompt: str) -> str:
+    """Adapt prompt text to the recipe. Ideogram edit reads instruction_caption JSON, not free prose."""
+    text = str(prompt or "").strip() or "A detailed image"
+    classes = {str(node.get("class_type") or "") for node in workflow.values() if isinstance(node, dict)}
+    prompt_nodes = comfyui_titled_nodes(workflow, "prompt")
+    if not prompt_nodes:
+        return text
+    prompt_node = prompt_nodes[0]
+    if (
+        prompt_node.get("class_type") == "CLIPTextEncode"
+        and "ReferenceMultiLatent" in classes
+        and "Ideogram46MagicPrompt" not in classes
+    ):
+        return ideogram_edit_instruction_caption(text)
+    return text
+
+
 def apply_comfyui_spec_inputs(
     workflow: dict[str, Any],
     task: str,
@@ -20383,7 +20425,8 @@ def apply_comfyui_spec_inputs(
     persist_output: bool,
 ) -> dict[str, Any]:
     node = comfyui_titled_nodes(workflow, "prompt")[0]
-    node["inputs"]["text" if "text" in node["inputs"] else "prompt"] = prompt or "A detailed image"
+    rendered = format_comfyui_prompt_for_workflow(workflow, prompt)
+    node["inputs"]["text" if "text" in node["inputs"] else "prompt"] = rendered
     seed_value = int(seed) if seed is not None else int.from_bytes(os.urandom(6), "big")
     if "seed" in node["inputs"]:
         node["inputs"]["seed"] = seed_value

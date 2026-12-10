@@ -69,6 +69,7 @@ from backend.main import (
     tts_voices,
     use_published_runtime,
 )
+from backend.prompter import enhance_prompt
 
 
 def openai_error(message: str, status: int, code: str, **extra: Any) -> JSONResponse:
@@ -1428,6 +1429,12 @@ CHAT_TASK_PREFIX = "### Task:"
 CHAT_USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
 
 
+_ATTACHED_FILES_MARKUP = re.compile(
+    r"<attached_files\b[^>]*>.*?</attached_files>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def chat_image_prompt(payload: dict[str, Any]) -> tuple[str, bool]:
     """Text of the last user message to draw, and whether it is a client's background task instead."""
     for message in reversed(payload.get("messages") or []):
@@ -1439,7 +1446,8 @@ def chat_image_prompt(payload: dict[str, Any]) -> tuple[str, bool]:
                 str(part.get("text") or "") for part in content
                 if isinstance(part, dict) and part.get("type") == "text"
             )
-        text = str(content or "").strip()
+        text = _ATTACHED_FILES_MARKUP.sub("", str(content or "")).strip()
+        text = "\n".join(line for line in text.splitlines() if line.strip()).strip()
         if match := CHAT_USER_QUERY.search(text):
             return match.group(1).strip(), False
         return text, text.startswith(CHAT_TASK_PREFIX)
@@ -3102,6 +3110,7 @@ async def health() -> dict[str, Any]:
         "gateway": "MyDGX",
         "protocol_adapter": "ready" if adapter_binary.is_file() else "unavailable",
         "web_search": bool(config.get("web_search", True)),
+        "prompter": bool(settings.gateway_prompter_enabled),
     }
 
 
@@ -3232,6 +3241,37 @@ async def upstream_passthrough(alias: str, path: str, request: Request) -> Respo
         media_type=upstream.headers.get("content-type"),
         headers=stream_headers(upstream),
     )
+
+
+@app.post("/v1/prompter", dependencies=gateway_auth)
+async def prompter(request: Request) -> Response:
+    """Enhance / translate a user prompt for image, video, audio, or edit models.
+
+    SECURITY NOTES:
+    - Uses the strongest loaded local chat model, otherwise the managed assistant/llama.
+    - Does not persist the user input; callers should treat prompts as sensitive.
+    """
+    if not settings.gateway_prompter_enabled:
+        return openai_error("El prompter del gateway está desactivado", 403, "prompter_disabled")
+    try:
+        body = await request.json()
+    except Exception:
+        return openai_error("JSON inválido", 400, "invalid_json")
+    if not isinstance(body, dict):
+        return openai_error("JSON inválido", 400, "invalid_json")
+    try:
+        result = await enhance_prompt(
+            user_input=str(body.get("input") or body.get("prompt") or ""),
+            target=str(body.get("target") or "auto"),
+            model=str(body.get("model") or ""),
+            preserve_identity=bool(body.get("preserve_identity", True)),
+            language=str(body.get("language") or "en"),
+            llm=str(body.get("llm") or "").strip() or None,
+            has_reference_image=bool(body.get("has_reference_image")),
+        )
+    except HTTPException as exc:
+        return openai_error(str(exc.detail), int(exc.status_code), "prompter_error")
+    return JSONResponse(result)
 
 
 @app.post("/v1/search", dependencies=gateway_auth)

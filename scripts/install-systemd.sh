@@ -463,6 +463,12 @@ fi
 
 systemctl daemon-reload
 if [[ "$UNITS_ONLY" == "0" ]]; then
+  # Free ports held by a non-systemd start.sh left from a failed/partial install.
+  if [[ -x "$ROOT/start.sh" ]]; then
+    runuser -u "$SERVICE_USER" -- "$ROOT/start.sh" stop >/dev/null 2>&1 || true
+  fi
+  systemctl stop mydgx.service mydgx-gateway.service 2>/dev/null || true
+  systemctl reset-failed mydgx.service mydgx-gateway.service 2>/dev/null || true
   systemctl enable --now mydgx-nvme-smart.timer
   systemctl start mydgx-nvme-smart.service
   systemctl enable --now mydgx.service mydgx-gateway.service

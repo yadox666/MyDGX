@@ -11914,8 +11914,15 @@ class ComfyUIImageModelTests(unittest.TestCase):
             "image-generation", "cambia el fondo", seed=2, image_name="ref.png",
             persist_output=False, spec=choice,
         )
-        self.assertEqual(edit["8"]["inputs"]["prompt"], "cambia el fondo")
+        # Edit recipe feeds CLIPTextEncode directly (no MagicPrompt softener) with Ideogram JSON.
+        self.assertEqual(edit["9"]["class_type"], "CLIPTextEncode")
+        self.assertIn("instruction_caption", edit["9"]["inputs"]["text"])
+        self.assertIn("cambia el fondo", edit["9"]["inputs"]["text"])
+        self.assertNotIn("Ideogram46MagicPrompt", json.dumps(edit))
         self.assertEqual(edit["5"]["inputs"]["image"], "ref.png")
+        self.assertEqual(edit["6"]["inputs"]["resize_type"], "stretch to multiple")
+        self.assertEqual(edit["6"]["inputs"]["resize_type.multiple"], 32)
+        self.assertNotIn("multiple", edit["6"]["inputs"])
         self.assertEqual(edit["11"]["inputs"]["noise_seed"], 2)
         self.assertEqual(edit["18"]["class_type"], "PreviewImage")
 
@@ -13405,6 +13412,108 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(response.json()["error"]["code"], "search_unavailable")
         finally:
             settings.gateway_api_key = original_key
+
+    def test_gateway_prompter_uses_loaded_chat_model_and_returns_json(self) -> None:
+        original = settings.gateway_prompter_enabled
+        settings.gateway_prompter_enabled = True
+        try:
+            with (
+                patch(
+                    "backend.prompter.strongest_loaded_chat_candidate",
+                    return_value="profile:main:primary",
+                ),
+                patch(
+                    "backend.prompter.call_assistant_model",
+                    new=AsyncMock(
+                        return_value=(
+                            {
+                                "role": "assistant",
+                                "content": json.dumps({
+                                    "prompt": "A family in a lush forest, soft daylight",
+                                    "negative_prompt": "blurry",
+                                    "notes": "translated",
+                                }),
+                            },
+                            "qwen-72b",
+                        )
+                    ),
+                ),
+                TestClient(gateway_app) as gateway,
+            ):
+                health = gateway.get("/health").json()
+                self.assertTrue(health["prompter"])
+                response = gateway.post(
+                    "/v1/prompter",
+                    json={
+                        "input": "familia en el bosque",
+                        "target": "image",
+                        "preserve_identity": True,
+                    },
+                )
+            self.assertEqual(response.status_code, 200)
+            body = response.json()
+            self.assertEqual(body["prompt"], "A family in a lush forest, soft daylight")
+            self.assertEqual(body["negative_prompt"], "blurry")
+            self.assertEqual(body["target"], "image")
+            self.assertEqual(body["source_model"], "qwen-72b")
+            self.assertEqual(body["source_candidate"], "profile:main:primary")
+        finally:
+            settings.gateway_prompter_enabled = original
+
+    def test_gateway_prompter_can_be_disabled(self) -> None:
+        original = settings.gateway_prompter_enabled
+        settings.gateway_prompter_enabled = False
+        try:
+            with TestClient(gateway_app) as gateway:
+                self.assertFalse(gateway.get("/health").json()["prompter"])
+                denied = gateway.post("/v1/prompter", json={"input": "hola"})
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.json()["error"]["code"], "prompter_disabled")
+        finally:
+            settings.gateway_prompter_enabled = original
+
+    def test_prompter_helpers_infer_target_and_parse_fenced_json(self) -> None:
+        from backend import prompter as prompter_module
+
+        self.assertEqual(prompter_module.infer_prompter_target("comfyui-video", "auto"), "video")
+        self.assertEqual(prompter_module.infer_prompter_target("ideogram-4.6", "edit"), "edit")
+        parsed = prompter_module.parse_prompter_json(
+            'Sure:\n```json\n{"prompt":"clean prompt","negative_prompt":"","notes":""}\n```'
+        )
+        self.assertEqual(parsed["prompt"], "clean prompt")
+
+    def test_openwebui_installer_ships_the_prompter_filter(self) -> None:
+        script = (main_module.ROOT / "scripts" / "install-openwebui.sh").read_text(encoding="utf-8")
+        filter_path = main_module.ROOT / "config" / "openwebui" / "mydgx-prompter-filter.py"
+        self.assertTrue(filter_path.is_file())
+        filter_src = filter_path.read_text(encoding="utf-8")
+        self.assertIn("class Filter:", filter_src)
+        self.assertIn("/prompter", filter_src)
+        self.assertIn("preserve_identity", filter_src)
+        self.assertIn("show_thinking", filter_src)
+        self.assertNotIn("<think>", filter_src)
+        self.assertNotIn("<!-- mydgx-prompter -->", filter_src)
+        self.assertIn(" prompt: ", filter_src)
+        self.assertIn("async def outlet", filter_src)
+        self.assertIn("has_reference_image", filter_src)
+        self.assertIn("PROMPTER_FILTER_ID = \"mydgx-prompter\"", script)
+        self.assertIn("apply_prompter_filter", script)
+        self.assertIn("MYDGX_PROMPTER_FILTER", script)
+        self.assertIn("PROMPTER_FILTER_VERSION = \"7\"", script)
+        self.assertIn("self.toggle = True", filter_src)
+        self.assertIn("with_prompter_default_filter", script)
+        self.assertIn("defaultFilterIds", script)
+        prompter_src = (main_module.ROOT / "backend" / "prompter.py").read_text(encoding="utf-8")
+        self.assertIn("has_reference_image", prompter_src)
+        self.assertIn("gateway_model_full_name", prompter_src)
+        self.assertIn("never lock attributes that belong to the requested change", prompter_src.casefold())
+        self.assertNotIn("_LETTERING_HINT", prompter_src)
+        edit_workflow = (main_module.ROOT / "config" / "comfyui" / "ideogram-4.6-edit-api.json").read_text(encoding="utf-8")
+        self.assertNotIn("Ideogram46Snapback", edit_workflow)
+        self.assertIn('"steps": 20', edit_workflow)
+        self.assertIn("def apply_prompter_filter(database: pathlib.Path, gateway_url: str, source: str) -> bool:", script)
+        self.assertIn("GATEWAY_PROMPTER_ENABLED", (main_module.ROOT / "scripts" / "deploy-from-tray.sh").read_text(encoding="utf-8"))
+        self.assertIn("GATEWAY_PROMPTER_ENABLED", main_module.EDITABLE_ENV_SETTINGS)
 
     def test_gateway_errors_default_to_english_and_follow_the_requested_language(self) -> None:
         with (
@@ -15884,9 +15993,22 @@ class DeployScriptFirstRunTests(unittest.TestCase):
         self.assertIn("-o DPkg::Lock::Timeout=600", script)
         self.assertNotRegex(script, r"sudo -n (env [^\n]*)?apt-get (install|update)")
         self.assertNotIn("--chmod=F600", script)
-        for component in ("ComfyUI", "SearXNG", "Docling", "Open WebUI", "Whisper"):
+        for component in ("ComfyUI", "SearXNG", "Docling", "Open WebUI", "Whisper", "Ollama"):
             self.assertRegex(script, rf"optional_failed \"?{component}")
         self.assertIn('deploy_mode="repair"', script)
+        self.assertIn(
+            'OLLAMA_INSTALLER_SHA256="17659c2456c9e65a3b11056b76da51774911cb822f47bf44f7f3ecc0c40528a8"',
+            script,
+        )
+        self.assertNotIn("exit 1\n    fi\n    sudo -n env OLLAMA_VERSION=", script)
+        self.assertIn("Deteniendo MyDGX manual antes de systemd", script)
+        self.assertIn('"GATEWAY_PROMPTER_ENABLED": "true"', script)
+        self.assertIn("Filter Enhance prompt", script)
+        self.assertIn("config/openwebui/mydgx-prompter-filter.py", (self.ROOT / "scripts" / "install-openwebui.sh").read_text(encoding="utf-8"))
+        systemd = (self.ROOT / "scripts" / "install-systemd.sh").read_text(encoding="utf-8")
+        self.assertIn('runuser -u "$SERVICE_USER" -- "$ROOT/start.sh" stop', systemd)
+        start = (self.ROOT / "start.sh").read_text(encoding="utf-8")
+        self.assertIn("stop_port_listeners", start)
 
 
 class PrivacyPurgeTests(unittest.TestCase):

@@ -1014,8 +1014,8 @@ fi
 
 # Update after reviewing the new upstream installer/key.
 NODESOURCE_KEY_FINGERPRINT="6F71F525282841EEDAF851B42F59B5F99B1BE0B4" # gitleaks:allow — public signing-key fingerprint
-OLLAMA_INSTALLER_SHA256="25f64b810b947145095956533e1bdf56eacea2673c55a7e586be4515fc882c9f"
-OLLAMA_DEFAULT_VERSION="0.40.16"
+OLLAMA_INSTALLER_SHA256="17659c2456c9e65a3b11056b76da51774911cb822f47bf44f7f3ecc0c40528a8"
+OLLAMA_DEFAULT_VERSION="0.40.21"
 
 log() {
   printf '\n==> %s\n' "$(pick "$@")"
@@ -1459,6 +1459,15 @@ llama-server --version
 # shellcheck source=/dev/null
 source "$app_root/config/components.env"
 
+# Optional components never abort the deployment: MyDGX finishes without them and
+# System → Components installs them again.
+optional_failures=()
+optional_failed() {
+  optional_failures+=("$1")
+  say "AVISO: $1 no se pudo instalar o no respondió; MyDGX sigue sin él. Reinténtalo en Sistema → Componentes." \
+    "WARNING: $1 could not be installed or did not respond; MyDGX continues without it. Retry it from System → Components." >&2
+}
+
 if [[ "$install_hashcat" == "1" ]]; then
   log "Instalando Hashcat con soporte CUDA" "Installing Hashcat with CUDA support"
   MYDGX_HASHCAT_VERSION="${MYDGX_PIN_HASHCAT_VERSION:-}" \
@@ -1472,31 +1481,41 @@ if [[ "$install_tensorfold" == "1" ]]; then
 fi
 
 if [[ "$install_ollama" == "1" ]]; then
-  if ! command -v ollama >/dev/null 2>&1 || [[ -n "$ollama_version" ]]; then
-    [[ "$privileged_deploy" == "1" ]] || {
-      say "Ollama requiere instalación o cambio de versión; usa --repair --interactive." "Ollama requires install or version change; use --repair --interactive." >&2
-      exit 1
-    }
+  ollama_ready=0
+  if command -v ollama >/dev/null 2>&1 && [[ -z "$ollama_version" ]]; then
+    ollama_ready=1
+  elif [[ "$privileged_deploy" != "1" ]]; then
+    say "Ollama requiere instalación o cambio de versión; usa --repair --interactive." "Ollama requires install or version change; use --repair --interactive." >&2
+    optional_failed "Ollama"
+  else
     log "Instalando Ollama${ollama_version:+ $ollama_version}" "Installing Ollama${ollama_version:+ $ollama_version}"
     ollama_installer="$(mktemp)"
-    curl -fsSL https://ollama.com/install.sh -o "$ollama_installer"
-    if ! printf '%s  %s\n' "$OLLAMA_INSTALLER_SHA256" "$ollama_installer" | sha256sum --check --status; then
+    if ! curl -fsSL https://ollama.com/install.sh -o "$ollama_installer"; then
+      rm -f "$ollama_installer"
+      optional_failed "Ollama"
+    elif ! printf '%s  %s\n' "$OLLAMA_INSTALLER_SHA256" "$ollama_installer" | sha256sum --check --status; then
       rm -f "$ollama_installer"
       say "El instalador de Ollama cambió y no coincide con el SHA-256 fijado." "Ollama installer changed and does not match the pinned SHA-256." >&2
       say "Revísalo y actualiza OLLAMA_INSTALLER_SHA256 en deploy.sh si es legítimo." "Review it and update OLLAMA_INSTALLER_SHA256 in deploy.sh if legitimate." >&2
-      exit 1
-    fi
-    sudo -n env OLLAMA_VERSION="${ollama_version:-$OLLAMA_DEFAULT_VERSION}" sh "$ollama_installer"
-    rm -f "$ollama_installer"
-  fi
-  if systemctl list-unit-files ollama.service >/dev/null 2>&1; then
-    if [[ "$privileged_deploy" == "1" ]]; then
-      sudo -n systemctl enable --now ollama
+      optional_failed "Ollama"
+    elif ! sudo -n env OLLAMA_VERSION="${ollama_version:-$OLLAMA_DEFAULT_VERSION}" sh "$ollama_installer"; then
+      rm -f "$ollama_installer"
+      optional_failed "Ollama"
     else
-      sudo -n systemctl start ollama
+      rm -f "$ollama_installer"
+      ollama_ready=1
     fi
   fi
-  ollama --version
+  if [[ "$ollama_ready" == "1" ]] || command -v ollama >/dev/null 2>&1; then
+    if systemctl list-unit-files ollama.service >/dev/null 2>&1; then
+      if [[ "$privileged_deploy" == "1" ]]; then
+        sudo -n systemctl enable --now ollama
+      else
+        sudo -n systemctl start ollama
+      fi
+    fi
+    ollama --version
+  fi
 fi
 
 docker_ready=0
@@ -1763,15 +1782,6 @@ component_state() {
 }
 component_state_before="$(component_state)"
 
-# Optional components never abort the deployment: MyDGX finishes without them and
-# System → Components installs them again.
-optional_failures=()
-optional_failed() {
-  optional_failures+=("$1")
-  say "AVISO: $1 no se pudo instalar o no respondió; MyDGX sigue sin él. Reinténtalo en Sistema → Componentes." \
-    "WARNING: $1 could not be installed or did not respond; MyDGX continues without it. Retry it from System → Components." >&2
-}
-
 if [[ "$install_whisper" == "1" ]]; then
   if [[ "${docker_ready:-0}" == "1" &&
         -d /run/systemd/system ]] &&
@@ -1960,6 +1970,7 @@ if requested_comfyui_public_url:
     comfyui_public_url = requested_comfyui_public_url
 updates = {
     "GATEWAY_ENABLED": "true",
+    "GATEWAY_PROMPTER_ENABLED": "true",
     "OPENWEBUI_URL": "http://127.0.0.1:3000",
     "OPENWEBUI_PUBLIC_URL": openwebui_public_url,
     "COMFYUI_URL": "http://127.0.0.1:8188",
@@ -2077,6 +2088,13 @@ if [[ -d /run/systemd/system ]] &&
    command -v systemctl >/dev/null 2>&1 &&
    systemctl show-environment >/dev/null 2>&1; then
   if [[ "$privileged_deploy" == "1" ]]; then
+    # A previous failed install may have left start.sh uvicorn orphans on 8088/4000.
+    log "Deteniendo MyDGX manual antes de systemd" "Stopping manual MyDGX before systemd"
+    ./start.sh stop || true
+    if systemctl list-unit-files mydgx.service >/dev/null 2>&1; then
+      sudo -n systemctl stop mydgx.service mydgx-gateway.service 2>/dev/null || true
+      sudo -n systemctl reset-failed mydgx.service mydgx-gateway.service 2>/dev/null || true
+    fi
     log "Instalando servicios systemd" "Installing systemd services"
     sudo -n env MYDGX_LANGUAGE="${MYDGX_LANGUAGE:-en}" ./scripts/install-systemd.sh \
       "$app_root" \
@@ -2260,8 +2278,10 @@ PY
 fi
 
 # Open WebUI creates its config table on first start. Run the idempotent wiring once more
-# so a fresh installation receives native image/video connections immediately.
+# so a fresh installation receives native image/video connections and the Enhance prompt Filter.
 if [[ "$install_openwebui" == "1" && -f "$HOME/.local/share/mydgx/open-webui/data/webui.db" ]]; then
+  log "Aplicando conexiones y Filter Enhance prompt de Open WebUI" \
+    "Applying Open WebUI connections and Enhance prompt Filter"
   MYDGX_FORCE_INSTALL=0 ./scripts/install-openwebui.sh \
     "$app_root" \
     "$gateway_port" \
@@ -2276,9 +2296,13 @@ if [[ "$install_openwebui" == "1" && -f "$HOME/.local/share/mydgx/open-webui/dat
     "$([[ -f /etc/systemd/system/mydgx-whisper.service ]] && printf 1 || printf 0)" \
     "$([[ -f /etc/systemd/system/mydgx-tts.service ]] && printf 1 || printf 0)" ||
     optional_failed "Open WebUI"
+  # Reload Functions after the managed Filter is upserted into webui.db.
+  if [[ -d /run/systemd/system ]] && systemctl list-unit-files open-webui.service >/dev/null 2>&1; then
+    sudo -n systemctl restart open-webui || true
+  fi
 fi
 
-if [[ "$install_ollama" == "1" ]]; then
+if [[ "$install_ollama" == "1" ]] && command -v ollama >/dev/null 2>&1; then
   IFS=$'\t' read -r assistant_enabled assistant_model < <(
     ./.venv/bin/python - <<'PY'
 from backend.main import settings

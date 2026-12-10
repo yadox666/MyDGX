@@ -55,16 +55,21 @@ import sys
 path = pathlib.Path(sys.argv[1])
 lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 output = []
-found = False
+updates = {
+    "GATEWAY_ENABLED": "true",
+    "GATEWAY_PROMPTER_ENABLED": "true",
+}
+seen = set()
 for line in lines:
     key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
-    if key == "GATEWAY_ENABLED":
-        output.append("GATEWAY_ENABLED=true")
-        found = True
+    if key in updates:
+        output.append(f"{key}={updates[key]}")
+        seen.add(key)
     else:
         output.append(line)
-if not found:
-    output.append("GATEWAY_ENABLED=true")
+for key, value in updates.items():
+    if key not in seen:
+        output.append(f"{key}={value}")
 temporary = path.with_suffix(".new")
 temporary.write_text("\n".join(output) + "\n", encoding="utf-8")
 temporary.chmod(0o600)
@@ -116,6 +121,7 @@ public_url = sys.argv[2].rstrip("/")
 lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 updates = {
     "GATEWAY_ENABLED": "true",
+    "GATEWAY_PROMPTER_ENABLED": "true",
     "OPENWEBUI_URL": "http://127.0.0.1:3000",
     "OPENWEBUI_PUBLIC_URL": public_url,
 }

@@ -26,6 +26,7 @@ UNTRANSLATED_KEYS = frozenset({
     "task", "command", "quantization", "architecture", "hash", "artifact_hash", "token", "content",
     "messages", "prompt", "system_prompt", "response", "output", "text", "stdout", "stderr", "lines",
     "entries", "logs", "log", "target", "detail_json", "config", "env", "confirm", "language",
+    "source", "skill_id", "ids", "install_url",
 })
 # Profile editors send these fields back unchanged, so translating them would
 # persist the translation.

@@ -10055,6 +10055,7 @@ MEMORY_RUNTIME_PATTERNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("comfyui", "ComfyUI", ("ComfyUI/main.py",)),
     ("whisper", "Whisper", ("server:app", "--port 9000")),
     ("tts", "TTS CUDA", ("server:app", "--port 9010")),
+    ("ragkit", "RAGKit", ("ragkit.api.app",)),
     ("open-webui", "Open WebUI", ("open-webui", "serve")),
     ("ollama", "Ollama", ("ollama", "serve")),
     ("gateway", "Gateway API", ("backend.gateway:app",)),
@@ -10071,6 +10072,11 @@ ENGINE_RUNTIME_KINDS = frozenset({"vllm", "sglang", "trtllm"})
 # `docker run … vllm serve` also matches; the engine itself is the process inside the container.
 CONTAINER_CLIENTS = frozenset({"docker", "podman", "nerdctl"})
 ENGINE_DEFAULT_URLS = {"vllm": "vllm_url", "sglang": "sglang_url", "trtllm": "trtllm_url"}
+# On GB10, CUDA weights/KV often sit outside process RSS; fold that residual into these runtimes.
+CUDA_MEMORY_KINDS = frozenset({
+    "llama-server", "comfyui", "tts", "whisper", "ollama", "ragkit",
+    "vllm", "sglang", "trtllm", "cuda",
+})
 CUDA_PROCESS_CACHE_SECONDS = 10.0
 _cuda_process_cache: tuple[float, frozenset[int]] = (0.0, frozenset())
 _comfyui_freed_at = 0.0
@@ -10158,6 +10164,21 @@ def cuda_process_label(cmdline: list[str]) -> str:
     executable = Path(cmdline[0]).name
     if executable.startswith("python"):
         if module := cmdline_option(cmdline, "-m"):
+            # `python -m uvicorn ragkit.api.app:app` → ragkit, not the generic "uvicorn".
+            if module.split(".")[0] in {"uvicorn", "gunicorn"}:
+                try:
+                    module_index = next(index for index, value in enumerate(cmdline) if value == "-m")
+                except StopIteration:
+                    module_index = -1
+                app = next(
+                    (
+                        value for value in cmdline[module_index + 1:]
+                        if value and not value.startswith("-") and value != module
+                    ),
+                    "",
+                )
+                if app:
+                    return app.split(":", 1)[0].split(".")[0][:60]
             return module.split(".")[0][:60]
         script = next((Path(value) for value in cmdline[1:] if value.endswith(".py")), None)
         if script is not None:
@@ -10170,6 +10191,44 @@ def cuda_process_label(cmdline: list[str]) -> str:
             )
             return (folder or script.stem)[:60]
     return executable[:60]
+
+
+def profile_model_names_by_alias() -> dict[str, str]:
+    """Alias → display name for every profile model; used when a llama-server outlives runtime tracking."""
+    names: dict[str, str] = {}
+    try:
+        rows = db.rows("SELECT * FROM profiles")
+    except Exception:
+        return names
+    for profile in rows:
+        for model in profile_models(profile):
+            alias = str(model.get("model_alias") or model.get("model_ref") or "").casefold()
+            if not alias:
+                continue
+            names[alias] = str(model.get("name") or model.get("model_ref") or alias)
+    return names
+
+
+def attribute_driver_bytes_to_runtimes(
+    runtimes: list[dict[str, Any]], driver_bytes: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fold GB10 driver residual into CUDA runtimes in proportion to their measured footprint."""
+    if driver_bytes <= 0:
+        return runtimes, 0
+    holders = [
+        runtime for runtime in runtimes
+        if runtime.get("kind") in CUDA_MEMORY_KINDS and int(runtime.get("bytes") or 0) > 0
+    ]
+    weight = sum(int(runtime["bytes"]) for runtime in holders)
+    if not holders or weight <= 0:
+        return runtimes, driver_bytes
+    remaining = driver_bytes
+    for index, runtime in enumerate(holders):
+        share = remaining if index == len(holders) - 1 else driver_bytes * int(runtime["bytes"]) // weight
+        remaining -= share
+        runtime["bytes"] = int(runtime["bytes"]) + share
+        runtime["driver_share_bytes"] = share
+    return runtimes, max(0, remaining)
 
 
 def runtime_memory_entry(
@@ -10374,6 +10433,7 @@ async def memory_breakdown() -> dict[str, Any]:
     if not meminfo:
         return {}
     processes = await asyncio.to_thread(memory_runtime_processes)
+    alias_names = await asyncio.to_thread(profile_model_names_by_alias)
     managed_names: dict[int, str] = {}
     for profile in running_profiles():
         mapping = _runtime_profile_models.get(profile["id"], {})
@@ -10396,10 +10456,13 @@ async def memory_breakdown() -> dict[str, Any]:
         kind = process["kind"]
         name, models, managed = process["name"], [], True
         if kind == "llama-server":
-            managed = process["pid"] in managed_pids
-            name = managed_names.get(process["pid"]) or (
-                f"llama-server · {process['alias']}" if process["alias"] else "llama-server"
+            alias = str(process.get("alias") or "")
+            known = alias_names.get(alias.casefold()) if alias else None
+            managed = process["pid"] in managed_pids or bool(known)
+            name = managed_names.get(process["pid"]) or known or (
+                f"llama-server · {alias}" if alias else "llama-server"
             )
+            # Alias known to a MyDGX profile: keep the profile name even if tracking was lost after restart.
             if not managed:
                 name = f"{name} (fuera de MyDGX)"
         elif kind in ENGINE_RUNTIME_KINDS:
@@ -10466,6 +10529,9 @@ async def memory_breakdown() -> dict[str, Any]:
         for key in ("SUnreclaim", "KernelStack", "PageTables", "SecPageTables", "VmallocUsed")
     )
     system = min(system, max(0, total - free - runtime_bytes - cache))
+    driver = max(0, total - free - runtime_bytes - cache - system)
+    runtimes, driver = attribute_driver_bytes_to_runtimes(runtimes, driver)
+    runtimes.sort(key=lambda item: -int(item["bytes"]))
     return {
         "total": total,
         "free": free,
@@ -10473,7 +10539,7 @@ async def memory_breakdown() -> dict[str, Any]:
         "runtimes": runtimes,
         "cache_bytes": cache,
         "system_bytes": system,
-        "driver_bytes": max(0, total - free - runtime_bytes - cache - system),
+        "driver_bytes": driver,
     }
 
 

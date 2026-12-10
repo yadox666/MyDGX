@@ -87,6 +87,24 @@ class SkillUpdate(BaseModel):
     invoke: str = "manual"
 
 
+class ImportURL(BaseModel):
+    url: str = Field(min_length=8, max_length=500)
+
+
+class CategoryChange(BaseModel):
+    source: str = Field(min_length=1, max_length=40)
+    target: str = Field(min_length=1, max_length=40)
+
+
+class CategoryAdd(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class MarketplaceInstall(BaseModel):
+    source: str = Field(min_length=3, max_length=120, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    skill_id: str = Field(min_length=1, max_length=81, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+
+
 def store_path() -> Path:
     override = os.environ.get("MYDGX_CODING_SKILLS_FILE", "").strip()
     return Path(override) if override else ROOT / "data" / "coding-skills.json"
@@ -1700,23 +1718,9 @@ def register_coding_skill_routes(app: Any, secure: list[Any]) -> None:
         filename = Path(file.filename or "").name
         return run(lambda: import_upload(blob, filename))
 
-    class ImportURL(BaseModel):
-        url: str = Field(min_length=8, max_length=500)
-
-    class CategoryChange(BaseModel):
-        source: str = Field(min_length=1, max_length=40)
-        target: str = Field(min_length=1, max_length=40)
-
-    class CategoryAdd(BaseModel):
-        name: str = Field(min_length=1, max_length=40)
-
     @router.post("/api/coding-skills/import-url")
     def coding_skill_import_url(payload: ImportURL) -> dict[str, Any]:
         return run(lambda: import_url(payload.url))
-
-    class MarketplaceInstall(BaseModel):
-        source: str = Field(min_length=3, max_length=120, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-        skill_id: str = Field(min_length=1, max_length=81, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 
     @router.get("/api/coding-skills/marketplace")
     def coding_skill_marketplace(

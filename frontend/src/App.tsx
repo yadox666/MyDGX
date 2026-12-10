@@ -3378,7 +3378,7 @@ type UnifiedMemorySegment = {
 
 const MEMORY_SEGMENT_DESCRIPTIONS = {
   system: t("Kernel, tablas de páginas y procesos que no son runtimes de IA: servicios del sistema, Docker, el propio MyDGX."),
-  driver: t("Memoria reservada por el driver de NVIDIA para CUDA: KV cache, buffers de cómputo y contextos. En el GB10 no figura en ningún proceso, así que no se puede atribuir con certeza; casi siempre pertenece a los modelos cargados. Se libera al detenerlos."),
+  driver: t("Resto de memoria CUDA del driver que aún no encaja en ningún runtime conocido. En el GB10 la mayor parte ya se reparte entre los modelos cargados; este residuo es lo que no se pudo atribuir."),
   cache: t("Copias en RAM de ficheros leídos hace poco (pesos de modelos, descargas). Cuenta como disponible: el kernel la cede al cargar modelos y MyDGX la vacía cuando un modelo no cabe en la memoria libre."),
   available: t("Memoria sin ningún uso, utilizable al instante."),
 } as const;
@@ -3389,6 +3389,7 @@ const MEMORY_RUNTIME_LABELS: Record<string, string> = {
   comfyui: t("Motor ComfyUI de imagen y vídeo"),
   whisper: t("Servicio Whisper de transcripción"),
   tts: t("Runtime TTS CUDA"),
+  ragkit: t("Servicio RAGKit"),
   "open-webui": t("Interfaz Open WebUI"),
   gateway: t("Gateway API OpenAI compatible"),
   searxng: t("Buscador SearXNG"),
@@ -3428,6 +3429,7 @@ function measuredMemorySegments(
         runtime.kind === "vllm" ? t("vLLM reserva la memoria de su KV cache al arrancar, se use o no.") : "",
         runtime.engine_metrics ? engineMetricsText(runtime.engine_metrics) : "",
         runtime.kind === "cuda" ? t("Proceso con contexto CUDA que MyDGX no reconoce; se identifica por nvidia-smi.") : "",
+        runtime.kind === "ragkit" ? t("API RAGKit (uvicorn) con embeddings y contexto CUDA en memoria unificada.") : "",
         runtime.managed ? "" : t("No lo lanzó MyDGX: no se detiene al vaciar memoria para benchmarks."),
       ].filter(Boolean).join(" "),
     }));
@@ -3440,7 +3442,7 @@ function measuredMemorySegments(
     available: memory.available,
     segments: [
       ...(memory.system_bytes > 0 ? [{ name: t("Sistema y otros"), bytes: memory.system_bytes, kind: "system" as const, description: MEMORY_SEGMENT_DESCRIPTIONS.system }] : []),
-      ...(driverBytes > 0 ? [{ name: t("CUDA del driver (sin proceso atribuible)"), bytes: driverBytes, kind: "driver" as const, description: MEMORY_SEGMENT_DESCRIPTIONS.driver }] : []),
+      ...(driverBytes > 0 ? [{ name: t("CUDA del driver (sin atribuir)"), bytes: driverBytes, kind: "driver" as const, description: MEMORY_SEGMENT_DESCRIPTIONS.driver }] : []),
       ...runtimes,
       ...(memory.cache_bytes > 0 ? [{ name: t("Caché de disco (recuperable)"), bytes: memory.cache_bytes, kind: "cache" as const, description: MEMORY_SEGMENT_DESCRIPTIONS.cache }] : []),
       { name: t("Libre"), bytes: memory.free, kind: "available" as const, description: MEMORY_SEGMENT_DESCRIPTIONS.available },

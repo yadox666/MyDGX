@@ -477,21 +477,29 @@ See https://github.com/ada-labs/harbor-tools
             self.assertFalse(found["skills"][0]["installed"])
             url = skills.resolve_marketplace_skill_url("acme/skills", "frontend-design", fetch=fetch)
             self.assertEqual(url, f"https://github.com/acme/skills/tree/{sha}/skills/frontend-design")
-            imported = skills.install_marketplace_skill("acme/skills", "frontend-design", fetch=fetch)
-        self.assertEqual(imported["ids"], ["frontend-design"])
-        self.assertFalse(skills.get_skill("frontend-design")["opencode"])
-        with patch.object(skills, "fetch_public_bytes", side_effect=fetch):
-            again = skills.search_skills_marketplace("frontend")
-        self.assertTrue(again["skills"][0]["installed"])
 
         settings.trusted_hosts = "testserver"
         with TestClient(app) as client, patch.object(skills, "fetch_public_bytes", side_effect=fetch), \
                 patch.object(skills, "assert_public_https", side_effect=lambda url: url):
+            # Nested ForwardRef body models used to be parsed as query → 422 and `[object Object]` in the UI.
+            installed = client.post(
+                "/api/coding-skills/marketplace/install",
+                json={"source": "acme/skills", "skill_id": "frontend-design"},
+            )
+            self.assertEqual(installed.status_code, 200, installed.text)
+            self.assertEqual(installed.json()["ids"], ["frontend-design"])
+            self.assertFalse(skills.get_skill("frontend-design")["opencode"])
             response = client.get("/api/coding-skills/marketplace", params={"q": "frontend"})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertTrue(response.json()["skills"][0]["installed"])
             short = client.get("/api/coding-skills/marketplace", params={"q": "x"})
             self.assertEqual(short.status_code, 400)
+            refused = client.post(
+                "/api/coding-skills/marketplace/install",
+                json={"source": "bad", "skill_id": "frontend-design"},
+            )
+            self.assertEqual(refused.status_code, 422)
+            self.assertIsInstance(refused.json()["detail"], list)
 
 
 if __name__ == "__main__":

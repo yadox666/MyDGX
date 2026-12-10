@@ -478,6 +478,23 @@ function apiKey() {
   return sessionStorage.getItem("mydgx-api-key") || "";
 }
 
+function apiErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object" && "msg" in item) return String((item as { msg: unknown }).msg || "");
+      return "";
+    }).filter(Boolean);
+    if (parts.length) return parts.join(" · ");
+  }
+  if (detail && typeof detail === "object" && "msg" in detail) {
+    const message = String((detail as { msg: unknown }).msg || "");
+    if (message) return message;
+  }
+  return fallback;
+}
+
 async function skillRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set("X-MyDGX-Language", languageHeader["X-MyDGX-Language"]);
@@ -487,7 +504,7 @@ async function skillRequest<T>(path: string, options: RequestInit = {}): Promise
   const response = await fetchDgx(path, { ...options, headers });
   if (!response.ok) {
     const error = await response.json().catch(() => ({ detail: response.statusText }));
-    throw new Error(error.detail || `HTTP ${response.status}`);
+    throw new Error(apiErrorMessage(error.detail, `HTTP ${response.status}`));
   }
   return response.json();
 }

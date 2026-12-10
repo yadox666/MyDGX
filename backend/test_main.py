@@ -5328,6 +5328,7 @@ class BenchmarkTests(unittest.TestCase):
         with (
             patch("backend.main.meminfo_bytes", return_value=meminfo),
             patch("backend.main.memory_runtime_processes", return_value=processes),
+            patch("backend.main.profile_model_names_by_alias", return_value={}),
             patch("backend.main.whisper_runtime_snapshot", new=AsyncMock(return_value={"loaded_models": []})),
             patch("backend.main.managed_tts_health", new=AsyncMock(return_value=None)),
             patch("backend.main.benchmark_ollama_residents", new=AsyncMock(return_value=set())),
@@ -5338,10 +5339,74 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(runtime["name"], "llama-server · bughunter (fuera de MyDGX)")
         self.assertFalse(runtime["managed"])
         self.assertEqual(memory["cache_bytes"], 60 * gib)
+        # GB10 driver residual is folded into CUDA runtimes instead of an anonymous bucket.
+        self.assertEqual(memory["driver_bytes"], 0)
+        self.assertGreater(runtime["bytes"], 35 * gib)
         self.assertEqual(
             memory["free"] + memory["cache_bytes"] + memory["system_bytes"]
-            + memory["driver_bytes"] + runtime["bytes"],
+            + memory["driver_bytes"] + sum(item["bytes"] for item in memory["runtimes"]),
             memory["total"],
+        )
+
+    def test_memory_breakdown_names_known_profile_alias_and_ragkit(self) -> None:
+        gib = 1024**3
+        meminfo = {
+            "MemTotal": 100 * gib, "MemFree": 20 * gib, "MemAvailable": 40 * gib,
+            "Buffers": 0, "Cached": 10 * gib, "SReclaimable": 0, "Shmem": 0,
+            "AnonPages": 5 * gib,
+        }
+        processes = [
+            {
+                "pid": 10, "kind": "llama-server", "name": "llama-server", "alias": "rag",
+                "started_at": 1.0, "anon_bytes": 10 * gib, "file_bytes": 0, "shared_bytes": 0,
+                "device_bytes": 0, "bytes": 10 * gib,
+            },
+            {
+                "pid": 11, "kind": "ragkit", "name": "RAGKit", "alias": "",
+                "started_at": 2.0, "anon_bytes": 5 * gib, "file_bytes": 0, "shared_bytes": 0,
+                "device_bytes": 0, "bytes": 5 * gib,
+            },
+            {
+                "pid": 12, "kind": "gateway", "name": "Gateway API", "alias": "",
+                "started_at": 3.0, "anon_bytes": 1 * gib, "file_bytes": 0, "shared_bytes": 0,
+                "device_bytes": 0, "bytes": 1 * gib,
+            },
+        ]
+        with (
+            patch("backend.main.meminfo_bytes", return_value=meminfo),
+            patch("backend.main.memory_runtime_processes", return_value=processes),
+            patch("backend.main.profile_model_names_by_alias", return_value={"rag": "RAGKit · Paramita"}),
+            patch("backend.main.whisper_runtime_snapshot", new=AsyncMock(return_value={"loaded_models": []})),
+            patch("backend.main.managed_tts_health", new=AsyncMock(return_value=None)),
+            patch("backend.main.benchmark_ollama_residents", new=AsyncMock(return_value=set())),
+            patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())),
+        ):
+            memory = asyncio.run(main_module.memory_breakdown())
+        by_kind = {item["kind"]: item for item in memory["runtimes"]}
+        self.assertEqual(by_kind["llama-server"]["name"], "RAGKit · Paramita")
+        self.assertTrue(by_kind["llama-server"]["managed"])
+        self.assertEqual(by_kind["ragkit"]["name"], "RAGKit")
+        self.assertEqual(memory["driver_bytes"], 0)
+        # Driver residual goes to CUDA holders, not to the gateway.
+        self.assertEqual(by_kind["gateway"]["bytes"], 1 * gib)
+        self.assertGreater(by_kind["llama-server"]["bytes"], 10 * gib)
+        self.assertGreater(by_kind["ragkit"]["bytes"], 5 * gib)
+        self.assertEqual(
+            by_kind["llama-server"]["driver_share_bytes"] + by_kind["ragkit"]["driver_share_bytes"],
+            (by_kind["llama-server"]["bytes"] - 10 * gib) + (by_kind["ragkit"]["bytes"] - 5 * gib),
+        )
+
+    def test_cuda_process_label_prefers_uvicorn_app_module(self) -> None:
+        self.assertEqual(
+            main_module.cuda_process_label([
+                "/home/nvidia/ragkit/.venv/bin/python", "-m", "uvicorn",
+                "ragkit.api.app:app", "--host", "127.0.0.1", "--port", "8077",
+            ]),
+            "ragkit",
+        )
+        self.assertEqual(
+            main_module.cuda_process_label(["python3", "-m", "torch.distributed.run"]),
+            "torch",
         )
 
     def test_memory_mode_stops_active_optional_services_and_restores_them(self) -> None:
@@ -7530,6 +7595,7 @@ class ProfileApiTests(unittest.TestCase):
             21: ["/usr/bin/python3", "/usr/local/bin/vllm", "serve", "nvidia/Nemotron", "--port", "8010", "--served-model-name", "nemotron"],
             22: ["VLLM::EngineCore"],
             23: ["python3", "-m", "sglang.launch_server", "--model-path", "Qwen/Qwen3", "--port", "30000"],
+            24: ["/home/nvidia/ragkit/.venv/bin/python", "-m", "uvicorn", "ragkit.api.app:app", "--host", "127.0.0.1", "--port", "8077"],
             30: ["/home/u/venv/bin/python", "/home/u/cua-s1/policy/server.py"],
             31: ["python3", "-m", "torch.distributed.run"],
         }
@@ -7555,7 +7621,7 @@ class ProfileApiTests(unittest.TestCase):
 
         gib = 1024**3
         with (
-            patch("backend.main.psutil.process_iter", return_value=[FakeProcess(pid) for pid in (20, 21, 22, 23)]),
+            patch("backend.main.psutil.process_iter", return_value=[FakeProcess(pid) for pid in (20, 21, 22, 23, 24)]),
             patch("backend.main.psutil.Process", side_effect=FakeProcess),
             patch("backend.main.process_rss_parts", return_value=(0, 0, 2 * gib)),
             patch("backend.main.process_device_rss", return_value=0),
@@ -7567,6 +7633,7 @@ class ProfileApiTests(unittest.TestCase):
         self.assertNotIn(22, by_pid)
         self.assertEqual((by_pid[21]["kind"], by_pid[21]["alias"], by_pid[21]["port"], by_pid[21]["bytes"]), ("vllm", "nemotron", 8010, 4 * gib))
         self.assertEqual((by_pid[23]["kind"], by_pid[23]["alias"], by_pid[23]["port"]), ("sglang", "Qwen/Qwen3", 30000))
+        self.assertEqual((by_pid[24]["kind"], by_pid[24]["name"]), ("ragkit", "RAGKit"))
         self.assertEqual((by_pid[30]["kind"], by_pid[30]["name"]), ("cuda", "cua-s1"))
         self.assertEqual(by_pid[31]["name"], "torch")
         self.assertEqual(main_module.engine_served_model(["vllm", "serve", "org/model", "--port", "1"]), "org/model")

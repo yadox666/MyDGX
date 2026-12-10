@@ -300,11 +300,13 @@
 "Ese archivo es una clave privada SSH, no un certificado. Elígelo en SSH › Clave privada y deja vacío el certificado CA." = "That file is an SSH private key, not a certificate. Choose it under SSH › Private key and leave the CA certificate empty.";
 "Ese archivo no es una clave SSH privada. Elige, por ejemplo, ~/.ssh/id_ed25519." = "That file isn’t a private SSH key. Choose one such as ~/.ssh/id_ed25519.";
 "Ese equipo está desactivado. Actívalo en Preferencias para usarlo." = "That device is disabled. Enable it in Preferences to use it.";
+"Espera de reinicio cancelada" = "Reboot wait cancelled";
 "Espera a que termine la operación en curso para abrir %@" = "Wait for the current operation to finish to open %@";
 "Esperando a que %@ vuelva a responder." = "Waiting for %@ to respond again.";
 "Esperando confirmación de %@." = "Waiting for confirmation from %@.";
 "Esperando para reconectar…" = "Waiting to reconnect…";
 "Esperando red para reconectar…" = "Waiting for network to reconnect…";
+"Esperando servicios · intento %lld/%lld" = "Waiting for services · attempt %lld/%lld";
 "Esperando red · intento %lld/%lld" = "Waiting for network · attempt %lld/%lld";
 "Este perfil será el predeterminado para el próximo arranque. " = "This profile will be the default on next boot. ";
 "Este Spark ya estaba en MyDGX como «%@». Se actualizará ese perfil en vez de crear otro." = "This Spark is already in MyDGX as “%@.” That profile will be updated instead of creating a new one.";

@@ -300,11 +300,13 @@
 "Ese archivo es una clave privada SSH, no un certificado. Elígelo en SSH › Clave privada y deja vacío el certificado CA." = "Ese archivo es una clave privada SSH, no un certificado. Elígelo en SSH › Clave privada y deja vacío el certificado CA.";
 "Ese archivo no es una clave SSH privada. Elige, por ejemplo, ~/.ssh/id_ed25519." = "Ese archivo no es una clave SSH privada. Elige, por ejemplo, ~/.ssh/id_ed25519.";
 "Ese equipo está desactivado. Actívalo en Preferencias para usarlo." = "Ese equipo está desactivado. Actívalo en Preferencias para usarlo.";
+"Espera de reinicio cancelada" = "Espera de reinicio cancelada";
 "Espera a que termine la operación en curso para abrir %@" = "Espera a que termine la operación en curso para abrir %@";
 "Esperando a que %@ vuelva a responder." = "Esperando a que %@ vuelva a responder.";
 "Esperando confirmación de %@." = "Esperando confirmación de %@.";
 "Esperando para reconectar…" = "Esperando para reconectar…";
 "Esperando red para reconectar…" = "Esperando red para reconectar…";
+"Esperando servicios · intento %lld/%lld" = "Esperando servicios · intento %lld/%lld";
 "Esperando red · intento %lld/%lld" = "Esperando red · intento %lld/%lld";
 "Este perfil será el predeterminado para el próximo arranque. " = "Este perfil será el predeterminado para el próximo arranque. ";
 "Este Spark ya estaba en MyDGX como «%@». Se actualizará ese perfil en vez de crear otro." = "Este Spark ya estaba en MyDGX como «%@». Se actualizará ese perfil en vez de crear otro.";

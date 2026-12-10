@@ -258,6 +258,7 @@
 "Ese archivo no es una clave SSH privada. Elige, por ejemplo, ~/.ssh/id_ed25519.": "That file isn’t a private SSH key. Choose one such as ~/.ssh/id_ed25519.",
 "Ese equipo está desactivado. Actívalo en Preferencias para usarlo.": "That device is disabled. Enable it in Preferences to use it.",
 "Espera a que termine la operación en curso para abrir %s": "Wait for the current operation to finish to open %s",
+"Espera de reinicio cancelada": "Reboot wait cancelled",
 "Esperando a que %s vuelva a responder.": "Waiting for %s to respond again.",
 "Esperando confirmación de %s.": "Waiting for confirmation from %s.",
 "Esperando red para reconectar…": "Waiting for network to reconnect…",

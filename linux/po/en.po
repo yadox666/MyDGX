@@ -786,6 +786,9 @@ msgstr "Tunnel stopped"
 msgid "Ese equipo está desactivado. Actívalo en Preferencias para usarlo."
 msgstr "That device is disabled. Enable it in Preferences to use it."
 
+msgid "Espera de reinicio cancelada"
+msgstr "Reboot wait cancelled"
+
 msgid "Actualizando…"
 msgstr "Refreshing…"
 

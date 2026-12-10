@@ -7521,6 +7521,8 @@ async def launch_profile_model(
         if model["engine"] == "privacy-filter":
             await launch_privacy_filter(profile, model, context, model_id)
             return
+        if service_id := managed_resident_service_id(model):
+            await ensure_profile_resident_service(service_id)
         if not await external_endpoint_reachable(model, timeout=5):
             raise ExternalRuntimeUnavailable(
                 f"El endpoint de {model['name']} no está disponible"
@@ -7657,6 +7659,7 @@ async def start_profile_process(
     profiles = [*current_profiles, profile]
     plan = await admitted_runtime_plan(profiles)
     models = [model for model in profile_models(profile) if model.get("enabled", True)]
+    await ensure_profile_resident_services(models)
     previous_mapping: dict[str, str] | None = None
     if profile["id"] in _runtime_profile_models:
         existing = _runtime_profile_models[profile["id"]]
@@ -7957,6 +7960,40 @@ def close_jobs_interrupted_by_restart() -> None:
         db.update_job(stale["id"], "failed", 0, "Vídeo interrumpido al reiniciar MyDGX; vuelve a lanzarlo")
 
 
+def close_component_installs_interrupted_by_restart() -> None:
+    """Component installs are detached; if the pin already matches after a restart, count as success."""
+    for stale in db.rows(
+        """
+        SELECT id,target FROM jobs
+        WHERE kind='component.install' AND status IN ('queued','running')
+        """
+    ):
+        component_id = str(stale.get("target") or "")
+        recovered = False
+        if component_id in COMPONENT_CATALOG:
+            try:
+                installed, _, _, current = component_versions(component_id, component_pins())
+                recovered = bool(installed and current is True)
+            except Exception:
+                recovered = False
+        if recovered:
+            name = COMPONENT_CATALOG[component_id]["name"]
+            db.update_job(
+                stale["id"],
+                "completed",
+                100,
+                f"{name} instalado y al día (recuperado tras reinicio)",
+            )
+            db.audit("component.install", component_id, True, "recovered-after-restart")
+        else:
+            db.update_job(
+                stale["id"],
+                "failed",
+                0,
+                "Instalación interrumpida al reiniciar MyDGX; vuelve a lanzarla",
+            )
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.initialize()
@@ -8008,10 +8045,7 @@ async def lifespan(_: FastAPI):
             0,
             "Suite interrumpida; MyDGX restaurará los perfiles guardados",
         )
-    for stale in db.rows(
-        "SELECT id FROM jobs WHERE kind='component.install' AND status IN ('queued','running')"
-    ):
-        db.update_job(stale["id"], "failed", 0, "Instalación interrumpida al reiniciar MyDGX; vuelve a lanzarla")
+    close_component_installs_interrupted_by_restart()
     db.log(
         "info",
         "application",
@@ -12843,13 +12877,19 @@ async def release_comfyui_memory() -> dict[str, Any]:
 
 def comfyui_models_report(kind: str) -> dict[str, Any]:
     catalog = comfyui_model_catalog(kind)
-    active = selected_comfyui_model_choice(kind)
+    preferred = preferred_comfyui_model_ids(kind)
+    actives = selected_comfyui_model_choices(kind)
+    active = actives[0]
+    active_ids = [choice["id"] for choice in actives]
     managed = comfyui_managed_alias(kind)
     return {
         "enabled": managed_comfyui_enabled(),
         "default": catalog["default"],
-        "selected": preference_value(COMFYUI_MODEL_KINDS[kind][1]) or catalog["default"],
+        # Primary preferred id (may be incomplete). Keep `selected` singular for older clients.
+        "selected": preferred[0] if preferred else catalog["default"],
+        "selected_ids": preferred,
         "active": active["id"],
+        "active_ids": active_ids,
         "alias": managed,
         "models": [
             {
@@ -12873,6 +12913,8 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
                     comfyui_choice_accepts_reference(choice)
                     or (kind == "image" and bool(choice.get("image_workflow")))
                 ),
+                "in_use": choice["id"] in active_ids,
+                "primary": choice["id"] == active["id"],
             }
             for choice in catalog["models"]
             for installed in [comfyui_model_choice_installed(kind, choice)]
@@ -12890,6 +12932,8 @@ def comfyui_image_models_report() -> dict[str, Any]:
 
 class ComfyUIImageModelPayload(BaseModel):
     id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
+    # None = replace the whole set with this id (legacy clients). True/False = add or remove in multi-default mode.
+    enabled: bool | None = None
 
 
 COMFYUI_KIND_NOT_FOUND = {
@@ -12898,21 +12942,40 @@ COMFYUI_KIND_NOT_FOUND = {
 }
 
 
-async def set_comfyui_model(kind: str, choice_id: str) -> dict[str, Any]:
+async def set_comfyui_model(kind: str, choice_id: str, enabled: bool | None = None) -> dict[str, Any]:
     choice = comfyui_model_choice(kind, choice_id)
     if not choice:
         raise HTTPException(status_code=404, detail=COMFYUI_KIND_NOT_FOUND[kind])
     if not await asyncio.to_thread(comfyui_model_choice_installed, kind, choice):
         raise HTTPException(status_code=409, detail="Descarga el modelo antes de elegirlo")
-    previous = selected_comfyui_model_choice(kind)["id"]
-    save_preference(COMFYUI_MODEL_KINDS[kind][1], choice["id"])
-    if previous != choice["id"]:
-        # The previous model would otherwise stay resident in unified memory until ComfyUI needs the space.
+    _, key, _, _, _ = COMFYUI_MODEL_KINDS[kind]
+    previous_ids = preferred_comfyui_model_ids(kind)
+    previous_primary = selected_comfyui_model_choice(kind)["id"]
+    if enabled is False:
+        if choice_id not in previous_ids:
+            return await comfyui_models_report_with_memory(kind)
+        remaining = [item for item in previous_ids if item != choice_id]
+        installed_remaining = [
+            item for item in remaining
+            if (candidate := comfyui_model_choice(kind, item))
+            and comfyui_model_choice_installed(kind, candidate)
+        ]
+        if not installed_remaining:
+            raise HTTPException(status_code=409, detail="Debe quedar al menos un modelo en uso")
+        new_ids = remaining
+    elif enabled is True:
+        new_ids = [choice_id, *[item for item in previous_ids if item != choice_id]]
+    else:
+        new_ids = [choice_id]
+    save_preference(key, format_comfyui_selected_ids(new_ids))
+    primary = selected_comfyui_model_choice(kind)["id"]
+    if previous_ids != new_ids or previous_primary != primary:
+        # Residents from a deselected recipe would otherwise stay until ComfyUI needs the space.
         await release_comfyui_models()
         # Pending until the preload completes, so the watcher retries it if memory is short now.
         save_preference(COMFYUI_PRELOAD_KEY, "")
         schedule_comfyui_preload(f"cambio de modelo de {COMFYUI_PRELOAD_KIND_NAMES[kind]}")
-    db.audit(f"comfyui.{kind}_model", choice["id"], True, previous)
+    db.audit(f"comfyui.{kind}_model", format_comfyui_selected_ids(new_ids), True, format_comfyui_selected_ids(previous_ids))
     return await comfyui_models_report_with_memory(kind)
 
 
@@ -12953,12 +13016,11 @@ async def comfyui_models_report_with_memory(kind: str) -> dict[str, Any]:
     return report
 
 
-async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
-    """Run the active model once on a tiny graph so ComfyUI keeps its weights in memory.
+async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str, bool]:
+    """Run one preferred model once on a tiny graph so ComfyUI keeps its weights in memory.
 
     Returns the outcome and whether it is worth trying again later (only when memory is short).
     """
-    choice = await asyncio.to_thread(selected_comfyui_model_choice, kind)
     name = str(choice.get("name") or choice["id"])
     if not await asyncio.to_thread(comfyui_model_choice_installed, kind, choice):
         return f"{name}: no está descargado", False
@@ -12972,7 +13034,8 @@ async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
             f"{name}: en espera, necesita ~{required / 1024**3:.0f} GiB libres "
             f"y hay {available / 1024**3:.0f} GiB; se precargará cuando haya sitio o al generar"
         ), True
-    model = managed_comfyui_model(COMFYUI_MODEL_KINDS[kind][2])
+    alias = comfyui_choice_tool_alias(kind, str(choice["id"]))
+    model = managed_comfyui_choice_model(kind, choice, alias=alias)
     task, inputs = COMFYUI_PRELOAD_INPUTS[kind]
     await execute_managed_comfyui(
         task, "MyDGX warm-up", COMFYUI_PRELOAD_TIMEOUT_SECONDS,
@@ -12982,11 +13045,23 @@ async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
     return f"{name}: cargado en memoria", False
 
 
+async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
+    """Preload every preferred installed choice for this kind; retry if any still waits for memory."""
+    choices = await asyncio.to_thread(selected_comfyui_model_choices, kind)
+    notes: list[str] = []
+    retry_any = False
+    for choice in choices:
+        result, retry = await preload_comfyui_choice(kind, choice)
+        notes.append(result)
+        retry_any = retry_any or retry
+    return "; ".join(notes) or "sin modelos", retry_any
+
+
 _comfyui_preload_waiting: set[str] = set()
 
 
 async def preload_comfyui_defaults(reason: str) -> bool:
-    """Preload the active image and video models; False while one still waits for memory."""
+    """Preload preferred image and video models; False while one still waits for memory."""
     global _comfyui_preload_lock
     _comfyui_preload_lock = _comfyui_preload_lock or asyncio.Lock()
     settled = True
@@ -13089,7 +13164,7 @@ async def get_comfyui_image_models() -> dict[str, Any]:
 
 @app.put("/api/comfyui/image-model", dependencies=secure)
 async def set_comfyui_image_model(payload: ComfyUIImageModelPayload) -> dict[str, Any]:
-    return await set_comfyui_model("image", payload.id)
+    return await set_comfyui_model("image", payload.id, payload.enabled)
 
 
 @app.post("/api/comfyui/image-models/{choice_id}/download", dependencies=secure)
@@ -13104,7 +13179,7 @@ async def get_comfyui_video_models() -> dict[str, Any]:
 
 @app.put("/api/comfyui/video-model", dependencies=secure)
 async def set_comfyui_video_model(payload: ComfyUIImageModelPayload) -> dict[str, Any]:
-    return await set_comfyui_model("video", payload.id)
+    return await set_comfyui_model("video", payload.id, payload.enabled)
 
 
 @app.post("/api/comfyui/video-models/{choice_id}/download", dependencies=secure)
@@ -13292,8 +13367,8 @@ def add_comfyui_user_model(kind: str, payload: ComfyUIUserModelPayload, backgrou
 
 
 async def remove_comfyui_user_model(kind: str, choice_id: str) -> dict[str, Any]:
-    if selected_comfyui_model_choice(kind)["id"] == choice_id:
-        raise HTTPException(status_code=409, detail="Elige otro modelo antes de quitar el que está en uso")
+    if choice_id in {item["id"] for item in selected_comfyui_model_choices(kind)}:
+        raise HTTPException(status_code=409, detail="Quita el modelo de los predeterminados antes de eliminarlo")
     choice = comfyui_model_choice(kind, choice_id)
     with _comfyui_user_models_lock:
         entries = comfyui_user_models(kind)
@@ -13302,8 +13377,9 @@ async def remove_comfyui_user_model(kind: str, choice_id: str) -> dict[str, Any]
             raise HTTPException(status_code=404, detail="Solo se pueden quitar los modelos añadidos desde Hugging Face")
         save_preference(COMFYUI_USER_MODELS_KEY.format(kind=kind), json.dumps([item for item in entries if item["id"] != choice_id], ensure_ascii=False))
     _, key, _, _, _ = COMFYUI_MODEL_KINDS[kind]
-    if preference_value(key) == choice_id:
-        save_preference(key, "")
+    preferred = preferred_comfyui_model_ids(kind)
+    if choice_id in preferred:
+        save_preference(key, format_comfyui_selected_ids([item for item in preferred if item != choice_id]))
     weights = comfyui_diffusion_file(choice) if choice else None
     still_used = weights and any(
         Path(str(item.get("filename") or "")).name == Path(str(weights["filename"])).name
@@ -19834,15 +19910,16 @@ def comfyui_uncensored_repos() -> set[str]:
 
 
 def comfyui_default_repos() -> dict[str, str]:
-    """Repository holding the diffusion model of the active image and video choices, by kind."""
+    """Repositories holding diffusion models of preferred image and video choices, by kind."""
     repos: dict[str, str] = {}
     if not managed_comfyui_enabled():
         return repos
     for kind in COMFYUI_PRELOAD_KIND_NAMES:
-        files = selected_comfyui_model_choice(kind).get("files") or []
-        main = next((item for item in files if item.get("folder") == "diffusion_models"), files[0] if files else None)
-        if main and (repo := str(main.get("repo") or "").casefold()):
-            repos.setdefault(repo, kind)
+        for choice in selected_comfyui_model_choices(kind):
+            files = choice.get("files") or []
+            main = next((item for item in files if item.get("folder") == "diffusion_models"), files[0] if files else None)
+            if main and (repo := str(main.get("repo") or "").casefold()):
+                repos.setdefault(repo, kind)
     return repos
 
 
@@ -19865,15 +19942,51 @@ def comfyui_model_choice_installed(kind: str, choice: dict[str, Any]) -> bool:
     return not comfyui_missing_files({"comfyui": {"files": choice.get("files") or []}})
 
 
-def selected_comfyui_model_choice(kind: str) -> dict[str, Any]:
-    """The saved choice, else the catalog default; an incomplete download falls back to the legacy model."""
-    _, key, _, legacy, _ = COMFYUI_MODEL_KINDS[kind]
+def parse_comfyui_selected_ids(raw: str) -> list[str]:
+    """Preference value: one id, or several separated by commas (first is primary for comfyui-image/video)."""
+    parts = [part.strip() for part in str(raw or "").replace(";", ",").split(",") if part.strip()]
+    return list(dict.fromkeys(
+        part for part in parts if re.fullmatch(r"[A-Za-z0-9._-]+", part)
+    ))
+
+
+def format_comfyui_selected_ids(ids: list[str]) -> str:
+    return ",".join(dict.fromkeys(str(item) for item in ids if item))
+
+
+def preferred_comfyui_model_ids(kind: str) -> list[str]:
+    """Saved preferred ids in order (primary first); unknown ids are dropped."""
+    _, key, _, _, _ = COMFYUI_MODEL_KINDS[kind]
     catalog = comfyui_model_catalog(kind)
-    for choice_id in (preference_value(key), catalog["default"]):
-        choice = comfyui_model_choice(kind, str(choice_id or ""))
-        if choice and comfyui_model_choice_installed(kind, choice):
-            return choice
-    return comfyui_model_choice(kind, legacy) or {"id": legacy, "workflow": ""}
+    known = {str(item["id"]) for item in catalog["models"]}
+    preferred = [item for item in parse_comfyui_selected_ids(preference_value(key) or "") if item in known]
+    if preferred:
+        return preferred
+    default = str(catalog["default"])
+    return [default] if default in known else ([next(iter(known))] if known else [])
+
+
+def selected_comfyui_model_choices(kind: str) -> list[dict[str, Any]]:
+    """Installed preferred choices, primary first; falls back to the legacy model if none are ready."""
+    choices = [
+        choice
+        for choice_id in preferred_comfyui_model_ids(kind)
+        if (choice := comfyui_model_choice(kind, choice_id))
+        and comfyui_model_choice_installed(kind, choice)
+    ]
+    if choices:
+        return choices
+    catalog = comfyui_model_catalog(kind)
+    default = comfyui_model_choice(kind, str(catalog["default"]))
+    if default and comfyui_model_choice_installed(kind, default):
+        return [default]
+    _, _, _, legacy, _ = COMFYUI_MODEL_KINDS[kind]
+    return [comfyui_model_choice(kind, legacy) or {"id": legacy, "workflow": ""}]
+
+
+def selected_comfyui_model_choice(kind: str) -> dict[str, Any]:
+    """Primary preferred installed choice (first of the multi-default set)."""
+    return selected_comfyui_model_choices(kind)[0]
 
 
 def comfyui_image_catalog() -> dict[str, Any]:
@@ -19923,6 +20036,9 @@ def managed_comfyui_choice_model(kind: str, choice: dict[str, Any], *, alias: st
             "image_workflow": image_workflow,
             "files": choice.get("files") or [],
         }
+        prefix = str(choice.get("prompt_prefix") or "").strip()
+        if prefix:
+            model["comfyui"]["prompt_prefix"] = prefix
         if image_workflow:
             model["input_modalities"] = ["text", "image"]
     return model
@@ -20139,6 +20255,19 @@ def load_comfyui_spec_workflow(filename: str, *, image: bool = False) -> dict[st
     return workflow
 
 
+def apply_comfyui_prompt_prefix(prompt: str, prefix: Any) -> str:
+    """Prepend a recipe trigger (for example moss_xvstyle) unless the user already wrote it."""
+    trigger = str(prefix or "").strip()
+    text = str(prompt or "").strip()
+    if not trigger:
+        return text
+    if not text:
+        return trigger
+    if text.casefold().startswith(trigger.casefold()):
+        return text
+    return f"{trigger} {text}"
+
+
 def apply_comfyui_spec_inputs(
     workflow: dict[str, Any],
     task: str,
@@ -20154,6 +20283,11 @@ def apply_comfyui_spec_inputs(
     node = comfyui_titled_nodes(workflow, "prompt")[0]
     node["inputs"]["text" if "text" in node["inputs"] else "prompt"] = prompt or "A detailed image"
     seed_value = int(seed) if seed is not None else int.from_bytes(os.urandom(6), "big")
+    if "seed" in node["inputs"]:
+        node["inputs"]["seed"] = seed_value
+    for key, value in (("width", width), ("height", height)):
+        if value is not None and key in node["inputs"]:
+            node["inputs"][key] = int(value)
     for node in comfyui_titled_nodes(workflow, "seed"):
         for key in ("seed", "noise_seed"):
             if key in node["inputs"]:
@@ -20329,7 +20463,7 @@ def comfyui_workflow(
         except ValueError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         workflow = apply_comfyui_spec_inputs(
-            workflow, task, prompt,
+            workflow, task, apply_comfyui_prompt_prefix(prompt, spec.get("prompt_prefix")),
             seed=seed, width=width, height=height, steps=steps, frames=frames,
             persist_output=persist_output,
         )
@@ -28040,6 +28174,104 @@ def benchmark_required_engine(payload: dict[str, Any]) -> str:
     return ""
 
 
+def managed_resident_service_id(model: dict[str, Any]) -> str:
+    """Optional MyDGX unit that already serves this external profile model (Whisper, TTS, ComfyUI)."""
+    service = benchmark_required_engine(model)
+    if service in BENCHMARK_PARKABLE_ENGINES:
+        return service
+    endpoint = urlparse(str(model.get("endpoint_url") or ""))
+    if not endpoint.hostname:
+        return ""
+    for service_id, setting in RESIDENT_SERVICE_URLS.items():
+        managed = urlparse(str(getattr(settings, setting)))
+        if (endpoint.hostname, endpoint.port or None) == (managed.hostname, managed.port or None):
+            return service_id
+    return ""
+
+
+PROFILE_RESIDENT_WAIT_SECONDS = 90
+
+
+async def clear_memory_mode_stopped(service_id: str) -> None:
+    """A profile that needs the unit overrides memory-mode parking until the user stops it again."""
+    async with _memory_mode_lock:
+        state = memory_mode_state()
+        if service_id not in state["stopped"]:
+            return
+        stopped = [item for item in state["stopped"] if item != service_id]
+        await asyncio.to_thread(save_memory_mode_state, stopped, state["profiles"])
+        db.log(
+            "info",
+            "runtime",
+            "memory_mode.service.unparked",
+            f"{OPTIONAL_SERVICES[service_id]['name']}: reactivado porque un perfil lo necesita",
+            entity_type="service",
+            entity_id=service_id,
+        )
+
+
+async def ensure_profile_resident_service(service_id: str) -> None:
+    """Start (and enable) Whisper/TTS/ComfyUI when a loaded profile depends on them."""
+    if service_id not in BENCHMARK_PARKABLE_ENGINES:
+        return
+    if not await asyncio.to_thread(optional_service_installed, service_id):
+        return
+    await clear_memory_mode_stopped(service_id)
+    if await asyncio.to_thread(optional_service_active, service_id):
+        if service_id != "docling" and not await asyncio.to_thread(optional_service_enabled, service_id):
+            unit = OPTIONAL_SERVICES[service_id]["unit"]
+            await asyncio.to_thread(run_command, ["sudo", "-n", "systemctl", "enable", unit], 30)
+        return
+    try:
+        if service_id in {"whisper", "comfyui"}:
+            # start.sh enables the unit so reboot + profile restore keep ASR/image available.
+            result = await asyncio.to_thread(
+                run_command, [str(ROOT / "start.sh"), "engine", service_id, "start"], 240,
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()[:500]
+                raise ExternalRuntimeUnavailable(
+                    f"No se pudo arrancar {OPTIONAL_SERVICES[service_id]['name']}"
+                    + (f": {detail}" if detail else "")
+                )
+        else:
+            await set_optional_service(service_id, "start")
+    except HTTPException as exc:
+        raise ExternalRuntimeUnavailable(str(exc.detail) or f"No se pudo arrancar {service_id}") from exc
+    if service_id != "docling" and not await asyncio.to_thread(optional_service_enabled, service_id):
+        unit = OPTIONAL_SERVICES[service_id]["unit"]
+        await asyncio.to_thread(run_command, ["sudo", "-n", "systemctl", "enable", unit], 30)
+
+
+async def ensure_profile_resident_services(models: list[dict[str, Any]]) -> None:
+    needed = list(dict.fromkeys(
+        service_id
+        for model in models
+        if (service_id := managed_resident_service_id(model))
+    ))
+    for service_id in needed:
+        await ensure_profile_resident_service(service_id)
+    pending = [
+        model for model in models
+        if managed_resident_service_id(model)
+        and not await external_endpoint_reachable(model, timeout=2)
+    ]
+    if not pending:
+        return
+    deadline = time.monotonic() + PROFILE_RESIDENT_WAIT_SECONDS
+    while pending and time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        pending = [
+            model for model in pending
+            if not await external_endpoint_reachable(model, timeout=2)
+        ]
+    if pending:
+        names = ", ".join(str(model.get("name") or model.get("id") or "modelo") for model in pending)
+        raise ExternalRuntimeUnavailable(
+            f"El endpoint de {names} no está disponible tras arrancar su servicio"
+        )
+
+
 async def snapshot_parkable_engines() -> dict[str, dict[str, bool]]:
     def capture() -> dict[str, dict[str, bool]]:
         captured: dict[str, dict[str, bool]] = {}
@@ -34940,6 +35172,8 @@ async def run_component_install(job_id: str, component_id: str) -> None:
     try:
         db.update_job(job_id, "running", 2, f"Preparando {name}")
         with log_path.open("wb", buffering=0) as log:
+            # Detach from MyDGX so a brief API/systemd restart (OOM flap, deploy) does not
+            # SIGKILL a multi-GB ComfyUI/venv install mid-run. Startup reconciles the job.
             process = await asyncio.create_subprocess_exec(
                 "bash", str(COMPONENT_INSTALL_SCRIPT), component_id,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -34947,7 +35181,7 @@ async def run_component_install(job_id: str, component_id: str) -> None:
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=ROOT,
                 env=privacy_filter_env(MYDGX_LANGUAGE="es", MYDGX_FORCE_INSTALL="0"),
-                preexec_fn=_die_with_parent(os.getpid()),
+                start_new_session=True,
             )
 
             async def follow() -> None:
@@ -34994,6 +35228,32 @@ class RepairRequest(BaseModel):
 
 class LlamaCppUpdateRequest(BaseModel):
     confirm: Literal["ACTUALIZAR LLAMA"]
+
+
+class ComfyUIUpdateRequest(BaseModel):
+    confirm: Literal["ACTUALIZAR COMFYUI"]
+
+
+def comfyui_engine_status() -> dict[str, Any]:
+    """Installed ComfyUI pin vs catalog target; Sistema uses this like llama.cpp."""
+    pins = component_pins()
+    installed, version, pinned, current = component_versions("comfyui", pins)
+    requirements = component_requirements()
+    unmet = [need for need in COMPONENT_CATALOG["comfyui"]["needs"] if not requirements[need]]
+    if requirements["systemd"] and not requirements["helper"]:
+        unmet.append("helper")
+    update_available = bool(installed and current is False) or (not installed and bool(pinned))
+    return {
+        "installed": installed,
+        "installed_ref": version,
+        "target_ref": pinned,
+        "target_label": "v0.48.0" if pinned.startswith("96489a7") else pinned[:12],
+        "up_to_date": bool(installed and current is True),
+        "update_available": update_available,
+        "update_allowed": not unmet,
+        "unmet": unmet,
+        "status": "missing" if not installed else ("outdated" if current is False else "installed"),
+    }
 
 
 async def run_llama_cpp_update(job_id: str) -> None:
@@ -35215,6 +35475,35 @@ async def update_llama_cpp(payload: LlamaCppUpdateRequest, background: Backgroun
     job_id = db.create_job("system.llama_update", LLAMA_CPP_TARGET_REF)
     db.audit("system.llama_update.requested", LLAMA_CPP_TARGET_REF, True)
     background.add_task(run_llama_cpp_update, job_id)
+    return {"job_id": job_id}
+
+
+@app.get("/api/system/comfyui", dependencies=secure)
+async def get_comfyui_engine_status() -> dict[str, Any]:
+    return await asyncio.to_thread(comfyui_engine_status)
+
+
+@app.post("/api/system/comfyui/update", dependencies=secure)
+async def update_comfyui_engine(payload: ComfyUIUpdateRequest, background: BackgroundTasks) -> dict[str, str]:
+    """Same installer as Sistema → Componentes, exposed next to llama.cpp for discoverability."""
+    status = await asyncio.to_thread(comfyui_engine_status)
+    if status["unmet"]:
+        raise HTTPException(status_code=409, detail=f"Faltan requisitos: {', '.join(status['unmet'])}")
+    if not status["update_available"] and status["installed"]:
+        raise HTTPException(status_code=409, detail="ComfyUI ya está en la revisión pinneada")
+    busy = db.rows(
+        """
+        SELECT id FROM jobs
+        WHERE kind IN ('component.install','system.update','system.repair','system.llama_update','system.firmware')
+          AND status IN ('queued','running')
+        LIMIT 1
+        """
+    )
+    if busy:
+        raise HTTPException(status_code=409, detail="Ya hay una instalación o un mantenimiento en curso")
+    job_id = db.create_job("component.install", "comfyui")
+    db.audit("component.install.requested", "comfyui", True)
+    background.add_task(run_component_install, job_id, "comfyui")
     return {"job_id": job_id}
 
 

@@ -154,6 +154,96 @@
       ]
     },
     {
+      "id": "moss-image-uncensored",
+      "name": "MOSS-Image NSFW Uncensored",
+      "workflow": "moss-image-uncensored-api.json",
+      "family": ["moss-image", "moss_image"],
+      "license": "Apache-2.0",
+      "uncensored": true,
+      "prompt_prefix": "moss_xvstyle",
+      "size_gb": 13.1,
+      "seconds": 35,
+      "description": {
+        "es": "MOSS-Image SFT con el LoRA axiomofmind para retrato fotográfico adulto. Añade solo el LoRA (~71 MiB) si ya tienes MOSS-Image. Trigger automático moss_xvstyle · 30 pasos · CFG 3. Solo adultos.",
+        "en": "MOSS-Image SFT plus axiomofmind's adult photographic LoRA. Downloads only the LoRA (~71 MiB) if MOSS-Image is already installed. Auto trigger moss_xvstyle · 30 steps · CFG 3. Adults only."
+      },
+      "files": [
+        {
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "filename": "diffusion_models/moss_image_sft_int8_convrot.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"
+        },
+        {
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "filename": "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+          "folder": "text_encoders",
+          "sha256": "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c"
+        },
+        {
+          "repo": "Comfy-Org/MOSS-Image",
+          "revision": "2929efe3cdd506c0a430bcfca70a9a8d805cc095",
+          "filename": "vae/flux2-vae_small.safetensors",
+          "folder": "vae",
+          "sha256": "d8d52ba036475f5fb07c8b435e176d3d97ebfa82f0d1a1c317f9cc1e25bd013b"
+        },
+        {
+          "repo": "axiomofmind/Moss-image-nsfw-uncensored-lora",
+          "revision": "5f24e258ebb2a7d8aa77ee4940504dd57b54d5b9",
+          "filename": "MOSS-Image-NSFW-Uncensored-LoRA-ComfyUI.safetensors",
+          "folder": "loras",
+          "sha256": "4480e3154fd663d5ee6daa86ac59d0fd211ce495b9dfeedfb914c38f777f3a0b"
+        }
+      ]
+    },
+    {
+      "id": "ideogram-4.6",
+      "name": "Ideogram 4.6",
+      "workflow": "ideogram-4.6-api.json",
+      "image_workflow": "ideogram-4.6-edit-api.json",
+      "family": ["ideogram", "ideogram-4", "ideogram4"],
+      "license": "Ideogram 4.6 Non-Commercial",
+      "gated": true,
+      "size_gb": 18.7,
+      "seconds": 20,
+      "description": {
+        "es": "Tipografía y maquetas (carteles, packaging). Magic Prompt + 12 pasos; con foto adjunta edita y aplica snapback. Requiere ComfyUI ≥0.48.0. Repo gated: acepta la licencia en Hugging Face y configura HF_TOKEN. Solo no comercial.",
+        "en": "Typography and layouts (posters, packaging). Magic Prompt + 12 steps; with an attached photo it edits and snapbacks. Needs ComfyUI ≥0.48.0. Gated repo: accept the license on Hugging Face and set HF_TOKEN. Non-commercial only."
+      },
+      "files": [
+        {
+          "repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+          "revision": "d93b2476272e07ca999f8931ed950b7d8691c2ac",
+          "filename": "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+          "folder": "diffusion_models",
+          "sha256": ""
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "filename": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+          "folder": "text_encoders",
+          "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f"
+        },
+        {
+          "repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+          "revision": "d93b2476272e07ca999f8931ed950b7d8691c2ac",
+          "filename": "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+          "folder": "loras",
+          "sha256": ""
+        },
+        {
+          "repo": "Comfy-Org/flux2-dev",
+          "revision": "9630c1b4b6e690497ae0c19bb6b1b35d4ebedcb7",
+          "filename": "split_files/vae/flux2-vae.safetensors",
+          "folder": "vae",
+          "sha256": "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5"
+        }
+      ]
+    },
+    {
       "id": "flux3-klein",
       "name": "FLUX 3 Image Klein",
       "workflow": "flux3-klein-api.json",

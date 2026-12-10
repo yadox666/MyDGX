@@ -30,7 +30,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
@@ -1469,7 +1469,7 @@ def _tar_members(blob: bytes, subpath: str) -> list[tuple[str, bytes]]:
     return members
 
 
-def import_url(url: str, fetch: Callable[[str], bytes] | None = None) -> list[str]:
+def import_url(url: str, fetch: Callable[[str], bytes] | None = None) -> dict[str, Any]:
     fetch = fetch or fetch_public_bytes
     clean = assert_public_https(url.split("?", 1)[0])
     parsed = urlsplit(clean)
@@ -1505,6 +1505,128 @@ def import_url(url: str, fetch: Callable[[str], bytes] | None = None) -> list[st
         label = _pretty_name(folder) or "Importación"
         return _add_skills([skill], collection={"label": label, "repository": "", "author": skill.get("author", "")})
     raise SkillError("La URL tiene que ser un repositorio de GitHub, un ZIP o un SKILL.md")
+
+
+SKILLS_SH = "https://skills.sh"
+GITHUB_SOURCE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+MARKETPLACE_SKILL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+MARKETPLACE_PATH_CANDIDATES = (
+    "skills/{skill}",
+    "{skill}",
+    ".agents/skills/{skill}",
+    ".claude/skills/{skill}",
+    "packages/{skill}",
+)
+
+
+def _marketplace_already_installed(source: str, skill_id: str) -> bool:
+    repo = f"https://github.com/{source}".casefold().rstrip("/")
+    needle = skill_id.casefold()
+    for skill in _load()["skills"]:
+        source_url = str(skill.get("source_url") or "").casefold()
+        repository = str(skill.get("repository") or "").casefold().rstrip("/")
+        sid = str(skill.get("id") or "").casefold()
+        if repository != repo and repo not in source_url:
+            continue
+        if needle == sid or f"/{needle}/" in f"/{source_url}/" or source_url.rstrip("/").endswith(f"/{needle}"):
+            return True
+    return False
+
+
+def search_skills_marketplace(query: str, *, owner: str = "", limit: int = 20) -> dict[str, Any]:
+    """Search the public skills.sh directory (same endpoint as `npx skills find`)."""
+    q = str(query or "").strip()
+    if len(q) < 2:
+        raise SkillError("Escribe al menos dos caracteres para buscar en skills.sh")
+    owner = str(owner or "").strip()
+    if owner and not re.fullmatch(r"[A-Za-z0-9_.-]{1,39}", owner):
+        raise SkillError("El propietario de GitHub no es válido")
+    limit = max(1, min(int(limit or 20), 50))
+    params = {"q": q, "limit": str(limit)}
+    if owner:
+        params["owner"] = owner
+    payload = json.loads(fetch_public_bytes(f"{SKILLS_SH}/api/search?{urlencode(params)}", limit=512 * 1024).decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise SkillError("skills.sh devolvió una respuesta inválida")
+    skills = []
+    for item in payload.get("skills") or []:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "").strip()
+        skill_id = str(item.get("skillId") or item.get("slug") or "").strip()
+        name = str(item.get("name") or skill_id).strip()
+        if not GITHUB_SOURCE.fullmatch(source) or not MARKETPLACE_SKILL.fullmatch(skill_id):
+            continue
+        installs = item.get("installs")
+        skills.append({
+            "id": str(item.get("id") or f"{source}/{skill_id}"),
+            "name": name,
+            "source": source,
+            "skill_id": skill_id,
+            "installs": int(installs) if isinstance(installs, (int, float)) else 0,
+            "url": f"https://skills.sh/{source}/{skill_id}",
+            "install_url": f"https://github.com/{source}",
+            "installed": _marketplace_already_installed(source, skill_id),
+        })
+    return {
+        "query": q,
+        "owner": owner,
+        "count": len(skills),
+        "skills": skills,
+        "provider": "skills.sh",
+    }
+
+
+def resolve_marketplace_skill_url(
+    source: str, skill_id: str, fetch: Callable[[str], bytes] | None = None,
+) -> str:
+    """Locate SKILL.md under a GitHub source and return a folder URL MyDGX can import."""
+    fetch = fetch or fetch_public_bytes
+    source = str(source or "").strip()
+    skill_id = str(skill_id or "").strip()
+    if not GITHUB_SOURCE.fullmatch(source):
+        raise SkillError("El origen tiene que ser un repositorio GitHub owner/repo")
+    if not MARKETPLACE_SKILL.fullmatch(skill_id):
+        raise SkillError("El identificador del skill no es válido")
+    owner, repo = source.split("/", 1)
+    commit = json.loads(fetch(f"https://api.github.com/repos/{owner}/{repo}/commits/HEAD").decode("utf-8"))
+    sha = str(commit.get("sha") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise SkillError("GitHub no devolvió un commit")
+
+    def has_skill(path: str) -> bool:
+        try:
+            blob = fetch(f"https://raw.githubusercontent.com/{owner}/{repo}/{sha}/{path}/SKILL.md")
+        except SkillError:
+            return False
+        return blob.lstrip().startswith(b"---")
+
+    for template in MARKETPLACE_PATH_CANDIDATES:
+        path = template.format(skill=skill_id)
+        if has_skill(path):
+            return f"https://github.com/{owner}/{repo}/tree/{sha}/{path}"
+
+    tree = json.loads(fetch(f"https://api.github.com/repos/{owner}/{repo}/git/trees/{sha}?recursive=1").decode("utf-8"))
+    matches: list[str] = []
+    suffix = f"/{skill_id}/SKILL.md".casefold()
+    for item in tree.get("tree") or []:
+        if not isinstance(item, dict) or item.get("type") != "blob":
+            continue
+        path = str(item.get("path") or "")
+        if path.casefold().endswith(suffix) or path.casefold() == f"{skill_id}/skill.md":
+            matches.append(str(Path(path).parent).replace("\\", "/"))
+    if not matches:
+        raise SkillError(f"No se encontró {skill_id}/SKILL.md en {source}")
+    matches.sort(key=lambda path: (0 if path.casefold().startswith("skills/") else 1, len(path), path))
+    return f"https://github.com/{owner}/{repo}/tree/{sha}/{matches[0]}"
+
+
+def install_marketplace_skill(
+    source: str, skill_id: str, fetch: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    """Import one skills.sh result into the MyDGX catalog (disabled until reviewed)."""
+    url = resolve_marketplace_skill_url(source, skill_id, fetch=fetch)
+    return import_url(url, fetch=fetch)
 
 
 def _deployment_markdown(text: str, manual: bool) -> str:
@@ -1591,6 +1713,22 @@ def register_coding_skill_routes(app: Any, secure: list[Any]) -> None:
     @router.post("/api/coding-skills/import-url")
     def coding_skill_import_url(payload: ImportURL) -> dict[str, Any]:
         return run(lambda: import_url(payload.url))
+
+    class MarketplaceInstall(BaseModel):
+        source: str = Field(min_length=3, max_length=120, pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+        skill_id: str = Field(min_length=1, max_length=81, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+
+    @router.get("/api/coding-skills/marketplace")
+    def coding_skill_marketplace(
+        q: str = Query(default="", max_length=120),
+        owner: str = Query(default="", max_length=40),
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> dict[str, Any]:
+        return run(lambda: search_skills_marketplace(q, owner=owner, limit=limit))
+
+    @router.post("/api/coding-skills/marketplace/install")
+    def coding_skill_marketplace_install(payload: MarketplaceInstall) -> dict[str, Any]:
+        return run(lambda: install_marketplace_skill(payload.source, payload.skill_id))
 
     @router.post("/api/coding-skills/categories")
     def coding_skill_add_category(payload: CategoryAdd) -> dict[str, Any]:

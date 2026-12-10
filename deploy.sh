@@ -543,7 +543,14 @@ changed_ports=""
 previous_host_keys=""
 port_candidates=("$ssh_port")
 [[ "$port_was_given" == "1" ]] || port_candidates+=(65022 2222)
-[[ "$INTERACTIVE" == "1" ]] || port_candidates+=(22080 22081 22082 22083)
+# AxForge rotates 22080-22083. Only probe them when the port was not pinned (-p) or
+# Artifex is present. Blindly scanning them after a Cliq/Vodafone timeout burns NAT
+# slots and makes the real port stop answering.
+if [[ "$INTERACTIVE" != "1" ]]; then
+  if [[ "$port_was_given" != "1" || -f "$CONNECTION_HELPER" || "${MYDGX_PROBE_AXFORGE_PORTS:-0}" == "1" ]]; then
+    port_candidates+=(22080 22081 22082 22083)
+  fi
+fi
 for candidate in "${port_candidates[@]}"; do
   [[ "$candidate" =~ ^[0-9]+$ ]] || continue
   [[ "$seen_ports" == *" $candidate "* ]] && continue
@@ -589,18 +596,27 @@ for candidate in "${port_candidates[@]}"; do
   if [[ "$INTERACTIVE" == "1" ]]; then
     selected_port="$candidate"
     break
-  elif ssh \
-      -o BatchMode=yes \
-      "${identity_args[@]}" \
-      -o ConnectTimeout=5 \
-      -o ConnectionAttempts=1 \
-      -o StrictHostKeyChecking=yes \
-      -o "UserKnownHostsFile=$deploy_known_hosts" \
-      -o GlobalKnownHostsFile=/dev/null \
-      -p "$candidate" \
-      "$ssh_user@$host" true 2>/dev/null; then
-    selected_port="$candidate"
-    break
+  else
+    # One pinned WAN port: a few short retries beat scanning AxForge ports.
+    auth_tries=1
+    [[ "$port_was_given" == "1" && "$candidate" == "$ssh_port" ]] && auth_tries=3
+    for ((auth_try = 1; auth_try <= auth_tries; auth_try++)); do
+      if ssh \
+          -o BatchMode=yes \
+          "${identity_args[@]}" \
+          -o ConnectTimeout=12 \
+          -o ConnectionAttempts=1 \
+          -o StrictHostKeyChecking=yes \
+          -o "UserKnownHostsFile=$deploy_known_hosts" \
+          -o GlobalKnownHostsFile=/dev/null \
+          -p "$candidate" \
+          "$ssh_user@$host" true 2>/dev/null; then
+        selected_port="$candidate"
+        break
+      fi
+      (( auth_try < auth_tries )) && sleep $((auth_try * 2))
+    done
+    [[ -n "$selected_port" ]] && break
   fi
 done
 if [[ -z "$selected_port" ]]; then
@@ -615,7 +631,7 @@ if [[ -z "$selected_port" ]]; then
     ssh-keyscan -T 3 -p "$candidate" "$host" 2>/dev/null | grep -q . && { ssh_answered=1; break; }
   done
   if [[ "$INTERACTIVE" == "1" || "$ssh_answered" == "0" ]]; then
-    die "No se encontró SSH en $host (puertos: $(echo $seen_ports)). Comprueba que el Spark está encendido y en la misma red, el nombre o la IP, y -p PUERTO si SSH usa otro." "SSH not found on $host (ports: $(echo $seen_ports)). Check that the Spark is on and on the same network, its name or IP, and -p PORT if SSH uses another one."
+    die "No se encontró SSH en $host (puertos: $(echo $seen_ports)). Comprueba que el Spark está encendido y alcanzable, el nombre o la IP, y -p PUERTO si SSH usa otro. En accesos WAN inestables espera unos minutos y reintenta." "SSH not found on $host (ports: $(echo $seen_ports)). Check that the Spark is on and reachable, its name or IP, and -p PORT if SSH uses another one. On flaky WAN links wait a few minutes and retry."
   fi
   [[ -f "$CONNECTION_HELPER" ]] ||
     die "$host no acepta la clave $identity (puertos: $(echo $seen_ports)). Usa --interactive para entrar con la contraseña o comprueba usuario, clave y -p PUERTO." "$host does not accept the key $identity (ports: $(echo $seen_ports)). Use --interactive to sign in with the password, or check the user, key and -p PORT."
@@ -623,6 +639,8 @@ if [[ -z "$selected_port" ]]; then
 fi
 
 ssh_port="$selected_port"
+control_dir="$(mktemp -d)"
+chmod 700 "$control_dir"
 ssh_args=(
   -o ConnectTimeout=20
   -o ServerAliveInterval=30
@@ -630,6 +648,9 @@ ssh_args=(
   -o StrictHostKeyChecking=yes
   -o "UserKnownHostsFile=$deploy_known_hosts"
   -o GlobalKnownHostsFile=/dev/null
+  -o ControlMaster=auto
+  -o ControlPersist=15m
+  -o "ControlPath=$control_dir/ssh.sock"
   -p "$ssh_port"
 )
 if [[ -n "$identity" ]]; then
@@ -653,13 +674,9 @@ if [[ "$INTERACTIVE" == "1" ]]; then
     read -r host_key_confirmation
     [[ "$host_key_confirmation" == "yes" ]] || die "Huella SSH no confirmada." "SSH fingerprint not confirmed."
   fi
-  control_dir="$(mktemp -d)"
   ssh_args+=(
     -o BatchMode=no
     -o NumberOfPasswordPrompts=1
-    -o ControlMaster=auto
-    -o ControlPersist=15m
-    -o "ControlPath=$control_dir/ssh.sock"
   )
 else
   ssh_args+=(-o BatchMode=yes)

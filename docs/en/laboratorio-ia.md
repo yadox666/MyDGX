@@ -63,7 +63,7 @@ ComfyUI:
 
 - image through `comfyui-image`, with the model chosen in **Profiles → Image
   profile**: Z-Image-Turbo by default, or Qwen-Image 2.1 Turbo, Qwen-Image 2.1
-  Uncensored Omni (uncensored), MOSS-Image, FLUX 3 Klein and FLUX.1 Schnell FP8. Each one downloads from there with its
+  Uncensored Omni (uncensored), MOSS-Image, MOSS-Image NSFW Uncensored, Ideogram 4.6, FLUX 3 Klein and FLUX.1 Schnell FP8. Each one downloads from there with its
   pinned, verified files. If the chosen one is incomplete, FLUX.1 Schnell is
   used. Image editing always uses FLUX.1 Schnell;
 - video through `comfyui-video`, with the model chosen in **Profiles → Video

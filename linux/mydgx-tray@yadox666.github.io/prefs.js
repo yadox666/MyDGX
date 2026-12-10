@@ -71,7 +71,7 @@ export default class MyDGXPreferences extends ExtensionPreferences {
         window.add(this._buildDevicesPage());
         this._generalPage = this._buildGeneralPage();
         window.add(this._generalPage);
-        // The setup assistant saves the profile from its background job.
+        // The setup assistant stages the profile after connect and completes it from the job.
         this._configMonitor = Gio.File.new_for_path(Config.CONFIG_PATH).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
         this._configMonitor.connect('changed', () => this._reloadConfig());
         window.connect('close-request', () => {

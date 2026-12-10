@@ -274,6 +274,7 @@
 "Eliminar perfil" = "Eliminar perfil";
 "en la red local" = "en la red local";
 "Enciende el Spark y conéctalo a la misma red que este Mac, por cable o Wi-Fi. MyDGX lo busca solo y detecta la marca, el modelo y el puerto de acceso." = "Enciende el Spark y conéctalo a la misma red que este Mac, por cable o Wi-Fi. MyDGX lo busca solo y detecta la marca, el modelo y el puerto de acceso.";
+"Enfriando GPU antes de reiniciar…" = "Enfriando GPU antes de reiniciar…";
 "Entrar sin contraseña" = "Entrar sin contraseña";
 "Equipo" = "Equipo";
 "Equipo activado" = "Equipo activado";
@@ -456,7 +457,9 @@
 "No se pudo completar la conexión SSH." = "No se pudo completar la conexión SSH.";
 "No se pudo confirmar la orden para %@." = "No se pudo confirmar la orden para %@.";
 "No se pudo consultar GitHub. Comprueba la conexión a Internet." = "No se pudo consultar GitHub. Comprueba la conexión a Internet.";
-"No se pudo contactar con el Spark. Comprueba que está encendido y en la misma red." = "No se pudo contactar con el Spark. Comprueba que está encendido y en la misma red.";
+"No se pudo contactar con el Spark. Comprueba que está encendido y en la misma red." = "No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo.";
+"No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo." = "No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo.";
+"La autorización por SSH agotó el tiempo de espera. Si el Spark está en otra red o detrás de un firewall, comprueba el reenvío del puerto y vuelve a intentar." = "La autorización por SSH agotó el tiempo de espera. Si el Spark está en otra red o detrás de un firewall, comprueba el reenvío del puerto y vuelve a intentar.";
 "No se pudo descargar la actualización." = "No se pudo descargar la actualización.";
 "No se pudo entrar mediante clave pública. Revisa host, usuario, red e instalación de la clave." = "No se pudo entrar mediante clave pública. Revisa host, usuario, red e instalación de la clave.";
 "No se pudo generar el par de claves Ed25519." = "No se pudo generar el par de claves Ed25519.";
@@ -548,6 +551,7 @@
 "Reiniciar equipo" = "Reiniciar equipo";
 "Reiniciar…" = "Reiniciar…";
 "Reinicio no confirmado" = "Reinicio no confirmado";
+"Reinicio en curso" = "Reinicio en curso";
 "Reinicio solicitado" = "Reinicio solicitado";
 "Reinstalar" = "Reinstalar";
 "Reintentando conexión…" = "Reintentando conexión…";
@@ -564,7 +568,7 @@
 "Se descargará %@ desde GitHub, se comprobará su SHA-256 y su firma, y la versión %@ irá a la Papelera. MyDGXTray se reiniciará; el túnel SSH y la configuración se conservan." = "Se descargará %@ desde GitHub, se comprobará su SHA-256 y su firma, y la versión %@ irá a la Papelera. MyDGXTray se reiniciará; el túnel SSH y la configuración se conservan.";
 "Se descargarán sus modelos y se parará su app si tiene una. No volverá a arrancar en el próximo inicio." = "Se descargarán sus modelos y se parará su app si tiene una. No volverá a arrancar en el próximo inicio.";
 "Se desplegará el último commit de main en origin, no los cambios locales sin publicar. Se hace copia de seguridad, se reinician los servicios y, si algo falla, se restaura la versión anterior." = "Se desplegará el último commit de main en origin, no los cambios locales sin publicar. Se hace copia de seguridad, se reinician los servicios y, si algo falla, se restaura la versión anterior.";
-"Se detendrán los modelos y servicios del equipo y se reiniciará. La aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?" = "Se detendrán los modelos y servicios del equipo y se reiniciará. La aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?";
+"Se detendrán los modelos y servicios del equipo y se reiniciará. Si la GPU está caliente o bajo carga, primero espera el enfriamiento (hasta unos minutos) para reducir el riesgo de latch en GB10. Luego la aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?" = "Se detendrán los modelos y servicios del equipo y se reiniciará. Si la GPU está caliente o bajo carga, primero espera el enfriamiento (hasta unos minutos) para reducir el riesgo de latch en GB10. Luego la aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?";
 "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?" = "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?";
 "Se guarda en el Llavero de macOS para que el túnel se reconecte solo." = "Se guarda en el Llavero de macOS para que el túnel se reconecte solo.";
 "Se instalará el panel MyDGX, el motor de IA optimizado para la GPU GB10, Open WebUI, ComfyUI y Whisper. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el Mac; no apagues el Spark." = "Se instalará el panel MyDGX, el motor de IA optimizado para la GPU GB10, Open WebUI, ComfyUI y Whisper. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el Mac; no apagues el Spark.";
@@ -580,6 +584,7 @@
 "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh." = "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh.";
 "Selecciona un equipo" = "Selecciona un equipo";
 "Selecciona un volumen montado, escribible y etiquetado exactamente OEMDATA." = "Selecciona un volumen montado, escribible y etiquetado exactamente OEMDATA.";
+"Si la GPU está caliente, %@ espera el enfriamiento y luego reinicia." = "Si la GPU está caliente, %@ espera el enfriamiento y luego reinicia.";
 "Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta." = "Si lo desactivas, se conserva, pero MyDGXTray no lo comprueba ni cambia a él por su cuenta.";
 "Si no los guardas, se perderán y MyDGX seguirá usando la configuración anterior." = "Si no los guardas, se perderán y MyDGX seguirá usando la configuración anterior.";
 "Sin clave" = "Sin clave";

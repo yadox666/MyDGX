@@ -2154,6 +2154,7 @@ function jobLabel(kind: string): string {
     "system.repair": t("Verificando y reparando el sistema"),
     "system.llama_update": t("Actualizando llama.cpp"),
     "system.firmware": t("Instalando firmware"),
+    "component.install": t("Instalando componente"),
   } as Record<string, string>)[kind] || kind.replaceAll(".", " · ");
 }
 
@@ -8478,7 +8479,9 @@ type ComfyUIModels = {
   enabled: boolean;
   default: string;
   selected: string;
+  selected_ids?: string[];
   active: string;
+  active_ids?: string[];
   alias?: string;
   preloading?: boolean;
   models: ComfyUIModel[];
@@ -8493,16 +8496,18 @@ function comfyUIModelsCopy(kind: ComfyUIKind) {
       title: t("Perfil de imagen"),
       task: "image-generation",
       alias: "comfyui-image",
-      help: t("Usar elige el predeterminado comfyui-image. Cada workflow instalado también queda publicado en el gateway y en Open WebUI con su alias (por ejemplo comfyui-image:qwen-image-uncensored), así puedes usar varios a la vez. MyDGX precarga el predeterminado al arrancar ComfyUI si hay memoria libre."),
-      chosen: (name: string) => t("{name} genera ahora las imágenes de comfyui-image", { name }),
+      help: t("Puedes marcar varios predeterminados con Usar. El primero (Principal) responde al alias comfyui-image; los demás siguen publicados como comfyui-image:<id> en el gateway y Open WebUI. MyDGX precarga los predeterminados al arrancar ComfyUI si hay memoria libre."),
+      chosen: (name: string) => t("{name} añadido a los predeterminados de imagen", { name }),
+      removed: (name: string) => t("{name} quitado de los predeterminados de imagen", { name }),
       seconds: (value: number) => t("~{value} s por imagen", { value }),
     }
     : {
       title: t("Perfil de vídeo"),
       task: "video-generation",
       alias: "comfyui-video",
-      help: t("Usar elige el predeterminado comfyui-video. Cada workflow instalado (Ref2VA, LTX, MiniMax…) también queda publicado con su alias (por ejemplo comfyui-video:minimax-h3-10eros-ref2va) para usarlo en el chat sin cambiar el predeterminado. Adjunta una o dos fotos en los que admiten referencia."),
-      chosen: (name: string) => t("{name} genera ahora los vídeos de comfyui-video", { name }),
+      help: t("Puedes marcar varios predeterminados con Usar. El primero (Principal) responde al alias comfyui-video; los demás siguen como comfyui-video:<id>. Adjunta una o dos fotos en los que admiten referencia. MyDGX precarga los predeterminados si hay memoria libre."),
+      chosen: (name: string) => t("{name} añadido a los predeterminados de vídeo", { name }),
+      removed: (name: string) => t("{name} quitado de los predeterminados de vídeo", { name }),
       seconds: (value: number) => t("~{value} s por clip", { value }),
     };
 }
@@ -8697,11 +8702,14 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
     }
   }
 
-  async function choose(model: ComfyUIModel) {
+  async function choose(model: ComfyUIModel, enabled: boolean) {
     setBusy(model.id);
     try {
-      setData(await api<ComfyUIModels>(`/api/comfyui/${kind}-model`, { method: "PUT", body: JSON.stringify({ id: model.id }) }));
-      notify(copy.chosen(model.name));
+      setData(await api<ComfyUIModels>(`/api/comfyui/${kind}-model`, {
+        method: "PUT",
+        body: JSON.stringify({ id: model.id, enabled }),
+      }));
+      notify(enabled ? copy.chosen(model.name) : copy.removed(model.name));
     } catch (error) {
       notify((error as Error).message, true);
     } finally {
@@ -8748,30 +8756,40 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
   if (query && ![copy.title, copy.alias, copy.task, "comfyui", ...data.models.flatMap((model) => [model.name, model.repo ?? ""])]
     .some((value) => value.toLocaleLowerCase().includes(query))) return null;
   const anyLoaded = data.models.some((model) => model.loaded);
-  const active = data.models.find((model) => model.id === data.active);
+  const activeIds = data.active_ids?.length ? data.active_ids : [data.active];
+  const activeModels = activeIds
+    .map((id) => data.models.find((model) => model.id === id))
+    .filter((model): model is ComfyUIModel => Boolean(model));
+  const primary = activeModels[0] ?? data.models.find((model) => model.id === data.active);
+  const selectedIds = data.selected_ids?.length ? data.selected_ids : [data.selected];
+  const incomplete = selectedIds.some((id) => !activeIds.includes(id));
   const installed = data.models.filter((model) => model.installed).length;
+  const memoryGb = activeModels.reduce((total, model) => total + (model.size_gb || 0), 0);
   const baseName = (id?: string) => data.bases.find((item) => item.id === id)?.name ?? data.models.find((item) => item.id === id)?.name ?? id ?? "";
-  return <Card className={`profile-card static-profile${active?.loaded ? " running" : ""}`}>
+  const activeLabel = activeModels.map((model) => model.name).join(" · ") || "—";
+  return <Card className={`profile-card static-profile${primary?.loaded ? " running" : ""}`}>
     <div className="profile-card-head">
       <div className="model-icon">{kind === "image" ? <ImageIcon /> : <Film />}</div>
       <div><ProfileName name={copy.title} /><small title={`comfyui · ${copy.task} · ${copy.alias}`}>comfyui · {copy.task} · {copy.alias}</small><CategoryBadges categories={[kind]} /></div>
       <div className="profile-badges">
         <span className="badge" title={t("Perfil fijo de MyDGX: no se edita ni se borra, y conserva el modelo elegido tras reiniciar o apagar el DGX")}>{t("Estático")}</span>
-        {active?.loaded ? <span className="badge running" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("Cargado")}</span> : null}
+        {primary?.loaded ? <span className="badge running" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("Cargado")}</span> : null}
         {preloading ? <span className="badge warning"><RefreshCw className="spin" size={11} />{" "}{t("Precargando…")}</span> : null}
       </div>
     </div>
     <div className="profile-specs">
-      <span title={active?.name}><small>{t("En uso")}</small><strong className="static-profile-active">{active?.name ?? "—"}</strong></span>
+      <span title={activeLabel}><small>{t("En uso")}</small><strong className="static-profile-active">{activeLabel}</strong></span>
       <span><small>{t("Descargados")}</small><strong>{installed}/{data.models.length}</strong></span>
-      <span><small>{t("Memoria estimada")}</small><strong>{active?.size_gb ? `${active.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB` : "—"}</strong></span>
-      <span><small>{t("Tiempo")}</small><strong>{active?.seconds ? copy.seconds(active.seconds) : "—"}</strong></span>
+      <span><small>{t("Memoria estimada")}</small><strong>{memoryGb ? `${memoryGb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB` : "—"}</strong></span>
+      <span><small>{t("Tiempo")}</small><strong>{primary?.seconds ? copy.seconds(primary.seconds) : "—"}</strong></span>
     </div>
     <small className="static-profile-help">{copy.help}</small>
-    {data.selected !== data.active && <div className="profile-warning"><TriangleAlert size={14} />{t("El modelo guardado no está completo; mientras tanto se usa {name}.", { name: active?.name ?? data.active })}</div>}
+    {incomplete && <div className="profile-warning"><TriangleAlert size={14} />{t("Algún predeterminado no está completo; mientras tanto se usan: {name}.", { name: activeLabel })}</div>}
     <div className="profile-model-roster">
       {data.models.map((model) => {
-        const inUse = model.id === data.active;
+        const inUse = activeIds.includes(model.id);
+        const isPrimary = model.id === (primary?.id ?? data.active);
+        const canRemove = inUse && activeIds.length > 1;
         const job = downloadOf(model);
         const specs: { label: string; value: string; title?: string }[] = [];
         if (model.size_gb) specs.push({ label: t("Tamaño"), value: `${model.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB` });
@@ -8788,7 +8806,8 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
               <strong title={model.repo || model.name}>{model.name}</strong>
               <UncensoredBadge name={model.name} flagged={model.uncensored} />
               {model.id === data.default && <span className="badge live">{t("Recomendado")}</span>}
-              {inUse && <span className="badge running">{t("En uso")}</span>}
+              {isPrimary && <span className="badge running" title={t("Responde al alias genérico {alias}", { alias: copy.alias })}>{t("Principal")}</span>}
+              {inUse && !isPrimary && <span className="badge running">{t("En uso")}</span>}
               {model.loaded && <span className="badge live" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("En memoria")}</span>}
               {model.user && <span className="badge" title={model.repo}>{t("Añadido")}</span>}
               {model.reference && <span className="badge live" title={kind === "image" ? t("Adjunta una imagen de referencia para editarla o transformarla") : t("Adjunta la foto del personaje y, si quieres, una del lugar")}>{t("Referencia")}</span>}
@@ -8803,7 +8822,14 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
           </div>
           <span className="static-profile-model-actions">
             {model.installed
-              ? <button className={inUse ? undefined : "profile-model-download"} disabled={inUse || busy !== null} onClick={() => void choose(model)}>{inUse ? t("En uso") : t("Usar")}</button>
+              ? inUse
+                ? <button
+                    className={canRemove ? "profile-model-download" : undefined}
+                    disabled={!canRemove || busy !== null}
+                    onClick={() => void choose(model, false)}
+                    title={canRemove ? t("Quitar de los predeterminados") : t("Debe quedar al menos un modelo en uso")}
+                  >{canRemove ? t("Quitar") : t("En uso")}</button>
+                : <button className="profile-model-download" disabled={busy !== null} onClick={() => void choose(model, true)}>{t("Usar")}</button>
               : model.downloadable && <button className="profile-model-download" disabled={busy !== null || Boolean(job)} onClick={() => void download(model)}>{job ? <><RefreshCw className="spin" size={13} />{" "}{t("Descargando…")}</> : <><Download size={13} />{" "}{t("Descargar")}</>}</button>}
             {model.user && !inUse && <button className="danger" disabled={busy !== null} onClick={() => void remove(model)} title={t("Quitar del perfil")} aria-label={t("Quitar {name}", { name: model.name })}><Trash2 size={13} /></button>}
           </span>
@@ -13009,6 +13035,18 @@ type LlamaCppStatus = {
   update_allowed: boolean;
 };
 
+type ComfyUIEngineStatus = {
+  installed: boolean;
+  installed_ref: string;
+  target_ref: string;
+  target_label: string;
+  up_to_date: boolean;
+  update_available: boolean;
+  update_allowed: boolean;
+  unmet: string[];
+  status: "missing" | "outdated" | "installed";
+};
+
 const SYSTEM_TABS = ["overview", "health", "components", "updates", "backups"] as const;
 type SystemTab = (typeof SYSTEM_TABS)[number];
 
@@ -13043,6 +13081,9 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [integrity, setIntegrity] = useState<SystemIntegrity | null>(null);
   const [llamaCpp, setLlamaCpp] = useState<LlamaCppStatus | null>(null);
+  const [comfyEngine, setComfyEngine] = useState<ComfyUIEngineStatus | null>(null);
+  const [llamaUpdateLock, setLlamaUpdateLock] = useState<string | null>(null);
+  const [comfyUpdateLock, setComfyUpdateLock] = useState<string | null>(null);
   const [firmware, setFirmware] = useState<FirmwareStatus | null>(null);
   const [firmwareChecking, setFirmwareChecking] = useState(false);
   const loadFirmware = useCallback((refresh = false) => {
@@ -13066,14 +13107,16 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
       api<Readiness>("/api/system/readiness"),
       api<SystemIntegrity>("/api/system/integrity"),
       api<LlamaCppStatus>("/api/system/llama-cpp"),
+      api<ComfyUIEngineStatus>("/api/system/comfyui"),
     ])
-      .then(([serviceData, updateData, versionData, readinessData, integrityData, llamaData]) => {
+      .then(([serviceData, updateData, versionData, readinessData, integrityData, llamaData, comfyData]) => {
         setServices(serviceData);
         setUpdates(updateData);
         setVersions(versionData);
         setReadiness(readinessData);
         setIntegrity(integrityData);
         setLlamaCpp(llamaData);
+        setComfyEngine(comfyData);
       })
       .catch((error) => notify(error.message, true));
     loadFirmware();
@@ -13096,7 +13139,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
     return () => window.clearInterval(timer);
   }, [systemTab, fetchHealth]);
   const maintenanceStatus = jobs
-    .filter((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind))
+    .filter((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind))
     .map((job) => `${job.id}:${job.status}`)
     .join("|");
   useEffect(() => {
@@ -13147,15 +13190,37 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   }
 
   async function updateLlamaCpp() {
+    if (llamaUpdateLock) return;
     const target = llamaCpp?.target_ref || "b13034";
     if (!await confirmDialog(
       t("Se descargará y compilará llama.cpp {ref}. Los modelos GGUF en marcha se detendrán al reiniciar el motor. Puede tardar varios minutos.", { ref: target }),
       { confirmLabel: t("Actualizar") },
     )) return;
+    setLlamaUpdateLock("pending");
     try {
-      await api("/api/system/llama-cpp/update", { method: "POST", body: JSON.stringify({ confirm: "ACTUALIZAR LLAMA" }) });
+      const started = await api<{ job_id: string }>("/api/system/llama-cpp/update", { method: "POST", body: JSON.stringify({ confirm: "ACTUALIZAR LLAMA" }) });
+      setLlamaUpdateLock(started.job_id);
       notify(t("Actualización de llama.cpp iniciada"));
     } catch (error) {
+      setLlamaUpdateLock(null);
+      notify((error as Error).message, true);
+    }
+  }
+
+  async function updateComfyUI() {
+    if (comfyUpdateLock) return;
+    const target = comfyEngine?.target_label || comfyEngine?.target_ref?.slice(0, 12) || "v0.48.0";
+    if (!await confirmDialog(
+      t("Se actualizará ComfyUI a {ref} (checkout pinneado, venv y dependencias). El servicio de imagen se reiniciará. Puede tardar varios minutos.", { ref: target }),
+      { confirmLabel: t("Actualizar") },
+    )) return;
+    setComfyUpdateLock("pending");
+    try {
+      const started = await api<{ job_id: string }>("/api/system/comfyui/update", { method: "POST", body: JSON.stringify({ confirm: "ACTUALIZAR COMFYUI" }) });
+      setComfyUpdateLock(started.job_id);
+      notify(t("Actualización de ComfyUI iniciada"));
+    } catch (error) {
+      setComfyUpdateLock(null);
       notify((error as Error).message, true);
     }
   }
@@ -13173,11 +13238,33 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   }
 
   const maintenanceActive = jobs.some((job) =>
-    ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind) &&
+    ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind) &&
     ["queued", "running"].includes(job.status)
   );
-  const llamaUpdateJob = jobs.find((job) => job.kind === "system.llama_update" && ["queued", "running", "completed", "failed"].includes(job.status));
+  const llamaUpdateJob = jobs.find((job) => (
+    llamaUpdateLock && llamaUpdateLock !== "pending"
+      ? job.id === llamaUpdateLock
+      : job.kind === "system.llama_update" && ["queued", "running", "completed", "failed"].includes(job.status)
+  ));
   const llamaJobActive = Boolean(llamaUpdateJob && ["queued", "running"].includes(llamaUpdateJob.status));
+  const llamaButtonLocked = Boolean(llamaUpdateLock) || llamaJobActive;
+  const comfyUpdateJob = jobs.find((job) => (
+    comfyUpdateLock && comfyUpdateLock !== "pending"
+      ? job.id === comfyUpdateLock
+      : job.kind === "component.install" && job.target === "comfyui" && ["queued", "running", "completed", "failed"].includes(job.status)
+  ));
+  const comfyJobActive = Boolean(comfyUpdateJob && ["queued", "running"].includes(comfyUpdateJob.status));
+  const comfyButtonLocked = Boolean(comfyUpdateLock) || comfyJobActive;
+  useEffect(() => {
+    if (!llamaUpdateLock || llamaUpdateLock === "pending") return;
+    const job = jobs.find((item) => item.id === llamaUpdateLock);
+    if (job && ["completed", "failed", "cancelled"].includes(job.status)) setLlamaUpdateLock(null);
+  }, [jobs, llamaUpdateLock]);
+  useEffect(() => {
+    if (!comfyUpdateLock || comfyUpdateLock === "pending") return;
+    const job = jobs.find((item) => item.id === comfyUpdateLock);
+    if (job && ["completed", "failed", "cancelled"].includes(job.status)) setComfyUpdateLock(null);
+  }, [jobs, comfyUpdateLock]);
   const systemBranding = overview ? deviceBranding(overview.host) : null;
   const updateCategoryLabels: Record<SystemUpdatePackage["category"], string> = {
     kernel: t("Kernel"),
@@ -13333,7 +13420,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
             ))}
           </div>
         </details>
-        {jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware"].includes(job.kind)) && <Card className="notice"><Terminal /><span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span></Card>}
+        {jobs.some((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind)) && <Card className="notice"><Terminal /><span>{t("La tarea de mantenimiento se puede seguir en Modelos → Actividad reciente.")}</span></Card>}
         </>
         : systemTab === "components"
         ? <ComponentsPanel jobs={jobs} notify={notify} />
@@ -13477,7 +13564,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
           <div className="card-kicker"><Boxes size={16} />{" "}{t("Motor llama.cpp")}</div>
           <div className={`integrity-state ${llamaCpp?.update_available ? "warning" : "ok"}`}>
             <strong>
-              {llamaJobActive
+              {llamaButtonLocked
                 ? t("Actualización en curso")
                 : llamaCpp?.update_available
                   ? t("Hay una actualización recomendada")
@@ -13506,7 +13593,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
               </span>
             </div>
           )}
-          {(llamaJobActive || llamaUpdateJob) && (
+          {(llamaButtonLocked || llamaUpdateJob) && (
             <div className={`llama-update-progress ${llamaUpdateJob?.status || ""}`}>
               <div>
                 <strong>{llamaUpdateJob ? jobLabel(llamaUpdateJob.kind) : t("Actualizando llama.cpp")}</strong>
@@ -13524,16 +13611,79 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
                 ? t("Actívalo en Configuración → Mantenimiento del sistema")
                 : !llamaCpp?.update_allowed
                   ? t("Vuelve a desplegar con --repair para habilitar el actualizador")
-                  : llamaCpp?.update_available
+                  : llamaButtonLocked
+                    ? t("Espera a que termine la actualización.")
+                    : llamaCpp?.update_available
+                      ? t("No se actualiza solo: pulsa el botón cuando quieras.")
+                      : t("Sin cambios pendientes")}
+            </small>
+            <button
+              className="button primary"
+              disabled={!config?.system_updates_enabled || !llamaCpp?.update_allowed || maintenanceActive || !llamaCpp?.update_available || llamaButtonLocked}
+              onClick={updateLlamaCpp}
+            >
+              {llamaButtonLocked ? t("Actualizando…") : t("Actualizar llama.cpp")}
+            </button>
+          </div>
+        </Card>
+        <Card id="comfyui-update" className={`llama-update-card ${comfyEngine?.update_available ? "attention" : ""}`}>
+          <div className="card-kicker"><ImageIcon size={16} />{" "}{t("Motor ComfyUI")}</div>
+          <div className={`integrity-state ${comfyEngine?.update_available ? "warning" : "ok"}`}>
+            <strong>
+              {comfyButtonLocked
+                ? t("Actualización en curso")
+                : !comfyEngine?.installed
+                  ? t("ComfyUI no instalado")
+                  : comfyEngine?.update_available
+                    ? t("Hay una actualización recomendada")
+                    : t("Motor al día")}
+            </strong>
+            <small>
+              {comfyEngine
+                ? t("Instalado {installed} · objetivo {target}", {
+                    installed: comfyEngine.installed_ref
+                      ? `${comfyEngine.installed_ref.slice(0, 12)}${comfyEngine.installed_ref.length > 12 ? "…" : ""}`
+                      : t("desconocido"),
+                    target: comfyEngine.target_label || comfyEngine.target_ref.slice(0, 12),
+                  })
+                : t("Consultando estado del motor…")}
+            </small>
+          </div>
+          <p className="llama-update-copy">
+            {t("ComfyUI genera imagen y vídeo locales (Ideogram 4.6, FLUX, Qwen, MiniMax…). La revisión pinneada vive en config/components.env; al actualizar se hace checkout y se reinicia el servicio. También puedes hacerlo desde Sistema → Componentes.")}
+          </p>
+          {(comfyButtonLocked || comfyUpdateJob) && (
+            <div className={`llama-update-progress ${comfyUpdateJob?.status || ""}`}>
+              <div>
+                <strong>{comfyUpdateJob ? jobLabel(comfyUpdateJob.kind) : t("Actualizando ComfyUI")}</strong>
+                <small>{comfyUpdateJob?.message || t("En cola…")}</small>
+              </div>
+              <b>{comfyUpdateJob ? `${Math.round(comfyUpdateJob.progress)}%` : "…"}</b>
+              {comfyUpdateJob && ["queued", "running"].includes(comfyUpdateJob.status) && (
+                <div className="sidebar-operation-progress"><span style={{ width: `${Math.max(2, comfyUpdateJob.progress)}%` }} /></div>
+              )}
+            </div>
+          )}
+          <div className="integrity-actions">
+            <small>
+              {!comfyEngine?.update_allowed
+                ? t("Faltan requisitos del instalador de componentes")
+                : comfyButtonLocked
+                  ? t("Espera a que termine la actualización.")
+                  : comfyEngine?.update_available
                     ? t("No se actualiza solo: pulsa el botón cuando quieras.")
                     : t("Sin cambios pendientes")}
             </small>
             <button
               className="button primary"
-              disabled={!config?.system_updates_enabled || !llamaCpp?.update_allowed || maintenanceActive || !llamaCpp?.update_available}
-              onClick={updateLlamaCpp}
+              disabled={!comfyEngine?.update_allowed || maintenanceActive || !comfyEngine?.update_available || comfyButtonLocked}
+              onClick={updateComfyUI}
             >
-              {llamaJobActive ? t("Actualizando…") : t("Actualizar llama.cpp")}
+              {comfyButtonLocked
+                ? t("Actualizando…")
+                : !comfyEngine?.installed
+                  ? t("Instalar ComfyUI")
+                  : t("Actualizar ComfyUI")}
             </button>
           </div>
         </Card>

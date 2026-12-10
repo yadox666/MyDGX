@@ -530,6 +530,48 @@ function testSetup() {
         threw = error;
     }
     check('public key rejected', threw?.message === Setup.Errors.publicKeyChosen().message);
+    const authorizeCmd = Setup.authorizePublicKeyCommand('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyMaterialForTest mydgx-test');
+    check('authorize embeds base64 key', authorizeCmd.includes('base64 -d') && authorizeCmd.includes('authorized_keys') &&
+        !authorizeCmd.includes('key="$(cat)"'));
+    check('authorize rejects multiline key', (() => {
+        try {
+            Setup.authorizePublicKeyCommand('ssh-ed25519 AAAA\nsmuggled');
+            return false;
+        } catch {
+            return true;
+        }
+    })());
+    check('classify wrong password', Setup.classify('Permission denied, please try again.', true).message ===
+        Setup.Errors.wrongPassword().message);
+    check('classify password disabled', Setup.classify('Permission denied (publickey).', true).message ===
+        Setup.Errors.passwordLoginDisabled().message);
+    check('classify authorize timeout', Setup.classify('ssh: connect to host 10.0.0.1 port 65022: Operation timed out', true).message ===
+        Setup.Errors.authorizeTimedOut().message);
+    check('classify host unreachable', Setup.classify('ssh: connect to host 10.0.0.1 port 22: Connection refused', false).message ===
+        Setup.Errors.hostUnreachable().message);
+    check('transient timeout', Setup.isTransientSSHFailure(Setup.Errors.authorizeTimedOut(), 'Operation timed out'));
+    check('non-transient wrong password', !Setup.isTransientSSHFailure(Setup.Errors.wrongPassword(), 'Permission denied'));
+    check('password login disabled wording', Setup.Errors.passwordLoginDisabled().message.includes('solo una clave'));
+    const stagedKeep = Config.defaultConnection();
+    stagedKeep.id = 'keep-active';
+    stagedKeep.alias = 'Actual';
+    stagedKeep.ssh.host = '192.168.1.1';
+    stagedKeep.apiHost = '192.168.1.1';
+    const stagedNew = Config.defaultConnection();
+    stagedNew.id = 'new-profile';
+    stagedNew.alias = 'Nuevo';
+    stagedNew.ssh.host = '192.168.1.2';
+    stagedNew.apiHost = '192.168.1.2';
+    Config.saveConfig({version: 2, activeConnectionID: stagedKeep.id, connections: [stagedKeep]});
+    const staged = Setup.stageSetupProfile(stagedNew, {makeActive: false});
+    check('stage keeps active device', staged.activeConnectionID === stagedKeep.id &&
+        staged.connections.some(c => c.id === stagedNew.id));
+    const activated = Setup.stageSetupProfile(stagedNew, {makeActive: true});
+    check('stage can activate', activated.activeConnectionID === stagedNew.id);
+    const session = new Setup.SharedSession();
+    check('shared session starts closed', session.isOpen === false &&
+        session.multiplexOptions().some(v => String(v).includes(session.socketPath)));
+    check('authorizeFailed carries detail', Setup.Errors.authorizeFailed('detalle-x').message === 'detalle-x');
     const device2 = {name: 'spark-9f', connectionHost: '192.168.1.77', host: 'spark-9f.local', port: 22};
     const imported = Setup.importedProfile(device2, {activeConnectionID: existing.id, connections: [existing]});
     check('imported profile', imported.ssh.host === '192.168.1.77' && imported.tunnel.enabled &&

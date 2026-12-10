@@ -3,15 +3,19 @@ set -euo pipefail
 
 # MYDGX_UNIVERSAL=1 builds arm64 + x86_64 and merges them with lipo.
 # MYDGX_SIGN_IDENTITY selects a codesigning identity; ad hoc ("-") by default.
-# MYDGX_BUNDLE_SOURCE=1 embeds the committed project (git archive HEAD) so the
-# app can deploy without a separate checkout; untracked files such as .env never
-# enter the bundle.
+# The MyDGX project is embedded by default so the Spark wizard can deploy without
+# asking for a local checkout. Untracked/ignored files (.env) never enter the bundle.
+# MYDGX_BUNDLE_SOURCE=0 skips embedding (debug only; first install will fail).
+# MYDGX_BUNDLE_WORKTREE=0 embeds git archive HEAD only (releases); default is the
+# current worktree so local fixes reach the app without a commit.
 
 ROOT_DIR="${0:A:h:h}"
 cd "$ROOT_DIR"
 
 APP_DIR="$ROOT_DIR/dist/MyDGXTray.app"
 SIGN_IDENTITY="${MYDGX_SIGN_IDENTITY:--}"
+BUNDLE_SOURCE="${MYDGX_BUNDLE_SOURCE:-1}"
+BUNDLE_WORKTREE="${MYDGX_BUNDLE_WORKTREE:-1}"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -47,12 +51,12 @@ if [[ -f "$ROOT_DIR/../../frontend/public/brand/dell-pro-max-gb10.png" ]]; then
         "$APP_DIR/Contents/Resources/DellProMaxGB10.png"
 fi
 
-if [[ "${MYDGX_BUNDLE_SOURCE:-0}" == "1" ]]; then
+SOURCE_DIR="$APP_DIR/Contents/Resources/MyDGX-Dashboard"
+if [[ "$BUNDLE_SOURCE" == "1" ]]; then
     REPO_DIR="$(git -C "$ROOT_DIR" rev-parse --show-toplevel)"
-    SOURCE_DIR="$APP_DIR/Contents/Resources/MyDGX-Dashboard"
     mkdir -p "$SOURCE_DIR"
-    if [[ "${MYDGX_BUNDLE_WORKTREE:-0}" == "1" ]]; then
-        # Local testing only: uncommitted changes, still without ignored files (.env).
+    if [[ "$BUNDLE_WORKTREE" == "1" ]]; then
+        # Local testing: tracked + untracked (not ignored) files; never .env.
         (
             cd "$REPO_DIR"
             git ls-files -z --cached --others --exclude-standard |
@@ -66,6 +70,17 @@ if [[ "${MYDGX_BUNDLE_SOURCE:-0}" == "1" ]]; then
         git -C "$REPO_DIR" archive --format=tar HEAD | tar -x -C "$SOURCE_DIR"
         git -C "$REPO_DIR" rev-parse HEAD > "$SOURCE_DIR/.mydgx-source-commit"
     fi
+elif [[ "$BUNDLE_SOURCE" != "0" ]]; then
+    print -u2 "MYDGX_BUNDLE_SOURCE debe ser 0 o 1 (recibido: $BUNDLE_SOURCE)."
+    exit 1
+else
+    print -u2 "AVISO: app sin proyecto embebido; el asistente pedirá «Proyecto local»."
+fi
+
+if [[ ! -x "$SOURCE_DIR/start.sh" ]]; then
+    print -u2 "Falta $SOURCE_DIR/start.sh. El asistente no puede instalar MyDGX sin el proyecto embebido."
+    print -u2 "Rebuild con MYDGX_BUNDLE_SOURCE=1 (valor por defecto) y sin MYDGX_BUNDLE_SOURCE=0."
+    exit 1
 fi
 
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
@@ -74,4 +89,4 @@ else
     codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
 fi
 
-print "Aplicación creada en: $APP_DIR"
+print "Aplicación creada en: $APP_DIR (proyecto embebido: sí)"

@@ -206,6 +206,8 @@ export class TrayModel {
         this._degradedSince = 0;
         this._consecutiveDegradedPolls = 0;
         this._expectSlowAPI = false;
+        this._lastConnectionRestoreNotifyAt = 0;
+        this._connectionRestoreNotifyCooldownMs = 120000;
         this._lastProfileJobPhase = null;
         this._observedProfileJobID = null;
         this._selectedEndpoints = new Map();
@@ -399,6 +401,14 @@ export class TrayModel {
     _notify(title, body) {
         if (!this._destroyed)
             this._notifyFn?.(title, body);
+    }
+
+    _notifyConnectionRestored(title, body) {
+        const now = Date.now();
+        if (now - this._lastConnectionRestoreNotifyAt < this._connectionRestoreNotifyCooldownMs)
+            return;
+        this._lastConnectionRestoreNotifyAt = now;
+        this._notify(title, body);
     }
 
     _setActivity(text, isError = false) {
@@ -759,6 +769,7 @@ export class TrayModel {
             this._cacheDetectedDevice(overview.host);
             this.profiles = profileResponse.profiles ?? [];
             this.runtime = normalizeRuntime(profileResponse.runtime);
+            let heavyJob = false;
             if (!this.operationInProgress) {
                 let jobs = [];
                 try {
@@ -767,6 +778,12 @@ export class TrayModel {
                     jobs = [];
                 }
                 this._updateObservedProfileJob(jobs, this.profiles);
+                heavyJob = jobs.some(job =>
+                    ['queued', 'running', 'cancelling'].includes(job.status) &&
+                    [
+                        'component.install', 'comfyui.download', 'profile.download',
+                        'system.update', 'system.repair', 'system.llama_update',
+                    ].includes(job.kind));
             }
             if (!this.pendingProfileName && this.runtime.running && this.machineActivityIsError) {
                 const loaded = this.profiles.find(profile => profile.active === 1);
@@ -783,6 +800,12 @@ export class TrayModel {
                     ? _('Restaurando estado · Benchmarks')
                     : fmt(_('Ejecutando benchmarks · %d%%'), Math.round(suite.progress ?? 0));
                 this._setActivity(`${_('Suite de benchmarks')} · ${suite.message ?? ''}`);
+            } else if (heavyJob) {
+                this._expectSlowAPI = true;
+                const route = this._activeTunnelEndpoints.get(connection.id)?.isPublic ? _('Internet') : _('LAN');
+                this.statusMessage = fmt(_('Conectado a %s · %s'), overview.host?.hostname ?? connection.alias, route);
+                if (this.machineActivity?.startsWith(_('Suite de benchmarks')))
+                    this._setActivity(null);
             } else {
                 this._expectSlowAPI = false;
                 const route = this._activeTunnelEndpoints.get(connection.id)?.isPublic ? _('Internet') : _('LAN');
@@ -1010,6 +1033,10 @@ export class TrayModel {
 
     async _recoverConnectionIfNeeded() {
         let connection = this.connection;
+        // Unresponsive/saturated means SSH still works and the tunnel is fine — MyDGX is just busy
+        // (Comfy install, GPU load). Rebuilding the tunnel only flaps “Conexión restaurada”.
+        if ([State.UNRESPONSIVE, State.SATURATED].includes(this._lastConnectionState))
+            return;
         if (this._userStopped || this.apiReachable || this.overview || this.operationInProgress ||
             Date.now() < this._nextAutoReconnectAt)
             return;
@@ -1040,7 +1067,7 @@ export class TrayModel {
             this._nextAutoReconnectAt = 0;
             this.operationInProgress = false;
             await this.refresh();
-            this._notify(_('Conexión restaurada'),
+            this._notifyConnectionRestored(_('Conexión restaurada'),
                 fmt(_('MyDGX se reconectó automáticamente a %s.'), connection.alias));
         } catch (error) {
             this.lastError = errorMessage(error);
@@ -1932,6 +1959,59 @@ export class TrayModel {
         this.runtime = null;
     }
 
+    /** Keep in sync with scripts/gb10-safe-reboot.sh (base64 so argv needs no quoting). */
+    _gb10SafeRebootRemoteCommand() {
+        const script = `#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+IDLE_UTIL=5
+IDLE_POWER=35
+BUSY_UTIL=10
+BUSY_POWER=40
+WARM_TEMP=48
+MAX_WAIT_IDLE=300
+POST_IDLE_COOLDOWN=90
+sample() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    printf '0 0 0\\n'
+    return 0
+  fi
+  nvidia-smi \\
+    --query-gpu=utilization.gpu,temperature.gpu,power.draw \\
+    --format=csv,noheader,nounits 2>/dev/null \\
+    | head -n1 \\
+    | tr -d ' ' \\
+    | awk -F, '{ printf "%d %d %.1f\\n", ($1+0), ($2+0), ($3+0) }'
+}
+read -r util temp power <<<"$(sample)"
+need_cooldown=0
+if (( util >= BUSY_UTIL )) || awk -v p="$power" -v lim="$BUSY_POWER" 'BEGIN { exit !(p >= lim) }'; then
+  need_cooldown=1
+elif (( temp >= WARM_TEMP )); then
+  need_cooldown=1
+fi
+if (( need_cooldown == 1 )); then
+  printf 'MYDGX_COOLDOWN wait_idle util=%s temp=%s power=%s\\n' "$util" "$temp" "$power"
+  deadline=$((SECONDS + MAX_WAIT_IDLE))
+  while (( SECONDS < deadline )); do
+    read -r util temp power <<<"$(sample)"
+    if (( util <= IDLE_UTIL )) && awk -v p="$power" -v lim="$IDLE_POWER" 'BEGIN { exit !(p <= lim) }'; then
+      break
+    fi
+    sleep 5
+  done
+  printf 'MYDGX_COOLDOWN settle %ss (util=%s temp=%s power=%s)\\n' \\
+    "$POST_IDLE_COOLDOWN" "$util" "$temp" "$power"
+  sleep "$POST_IDLE_COOLDOWN"
+else
+  printf 'MYDGX_COOLDOWN skip util=%s temp=%s power=%s\\n' "$util" "$temp" "$power"
+fi
+exec sudo -n /usr/sbin/shutdown -r now
+`;
+        const encoded = GLib.base64_encode(new TextEncoder().encode(script));
+        return `echo ${encoded} | base64 -d | bash`;
+    }
+
     shutdown() {
         const alias = this.connection.alias;
         return this._runOperation(async () => {
@@ -1969,7 +2049,14 @@ export class TrayModel {
         let cameBack = false;
         await this._runOperation(async () => {
             try {
-                const {status} = await this._runSSH(['sudo', '-n', '/usr/sbin/shutdown', '-r', 'now']);
+                this.statusMessage = _('Enfriando GPU antes de reiniciar…');
+                this._notify(
+                    _('Reinicio solicitado'),
+                    fmt(_('Si la GPU está caliente, %s espera el enfriamiento y luego reinicia.'), alias));
+                this._changed();
+                const {status} = await this._runSSH([this._gb10SafeRebootRemoteCommand()], {
+                    timeoutSeconds: Ssh.SSH_POWER_COMMAND_TIMEOUT,
+                });
                 if (status !== 0)
                     throw new Error(fmt(_('La operación SSH falló (código %d). Comprueba la clave y la regla sudoers limitada.'), status));
             } catch (error) {
@@ -1978,7 +2065,7 @@ export class TrayModel {
                 throw error;
             }
             this.statusMessage = _('Reiniciando…');
-            this._notify(_('Reinicio solicitado'), fmt(_('Esperando a que %s vuelva a responder.'), alias));
+            this._notify(_('Reinicio en curso'), fmt(_('Esperando a que %s vuelva a responder.'), alias));
             this._changed();
             let wentDown = false;
             for (let i = 0; i < 40 && !this._destroyed; i++) {
@@ -2234,7 +2321,8 @@ export class TrayModel {
             if (!shouldAnnounce)
                 return;
             this._lastNotifiedConnectionState = State.CONNECTED;
-            this._notify(_('Conexión restablecida'), fmt(_('MyDGX vuelve a responder en %s.'), alias));
+            this._notifyConnectionRestored(_('Conexión restablecida'),
+                fmt(_('MyDGX vuelve a responder en %s.'), alias));
             return;
         }
         // Status text already shows the problem; wait out brief GPU/API stalls before notifying.
@@ -2246,8 +2334,10 @@ export class TrayModel {
     _announceDegradedIfSustained(state, alias) {
         if (this._lastNotifiedConnectionState === state)
             return;
-        const sustained = this._consecutiveDegradedPolls >= 3
-            || (GLib.get_monotonic_time() - this._degradedSince) >= 45 * 1e6;
+        const minPolls = this._expectSlowAPI ? 8 : 3;
+        const minSeconds = this._expectSlowAPI ? 120 : 45;
+        const sustained = this._consecutiveDegradedPolls >= minPolls
+            || (GLib.get_monotonic_time() - this._degradedSince) >= minSeconds * 1e6;
         if (!sustained)
             return;
         this._lastNotifiedConnectionState = state;

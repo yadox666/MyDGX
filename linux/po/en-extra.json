@@ -92,6 +92,8 @@
   "Ya hay una operación en curso. Espera a que termine.": "Another operation is already running. Wait for it to finish.",
   "Conectar este equipo": "Connect this computer",
   "Esta instalación no incluye el código de MyDGX: indica en Proyecto local un clon con start.sh.": "This installation does not include the MyDGX code: set Local project to a clone with start.sh.",
+  "Esta extensión no incluye el proyecto MyDGX. Reinstálala con el paquete que embebe start.sh, o indica Proyecto local en Preferencias.": "This extension does not include the MyDGX project. Reinstall it with the package that embeds start.sh, or set Local project in Preferences.",
+  "Este SSH no acepta contraseña, solo una clave que ya esté autorizada. Revisa el usuario o elige «Ya tengo una clave SSH».": "This SSH does not accept a password, only a key that is already authorized. Check the user or choose “I already have an SSH key.”",
   "No se pudo preparar el código de MyDGX incluido.": "The bundled MyDGX code could not be prepared.",
   "La instalación se detuvo": "The installation stopped",
   "Copia de seguridad completada": "Backup completed",

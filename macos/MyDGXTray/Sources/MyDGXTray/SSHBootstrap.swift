@@ -96,19 +96,23 @@ enum SSHBootstrap {
 
         let scriptURL = SupportLayout.bin
             .appendingPathComponent("bootstrap-\(profile.id).command")
+        let keyText = try String(contentsOf: publicKey, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let remote = try SparkSetup.authorizePublicKeyCommand(keyText)
         let script = """
         #!/bin/zsh
         set -euo pipefail
         print "Instalando la clave pública de MyDGX en \(shellQuote(profile.alias))."
         print "SSH solicitará una sola vez la contraseña creada durante el primer arranque."
-        /usr/bin/cat \(shellQuote(publicKey.path)) | /usr/bin/ssh \
+        /usr/bin/ssh \
           -o \(shellQuote("UserKnownHostsFile=\(SupportLayout.knownHosts.path)")) \
           -o StrictHostKeyChecking=accept-new \
+          -o ConnectTimeout=25 \
           -o PubkeyAuthentication=no \
           -o PreferredAuthentications=keyboard-interactive,password \
           -p \(profile.ssh.port) \
           \(shellQuote("\(profile.ssh.user)@\(profile.ssh.host)")) \
-          'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; key="$(cat)"; grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\\n" "$key" >> "$HOME/.ssh/authorized_keys"; chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"'
+          \(shellQuote(remote))
         print
         print "Clave pública instalada. Ya puedes volver a MyDGX y pulsar Verificar."
         print -n "Pulsa una tecla para cerrar…"

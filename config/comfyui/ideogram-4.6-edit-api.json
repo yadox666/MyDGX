@@ -1,0 +1,154 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "ideogram_4.6_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader"
+  },
+  "2": {
+    "inputs": {
+      "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+      "type": "ideogram4",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader"
+  },
+  "3": {
+    "inputs": {
+      "vae_name": "flux2-vae.safetensors"
+    },
+    "class_type": "VAELoader"
+  },
+  "4": {
+    "inputs": {
+      "model": ["1", 0],
+      "clip": ["2", 0],
+      "lora_name": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+      "strength_model": 0.0,
+      "strength_clip": 1.0
+    },
+    "class_type": "LoraLoader",
+    "_meta": {"title": "Magic prompt LoRA"}
+  },
+  "5": {
+    "inputs": {
+      "image": "mydgx-edit.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {"title": "MyDGX Image"}
+  },
+  "6": {
+    "inputs": {
+      "input": ["5", 0],
+      "resize_type": "stretch to multiple",
+      "multiple": 32,
+      "scale_method": "lanczos"
+    },
+    "class_type": "ResizeImageMaskNode"
+  },
+  "7": {
+    "inputs": {
+      "image": ["6", 0]
+    },
+    "class_type": "GetImageSize"
+  },
+  "8": {
+    "inputs": {
+      "clip": ["4", 1],
+      "prompt": "A detailed image",
+      "seed": 0,
+      "max_length": 8192,
+      "temperature": 0.7,
+      "top_k": 20,
+      "top_p": 0.8,
+      "images.image1": ["5", 0],
+      "width": ["7", 0],
+      "height": ["7", 1]
+    },
+    "class_type": "Ideogram46MagicPrompt",
+    "_meta": {"title": "MyDGX Prompt"}
+  },
+  "9": {
+    "inputs": {
+      "clip": ["2", 0],
+      "text": ["8", 0]
+    },
+    "class_type": "CLIPTextEncode"
+  },
+  "10": {
+    "inputs": {
+      "positive": ["9", 0],
+      "vae": ["3", 0],
+      "resolution": "keep resolution",
+      "images.image0": ["6", 0]
+    },
+    "class_type": "ReferenceMultiLatent"
+  },
+  "11": {
+    "inputs": {
+      "noise_seed": 0
+    },
+    "class_type": "RandomNoise",
+    "_meta": {"title": "MyDGX Seed"}
+  },
+  "12": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect"
+  },
+  "13": {
+    "inputs": {
+      "steps": 12,
+      "width": ["7", 0],
+      "height": ["7", 1],
+      "mu": 1.25,
+      "std": 2.25,
+      "alpha": 0.25
+    },
+    "class_type": "Ideogram4Scheduler"
+  },
+  "14": {
+    "inputs": {
+      "model": ["1", 0],
+      "conditioning": ["10", 0]
+    },
+    "class_type": "BasicGuider"
+  },
+  "15": {
+    "inputs": {
+      "noise": ["11", 0],
+      "guider": ["14", 0],
+      "sampler": ["12", 0],
+      "sigmas": ["13", 0],
+      "latent_image": ["10", 2]
+    },
+    "class_type": "SamplerCustomAdvanced"
+  },
+  "16": {
+    "inputs": {
+      "samples": ["15", 0],
+      "vae": ["3", 0]
+    },
+    "class_type": "VAEDecode"
+  },
+  "17": {
+    "inputs": {
+      "image": ["16", 0],
+      "reference": ["5", 0],
+      "change_threshold": 15.0,
+      "blur": 8.0,
+      "feather": 60.0,
+      "shade_match": true
+    },
+    "class_type": "Ideogram46Snapback"
+  },
+  "18": {
+    "inputs": {
+      "filename_prefix": "MyDGX-Ideogram46-Edit",
+      "images": ["17", 0]
+    },
+    "class_type": "SaveImage"
+  }
+}

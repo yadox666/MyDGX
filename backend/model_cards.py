@@ -173,6 +173,21 @@ CARDS: dict[str, dict[str, Any]] = {
 - **Card license:** Apache-2.0
 - **Category:** image""",
     ),
+    "axiomofmind/Moss-image-nsfw-uncensored-lora": _card(
+        "image", (),
+        """LoRA adulto de axiomofmind para MOSS-Image SFT o Base. El archivo ComfyUI va en models/loras y se carga con fuerza ~0.8 y CLIP a 0. El prompt debe empezar por moss_xvstyle. No incluye el modelo base.
+
+- **Autor:** axiomofmind
+- **Base:** OpenMOSS-Team/MOSS-Image-SFT
+- **Licencia de la ficha:** Apache-2.0
+- **Categoría:** imagen""",
+        """Adult LoRA by axiomofmind for MOSS-Image SFT or Base. The ComfyUI file goes in models/loras and loads at about strength 0.8 with CLIP at 0. Prompts should start with moss_xvstyle. It does not include the base model.
+
+- **Author:** axiomofmind
+- **Base:** OpenMOSS-Team/MOSS-Image-SFT
+- **Card license:** Apache-2.0
+- **Category:** image""",
+    ),
     "Comfy-Org/MiniMax-H3": _card(
         "video", (),
         """Paquete de Comfy-Org para generar vídeo con MiniMax-H3. Reúne el modelo de MiniMax, una variante turbo, un ControlNet y el codificador de texto Qwen3-VL-32B. No es un modelo de chat: ComfyUI lo carga al generar.

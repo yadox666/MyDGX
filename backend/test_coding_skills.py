@@ -433,6 +433,65 @@ See https://github.com/ada-labs/harbor-tools
         for language in ("es", "en"):
             text = (Path(__file__).resolve().parents[1] / "docs" / language / "api.md").read_text(encoding="utf-8")
             self.assertIn("| GET | `/api/coding-skills/bundle` |", text)
+            self.assertIn("| GET | `/api/coding-skills/marketplace` |", text)
+            self.assertIn("| POST | `/api/coding-skills/marketplace/install` |", text)
+
+    def test_marketplace_search_and_install_use_skills_sh_then_github(self) -> None:
+        sha = "b" * 40
+        skill_md = SKILL.replace("demo-skill", "frontend-design")
+
+        def fetch(url: str, limit: int = 0) -> bytes:
+            del limit
+            if url.startswith("https://skills.sh/api/search?"):
+                return json.dumps({
+                    "skills": [{
+                        "id": "acme/skills/frontend-design",
+                        "source": "acme/skills",
+                        "skillId": "frontend-design",
+                        "name": "frontend-design",
+                        "installs": 42,
+                    }],
+                }).encode()
+            if url == "https://api.github.com/repos/acme/skills/commits/HEAD":
+                return json.dumps({"sha": sha}).encode()
+            if url == f"https://raw.githubusercontent.com/acme/skills/{sha}/skills/frontend-design/SKILL.md":
+                return skill_md.encode()
+            if url == f"https://api.github.com/repos/acme/skills/commits/{sha}":
+                return json.dumps({"sha": sha}).encode()
+            if url == f"https://codeload.github.com/acme/skills/tar.gz/{sha}":
+                buffer = io.BytesIO()
+                import tarfile
+                with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                    data = skill_md.encode()
+                    info = tarfile.TarInfo(name=f"acme-skills-{sha[:7]}/skills/frontend-design/SKILL.md")
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+                return buffer.getvalue()
+            raise AssertionError(url)
+
+        with patch.object(skills, "fetch_public_bytes", side_effect=fetch), \
+                patch.object(skills, "assert_public_https", side_effect=lambda url: url):
+            found = skills.search_skills_marketplace("frontend")
+            self.assertEqual(found["count"], 1)
+            self.assertEqual(found["skills"][0]["source"], "acme/skills")
+            self.assertFalse(found["skills"][0]["installed"])
+            url = skills.resolve_marketplace_skill_url("acme/skills", "frontend-design", fetch=fetch)
+            self.assertEqual(url, f"https://github.com/acme/skills/tree/{sha}/skills/frontend-design")
+            imported = skills.install_marketplace_skill("acme/skills", "frontend-design", fetch=fetch)
+        self.assertEqual(imported["ids"], ["frontend-design"])
+        self.assertFalse(skills.get_skill("frontend-design")["opencode"])
+        with patch.object(skills, "fetch_public_bytes", side_effect=fetch):
+            again = skills.search_skills_marketplace("frontend")
+        self.assertTrue(again["skills"][0]["installed"])
+
+        settings.trusted_hosts = "testserver"
+        with TestClient(app) as client, patch.object(skills, "fetch_public_bytes", side_effect=fetch), \
+                patch.object(skills, "assert_public_https", side_effect=lambda url: url):
+            response = client.get("/api/coding-skills/marketplace", params={"q": "frontend"})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["skills"][0]["installed"])
+            short = client.get("/api/coding-skills/marketplace", params={"q": "x"})
+            self.assertEqual(short.status_code, 400)
 
 
 if __name__ == "__main__":

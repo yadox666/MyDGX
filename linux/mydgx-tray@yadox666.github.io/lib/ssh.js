@@ -6,6 +6,8 @@ import {_} from './i18n.js';
 import {findProgram, runCommand, shellQuote} from './process.js';
 
 export const SSH_COMMAND_TIMEOUT = 30;
+/** Idle wait (≤300 s) + settle (90 s) + shutdown slack for GB10-safe reboot. */
+export const SSH_POWER_COMMAND_TIMEOUT = 480;
 
 export function sshBinary() {
     return findProgram('ssh', '/usr/bin/ssh');
@@ -141,7 +143,10 @@ export function controlSocket(connection) {
     return GLib.build_filenamev([RUN_DIR, `tunnel-${safe}.sock`]);
 }
 
-export async function runRemote(connection, endpoint, remoteArguments, {captureStdout = false} = {}) {
+export async function runRemote(connection, endpoint, remoteArguments, {
+    captureStdout = false,
+    timeoutSeconds = SSH_COMMAND_TIMEOUT,
+} = {}) {
     validateIdentity(connection);
     const argv = [
         sshBinary(),
@@ -151,7 +156,7 @@ export async function runRemote(connection, endpoint, remoteArguments, {captureS
         remoteTarget(connection, endpoint),
         ...remoteArguments,
     ];
-    return runCommand(argv, {timeoutSeconds: SSH_COMMAND_TIMEOUT, captureStdout});
+    return runCommand(argv, {timeoutSeconds, captureStdout});
 }
 
 export async function runControl(connection, endpoint, command, extra = []) {

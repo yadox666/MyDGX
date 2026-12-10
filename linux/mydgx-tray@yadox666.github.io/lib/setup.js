@@ -18,11 +18,13 @@ const PUBLIC_KEY = /^(ssh-|ecdsa-|sk-)/;
 export class SetupError extends Error {}
 
 export const Errors = {
-    hostUnreachable: () => new SetupError(_('No se pudo contactar con el Spark. Comprueba que está encendido y en la misma red.')),
+    hostUnreachable: () => new SetupError(_('No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo.')),
+    authorizeTimedOut: () => new SetupError(_('La autorización por SSH agotó el tiempo de espera. Si el Spark está en otra red o detrás de un firewall, comprueba el reenvío del puerto y vuelve a intentar.')),
     hostKeyChanged: () => new SetupError(_('La identidad del equipo no coincide con la guardada y no se ha sustituido. Si es un alquiler nuevo o lo has reinstalado, vuelve a conectar y confirma la huella nueva.')),
     wrongPassword: () => new SetupError(_('Usuario o contraseña incorrectos.')),
     passwordRequired: () => new SetupError(_('Escribe la contraseña del Spark para autorizar este equipo la primera vez.')),
-    passwordLoginDisabled: () => new SetupError(_('El Spark no acepta contraseña por SSH. Elige tu clave SSH en «Ya tengo una clave».')),
+    passwordLoginDisabled: () => new SetupError(_('Este SSH no acepta contraseña, solo una clave que ya esté autorizada. Revisa el usuario o elige «Ya tengo una clave SSH».')),
+    authorizeFailed: detail => new SetupError(detail),
     keyRejected: () => new SetupError(_('El Spark no aceptó la clave SSH. Escribe la contraseña para instalar una nueva.')),
     wrongSudoPassword: () => new SetupError(_('La contraseña no permite administrar el Spark (sudo). Revisa la contraseña.')),
     sshFailed: () => new SetupError(_('No se pudo completar la conexión SSH.')),
@@ -308,11 +310,26 @@ function fingerprintSet(lines) {
     return new Set(lines.map(line => line.split(' ')[1]).filter(value => value?.startsWith('SHA256:')));
 }
 
-/** Fetches the Spark's host keys so the user can trust them before sending any password. */
-export async function scanHostKeys(host, port) {
-    const scan = await execute([program('ssh-keyscan'), '-T', '5', '-t', 'ed25519,ecdsa,rsa', '-p', String(port), host],
-        {timeoutSeconds: 15});
-    const keys = scan.stdout.split('\n').filter(line => line.trim() && !line.startsWith('#')).join('\n');
+export function setupLog(message) {
+    try {
+        Config.ensureSupportLayout();
+        const path = GLib.build_filenamev([Config.LOGS_DIR, 'setup.log']);
+        const stamp = new Date().toISOString();
+        const line = `${stamp} ${String(message).split('\n').join(' ')}\n`;
+        const file = Gio.File.new_for_path(path);
+        const stream = file.append_to(Gio.FileCreateFlags.PRIVATE, null);
+        stream.write_all(new TextEncoder().encode(line), null);
+        stream.close(null);
+    } catch {
+        // Logging must not break setup.
+    }
+}
+
+function hostKeyLines(text) {
+    return text.split('\n').filter(line => line.trim() && !line.startsWith('#')).join('\n');
+}
+
+async function parsedHostKeys(keys) {
     if (!keys)
         throw Errors.hostUnreachable();
     const lines = await fingerprintLines(keys);
@@ -321,6 +338,42 @@ export async function scanHostKeys(host, port) {
     if (!fingerprint.startsWith('SHA256:'))
         throw Errors.hostUnreachable();
     return {keys: `${keys}\n`, fingerprint, allFingerprints: fingerprintSet(lines)};
+}
+
+/** Fetches the Spark's host keys. A stalled banner is killed; a previously trusted key is reused. */
+export async function scanHostKeys(host, port) {
+    setupLog(`identity scan ${host}:${port} start`);
+    let lastError = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        const scan = await execute([
+            program('ssh-keyscan'), '-T', '4', '-t', 'ed25519', '-p', String(port), host,
+        ], {timeoutSeconds: 8});
+        try {
+            const parsed = await parsedHostKeys(hostKeyLines(scan.stdout));
+            setupLog(`identity scan ok attempt=${attempt} ${parsed.fingerprint}`);
+            return parsed;
+        } catch {
+            lastError = (scan.stderr || '').trim();
+            setupLog(`identity scan empty attempt=${attempt} status=${scan.status} ${lastError.slice(0, 180)}`);
+            if (attempt < 3)
+                await sleep(600);
+        }
+    }
+    const name = knownHostName(host, port);
+    if (GLib.file_test(Config.KNOWN_HOSTS, GLib.FileTest.EXISTS)) {
+        const found = await execute([program('ssh-keygen'), '-F', name, '-f', Config.KNOWN_HOSTS], {timeoutSeconds: 8});
+        if (found.status === 0) {
+            try {
+                const cached = await parsedHostKeys(hostKeyLines(found.stdout));
+                setupLog(`identity scan timed out; using previously trusted key ${cached.fingerprint}`);
+                return cached;
+            } catch {
+                // fall through
+            }
+        }
+    }
+    setupLog(`identity scan failed ${lastError.slice(0, 180)}`);
+    throw Errors.hostUnreachable();
 }
 
 /** Fingerprints that the store (~/.MyDGX/known_hosts by default) already trusts for host:port. */
@@ -478,13 +531,24 @@ export async function generateKeyPair(profileID, alias) {
     return privateKey;
 }
 
-function sshOptions(profile) {
+function sshOptions(profile, {connectTimeout = 10} = {}) {
     return [
-        '-o', 'ConnectTimeout=10',
+        '-o', `ConnectTimeout=${connectTimeout}`,
         '-o', `UserKnownHostsFile=${Config.knownHostsFor(profile)}`,
         '-o', 'StrictHostKeyChecking=yes',
         '-p', String(profile.ssh.port),
     ];
+}
+
+export function isTransientSSHFailure(error, stderr = '') {
+    const message = String(error?.message || error || '');
+    if (message.includes('agotó el tiempo') || message.includes('timed out') ||
+        message.includes('No se pudo contactar') || message.includes('Couldn’t reach') ||
+        message.includes('No se pudo completar'))
+        return true;
+    const value = String(stderr).toLowerCase();
+    return ['timed out', 'connection reset', 'broken pipe', 'connection closed']
+        .some(text => value.includes(text));
 }
 
 export function classify(stderr, passwordLogin) {
@@ -492,54 +556,258 @@ export function classify(stderr, passwordLogin) {
     if (value.includes('identification has changed') || value.includes('host key verification failed'))
         return Errors.hostKeyChanged();
     if (value.includes('permission denied')) {
-        if (passwordLogin && !value.includes('password') && !value.includes('keyboard-interactive'))
+        // OpenSSH lists offered methods in "(publickey,password)". "Please try again"
+        // is a wrong-password prompt and must not be treated as password-login disabled.
+        const methods = value.match(/permission denied \(([^)]*)\)/);
+        if (passwordLogin && methods &&
+            !methods[1].includes('password') && !methods[1].includes('keyboard-interactive'))
             return Errors.passwordLoginDisabled();
         return passwordLogin ? Errors.wrongPassword() : Errors.keyRejected();
     }
-    if (['timed out', 'refused', 'no route', 'could not resolve'].some(text => value.includes(text)))
+    if (value.includes('operation timed out') || value.includes('connection timed out') ||
+        (passwordLogin && !value.trim()))
+        return passwordLogin ? Errors.authorizeTimedOut() : Errors.hostUnreachable();
+    if (['timed out', 'refused', 'no route', 'could not resolve', 'network is unreachable', 'connection reset']
+        .some(text => value.includes(text)))
         return Errors.hostUnreachable();
     return Errors.sshFailed();
+}
+
+/** Remote shell that installs one public key; key is base64 so SSH stdin stays free for askpass. */
+export function authorizePublicKeyCommand(publicKey) {
+    const value = String(publicKey || '').trim();
+    if (!PUBLIC_KEY.test(value) || value.includes('\n'))
+        throw Errors.missingKeyPair();
+    const encoded = GLib.base64_encode(new TextEncoder().encode(value));
+    return 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; ' +
+        `key="$(printf '%s' ${shellQuote(encoded)} | base64 -d)"; ` +
+        'grep -qxF "$key" "$HOME/.ssh/authorized_keys" ' +
+        '|| printf \'%s\\n\' "$key" >> "$HOME/.ssh/authorized_keys"; ' +
+        'chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"';
+}
+
+function sleep(ms) {
+    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
 }
 
 /** Installs the public key with the account password, appending it once to authorized_keys. */
 export async function installPublicKey(profile, password, key = null) {
     const value = (key ?? Config.readTextFile(`${Config.expandHome(profile.ssh.identityFile)}.pub`) ?? '').trim();
-    if (!PUBLIC_KEY.test(value) || value.includes('\n'))
-        throw Errors.missingKeyPair();
-    const remote = 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; ' +
-        'key="$(cat)"; grep -qxF "$key" "$HOME/.ssh/authorized_keys" ' +
-        '|| printf \'%s\\n\' "$key" >> "$HOME/.ssh/authorized_keys"; ' +
-        'chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"';
-    const result = await withAskpass(password, env => execute([
-        program('ssh'), ...sshOptions(profile),
-        '-o', 'PubkeyAuthentication=no',
-        '-o', 'PreferredAuthentications=keyboard-interactive,password',
-        '-o', 'NumberOfPasswordPrompts=1',
-        `${profile.ssh.user}@${profile.ssh.host}`, remote,
-    ], {input: `${value}\n`, env, timeoutSeconds: 40}));
-    if (result.status !== 0)
-        throw classify(result.stderr, true);
+    const remote = authorizePublicKeyCommand(value);
+    // Short attempts: ConnectTimeout does not always cover banner exchange hangs.
+    const attempts = 4;
+    const connectTimeout = 12;
+    let lastError = Errors.sshFailed();
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        const result = await withAskpass(password, env => execute([
+            program('ssh'), ...sshOptions(profile, {connectTimeout}),
+            '-o', 'ConnectionAttempts=1',
+            '-o', 'PubkeyAuthentication=no',
+            '-o', 'PreferredAuthentications=keyboard-interactive,password',
+            '-o', 'NumberOfPasswordPrompts=1',
+            `${profile.ssh.user}@${profile.ssh.host}`, remote,
+        ], {env, timeoutSeconds: 18}));
+        if (result.status === 0)
+            return;
+        lastError = classify(result.stderr, true);
+        const fatal = [Errors.wrongPassword().message, Errors.passwordLoginDisabled().message,
+            Errors.hostKeyChanged().message, Errors.wrongSudoPassword().message];
+        if (fatal.includes(lastError.message))
+            throw lastError;
+        if (attempt < attempts && isTransientSSHFailure(lastError, result.stderr)) {
+            await sleep(attempt * 800);
+            continue;
+        }
+        throw lastError;
+    }
+    throw lastError;
 }
 
-function runRemote(profile, command, {input = null, timeoutSeconds = 20} = {}) {
+function runRemote(profile, command, {
+    input = null, timeoutSeconds = 14, connectTimeout = 10, session = null,
+} = {}) {
     const identity = Config.expandHome(profile.ssh.identityFile);
     if (!GLib.file_test(identity, GLib.FileTest.EXISTS))
         throw Errors.missingKeyPair();
+    const options = [...sshOptions(profile, {connectTimeout})];
+    if (session?.isOpen)
+        options.push(...session.multiplexOptions());
     return execute([
-        program('ssh'), ...sshOptions(profile),
-        '-o', 'BatchMode=yes', ...identityArguments(identity),
+        program('ssh'), ...options,
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectionAttempts=1',
+        ...identityArguments(identity),
         `${profile.ssh.user}@${profile.ssh.host}`, command,
     ], {input, timeoutSeconds});
 }
 
-export async function verifyKeyAccess(profile) {
-    const result = await runRemote(profile, 'true');
-    if (result.status !== 0)
-        throw classify(result.stderr, false);
+/** One authenticated SSH held open so later wizard steps reuse it (WAN NATs drop bursts of sessions). */
+export class SharedSession {
+    constructor() {
+        const token = String(GLib.uuid_string_random()).slice(0, 6);
+        this.socketPath = GLib.build_filenamev([Config.RUN_DIR, `cm-${token}`]);
+        this._started = false;
+        this._destination = '';
+    }
+
+    get isOpen() {
+        return this._started;
+    }
+
+    multiplexOptions() {
+        return ['-o', 'ControlMaster=no', '-o', `ControlPath=${this.socketPath}`];
+    }
+
+    async open(profile) {
+        Config.ensureSupportLayout();
+        const identity = Config.expandHome(profile.ssh.identityFile);
+        if (!GLib.file_test(identity, GLib.FileTest.EXISTS))
+            throw Errors.missingKeyPair();
+        try {
+            Gio.File.new_for_path(this.socketPath).delete(null);
+        } catch {
+            // Not there yet.
+        }
+        const target = `${profile.ssh.user}@${profile.ssh.host}`;
+        setupLog(`ssh session opening ${target}:${profile.ssh.port}`);
+        const result = await execute([
+            program('ssh'), ...sshOptions(profile, {connectTimeout: 15}),
+            '-o', 'BatchMode=yes',
+            '-o', 'ConnectionAttempts=1',
+            '-o', 'ControlMaster=yes',
+            '-o', `ControlPath=${this.socketPath}`,
+            '-o', 'ControlPersist=90',
+            '-fN',
+            ...identityArguments(identity),
+            target,
+        ], {timeoutSeconds: 20});
+        if (result.status !== 0) {
+            const detail = (result.stderr || '').trim();
+            setupLog(`ssh session open failed status=${result.status} ${detail.slice(0, 240)}`);
+            try {
+                Gio.File.new_for_path(this.socketPath).delete(null);
+            } catch {
+                // Ignore.
+            }
+            throw classify(result.stderr, false);
+        }
+        this._started = true;
+        this._destination = target;
+        setupLog(`ssh session ready ${this.socketPath}`);
+    }
+
+    async close() {
+        const wasOpen = this._started;
+        const target = this._destination;
+        this._started = false;
+        if (!wasOpen) {
+            try {
+                Gio.File.new_for_path(this.socketPath).delete(null);
+            } catch {
+                // Ignore.
+            }
+            return;
+        }
+        await execute([
+            program('ssh'), '-o', `ControlPath=${this.socketPath}`, '-O', 'exit', target,
+        ], {timeoutSeconds: 5}).catch(() => null);
+        try {
+            Gio.File.new_for_path(this.socketPath).delete(null);
+        } catch {
+            // Ignore.
+        }
+        setupLog('ssh session closed');
+    }
+}
+
+/** Password SSH is off. Install the new key with a login that already works on this host. */
+export async function installPublicKeyThroughExistingLogin(profile, publicKey, donors) {
+    const value = String(publicKey || '').trim();
+    if (!PUBLIC_KEY.test(value) || value.includes('\n'))
+        throw Errors.missingKeyPair();
+    const sameUser = authorizePublicKeyCommand(value);
+    const tried = [];
+    for (const donor of donors) {
+        const identity = Config.expandHome(donor.ssh.identityFile);
+        if (!GLib.file_test(identity, GLib.FileTest.EXISTS))
+            continue;
+        const door = cloneProfile(donor);
+        door.ssh.host = profile.ssh.host;
+        door.ssh.port = profile.ssh.port;
+        const label = `${door.ssh.user}@${door.ssh.host}`;
+        tried.push(label);
+        const probe = await runRemote(door, 'echo ok', {timeoutSeconds: 12, connectTimeout: 8});
+        setupLog(`authorize donor ${label} status=${probe.status} ${(probe.stderr || '').slice(0, 120)}`);
+        if (probe.status !== 0 || !(probe.stdout || '').includes('ok'))
+            continue;
+        if (door.ssh.user === profile.ssh.user) {
+            const installed = await runRemote(door, sameUser, {timeoutSeconds: 12, connectTimeout: 8});
+            setupLog(`authorize donor install status=${installed.status}`);
+            if (installed.status === 0)
+                return;
+            continue;
+        }
+        const encoded = GLib.base64_encode(new TextEncoder().encode(value));
+        const account = shellQuote(profile.ssh.user);
+        const script = [
+            `home=$(getent passwd ${account} | cut -d: -f6)`,
+            'if [ -z "$home" ]; then echo NOUSER; exit 2; fi',
+            'if ! sudo -n true 2>/dev/null; then echo NOSUDO; exit 3; fi',
+            `key=$(printf '%s' ${shellQuote(encoded)} | base64 -d)`,
+            `sudo -n install -d -m 700 -o ${account} -g ${account} "$home/.ssh"`,
+            'tmp=$(mktemp)',
+            'printf \'%s\\n\' "$key" > "$tmp"',
+            'sudo -n cp "$home/.ssh/authorized_keys" "$tmp.cur" 2>/dev/null || : > "$tmp.cur"',
+            'if ! grep -qxF "$key" "$tmp.cur"; then cat "$tmp" >> "$tmp.cur"; fi',
+            'sudo -n cp "$tmp.cur" "$home/.ssh/authorized_keys"',
+            `sudo -n chown ${account}:${account} "$home/.ssh/authorized_keys"`,
+            'sudo -n chmod 600 "$home/.ssh/authorized_keys"',
+            'rm -f "$tmp" "$tmp.cur"',
+            'echo INSTALLED',
+        ].join('\n');
+        const installed = await runRemote(door, script, {timeoutSeconds: 15, connectTimeout: 8});
+        const output = (installed.stdout || '').trim();
+        setupLog(`authorize donor sudo status=${installed.status} out=${output.slice(0, 80)}`);
+        if (output.includes('NOUSER')) {
+            throw Errors.authorizeFailed(fmt(
+                _('El usuario %s no existe en %s. La cuenta que sí entra con clave es %s.'),
+                profile.ssh.user, profile.ssh.host, door.ssh.user));
+        }
+        if (output.includes('INSTALLED'))
+            return;
+    }
+    const list = tried.length ? tried.join(', ') : _('ninguna');
+    throw Errors.authorizeFailed(fmt(
+        _('%s@%s no acepta contraseña, solo clave pública. No pude instalar la clave nueva con los accesos ya guardados (%s).'),
+        profile.ssh.user, profile.ssh.host, list));
+}
+
+function cloneProfile(profile) {
+    return JSON.parse(JSON.stringify(profile));
+}
+
+export async function verifyKeyAccess(profile, {attempts = 1, session = null} = {}) {
+    const total = Math.max(1, attempts);
+    let lastError = Errors.sshFailed();
+    for (let attempt = 1; attempt <= total; attempt++) {
+        const result = await runRemote(profile, 'true', {timeoutSeconds: 14, connectTimeout: 10, session});
+        if (result.status === 0)
+            return;
+        lastError = classify(result.stderr, false);
+        if (attempt < total && isTransientSSHFailure(lastError, result.stderr)) {
+            await sleep(700);
+            continue;
+        }
+        throw lastError;
+    }
+    throw lastError;
 }
 
 /** Reads brand, model, operating system and MyDGX state once logged in. */
-export async function inspect(profile) {
+export async function inspect(profile, {session = null} = {}) {
     const directory = shellQuote(profile.deployment.remoteDirectory);
     const script = [
         'field() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n1 | tr -d \'"\'; }',
@@ -553,19 +821,33 @@ export async function inspect(profile) {
         'printf \'dgx=%s\\n\' "${dgx}${version:+ $version}"',
         'printf \'hostname=%s\\n\' "$(hostname 2>/dev/null)"',
         'printf \'arch=%s\\n\' "$(uname -m)"',
-        'printf \'gpu=%s\\n\' "$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)"',
-        'if sudo -n true 2>/dev/null; then echo sudo=1; else echo sudo=0; fi',
+        'printf \'gpu=%s\\n\' "$(timeout -k 1 2 nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)"',
+        'if timeout -k 1 2 sudo -n true 2>/dev/null; then echo sudo=1; else echo sudo=0; fi',
         `[ -x "$HOME"/${directory}/start.sh ] && echo mydgx=1 || echo mydgx=0`,
-        'systemctl is-active --quiet mydgx 2>/dev/null && echo service=1 || echo service=0',
+        'timeout -k 1 2 systemctl is-active --quiet mydgx 2>/dev/null && echo service=1 || echo service=0',
         `configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/${directory}/.env 2>/dev/null; }`,
         'configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0',
         'configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0',
         `grep -Eq "^MYDGX_SPARK_LANGUAGE=['\\"]?(es|en)['\\"]?$" "$HOME"/${directory}/.env 2>/dev/null && echo language=1 || echo language=0`,
     ].join('\n');
-    const result = await runRemote(profile, script, {timeoutSeconds: 25});
-    if (result.status !== 0)
-        throw classify(result.stderr, false);
-    return parseFacts(result.stdout);
+    setupLog(`inspect start user=${profile.ssh.user} host=${profile.ssh.host} port=${profile.ssh.port}`);
+    let last = null;
+    const attempts = session?.isOpen ? 1 : 2;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        last = await runRemote(profile, script, {timeoutSeconds: 20, connectTimeout: 8, session});
+        if (last.status === 0) {
+            setupLog(`inspect ok attempt=${attempt}`);
+            return parseFacts(last.stdout);
+        }
+        const detail = (last.stderr || '').trim();
+        setupLog(`inspect fail attempt=${attempt} status=${last.status} ${detail.slice(0, 200)}`);
+        if (attempt < attempts && isTransientSSHFailure(classify(last.stderr, false), last.stderr)) {
+            await sleep(attempt * 800);
+            continue;
+        }
+        throw classify(last.stderr, false);
+    }
+    throw classify(last?.stderr || '', false);
 }
 
 export function parseFacts(text) {
@@ -629,10 +911,36 @@ export function dashboardAccessProblem(facts, {password, passwordRepeat, apiKey,
 }
 
 /** Checks the administrator password before a long installation starts. */
-export async function checkSudo(profile, password) {
+export async function checkSudo(profile, password, {session = null} = {}) {
     const result = await runRemote(profile, "sudo -k; sudo -S -p '' -v 2>/dev/null && echo ok",
-        {input: `${password}\n`, timeoutSeconds: 25});
+        {input: `${password}\n`, timeoutSeconds: 25, session});
     return result.stdout.includes('ok');
+}
+
+/**
+ * Writes the assistant profile into Preferences before installation, without forcing
+ * the active device when another Spark is already in use (makeActive=false).
+ */
+export function stageSetupProfile(profile, {makeActive = false} = {}) {
+    let config;
+    try {
+        config = Config.loadConfig();
+    } catch {
+        config = Config.defaultConfig();
+    }
+    config.connections = config.connections.filter(c => !(Config.isUnconfigured(c) && c.id !== profile.id));
+    const index = config.connections.findIndex(c => c.id === profile.id);
+    if (index >= 0)
+        config.connections[index] = profile;
+    else
+        config.connections.push(profile);
+    if (makeActive)
+        config.activeConnectionID = profile.id;
+    else if (!config.connections.some(c => c.id === config.activeConnectionID))
+        config.activeConnectionID = profile.id;
+    Config.saveConfig(config);
+    setupLog(`profile staged id=${profile.id} alias=${profile.alias} ${profile.ssh.user}@${profile.ssh.host}:${profile.ssh.port} active=${makeActive}`);
+    return config;
 }
 
 // ---- profiles -----------------------------------------------------------------------------------

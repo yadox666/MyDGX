@@ -1,5 +1,5 @@
 import { DragEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CircleHelp, ChevronRight, Eye, FileArchive, FileText, Github, Pencil, Plus, Search, ShieldAlert, ShieldCheck, ShieldX, Sparkles, Upload, X } from "lucide-react";
+import { CircleHelp, ChevronRight, Download, Eye, ExternalLink, FileArchive, FileText, Github, Pencil, Plus, Search, ShieldAlert, ShieldCheck, ShieldX, Sparkles, Upload, X } from "lucide-react";
 import MarkdownMessage from "./MarkdownMessage";
 import { fetchDgx } from "./connection";
 import { languageHeader, t } from "./i18n";
@@ -34,6 +34,17 @@ type SkillGroup = {
   author: string;
   repository: string;
   skills: SkillSummary[];
+};
+
+type MarketplaceSkill = {
+  id: string;
+  name: string;
+  source: string;
+  skill_id: string;
+  installs: number;
+  url: string;
+  install_url: string;
+  installed: boolean;
 };
 
 function importedNotice(result: { ids: string[]; skipped?: { path: string }[] }) {
@@ -495,6 +506,12 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   const [extended, setExtended] = useState(false);
   const [contentIds, setContentIds] = useState<Set<string> | null>(null);
   const [url, setUrl] = useState("");
+  const [marketQuery, setMarketQuery] = useState("");
+  const [marketOwner, setMarketOwner] = useState("");
+  const [marketSkills, setMarketSkills] = useState<MarketplaceSkill[]>([]);
+  const [marketBusy, setMarketBusy] = useState(false);
+  const [marketSearched, setMarketSearched] = useState(false);
+  const [installing, setInstalling] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -714,6 +731,53 @@ export default function SkillsView({ notify }: { notify: (message: string, error
     }
   }
 
+  async function searchMarketplace(event?: FormEvent) {
+    event?.preventDefault();
+    const needle = marketQuery.trim();
+    if (needle.length < 2) {
+      notify(t("Escribe al menos dos caracteres para buscar en skills.sh"), true);
+      return;
+    }
+    setMarketBusy(true);
+    try {
+      const params = new URLSearchParams({ q: needle, limit: "20" });
+      if (marketOwner.trim()) params.set("owner", marketOwner.trim());
+      const result = await skillRequest<{ skills: MarketplaceSkill[] }>(`/api/coding-skills/marketplace?${params}`);
+      setMarketSkills(result.skills);
+      setMarketSearched(true);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t("No se pudo buscar en skills.sh"), true);
+    } finally {
+      setMarketBusy(false);
+    }
+  }
+
+  async function installMarketplace(skill: MarketplaceSkill) {
+    setInstalling(skill.id);
+    try {
+      const result = await skillRequest<{ ids: string[]; skipped?: { path: string }[] }>("/api/coding-skills/marketplace/install", {
+        method: "POST",
+        body: JSON.stringify({ source: skill.source, skill_id: skill.skill_id }),
+      });
+      notify(importedNotice(result));
+      setMarketSkills((current) => current.map((item) => (
+        item.id === skill.id ? { ...item, installed: true } : item
+      )));
+      if (result.ids[0]) setSelected(result.ids[0]);
+      load();
+    } catch (error) {
+      notify(error instanceof Error ? error.message : t("No se pudo instalar el skill"), true);
+    } finally {
+      setInstalling(null);
+    }
+  }
+
+  function formatInstalls(value: number) {
+    if (value >= 1_000_000) return `${(value / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 1 })}M`;
+    if (value >= 1_000) return `${(value / 1_000).toLocaleString(undefined, { maximumFractionDigits: 1 })}K`;
+    return value.toLocaleString();
+  }
+
   function toggleCategory(name: string) {
     setFlags((current) => {
       const next = current.categories.includes(name)
@@ -851,6 +915,73 @@ export default function SkillsView({ notify }: { notify: (message: string, error
             <button className="button" type="submit" disabled={busy || !url.trim()}>{t("Añadir repositorio")}</button>
           </div>
         </form>
+      </div>
+
+      <div className="skill-marketplace-card">
+        <div className="skill-marketplace-head">
+          <span className="skill-drop-icon"><Sparkles size={18} /></span>
+          <div>
+            <strong>{t("Buscar en skills.sh")}</strong>
+            <p>{t("Directorio abierto de skills para agentes. Al instalar, MyDGX importa el SKILL.md desde GitHub al catálogo (apagado hasta que lo revises). No usa el CLI de Vercel ni telemetría.")}</p>
+          </div>
+        </div>
+        <form className="skill-marketplace-form" onSubmit={searchMarketplace}>
+          <input
+            value={marketQuery}
+            onChange={(event) => setMarketQuery(event.target.value)}
+            placeholder={t("frontend, react, design…")}
+            aria-label={t("Buscar en skills.sh")}
+            spellCheck={false}
+          />
+          <input
+            value={marketOwner}
+            onChange={(event) => setMarketOwner(event.target.value)}
+            placeholder={t("owner (opcional)")}
+            aria-label={t("Filtrar por propietario de GitHub")}
+            spellCheck={false}
+          />
+          <button className="button" type="submit" disabled={marketBusy || marketQuery.trim().length < 2}>
+            <Search size={14} />{" "}{marketBusy ? t("Buscando…") : t("Buscar")}
+          </button>
+        </form>
+        {marketSearched && !marketBusy && marketSkills.length === 0 && (
+          <p className="skill-marketplace-empty">{t("Ningún skill coincide en skills.sh.")}</p>
+        )}
+        {marketSkills.length > 0 && (
+          <div className="skill-marketplace-list" role="list">
+            {marketSkills.map((skill) => (
+              <div className="skill-marketplace-row" role="listitem" key={skill.id}>
+                <div className="skill-marketplace-body">
+                  <strong title={skill.id}>{skill.name}</strong>
+                  <small>
+                    <span className="skill-repo">{skill.source}</span>
+                    {" · "}
+                    {t("{count} instalaciones", { count: formatInstalls(skill.installs) })}
+                  </small>
+                </div>
+                <span className="skill-marketplace-actions">
+                  <a className="button secondary" href={skill.url} target="_blank" rel="noreferrer" title={t("Abrir en skills.sh")}>
+                    <ExternalLink size={13} />
+                  </a>
+                  {skill.installed
+                    ? <button type="button" disabled>{t("En catálogo")}</button>
+                    : (
+                      <button
+                        className="button"
+                        type="button"
+                        disabled={busy || installing !== null}
+                        onClick={() => void installMarketplace(skill)}
+                      >
+                        {installing === skill.id
+                          ? <><Download className="spin" size={13} />{" "}{t("Instalando…")}</>
+                          : <><Download size={13} />{" "}{t("Instalar")}</>}
+                      </button>
+                    )}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <label className={`local-model-search${query.trim() ? (visible.length ? " search-active" : " search-active search-empty") : ""}`} data-count={query.trim() ? t(visible.length === 1 ? "{count} resultado" : "{count} resultados", { count: visible.length }) : undefined}>

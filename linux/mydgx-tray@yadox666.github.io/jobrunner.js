@@ -370,20 +370,8 @@ async function backup(request) {
 // ---- assistant installation ---------------------------------------------------------------------
 
 function saveSetupProfile(profile) {
-    let config;
-    try {
-        config = Config.loadConfig();
-    } catch {
-        config = {version: 2, activeConnectionID: profile.id, connections: []};
-    }
-    config.connections = config.connections.filter(c => !(Config.isUnconfigured(c) && c.id !== profile.id));
-    const index = config.connections.findIndex(c => c.id === profile.id);
-    if (index >= 0)
-        config.connections[index] = profile;
-    else
-        config.connections.push(profile);
-    config.activeConnectionID = profile.id;
-    Config.saveConfig(config);
+    // Completing setup always activates the profile (same as macOS completeSetup).
+    Setup.stageSetupProfile(profile, {makeActive: true});
 }
 
 async function setup(request) {

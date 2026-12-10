@@ -63,7 +63,7 @@ administrado:
 
 - imagen mediante `comfyui-image`, con el modelo elegido en **Perfiles → Perfil
   de imagen**: Z-Image-Turbo por defecto, o Qwen-Image 2.1 Turbo, Qwen-Image 2.1
-  Uncensored Omni (sin censura), MOSS-Image, FLUX 3 Klein y FLUX.1 Schnell FP8. Cada uno se descarga desde ahí con sus
+  Uncensored Omni (sin censura), MOSS-Image, MOSS-Image NSFW Uncensored, Ideogram 4.6, FLUX 3 Klein y FLUX.1 Schnell FP8. Cada uno se descarga desde ahí con sus
   archivos fijados y comprobados. Si el elegido no está completo, se usa
   FLUX.1 Schnell. La edición de imágenes usa siempre FLUX.1 Schnell;
 - vídeo mediante `comfyui-video`, con el modelo elegido en **Perfiles → Perfil

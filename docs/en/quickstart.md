@@ -188,6 +188,11 @@ Then use `your-name.duckdns.org` as the profile's **Public IP or hostname (optio
 - **It can't find the Spark:** check the **Local Network** permission (see Step 1),
   enter the IP manually, and verify that SSH is running and that both machines
   can communicate.
+- **“Authorize this Mac/computer” fails or times out:** with a public IP or port
+  forward (e.g. `host:65022`), check that the SSH port answers from this machine
+  (`nc -vz host 65022`). The assistant retries authorization and no longer sends
+  the key on the same stdin as the password. If it still fails, check
+  firewall/CGNAT and that the SSH user’s password is correct.
 - **“The Spark doesn’t accept SSH passwords”:** use **I already have an SSH key**.
 - **“The Spark’s identity doesn’t match”:** if you reinstalled it, delete its line
   from `~/.MyDGX/known_hosts` and connect again.
@@ -208,9 +213,10 @@ Then use `your-name.duckdns.org` as the profile's **Public IP or hostname (optio
   afterwards; on untrusted networks, compare it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
   run on the Spark itself.
 - The Spark's password only lives in memory while the assistant uses it. On the
-  Mac it reaches `ssh` through a private FIFO; it travels to the Spark over SSH's
-  standard input, and `sudo` reads it from a 0600 file in `/dev/shm` (RAM) that is
-  deleted when it finishes or fails. It never goes into arguments, environment
-  variables, or logs.
+  Mac it reaches `ssh` through a private FIFO (`SSH_ASKPASS`); the public key is
+  authorized embedded as base64 in the remote command (it does not share stdin
+  with the password). On the Spark, `sudo` reads a 0600 file in `/dev/shm` (RAM)
+  that is deleted when it finishes or fails. It never goes into arguments,
+  environment variables, or logs.
 - MyDGXTray stores API keys in `~/.MyDGX/credentials` and SSH keys in
   `~/.MyDGX/keys`, with restrictive permissions.

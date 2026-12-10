@@ -42,7 +42,7 @@ swift --version
 
 ```bash
 cd macos/MyDGXTray
-./scripts/build-app.sh
+./scripts/build-app.sh   # embebe el proyecto (start.sh); sin eso el asistente no puede instalar
 open dist/MyDGXTray.app
 ```
 

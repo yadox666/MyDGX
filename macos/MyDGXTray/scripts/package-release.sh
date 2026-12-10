@@ -15,7 +15,8 @@ if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" && "${MYDGX_ALLOW_DIRTY:-0}"
     exit 1
 fi
 
-MYDGX_UNIVERSAL=1 MYDGX_BUNDLE_SOURCE=1 "$ROOT_DIR/scripts/build-app.sh"
+# Clean archive of HEAD only: never ship a dirty worktree in a release zip.
+MYDGX_UNIVERSAL=1 MYDGX_BUNDLE_SOURCE=1 MYDGX_BUNDLE_WORKTREE=0 "$ROOT_DIR/scripts/build-app.sh"
 
 APP_DIR="$ROOT_DIR/dist/MyDGXTray.app"
 VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Contents/Info.plist")"

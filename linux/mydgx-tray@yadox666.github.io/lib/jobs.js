@@ -211,7 +211,7 @@ export async function deploymentSource(connection, extensionDir) {
     }
     const version = bundledSourceVersion(extensionDir);
     if (version === null)
-        throw new Error(_('Esta instalación no incluye el código de MyDGX: indica en Proyecto local un clon con start.sh.'));
+        throw new Error(_('Esta extensión no incluye el proyecto MyDGX. Reinstálala con el paquete que embebe start.sh, o indica Proyecto local en Preferencias.'));
     const stamp = GLib.build_filenamev([Config.SOURCE_DIR, '.mydgx-bundle-version']);
     if (Config.isDeploySource(Config.SOURCE_DIR) && (Config.readTextFile(stamp) ?? '').trim() === version)
         return Config.SOURCE_DIR;

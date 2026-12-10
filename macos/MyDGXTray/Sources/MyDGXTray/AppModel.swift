@@ -163,6 +163,9 @@ final class AppModel: ObservableObject {
     private var consecutiveDegradedPolls = 0
     /// Benchmarks / heavy ComfyUI work: give the API longer before calling it unresponsive.
     private var expectSlowAPI = false
+    /// Caps “Conexión restaurada/restablecida” while the API flaps under install/GPU load.
+    private var lastConnectionRestoreNotificationAt = Date.distantPast
+    private let connectionRestoreNotificationCooldown: TimeInterval = 120
     private var lastProfileJobPhase: ProfileJobPhase?
     private var observedProfileJobID: String?
     private var selectedSSHEndpoints: [String: SSHEndpoint] = [:]
@@ -277,7 +280,7 @@ final class AppModel: ObservableObject {
                     try await startTunnel(profile)
                     tunnelStateKnown = true
                     await refresh()
-                    AppNotifications.send(
+                    announceConnectionRestored(
                         title: String(localized: "Conexión restaurada"),
                         body: String(localized: "El túnel de \(profile.alias) se recuperó tras reactivar el Mac.")
                     )
@@ -435,6 +438,11 @@ final class AppModel: ObservableObject {
 
     private func recoverConnectionIfNeeded() async {
         var profile = configuration.activeConnection
+        // Unresponsive/saturated means SSH still works and the tunnel is fine — MyDGX is just busy
+        // (Comfy install, GPU load). Rebuilding the tunnel only flaps “Conexión restaurada”.
+        if lastConnectionState == .unresponsive || lastConnectionState == .saturated {
+            return
+        }
         guard !apiReachable,
               overview == nil,
               !operationInProgress,
@@ -475,7 +483,7 @@ final class AppModel: ObservableObject {
             try await startTunnel(profile)
             nextAutomaticReconnectAt = .distantPast
             await refresh()
-            AppNotifications.send(
+            announceConnectionRestored(
                 title: String(localized: "Conexión restaurada"),
                 body: String(localized: "MyDGXTray se reconectó automáticamente a \(profile.alias).")
             )
@@ -604,9 +612,17 @@ final class AppModel: ObservableObject {
             cacheDetectedDevice(newOverview.host)
             profiles = profileResponse.profiles
             runtime = profileResponse.runtime
+            var heavyJob = false
             if !operationInProgress {
                 let recentJobs = (try? await client.jobs()) ?? []
                 updateObservedProfileJob(recentJobs, profiles: profileResponse.profiles)
+                heavyJob = recentJobs.contains {
+                    ["queued", "running", "cancelling"].contains($0.status)
+                        && [
+                            "component.install", "comfyui.download", "profile.download",
+                            "system.update", "system.repair", "system.llama_update",
+                        ].contains($0.kind)
+                }
             }
             if pendingProfileName == nil,
                profileResponse.runtime.running,
@@ -622,6 +638,15 @@ final class AppModel: ObservableObject {
                     ? String(localized: "Restaurando estado · Benchmarks")
                     : String(localized: "Ejecutando benchmarks · \(Int(suite.progress.rounded()))%")
                 machineActivity = "\(String(localized: "Suite de benchmarks")) · \(suite.message)"
+            } else if heavyJob {
+                expectSlowAPI = true
+                let route = activeTunnelEndpoints[configuration.activeConnectionID]?.isPublic == true
+                    ? String(localized: "Internet")
+                    : String(localized: "LAN")
+                statusMessage = String(localized: "Conectado a \(newOverview.host.hostname) · \(route)")
+                if machineActivity?.hasPrefix(String(localized: "Suite de benchmarks")) == true {
+                    machineActivity = nil
+                }
             } else {
                 expectSlowAPI = false
                 let route = activeTunnelEndpoints[configuration.activeConnectionID]?.isPublic == true
@@ -1165,6 +1190,20 @@ final class AppModel: ObservableObject {
 
     /// Saves the profile created by the assistant, replacing the empty first-run placeholder.
     func completeSetup(with profile: ConnectionProfile) throws {
+        try stageSetupProfile(profile, makeActive: true)
+        if managedTunnelRunning {
+            stopManagedTunnel()
+        }
+        overview = nil
+        profiles = []
+        runtime = nil
+        apiReachable = false
+        clearConnectionStateTracking()
+    }
+
+    /// Writes the assistant profile into Preferences before installation, without dropping the tunnel
+    /// of another Spark that is already in use.
+    func stageSetupProfile(_ profile: ConnectionProfile, makeActive: Bool) throws {
         var updated = configuration
         updated.connections.removeAll { Self.isUnconfigured($0) && $0.id != profile.id }
         if let index = updated.connections.firstIndex(where: { $0.id == profile.id }) {
@@ -1172,16 +1211,10 @@ final class AppModel: ObservableObject {
         } else {
             updated.connections.append(profile)
         }
-        updated.activeConnectionID = profile.id
-        if managedTunnelRunning {
-            stopManagedTunnel()
+        if makeActive {
+            updated.activeConnectionID = profile.id
         }
         try save(configuration: updated, apiKey: nil)
-        overview = nil
-        profiles = []
-        runtime = nil
-        apiReachable = false
-        clearConnectionStateTracking()
     }
 
     func setupDeploymentSource(for profile: ConnectionProfile) throws -> String {
@@ -1998,13 +2031,21 @@ final class AppModel: ObservableObject {
         defer { operationInProgress = false }
         let alias = configuration.activeConnection.alias
         do {
-            let result = try await self.runSSH(arguments: ["sudo", "-n", "/usr/sbin/shutdown", "-r", "now"])
+            statusMessage = String(localized: "Enfriando GPU antes de reiniciar…")
+            AppNotifications.send(
+                title: String(localized: "Reinicio solicitado"),
+                body: String(localized: "Si la GPU está caliente, \(alias) espera el enfriamiento y luego reinicia.")
+            )
+            let result = try await self.runSSH(
+                arguments: [Self.gb10SafeRebootRemoteCommand],
+                timeout: Self.sshPowerCommandTimeout
+            )
             guard result == 0 else {
                 throw RemoteActionError.commandFailed(result)
             }
             statusMessage = String(localized: "Reiniciando…")
             AppNotifications.send(
-                title: String(localized: "Reinicio solicitado"),
+                title: String(localized: "Reinicio en curso"),
                 body: String(localized: "Esperando a que \(alias) vuelva a responder.")
             )
             var wentDown = false
@@ -2197,7 +2238,7 @@ final class AppModel: ObservableObject {
             consecutiveDegradedPolls = 0
             guard shouldAnnounceRestore else { return }
             lastNotifiedConnectionState = .connected
-            AppNotifications.send(
+            announceConnectionRestored(
                 title: String(localized: "Conexión restablecida"),
                 body: String(localized: "MyDGX vuelve a responder en \(alias).")
             )
@@ -2210,10 +2251,21 @@ final class AppModel: ObservableObject {
         announceDegradedConnectionIfSustained(state, alias: alias)
     }
 
+    private func announceConnectionRestored(title: String, body: String) {
+        let now = Date()
+        guard now.timeIntervalSince(lastConnectionRestoreNotificationAt) >= connectionRestoreNotificationCooldown else {
+            return
+        }
+        lastConnectionRestoreNotificationAt = now
+        AppNotifications.send(title: title, body: body)
+    }
+
     private func announceDegradedConnectionIfSustained(_ state: ConnectionState, alias: String) {
         guard lastNotifiedConnectionState != state else { return }
-        let sustained = consecutiveDegradedPolls >= 3
-            || Date().timeIntervalSince(degradedSince ?? .distantPast) >= 45
+        let minPolls = expectSlowAPI ? 8 : 3
+        let minSeconds: TimeInterval = expectSlowAPI ? 120 : 45
+        let sustained = consecutiveDegradedPolls >= minPolls
+            || Date().timeIntervalSince(degradedSince ?? .distantPast) >= minSeconds
         guard sustained else { return }
         lastNotifiedConnectionState = state
         switch state {
@@ -3323,7 +3375,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func runSSH(arguments remoteArguments: [String]) async throws -> Int32 {
+    private func runSSH(
+        arguments remoteArguments: [String],
+        timeout: TimeInterval = 30
+    ) async throws -> Int32 {
         let profile = configuration.activeConnection
         guard !profile.ssh.host.isEmpty, !profile.ssh.user.isEmpty else {
             throw RemoteActionError.incompleteSSH
@@ -3353,7 +3408,8 @@ final class AppModel: ObservableObject {
             }
             // ConnectTimeout only covers the TCP connect; a session stalled after it (for example through
             // the router's NAT loopback) would otherwise block refresh() forever via sshIsUnavailable().
-            DispatchQueue.global().asyncAfter(deadline: .now() + Self.sshCommandTimeout) {
+            // Power reboot may wait several minutes for GB10 GPU cool-down before shutdown -r.
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                 if process.isRunning {
                     process.terminate()
                 }
@@ -3361,7 +3417,62 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private static let sshCommandTimeout: TimeInterval = 30
+    /// Idle wait (≤300 s) + settle (90 s) + shutdown slack.
+    private nonisolated static let sshPowerCommandTimeout: TimeInterval = 480
+
+    /// Keep in sync with scripts/gb10-safe-reboot.sh (base64 so argv needs no quoting).
+    private nonisolated static var gb10SafeRebootRemoteCommand: String {
+        let script = #"""
+        #!/usr/bin/env bash
+        set -euo pipefail
+        export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+        IDLE_UTIL=5
+        IDLE_POWER=35
+        BUSY_UTIL=10
+        BUSY_POWER=40
+        WARM_TEMP=48
+        MAX_WAIT_IDLE=300
+        POST_IDLE_COOLDOWN=90
+        sample() {
+          if ! command -v nvidia-smi >/dev/null 2>&1; then
+            printf '0 0 0\n'
+            return 0
+          fi
+          nvidia-smi \
+            --query-gpu=utilization.gpu,temperature.gpu,power.draw \
+            --format=csv,noheader,nounits 2>/dev/null \
+            | head -n1 \
+            | tr -d ' ' \
+            | awk -F, '{ printf "%d %d %.1f\n", ($1+0), ($2+0), ($3+0) }'
+        }
+        read -r util temp power <<<"$(sample)"
+        need_cooldown=0
+        if (( util >= BUSY_UTIL )) || awk -v p="$power" -v lim="$BUSY_POWER" 'BEGIN { exit !(p >= lim) }'; then
+          need_cooldown=1
+        elif (( temp >= WARM_TEMP )); then
+          need_cooldown=1
+        fi
+        if (( need_cooldown == 1 )); then
+          printf 'MYDGX_COOLDOWN wait_idle util=%s temp=%s power=%s\n' "$util" "$temp" "$power"
+          deadline=$((SECONDS + MAX_WAIT_IDLE))
+          while (( SECONDS < deadline )); do
+            read -r util temp power <<<"$(sample)"
+            if (( util <= IDLE_UTIL )) && awk -v p="$power" -v lim="$IDLE_POWER" 'BEGIN { exit !(p <= lim) }'; then
+              break
+            fi
+            sleep 5
+          done
+          printf 'MYDGX_COOLDOWN settle %ss (util=%s temp=%s power=%s)\n' \
+            "$POST_IDLE_COOLDOWN" "$util" "$temp" "$power"
+          sleep "$POST_IDLE_COOLDOWN"
+        else
+          printf 'MYDGX_COOLDOWN skip util=%s temp=%s power=%s\n' "$util" "$temp" "$power"
+        fi
+        exec sudo -n /usr/sbin/shutdown -r now
+        """#
+        let encoded = Data(script.utf8).base64EncodedString()
+        return "echo \(encoded) | base64 -d | bash"
+    }
 }
 
 enum RemoteActionError: LocalizedError {
@@ -3407,7 +3518,7 @@ enum RemoteActionError: LocalizedError {
         case .tunnelFailed:
             return String(localized: "El túnel SSH no pudo iniciarse. Revisa el log del perfil en ~/.MyDGX/logs.")
         case .invalidDeploySource:
-            return String(localized: "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh.")
+            return String(localized: "Esta MyDGXTray no incluye el proyecto MyDGX. Recompílala con ./scripts/build-app.sh (embebe start.sh por defecto) o indica Proyecto local en Ajustes.")
         case .gitHubSourceUnavailable:
             return String(localized: "Para actualizar desde GitHub, indica en Proyecto local un clon git de MyDGX.")
         case let .deployFailed(code):

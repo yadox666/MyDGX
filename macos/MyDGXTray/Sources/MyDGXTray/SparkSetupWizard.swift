@@ -133,6 +133,8 @@ final class SparkSetupWizard: ObservableObject {
     @Published private(set) var existingKeyUnlocked = false
     @Published private(set) var existingKeyError: String?
     @Published private(set) var existingKeyCopied = false
+    /// Path of the ed25519 key created for this Mac when «Ya tengo una clave» is off.
+    @Published private(set) var createdKeyPath = ""
     @Published var alias = ""
     @Published private(set) var connectChecklist: [ChecklistItem] = []
     @Published private(set) var connecting = false
@@ -446,6 +448,9 @@ final class SparkSetupWizard: ObservableObject {
         Task {
             defer { connecting = false }
             var current = "identity"
+            let session = SparkSetup.SharedSession()
+            var sessionOpen = false
+            SparkSetup.setupLog("connect start host=\(selected.host) port=\(selected.port) user=\(trimmedUser)")
             do {
                 var profile = buildProfile(for: selected)
                 mark("identity", .running)
@@ -483,32 +488,64 @@ final class SparkSetupWizard: ObservableObject {
                         profileID: profileID,
                         alias: profile.alias
                     )
+                    createdKeyPath = profile.ssh.identityFile
+                    SparkSetup.setupLog("authorize new key \(profile.ssh.identityFile)")
                 }
                 mark("key", .done)
 
                 current = "authorize"
                 mark("authorize", .running)
-                if (try? await SparkSetup.verifyKeyAccess(profile: profile)) != nil {
+                SparkSetup.setupLog("authorize start \(profile.ssh.user)@\(profile.ssh.host):\(profile.ssh.port) existing=\(useExistingKey)")
+                do {
+                    try await session.open(profile: profile)
+                    sessionOpen = true
+                    SparkSetup.setupLog("authorize skipped, key already accepted")
                     mark("authorize", .skipped)
-                } else if password.isEmpty {
-                    throw useExistingKey ? SetupError.ownKeyNotAuthorized : SetupError.passwordRequired
-                } else if let ownKey {
-                    let publicKey = try await SparkSetup.publicKey(forPrivateKey: existingKeyPath, info: ownKey)
-                    try await SparkSetup.installPublicKey(profile: profile, password: password, publicKey: publicKey)
-                    mark("authorize", .done)
-                } else {
-                    try await SparkSetup.installPublicKey(profile: profile, password: password)
-                    mark("authorize", .done)
+                } catch let error as SetupError {
+                    switch error {
+                    case .keyRejected, .sshFailed:
+                        guard !password.isEmpty else {
+                            throw useExistingKey ? SetupError.ownKeyNotAuthorized : SetupError.passwordRequired
+                        }
+                        let publicKey: String
+                        if let ownKey {
+                            publicKey = try await SparkSetup.publicKey(forPrivateKey: profile.ssh.identityFile, info: ownKey)
+                        } else {
+                            publicKey = try String(
+                                contentsOf: URL(fileURLWithPath: profile.ssh.identityFile + ".pub"),
+                                encoding: .utf8
+                            )
+                        }
+                        do {
+                            try await SparkSetup.installPublicKey(profile: profile, password: password, publicKey: publicKey)
+                        } catch SetupError.passwordLoginDisabled {
+                            let donors = model.configuration.connections.filter {
+                                $0.ssh.host == profile.ssh.host && $0.ssh.port == profile.ssh.port
+                                    && !$0.ssh.identityFile.isEmpty && $0.id != profile.id
+                            }
+                            SparkSetup.setupLog("authorize password refused, donors=\(donors.map { $0.ssh.user }.joined(separator: ","))")
+                            try await SparkSetup.installPublicKeyThroughExistingLogin(
+                                profile: profile,
+                                publicKey: publicKey,
+                                donors: donors
+                            )
+                        }
+                        try await session.open(profile: profile)
+                        sessionOpen = true
+                        mark("authorize", .done)
+                    default:
+                        throw error
+                    }
                 }
 
                 current = "login"
                 mark("login", .running)
-                try await SparkSetup.verifyKeyAccess(profile: profile)
+                try await SparkSetup.verifyKeyAccess(profile: profile, attempts: 1, session: session)
                 mark("login", .done)
 
                 current = "inspect"
                 mark("inspect", .running)
-                let inspected = try await SparkSetup.inspect(profile: profile)
+                let inspected = try await SparkSetup.inspect(profile: profile, session: session)
                 facts = inspected
                 let guessedAlias = suggestedAlias(for: selected)
                 let previousMatch = existingProfile
@@ -533,15 +570,21 @@ final class SparkSetupWizard: ObservableObject {
                     mark("sudo", .done)
                 } else if password.isEmpty {
                     mark("sudo", .skipped)
-                } else if try await SparkSetup.checkSudo(profile: profile, password: password) {
+                } else if try await SparkSetup.checkSudo(profile: profile, password: password, session: session) {
                     mark("sudo", .done)
                 } else {
                     throw SetupError.wrongSudoPassword
                 }
+                if sessionOpen { await session.close() }
+                let ready = finalProfile(for: selected)
+                try model.stageSetupProfile(ready, makeActive: existingProfile == nil)
+                SparkSetup.setupLog("profile staged id=\(ready.id) alias=\(ready.alias) \(ready.ssh.user)@\(ready.ssh.host):\(ready.ssh.port)")
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 step = .install
             } catch {
+                if sessionOpen { await session.close() }
                 mark(current, .failed)
+                SparkSetup.setupLog("connect failed step=\(current) \(error.localizedDescription)")
                 errorMessage = error.localizedDescription
             }
         }
@@ -638,9 +681,10 @@ final class SparkSetupWizard: ObservableObject {
             phaseIndex = Self.installPhases.count - 1
             beginPhase()
             await linkMac(profile)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+            } catch {
+                SparkSetup.setupLog("install failed \(error.localizedDescription)")
+                errorMessage = error.localizedDescription
+            }
     }
 
     private func runDeploy(source: String, profile: ConnectionProfile, sudoSecret: String?) async throws -> Int32 {
@@ -690,12 +734,15 @@ final class SparkSetupWizard: ObservableObject {
         let input = Pipe()
         process.standardInput = stdinLines.isEmpty ? FileHandle.nullDevice : input
 
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
+        let appendLog: (Data) -> Void = { [weak self] data in
             guard !data.isEmpty else { return }
             try? logHandle.write(contentsOf: data)
+            try? logHandle.synchronize()
             let text = String(decoding: data, as: UTF8.self)
             Task { @MainActor in self?.consume(text) }
+        }
+        output.fileHandleForReading.readabilityHandler = { handle in
+            appendLog(handle.availableData)
         }
         deployProcess = process
         defer {
@@ -706,6 +753,16 @@ final class SparkSetupWizard: ObservableObject {
 
         return try await withCheckedThrowingContinuation { continuation in
             process.terminationHandler = { finished in
+                // Drain whatever the readability handler may have missed on a fast exit.
+                output.fileHandleForReading.readabilityHandler = nil
+                appendLog(output.fileHandleForReading.readDataToEndOfFile())
+                if finished.terminationStatus != 0 {
+                    let marker = Data(
+                        "\n[mydgx] deploy exit=\(finished.terminationStatus)\n".utf8
+                    )
+                    try? logHandle.write(contentsOf: marker)
+                    try? logHandle.synchronize()
+                }
                 continuation.resume(returning: finished.terminationStatus)
             }
             do {

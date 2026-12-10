@@ -393,8 +393,10 @@ struct MenuContentView: View {
         alert.alertStyle = .critical
         alert.messageText = String(localized: "¿Reiniciar \(model.configuration.activeConnection.alias)?")
         alert.informativeText = String(localized: """
-        Se detendrán los modelos y servicios del equipo y se reiniciará. La aplicación \
-        esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?
+        Se detendrán los modelos y servicios del equipo y se reiniciará. Si la GPU \
+        está caliente o bajo carga, primero espera el enfriamiento (hasta unos minutos) \
+        para reducir el riesgo de latch en GB10. Luego la aplicación esperará a que \
+        vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?
         """)
         alert.addButton(withTitle: String(localized: "Reiniciar equipo"))
         alert.addButton(withTitle: String(localized: "Cancelar"))

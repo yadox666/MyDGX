@@ -360,6 +360,7 @@ private struct ConnectStepView: View {
                 title: String(localized: "Inicia sesión en el Spark"),
                 detail: String(localized: "Usa el usuario y la contraseña que creaste al encender el Spark por primera vez. La contraseña solo sirve para autorizar este Mac con una clave segura: no se guarda.")
             )
+            ConnectionTargetBanner(wizard: wizard)
 
             HStack(alignment: .top, spacing: 24) {
                 DevicePhoto(detectedModel: wizard.detectedModel, detectedVariant: wizard.detectedVariant)
@@ -395,6 +396,17 @@ private struct ConnectStepView: View {
                     GridRow {
                         Color.clear.frame(width: 1, height: 1)
                         Toggle("Ya tengo una clave SSH", isOn: $wizard.useExistingKey)
+                    }
+                    if !wizard.useExistingKey, !wizard.createdKeyPath.isEmpty {
+                        GridRow {
+                            Text("Clave")
+                                .foregroundStyle(.secondary)
+                            Text(URL(fileURLWithPath: wizard.createdKeyPath).lastPathComponent)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(wizard.createdKeyPath)
+                        }
                     }
                     if wizard.useExistingKey {
                         GridRow {
@@ -478,6 +490,39 @@ private struct ConnectStepView: View {
     }
 }
 
+private struct ConnectionTargetBanner: View {
+    @ObservedObject var wizard: SparkSetupWizard
+
+    var body: some View {
+        if let selected = wizard.selected {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(wizard.alias.isEmpty ? selected.name : wizard.alias)
+                    .font(.headline)
+                Text("\(wizard.user.isEmpty ? "usuario" : wizard.user)@\(selected.host):\(String(selected.port))")
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+                if let facts = wizard.facts, !facts.hostname.isEmpty {
+                    Text("\(facts.hostname) · \(facts.device.brand) \(facts.device.model)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else if !selected.name.isEmpty {
+                    Text(selected.name)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                if let existing = wizard.existingProfile {
+                    Text("Se actualizará el perfil «\(existing.alias)», no se creará otro.")
+                        .font(.callout)
+                        .foregroundStyle(.blue)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
 private struct FactsCard: View {
     let facts: SparkSetup.SparkFacts
 
@@ -521,9 +566,10 @@ private struct InstallStepView: View {
             StepTitle(
                 title: alreadyRunning ? String(localized: "MyDGX ya está instalado en el Spark") : String(localized: "Instala MyDGX en el Spark"),
                 detail: alreadyRunning && !wizard.installing
-                    ? String(localized: "MyDGX ya funciona en este Spark. Pulsa Conectar para empezar a usarlo, o Reinstalar para actualizarlo con la versión de esta app.")
-                    : String(localized: "Se instalará el panel MyDGX, el motor de IA optimizado para la GPU GB10, Open WebUI, ComfyUI y Whisper. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el Mac; no apagues el Spark.")
+                    ? String(localized: "El perfil ya está en Preferencias. MyDGX ya funciona en este Spark. Pulsa Conectar para empezar a usarlo, o Reinstalar para actualizarlo con la versión de esta app.")
+                    : String(localized: "El perfil ya está guardado en Preferencias. Ahora se instala el panel MyDGX en el equipo de arriba. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el Mac; no apagues el Spark.")
             )
+            ConnectionTargetBanner(wizard: wizard)
 
             if wizard.installing || wizard.installFinished || wizard.logURL != nil {
                 progressCard

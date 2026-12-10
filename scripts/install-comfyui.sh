@@ -10,7 +10,7 @@ else
 fi
 
 APP_ROOT="${1:-}"
-COMFYUI_REF="${2:-46659e65e95920e5d29cae011b43b02699c0bfd3}"
+COMFYUI_REF="${2:-96489a738aa2b10cf8505d63348543d5d9e0595a}"
 INSTALL_MODELS="${3:-1}"
 ROOT="$HOME/.local/share/mydgx/comfyui"
 SOURCE="$ROOT/ComfyUI"
@@ -89,13 +89,17 @@ if [[ ! -d "$SOURCE/.git" ]]; then
   git clone https://github.com/Comfy-Org/ComfyUI.git "$SOURCE"
 fi
 git -C "$SOURCE" fetch --tags origin
-# The unified-memory patch below edits this tracked file; restore it so checkout can move.
-git -C "$SOURCE" checkout -- comfy/model_management.py 2>/dev/null || true
+# Tracked edits (unified-memory patch, etc.) block a plain checkout with "Aborting".
+# reset --hard / checkout -f only discard tracked files; models/ and custom_nodes stay.
+git -C "$SOURCE" reset --hard HEAD >/dev/null 2>&1 || true
 revision="$COMFYUI_REF"
 if git -C "$SOURCE" rev-parse --verify --quiet "origin/$COMFYUI_REF^{commit}" >/dev/null; then
   revision="origin/$COMFYUI_REF"
 fi
-git -C "$SOURCE" checkout --detach "$revision"
+if ! git -C "$SOURCE" checkout --detach -f "$revision"; then
+  fail "No se pudo cambiar ComfyUI a ${COMFYUI_REF} (git checkout Aborting)." \
+    "Could not check out ComfyUI ${COMFYUI_REF} (git checkout Aborting)."
+fi
 
 fingerprint="$(
   {

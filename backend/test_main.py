@@ -6983,6 +6983,70 @@ class BenchmarkTests(unittest.TestCase):
             if expected_loads:
                 load.assert_awaited_with("Qwen/Qwen3-TTS-12Hz-1.7B-Base")
 
+    def test_profile_maps_external_models_to_resident_services(self) -> None:
+        self.assertEqual(
+            main_module.managed_resident_service_id({
+                "engine": "whisper", "task": "asr", "endpoint_url": settings.whisper_url,
+            }),
+            "whisper",
+        )
+        self.assertEqual(
+            main_module.managed_resident_service_id({
+                "engine": "openai-compatible", "task": "tts", "endpoint_url": settings.tts_url,
+            }),
+            "tts",
+        )
+        self.assertEqual(
+            main_module.managed_resident_service_id({
+                "engine": "openai-compatible", "task": "chat", "endpoint_url": "http://127.0.0.1:8077",
+            }),
+            "",
+        )
+
+    def test_profile_start_ensures_stopped_whisper_before_probing(self) -> None:
+        whisper = {
+            "id": "asr", "name": "Faster-Whisper large v3 turbo", "engine": "whisper",
+            "task": "asr", "endpoint_url": settings.whisper_url, "enabled": True,
+        }
+        starts: list[str] = []
+        reachable = {"ok": False}
+
+        async def fake_ensure(service_id: str) -> None:
+            starts.append(service_id)
+            reachable["ok"] = True
+
+        async def fake_reachable(model: dict[str, Any], timeout: float = 2) -> bool:
+            return reachable["ok"] and model.get("endpoint_url") == settings.whisper_url
+
+        with (
+            patch("backend.main.ensure_profile_resident_service", new=fake_ensure),
+            patch("backend.main.external_endpoint_reachable", new=fake_reachable),
+            patch.object(main_module, "PROFILE_RESIDENT_WAIT_SECONDS", 0),
+            patch("backend.main.asyncio.sleep", new=AsyncMock()),
+        ):
+            asyncio.run(main_module.ensure_profile_resident_services([whisper]))
+        self.assertEqual(starts, ["whisper"])
+
+    def test_profile_resident_service_starts_and_unparks_whisper(self) -> None:
+        commands: list[list[str]] = []
+
+        def fake_run(command: list[str], _timeout: int = 0) -> SimpleNamespace:
+            commands.append(command)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            patch("backend.main.optional_service_installed", return_value=True),
+            patch("backend.main.optional_service_active", side_effect=[False, True]),
+            patch("backend.main.optional_service_enabled", return_value=False),
+            patch("backend.main.clear_memory_mode_stopped", new=AsyncMock()) as unpark,
+            patch("backend.main.run_command", side_effect=fake_run),
+            patch("backend.main.db.log"),
+        ):
+            asyncio.run(main_module.ensure_profile_resident_service("whisper"))
+        unpark.assert_awaited_once_with("whisper")
+        self.assertTrue(any(command[-3:] == ["engine", "whisper", "start"] for command in commands))
+        self.assertTrue(any(command[-2:] == ["enable", "mydgx-whisper"] for command in commands))
+
     def test_memory_counts_one_budget_per_external_endpoint(self) -> None:
         def external(repo: str, endpoint: str, memory: int) -> tuple[str, int]:
             return json.dumps({"engine": "openai-compatible", "endpoint_url": endpoint, "model_ref": repo}), memory
@@ -9479,6 +9543,44 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertTrue(status["update_allowed"])
         db.path = original_path
 
+    def test_comfyui_engine_update_queues_component_install(self) -> None:
+        original_path = db.path
+        request = main_module.ComfyUIUpdateRequest(confirm="ACTUALIZAR COMFYUI")
+        background = main_module.BackgroundTasks()
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "comfy-api.db"
+            db.initialize()
+            with patch.object(main_module, "comfyui_engine_status", return_value={
+                "installed": True,
+                "installed_ref": "old" * 10,
+                "target_ref": "96489a738aa2b10cf8505d63348543d5d9e0595a",
+                "target_label": "v0.48.0",
+                "up_to_date": False,
+                "update_available": True,
+                "update_allowed": True,
+                "unmet": [],
+                "status": "outdated",
+            }):
+                started = asyncio.run(main_module.update_comfyui_engine(request, background))
+            self.assertIn("job_id", started)
+            row = db.rows("SELECT kind,target FROM jobs WHERE id=?", (started["job_id"],))[0]
+            self.assertEqual((row["kind"], row["target"]), ("component.install", "comfyui"))
+            with patch.object(main_module, "comfyui_engine_status", return_value={
+                "installed": True,
+                "installed_ref": "96489a738aa2b10cf8505d63348543d5d9e0595a",
+                "target_ref": "96489a738aa2b10cf8505d63348543d5d9e0595a",
+                "target_label": "v0.48.0",
+                "up_to_date": True,
+                "update_available": False,
+                "update_allowed": True,
+                "unmet": [],
+                "status": "installed",
+            }):
+                with self.assertRaises(HTTPException) as current:
+                    asyncio.run(main_module.update_comfyui_engine(request, background))
+                self.assertEqual(current.exception.status_code, 409)
+        db.path = original_path
+
     def test_benchmark_history_marks_healthy_only_when_latest_run_is_valid(self) -> None:
         rows = [
             {"source_id": "Org/Good-GGUF", "filename": "good.gguf", "job_id": "j1", "valid": 0, "at": "2026-11-19T10:00:00"},
@@ -11648,9 +11750,27 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(status["multimodal.video"]["status"], "failed")
         self.assertEqual(status["system.update"]["status"], "running")
 
+    def test_component_install_recovers_when_pin_already_matches_after_restart(self) -> None:
+        done = db.create_job("component.install", "comfyui")
+        pending = db.create_job("component.install", "comfyui")
+        db.update_job(done, "running", 40, "instalando")
+        db.update_job(pending, "running", 10, "preparando")
+        with patch.object(
+            main_module,
+            "component_versions",
+            side_effect=[(True, "abc", "abc", True), (False, "old", "abc", False)],
+        ):
+            main_module.close_component_installs_interrupted_by_restart()
+        self.assertEqual(db.rows("SELECT status,message FROM jobs WHERE id=?", (done,))[0]["status"], "completed")
+        self.assertIn("recuperado", db.rows("SELECT message FROM jobs WHERE id=?", (done,))[0]["message"])
+        failed = db.rows("SELECT status,message FROM jobs WHERE id=?", (pending,))[0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("interrumpida al reiniciar", failed["message"])
+
     def test_every_catalog_workflow_is_a_valid_recipe_workflow(self) -> None:
         catalog = main_module.comfyui_image_catalog()
         self.assertEqual(catalog["default"], "z-image-turbo")
+        self.assertIn("ideogram-4.6", {choice["id"] for choice in catalog["models"]})
         for choice in catalog["models"]:
             with self.subTest(choice=choice["id"]):
                 if choice["workflow"]:
@@ -11658,6 +11778,8 @@ class ComfyUIImageModelTests(unittest.TestCase):
                     for item in choice["files"]:
                         main_module.ComfyUIFilePayload.model_validate(item)
                         self.assertNotEqual(item["revision"], "main")
+                if choice.get("image_workflow"):
+                    main_module.load_comfyui_spec_workflow(choice["image_workflow"], image=True)
         workflow = main_module.comfyui_workflow(
             "image-generation", "a poster", seed=3, width=768, height=512, persist_output=False,
             spec={"workflow": "z-image-turbo-api.json"},
@@ -11667,6 +11789,73 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual((workflow["7"]["inputs"]["width"], workflow["7"]["inputs"]["height"]), (768, 512))
         self.assertEqual(workflow["10"]["class_type"], "PreviewImage")
 
+    def test_ideogram_recipe_fills_magic_prompt_and_needs_comfy_048(self) -> None:
+        choice = main_module.comfyui_image_choice("ideogram-4.6")
+        self.assertTrue(choice["gated"])
+        self.assertEqual(choice["workflow"], "ideogram-4.6-api.json")
+        self.assertEqual(choice["image_workflow"], "ideogram-4.6-edit-api.json")
+        self.assertEqual(main_module.component_pins()["comfyui_ref"], "96489a738aa2b10cf8505d63348543d5d9e0595a")
+        workflow = main_module.comfyui_workflow(
+            "image-generation", "cartel con tipografía", seed=9, width=768, height=1152,
+            persist_output=False, spec=choice,
+        )
+        self.assertEqual(workflow["5"]["inputs"]["prompt"], "cartel con tipografía")
+        self.assertEqual(workflow["5"]["inputs"]["seed"], 9)
+        self.assertEqual((workflow["5"]["inputs"]["width"], workflow["5"]["inputs"]["height"]), (768, 1152))
+        self.assertEqual(workflow["8"]["inputs"]["noise_seed"], 9)
+        self.assertEqual((workflow["7"]["inputs"]["width"], workflow["10"]["inputs"]["steps"]), (768, 12))
+        self.assertEqual(workflow["14"]["class_type"], "PreviewImage")
+        edit = main_module.comfyui_workflow(
+            "image-generation", "cambia el fondo", seed=2, image_name="ref.png",
+            persist_output=False, spec=choice,
+        )
+        self.assertEqual(edit["8"]["inputs"]["prompt"], "cambia el fondo")
+        self.assertEqual(edit["5"]["inputs"]["image"], "ref.png")
+        self.assertEqual(edit["11"]["inputs"]["noise_seed"], 2)
+        self.assertEqual(edit["18"]["class_type"], "PreviewImage")
+
+    def test_moss_image_uncensored_recipe_loads_lora_and_prefixes_trigger(self) -> None:
+        choice = main_module.comfyui_image_choice("moss-image-uncensored")
+        self.assertTrue(choice["uncensored"])
+        self.assertEqual(choice["prompt_prefix"], "moss_xvstyle")
+        self.assertEqual(choice["workflow"], "moss-image-uncensored-api.json")
+        pinned = {Path(item["filename"]).name for item in choice["files"]}
+        self.assertIn("MOSS-Image-NSFW-Uncensored-LoRA-ComfyUI.safetensors", pinned)
+        workflow = main_module.comfyui_workflow(
+            "image-generation",
+            "a woman by a window",
+            seed=21,
+            width=1024,
+            height=1024,
+            spec={
+                "workflow": choice["workflow"],
+                "prompt_prefix": choice["prompt_prefix"],
+            },
+        )
+        self.assertEqual(workflow["10"]["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(
+            workflow["10"]["inputs"]["lora_name"],
+            "MOSS-Image-NSFW-Uncensored-LoRA-ComfyUI.safetensors",
+        )
+        self.assertEqual(workflow["10"]["inputs"]["strength_model"], 0.8)
+        self.assertEqual(workflow["7"]["inputs"]["model"], ["10", 0])
+        self.assertEqual(workflow["7"]["inputs"]["steps"], 30)
+        self.assertEqual(workflow["7"]["inputs"]["cfg"], 3.0)
+        self.assertEqual(workflow["5"]["inputs"]["text"], "")
+        self.assertEqual(workflow["4"]["inputs"]["text"], "moss_xvstyle a woman by a window")
+        already = main_module.comfyui_workflow(
+            "image-generation",
+            "moss_xvstyle already prefixed",
+            seed=22,
+            spec={"workflow": choice["workflow"], "prompt_prefix": choice["prompt_prefix"]},
+        )
+        self.assertEqual(already["4"]["inputs"]["text"], "moss_xvstyle already prefixed")
+        self.install("moss-image-uncensored")
+        model = main_module.managed_comfyui_choice_model(
+            "image", choice, alias="comfyui-image:moss-image-uncensored",
+        )
+        self.assertEqual(model["comfyui"]["prompt_prefix"], "moss_xvstyle")
+
     def test_comfyui_image_follows_the_installed_choice(self) -> None:
         self.install("flux1-schnell")
         self.assertNotIn("comfyui", main_module.managed_comfyui_model("comfyui-image"))
@@ -11674,7 +11863,10 @@ class ComfyUIImageModelTests(unittest.TestCase):
         model = main_module.managed_comfyui_model("comfyui-image")
         self.assertEqual(model["comfyui"]["workflow"], "z-image-turbo-api.json")
         self.assertEqual(model["model_alias"], "comfyui-image")
-        self.assertEqual(main_module.managed_comfyui_model("comfyui-video"), main_module.COMFYUI_MANAGED_MODELS["comfyui-video"])
+        video = main_module.managed_comfyui_model("comfyui-video")
+        self.assertEqual(video["model_alias"], "comfyui-video")
+        self.assertEqual(video["task"], "video-generation")
+        self.assertEqual(video["model_ref"], main_module.selected_comfyui_model_choice("video")["id"])
 
         client = TestClient(main_module.app)
         with patch("backend.main.release_comfyui_models", new=AsyncMock()) as release:
@@ -11684,10 +11876,35 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(missing.status_code, 409)
         self.assertEqual(chosen.status_code, 200, chosen.text)
         self.assertEqual(chosen.json()["active"], "flux1-schnell")
+        self.assertEqual(chosen.json()["active_ids"], ["flux1-schnell"])
         self.assertEqual(again.status_code, 200)
         self.assertEqual(release.await_count, 1)
         self.assertNotIn("comfyui", main_module.active_model_by_alias("comfyui-image"))
         self.assertEqual(client.put("/api/comfyui/image-model", json={"id": "nope"}).status_code, 404)
+
+    def test_several_image_defaults_can_be_enabled_together(self) -> None:
+        self.install("z-image-turbo")
+        self.install("moss-image-uncensored")
+        client = TestClient(main_module.app)
+        with patch("backend.main.release_comfyui_models", new=AsyncMock()) as release, \
+                patch("backend.main.schedule_comfyui_preload"):
+            first = client.put("/api/comfyui/image-model", json={"id": "z-image-turbo", "enabled": True})
+            second = client.put("/api/comfyui/image-model", json={"id": "moss-image-uncensored", "enabled": True})
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(second.json()["active"], "moss-image-uncensored")
+            self.assertEqual(second.json()["active_ids"], ["moss-image-uncensored", "z-image-turbo"])
+            self.assertEqual(second.json()["selected_ids"], ["moss-image-uncensored", "z-image-turbo"])
+            by_id = {item["id"]: item for item in second.json()["models"]}
+            self.assertTrue(by_id["moss-image-uncensored"]["primary"])
+            self.assertTrue(by_id["z-image-turbo"]["in_use"])
+            self.assertFalse(by_id["z-image-turbo"]["primary"])
+            removed = client.put("/api/comfyui/image-model", json={"id": "z-image-turbo", "enabled": False})
+            self.assertEqual(removed.status_code, 200, removed.text)
+            self.assertEqual(removed.json()["active_ids"], ["moss-image-uncensored"])
+            blocked = client.put("/api/comfyui/image-model", json={"id": "moss-image-uncensored", "enabled": False})
+            self.assertEqual(blocked.status_code, 409)
+        self.assertGreaterEqual(release.await_count, 2)
 
     def test_a_missing_saved_choice_falls_back_without_losing_it(self) -> None:
         self.install("flux1-schnell")
@@ -11815,7 +12032,8 @@ class ComfyUIImageModelTests(unittest.TestCase):
         )
         report = main_module.comfyui_models_report("image")
         self.assertEqual(
-            {model["id"] for model in report["models"] if model["uncensored"]}, {"qwen-image-uncensored"},
+            {model["id"] for model in report["models"] if model["uncensored"]},
+            {"qwen-image-uncensored", "moss-image-uncensored"},
         )
         workflow = main_module.comfyui_workflow(
             "image-generation", "a poster", seed=3, width=768, height=512,

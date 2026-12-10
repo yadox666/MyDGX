@@ -453,7 +453,7 @@ class MyDGXIndicator extends PanelMenu.Button {
     async _confirmReboot() {
         if (await Dialogs.confirm({
             title: fmt(_('¿Reiniciar %s?'), this._model.connection.alias),
-            body: _('Se detendrán los modelos y servicios del equipo y se reiniciará. La aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?'),
+            body: _('Se detendrán los modelos y servicios del equipo y se reiniciará. Si la GPU está caliente o bajo carga, primero espera el enfriamiento (hasta unos minutos) para reducir el riesgo de latch en GB10. Luego la aplicación esperará a que vuelva a responder y reconectará el túnel. ¿Está seguro de que desea continuar?'),
             confirmLabel: _('Reiniciar equipo'),
         }))
             await this._model.reboot();

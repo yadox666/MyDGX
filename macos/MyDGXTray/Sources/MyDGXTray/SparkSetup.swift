@@ -136,26 +136,88 @@ enum SparkSetup {
 
     // MARK: Step 2 · SSH access
 
+    /// Appends one line to ~/.MyDGX/logs/setup.log (no secrets).
+    static func setupLog(_ message: String) {
+        try? SupportLayout.install()
+        let url = SupportLayout.logs.appendingPathComponent("setup.log")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? handle.close() }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "\(stamp) \(message.replacingOccurrences(of: "\n", with: " "))\n"
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data(line.utf8))
+    }
+
     /// Fetches the Spark's host keys so the user can trust them before sending any password.
+    /// ssh-keyscan's -T does not abort a stalled banner, so each attempt is killed after 8 s.
+    /// If a previous connection already trusted this host:port, that key is reused so a flaky
+    /// WAN does not block the identity step.
     static func scanHostKeys(
         host: String,
         port: Int
     ) async throws -> (keys: String, fingerprint: String, allFingerprints: Set<String>) {
-        let scan = try await run(
-            "/usr/bin/ssh-keyscan",
-            ["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", String(port), host],
-            timeout: 15
-        )
-        let keys = scan.output
-            .split(whereSeparator: \.isNewline)
+        setupLog("identity scan \(host):\(port) start")
+        var lastError = ""
+        for attempt in 1...3 {
+            let scan = try await run(
+                "/usr/bin/ssh-keyscan",
+                ["-T", "4", "-t", "ed25519", "-p", String(port), host],
+                timeout: 8
+            )
+            let keys = hostKeyLines(scan.output)
+            if let parsed = try? await parsedHostKeys(keys) {
+                setupLog("identity scan ok attempt=\(attempt) \(parsed.fingerprint)")
+                return parsed
+            }
+            lastError = scan.errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            setupLog("identity scan empty attempt=\(attempt) status=\(scan.status) \(String(lastError.prefix(180)))")
+            if attempt < 3 {
+                try await Task.sleep(nanoseconds: 600_000_000)
+            }
+        }
+        if let cached = try? await trustedHostKeyRecord(host: host, port: port) {
+            setupLog("identity scan timed out; using previously trusted key \(cached.fingerprint)")
+            return cached
+        }
+        setupLog("identity scan failed \(String(lastError.prefix(180)))")
+        throw SetupError.hostUnreachable
+    }
+
+    private static func hostKeyLines(_ text: String) -> String {
+        text.split(whereSeparator: \.isNewline)
+            .map(String.init)
             .filter { !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             .joined(separator: "\n")
+    }
+
+    private static func parsedHostKeys(
+        _ keys: String
+    ) async throws -> (keys: String, fingerprint: String, allFingerprints: Set<String>) {
         guard !keys.isEmpty else { throw SetupError.hostUnreachable }
         let lines = try await fingerprintLines(keys)
         let preferred = lines.first(where: { $0.contains("ED25519") }) ?? lines.first ?? ""
         let fingerprint = preferred.split(separator: " ").dropFirst().first.map(String.init) ?? ""
         guard fingerprint.hasPrefix("SHA256:") else { throw SetupError.hostUnreachable }
         return (keys + "\n", fingerprint, fingerprintSet(lines))
+    }
+
+    /// Host key lines already stored for host:port, if any.
+    private static func trustedHostKeyRecord(
+        host: String,
+        port: Int
+    ) async throws -> (keys: String, fingerprint: String, allFingerprints: Set<String>)? {
+        let name = port == 22 ? host : "[\(host)]:\(port)"
+        guard FileManager.default.fileExists(atPath: SupportLayout.knownHosts.path) else { return nil }
+        let found = try await run(
+            "/usr/bin/ssh-keygen",
+            ["-F", name, "-f", SupportLayout.knownHosts.path],
+            timeout: 8
+        )
+        guard found.status == 0 else { return nil }
+        return try await parsedHostKeys(hostKeyLines(found.output))
     }
 
     /// Fingerprints that ~/.MyDGX/known_hosts already trusts for host:port.
@@ -307,6 +369,21 @@ enum SparkSetup {
         throw BootstrapError.missingKeyPair
     }
 
+    /// Remote shell that appends one OpenSSH public key once. The key travels as base64 in the
+    /// command so SSH stdin stays free for SSH_ASKPASS (piping the key on stdin races with askpass
+    /// and hangs `cat` on flaky WAN links).
+    static func authorizePublicKeyCommand(_ publicKey: String) throws -> String {
+        let key = publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.hasPrefix("ssh-") || key.hasPrefix("ecdsa-") || key.hasPrefix("sk-"),
+              !key.contains("\n") else { throw BootstrapError.missingKeyPair }
+        let encoded = Data(key.utf8).base64EncodedString()
+        return "umask 077; mkdir -p \"$HOME/.ssh\"; touch \"$HOME/.ssh/authorized_keys\"; "
+            + "key=\"$(printf '%s' \(shellQuote(encoded)) | base64 -d)\"; "
+            + "grep -qxF \"$key\" \"$HOME/.ssh/authorized_keys\" "
+            + "|| printf '%s\\n' \"$key\" >> \"$HOME/.ssh/authorized_keys\"; "
+            + "chmod 700 \"$HOME/.ssh\"; chmod 600 \"$HOME/.ssh/authorized_keys\""
+    }
+
     /// Installs the profile's public key using the account password, without opening Terminal.
     static func installPublicKey(profile: ConnectionProfile, password: String, publicKey: String? = nil) async throws {
         let key: String
@@ -316,41 +393,212 @@ enum SparkSetup {
             key = try String(contentsOf: URL(fileURLWithPath: expandedIdentity(profile) + ".pub"), encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard key.hasPrefix("ssh-") || key.hasPrefix("ecdsa-") || key.hasPrefix("sk-"),
-              !key.contains("\n") else { throw BootstrapError.missingKeyPair }
-        let askpass = try AskpassSecret(password)
-        defer { askpass.remove() }
-        let result = try await run(
-            "/usr/bin/ssh",
-            sshOptions(profile) + [
-                "-o", "PubkeyAuthentication=no",
-                "-o", "PreferredAuthentications=keyboard-interactive,password",
-                "-o", "NumberOfPasswordPrompts=1",
-                "\(profile.ssh.user)@\(profile.ssh.host)",
-                "umask 077; mkdir -p \"$HOME/.ssh\"; touch \"$HOME/.ssh/authorized_keys\"; "
-                    + "key=\"$(cat)\"; grep -qxF \"$key\" \"$HOME/.ssh/authorized_keys\" "
-                    + "|| printf '%s\\n' \"$key\" >> \"$HOME/.ssh/authorized_keys\"; "
-                    + "chmod 700 \"$HOME/.ssh\"; chmod 600 \"$HOME/.ssh/authorized_keys\"",
-            ],
-            input: Data((key + "\n").utf8),
-            environment: askpass.environment,
-            timeout: 40
-        )
-        guard result.status == 0 else { throw classify(result.errorOutput, passwordLogin: true) }
+        let remote = try authorizePublicKeyCommand(key)
+        // Prefer several short attempts: ConnectTimeout does not always cover banner exchange,
+        // and a single 40s hang made «Autorizar» look stuck after fast keyscan steps.
+        let attempts = 4
+        let connectTimeout = 12
+        var lastError: SetupError = .sshFailed
+        for attempt in 1...attempts {
+            let askpass = try AskpassSecret(password)
+            defer { askpass.remove() }
+            let result = try await run(
+                "/usr/bin/ssh",
+                sshOptions(profile, connectTimeout: connectTimeout) + [
+                    "-o", "ConnectionAttempts=1",
+                    "-o", "PubkeyAuthentication=no",
+                    "-o", "PreferredAuthentications=keyboard-interactive,password",
+                    "-o", "NumberOfPasswordPrompts=1",
+                    "\(profile.ssh.user)@\(profile.ssh.host)",
+                    remote,
+                ],
+                environment: askpass.environment,
+                timeout: 18
+            )
+            if result.status == 0 {
+                setupLog("authorize password ok \(profile.ssh.user)@\(profile.ssh.host)")
+                return
+            }
+            let detail = result.errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            setupLog("authorize password fail attempt=\(attempt) status=\(result.status) \(String(detail.prefix(240)))")
+            lastError = classify(result.errorOutput, passwordLogin: true)
+            switch lastError {
+            case .wrongPassword, .passwordLoginDisabled, .hostKeyChanged, .wrongSudoPassword:
+                throw lastError
+            default:
+                if attempt < attempts, isTransientSSHFailure(lastError, stderr: result.errorOutput) {
+                    try await Task.sleep(nanoseconds: UInt64(attempt) * 800_000_000)
+                    continue
+                }
+                throw lastError
+            }
+        }
+        throw lastError
     }
 
-    static func verifyKeyAccess(profile: ConnectionProfile) async throws {
-        let result = try await runRemote(profile, "true", timeout: 20)
-        guard result.status == 0 else { throw classify(result.errorOutput, passwordLogin: false) }
+    /// Password SSH is off. Install the new key with a login that already works on this host.
+    static func installPublicKeyThroughExistingLogin(
+        profile: ConnectionProfile,
+        publicKey: String,
+        donors: [ConnectionProfile]
+    ) async throws {
+        let key = publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.hasPrefix("ssh-") || key.hasPrefix("ecdsa-") || key.hasPrefix("sk-"), !key.contains("\n") else {
+            throw BootstrapError.missingKeyPair
+        }
+        let sameUser = try authorizePublicKeyCommand(key)
+        var tried: [String] = []
+        for donor in donors {
+            let identity = expandedIdentity(donor)
+            guard FileManager.default.fileExists(atPath: identity) else { continue }
+            var door = donor
+            door.ssh.host = profile.ssh.host
+            door.ssh.port = profile.ssh.port
+            let label = "\(door.ssh.user)@\(door.ssh.host)"
+            tried.append(label)
+            let probe = try await runRemote(door, "echo ok", timeout: 12, connectTimeout: 8)
+            setupLog("authorize donor \(label) status=\(probe.status) \(probe.errorOutput.prefix(120))")
+            guard probe.status == 0, probe.output.contains("ok") else { continue }
+            if door.ssh.user == profile.ssh.user {
+                let installed = try await runRemote(door, sameUser, timeout: 12, connectTimeout: 8)
+                setupLog("authorize donor install status=\(installed.status)")
+                if installed.status == 0 { return }
+                continue
+            }
+            let encoded = Data(key.utf8).base64EncodedString()
+            let account = shellQuote(profile.ssh.user)
+            let script = """
+            home=$(getent passwd \(account) | cut -d: -f6)
+            if [ -z "$home" ]; then echo NOUSER; exit 2; fi
+            if ! sudo -n true 2>/dev/null; then echo NOSUDO; exit 3; fi
+            key=$(printf '%s' \(shellQuote(encoded)) | base64 -d)
+            sudo -n install -d -m 700 -o \(account) -g \(account) "$home/.ssh"
+            tmp=$(mktemp)
+            printf '%s\\n' "$key" > "$tmp"
+            sudo -n cp "$home/.ssh/authorized_keys" "$tmp.cur" 2>/dev/null || : > "$tmp.cur"
+            if ! grep -qxF "$key" "$tmp.cur"; then cat "$tmp" >> "$tmp.cur"; fi
+            sudo -n cp "$tmp.cur" "$home/.ssh/authorized_keys"
+            sudo -n chown \(account):\(account) "$home/.ssh/authorized_keys"
+            sudo -n chmod 600 "$home/.ssh/authorized_keys"
+            rm -f "$tmp" "$tmp.cur"
+            echo INSTALLED
+            """
+            let installed = try await runRemote(door, script, timeout: 15, connectTimeout: 8)
+            let output = installed.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            setupLog("authorize donor sudo status=\(installed.status) out=\(output.prefix(80))")
+            if output.contains("NOUSER") {
+                throw SetupError.authorizeFailed(
+                    "El usuario \(profile.ssh.user) no existe en \(profile.ssh.host). La cuenta que sí entra con clave es \(door.ssh.user)."
+                )
+            }
+            if output.contains("INSTALLED") { return }
+        }
+        let list = tried.isEmpty ? "ninguna" : tried.joined(separator: ", ")
+        throw SetupError.authorizeFailed(
+            "\(profile.ssh.user)@\(profile.ssh.host) no acepta contraseña, solo clave pública. No pude instalar la clave nueva con los accesos ya guardados (\(list))."
+        )
+    }
+
+    /// One authenticated SSH held open so later wizard steps reuse it instead of
+    /// opening a new TCP handshake (WAN NATs often drop a burst of fresh sessions).
+    final class SharedSession: @unchecked Sendable {
+        let socketPath: String
+        private var started = false
+        private var destination = ""
+
+        init() {
+            let token = String(UUID().uuidString.prefix(6))
+            socketPath = SupportLayout.run.appendingPathComponent("cm-\(token)").path
+        }
+
+        var isOpen: Bool { started }
+
+        /// Authenticates once and stays in the background. Throws the same setup errors as a normal login.
+        func open(profile: ConnectionProfile) async throws {
+            try SupportLayout.install()
+            let identity = expandedIdentity(profile)
+            guard FileManager.default.fileExists(atPath: identity) else {
+                throw BootstrapError.missingKeyPair
+            }
+            try? FileManager.default.removeItem(atPath: socketPath)
+            let target = "\(profile.ssh.user)@\(profile.ssh.host)"
+            setupLog("ssh session opening \(target):\(profile.ssh.port)")
+            let result = try await run(
+                "/usr/bin/ssh",
+                sshOptions(profile, connectTimeout: 15) + [
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectionAttempts=1",
+                    "-o", "ControlMaster=yes",
+                    "-o", "ControlPath=\(socketPath)",
+                    "-o", "ControlPersist=90",
+                    "-fN",
+                ] + SSHBootstrap.identityArguments(identity) + [target],
+                timeout: 20
+            )
+            guard result.status == 0 else {
+                let detail = result.errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                setupLog("ssh session open failed status=\(result.status) \(String(detail.prefix(240)))")
+                try? FileManager.default.removeItem(atPath: socketPath)
+                throw classify(result.errorOutput, passwordLogin: false)
+            }
+            started = true
+            destination = target
+            setupLog("ssh session ready \(socketPath)")
+        }
+
+        func close() async {
+            let wasOpen = started
+            let target = destination
+            started = false
+            guard wasOpen else {
+                try? FileManager.default.removeItem(atPath: socketPath)
+                return
+            }
+            _ = try? await run(
+                "/usr/bin/ssh",
+                ["-o", "ControlPath=\(socketPath)", "-O", "exit", target],
+                timeout: 5
+            )
+            try? FileManager.default.removeItem(atPath: socketPath)
+            setupLog("ssh session closed")
+        }
+
+        fileprivate func multiplexOptions() -> [String] {
+            ["-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)"]
+        }
+    }
+
+    static func verifyKeyAccess(profile: ConnectionProfile, attempts: Int = 1, session: SharedSession? = nil) async throws {
+        // One quick probe is enough before password install; long retries belong after the key works.
+        let connectTimeout = 10
+        var lastError: SetupError = .sshFailed
+        for attempt in 1...max(1, attempts) {
+            let result = try await runRemote(
+                profile, "true",
+                timeout: 14,
+                connectTimeout: connectTimeout,
+                session: session
+            )
+            if result.status == 0 { return }
+            lastError = classify(result.errorOutput, passwordLogin: false)
+            if attempt < attempts, isTransientSSHFailure(lastError, stderr: result.errorOutput) {
+                try await Task.sleep(nanoseconds: 700_000_000)
+                continue
+            }
+            throw lastError
+        }
+        throw lastError
     }
 
     /// Reads brand, model and operating system once logged in.
-    static func inspect(profile: ConnectionProfile) async throws -> SparkFacts {
+    static func inspect(profile: ConnectionProfile, session: SharedSession? = nil) async throws -> SparkFacts {
         let directory = shellQuote(profile.deployment.remoteDirectory)
         let script = """
         field() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n1 | tr -d '"'; }
+        trace vendor
         printf 'vendor=%s\\n' "$(cat /sys/devices/virtual/dmi/id/sys_vendor 2>/dev/null)"
         printf 'product=%s\\n' "$(cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null)"
+        trace os
         printf 'os=%s\\n' "$(field PRETTY_NAME /etc/os-release)"
         dgx="$(field DGX_PRETTY_NAME /etc/dgx-release)"
         [ -n "$dgx" ] || { [ -r /etc/dgx-release ] && dgx="DGX OS"; }
@@ -359,16 +607,61 @@ enum SparkSetup {
         printf 'dgx=%s\\n' "${dgx}${version:+ $version}"
         printf 'hostname=%s\\n' "$(hostname 2>/dev/null)"
         printf 'arch=%s\\n' "$(uname -m)"
-        printf 'gpu=%s\\n' "$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)"
-        if sudo -n true 2>/dev/null; then echo sudo=1; else echo sudo=0; fi
+        trace gpu-start
+        printf 'gpu=%s\\n' "$(timeout -k 1 2 nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 || true)"
+        trace gpu
+        if timeout -k 1 2 sudo -n true 2>/dev/null; then echo sudo=1; else echo sudo=0; fi
+        trace sudo
         [ -x "$HOME"/\(directory)/start.sh ] && echo mydgx=1 || echo mydgx=0
-        systemctl is-active --quiet mydgx 2>/dev/null && echo service=1 || echo service=0
+        trace mydgx
+        timeout -k 1 2 systemctl is-active --quiet mydgx 2>/dev/null && echo service=1 || echo service=0
+        trace service
         configured() { grep -Eq "^$1=['\\"]?[^'\\"[:space:]]" "$HOME"/\(directory)/.env 2>/dev/null; }
         configured MYDGX_DASHBOARD_PASSWORD && echo password=1 || echo password=0
         configured MYDGX_API_KEY && echo api_key=1 || echo api_key=0
         grep -Eq "^MYDGX_SPARK_LANGUAGE=['\\"]?(es|en)['\\"]?$" "$HOME"/\(directory)/.env 2>/dev/null && echo language=1 || echo language=0
+        trace end
         """
-        let result = try await runRemote(profile, script, timeout: 25)
+        let traced = """
+        trace() { printf 'trace %s %s\\n' "$(date +%H:%M:%S)" "$1"; }
+        trace begin
+        \(script)
+        """
+        let remote = "stdbuf -oL -eL bash -c \(shellQuote(traced))"
+        let identity = expandedIdentity(profile)
+        setupLog("inspect start user=\(profile.ssh.user) host=\(profile.ssh.host) port=\(profile.ssh.port) key=\((identity as NSString).lastPathComponent)")
+        var last = CommandResult(status: 1, output: "", errorOutput: "")
+        let attempts = session?.isOpen == true ? 1 : 2
+        for attempt in 1...attempts {
+            let verboseLog = SupportLayout.logs.appendingPathComponent("inspect-ssh-\(attempt).log")
+            try? FileManager.default.removeItem(at: verboseLog)
+            let started = Date()
+            setupLog("inspect ssh attempt=\(attempt) verbose=\(verboseLog.lastPathComponent) multiplex=\(session?.isOpen == true)")
+            last = try await runRemote(
+                profile, remote,
+                timeout: 20,
+                connectTimeout: 8,
+                verboseLog: verboseLog,
+                session: session
+            )
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(started))
+            let stdoutTail = last.output.split(whereSeparator: \.isNewline).suffix(8).joined(separator: " | ")
+            let stderrTail = last.errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let verboseTail = (try? String(contentsOf: verboseLog, encoding: .utf8))?
+                .split(whereSeparator: \.isNewline).suffix(12).joined(separator: " | ") ?? ""
+            setupLog("inspect result attempt=\(attempt) status=\(last.status) elapsed=\(elapsed)s stdout=[\(String(stdoutTail.prefix(400)))] stderr=[\(String(stderrTail.prefix(300)))] sshdebug=[\(String(verboseTail.prefix(500)))]")
+            if last.status == 0 {
+                setupLog("inspect ok attempt=\(attempt)")
+                break
+            }
+            if attempt < attempts, isTransientSSHFailure(classify(last.errorOutput, passwordLogin: false), stderr: last.errorOutput) {
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 800_000_000)
+                continue
+            }
+            throw classify(last.errorOutput, passwordLogin: false)
+        }
+        guard last.status == 0 else { throw classify(last.errorOutput, passwordLogin: false) }
+        let result = last
         guard result.status == 0 else { throw classify(result.errorOutput, passwordLogin: false) }
         var facts = SparkFacts()
         for line in result.output.split(whereSeparator: \.isNewline) {
@@ -396,12 +689,13 @@ enum SparkSetup {
     }
 
     /// Checks the administrator password before a long installation starts.
-    static func checkSudo(profile: ConnectionProfile, password: String) async throws -> Bool {
+    static func checkSudo(profile: ConnectionProfile, password: String, session: SharedSession? = nil) async throws -> Bool {
         let result = try await runRemote(
             profile,
             "sudo -k; sudo -S -p '' -v 2>/dev/null && echo ok",
             input: Data((password + "\n").utf8),
-            timeout: 25
+            timeout: 25,
+            session: session
         )
         return result.output.contains("ok")
     }
@@ -412,28 +706,52 @@ enum SparkSetup {
         NSString(string: profile.ssh.identityFile).expandingTildeInPath
     }
 
-    static func sshOptions(_ profile: ConnectionProfile) -> [String] {
+    static func sshOptions(_ profile: ConnectionProfile, connectTimeout: Int = 10) -> [String] {
         [
-            "-o", "ConnectTimeout=10",
+            "-o", "ConnectTimeout=\(connectTimeout)",
             "-o", "UserKnownHostsFile=\(SupportLayout.knownHosts.path)",
             "-o", "StrictHostKeyChecking=yes",
             "-p", String(profile.ssh.port),
         ]
     }
 
+    static func isTransientSSHFailure(_ error: SetupError, stderr: String) -> Bool {
+        switch error {
+        case .hostUnreachable, .sshFailed, .authorizeTimedOut:
+            return true
+        default:
+            let value = stderr.lowercased()
+            return value.contains("timed out") || value.contains("connection reset")
+                || value.contains("broken pipe") || value.contains("connection closed")
+        }
+    }
+
     private static func runRemote(
         _ profile: ConnectionProfile,
         _ command: String,
         input: Data? = nil,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        connectTimeout: Int? = nil,
+        verboseLog: URL? = nil,
+        session: SharedSession? = nil
     ) async throws -> CommandResult {
         let identity = expandedIdentity(profile)
         guard FileManager.default.fileExists(atPath: identity) else {
             throw BootstrapError.missingKeyPair
         }
+        var options = sshOptions(profile, connectTimeout: connectTimeout ?? 15)
+        if session?.isOpen == true {
+            options += session!.multiplexOptions()
+        }
+        if let verboseLog {
+            options += ["-vvv", "-E", verboseLog.path]
+        }
         return try await run(
             "/usr/bin/ssh",
-            sshOptions(profile) + ["-o", "BatchMode=yes"] + SSHBootstrap.identityArguments(identity) + [
+            options + [
+                "-o", "BatchMode=yes",
+                "-o", "ConnectionAttempts=1",
+            ] + SSHBootstrap.identityArguments(identity) + [
                 "\(profile.ssh.user)@\(profile.ssh.host)",
                 command,
             ],
@@ -448,13 +766,25 @@ enum SparkSetup {
             return .hostKeyChanged
         }
         if value.contains("permission denied") {
-            if passwordLogin && !value.contains("password") && !value.contains("keyboard-interactive") {
-                return .passwordLoginDisabled
+            // OpenSSH lists offered methods in "(publickey,password)". "Please try again"
+            // is a wrong-password prompt and must not be treated as password-login disabled.
+            if passwordLogin,
+               let open = value.range(of: "permission denied ("),
+               let close = value[open.upperBound...].firstIndex(of: ")") {
+                let offered = value[open.upperBound..<close]
+                if !offered.contains("password"), !offered.contains("keyboard-interactive") {
+                    return .passwordLoginDisabled
+                }
             }
             return passwordLogin ? .wrongPassword : .keyRejected
         }
+        if value.contains("operation timed out") || value.contains("connection timed out")
+            || (passwordLogin && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            return passwordLogin ? .authorizeTimedOut : .hostUnreachable
+        }
         if value.contains("timed out") || value.contains("refused")
-            || value.contains("no route") || value.contains("could not resolve") {
+            || value.contains("no route") || value.contains("could not resolve")
+            || value.contains("network is unreachable") || value.contains("connection reset") {
             return .hostUnreachable
         }
         return .sshFailed
@@ -494,6 +824,8 @@ enum SparkSetup {
             let group = DispatchGroup()
             var outputData = Data()
             var errorData = Data()
+            let timedOut = NSLock()
+            var killedByTimeout = false
             group.enter()
             DispatchQueue.global().async {
                 outputData = stdout.fileHandleForReading.readDataToEndOfFile()
@@ -519,14 +851,33 @@ enum SparkSetup {
                 }
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if process.isRunning { process.terminate() }
+                guard process.isRunning else { return }
+                timedOut.lock()
+                killedByTimeout = true
+                timedOut.unlock()
+                process.terminate()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                    if process.isRunning { process.interrupt() }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                    }
+                }
             }
             group.notify(queue: .global()) {
+                timedOut.lock()
+                let killed = killedByTimeout
+                timedOut.unlock()
+                var errorOutput = String(decoding: errorData, as: UTF8.self)
+                if killed, !errorOutput.lowercased().contains("timed out") {
+                    errorOutput += "\noperation timed out"
+                }
                 continuation.resume(
                     returning: CommandResult(
                         status: process.terminationStatus,
                         output: String(decoding: outputData, as: UTF8.self),
-                        errorOutput: String(decoding: errorData, as: UTF8.self)
+                        errorOutput: errorOutput
                     )
                 )
             }
@@ -643,10 +994,12 @@ private enum SSHBannerReader {
 
 enum SetupError: LocalizedError {
     case hostUnreachable
+    case authorizeTimedOut
     case hostKeyChanged
     case wrongPassword
     case passwordRequired
     case passwordLoginDisabled
+    case authorizeFailed(String)
     case keyRejected
     case wrongSudoPassword
     case sshFailed
@@ -660,7 +1013,9 @@ enum SetupError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .hostUnreachable:
-            return String(localized: "No se pudo contactar con el Spark. Comprueba que está encendido y en la misma red.")
+            return String(localized: "No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo.")
+        case .authorizeTimedOut:
+            return String(localized: "La autorización por SSH agotó el tiempo de espera. Si el Spark está en otra red o detrás de un firewall, comprueba el reenvío del puerto y vuelve a intentar.")
         case .hostKeyChanged:
             return String(localized: "La identidad del equipo no coincide con la guardada y no se ha sustituido. Si es un alquiler nuevo o lo has reinstalado, vuelve a conectar y confirma la huella nueva.")
         case .wrongPassword:
@@ -668,7 +1023,9 @@ enum SetupError: LocalizedError {
         case .passwordRequired:
             return String(localized: "Escribe la contraseña del Spark para autorizar este Mac la primera vez.")
         case .passwordLoginDisabled:
-            return String(localized: "El Spark no acepta contraseña por SSH. Elige tu clave SSH en «Ya tengo una clave».")
+            return String(localized: "Este SSH no acepta contraseña, solo una clave que ya esté autorizada. Revisa el usuario o elige «Ya tengo una clave SSH».")
+        case .authorizeFailed(let detail):
+            return detail
         case .keyRejected:
             return String(localized: "El Spark no aceptó la clave SSH. Escribe la contraseña para instalar una nueva.")
         case .wrongSudoPassword:

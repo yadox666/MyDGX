@@ -368,7 +368,27 @@ export class SetupWizard {
         const suggested = this._suggestedAlias(this._selected);
         if (!this._alias.text || this._candidates.some(c => this._suggestedAlias(c) === this._alias.text))
             this._alias.text = suggested;
+        this._refreshTargetBanner();
         this._show('connect');
+    }
+
+    _refreshTargetBanner() {
+        if (!this._targetRow || !this._selected)
+            return;
+        const selected = this._selected;
+        const alias = this._alias?.text?.trim() || selected.name;
+        const user = this._user?.text?.trim() || _('usuario');
+        const lines = [
+            `${user}@${selected.host}:${selected.port}`,
+        ];
+        if (this._facts?.hostname)
+            lines.push(`${this._facts.hostname} · ${Setup.factsDevice(this._facts).brand} ${Setup.factsDevice(this._facts).model}`);
+        else if (selected.name)
+            lines.push(selected.name);
+        if (this._existingProfile)
+            lines.push(fmt(_('Se actualizará el perfil «%s», no se creará otro.'), this._existingProfile.alias));
+        this._targetRow.title = escape(alias);
+        this._targetRow.subtitle = escape(lines.join('\n'));
     }
 
     _suggestedAlias(candidate) {
@@ -379,6 +399,10 @@ export class SetupWizard {
 
     _buildConnect() {
         const page = new Adw.PreferencesPage();
+        this._targetGroup = new Adw.PreferencesGroup({title: _('Destino')});
+        this._targetRow = new Adw.ActionRow({subtitle_lines: 4});
+        this._targetGroup.add(this._targetRow);
+        page.add(this._targetGroup);
         const account = new Adw.PreferencesGroup({
             title: _('Cuenta del Spark'),
             description: _('El usuario y la contraseña que creaste al encender el Spark por primera vez. La contraseña solo se usa para autorizar la clave SSH y no se guarda.'),
@@ -386,6 +410,8 @@ export class SetupWizard {
         this._user = new Adw.EntryRow({title: _('Usuario')});
         this._password = new Adw.PasswordEntryRow({title: _('Contraseña')});
         this._alias = new Adw.EntryRow({title: _('Nombre del equipo en MyDGX')});
+        for (const row of [this._user, this._password, this._alias])
+            row.connect('notify::text', () => this._refreshTargetBanner());
         account.add(this._user);
         account.add(this._password);
         account.add(this._alias);
@@ -396,16 +422,24 @@ export class SetupWizard {
             title: _('Ya tengo una clave'),
             subtitle: _('Si no, se crea una clave ed25519 nueva para este equipo en ~/.MyDGX/keys.'),
         });
+        this._createdKeyPath = new Adw.ActionRow({
+            title: _('Clave'),
+            subtitle: '',
+            visible: false,
+        });
         this._keyPath = new Adw.ActionRow({title: _('Clave privada SSH'), subtitle: _('Ninguna elegida'), visible: false});
         const choose = new Gtk.Button({label: _('Elegir…'), valign: Gtk.Align.CENTER});
         choose.connect('clicked', () => this._chooseKey());
         this._keyPath.add_suffix(choose);
         this._passphrase = new Adw.PasswordEntryRow({title: _('Frase de paso de la clave'), visible: false});
+        this._createdKeyFile = '';
         this._useKey.connect('notify::active', () => {
             this._keyPath.visible = this._useKey.active;
             this._passphrase.visible = this._useKey.active && this._needsPassphrase();
+            this._createdKeyPath.visible = !this._useKey.active && Boolean(this._createdKeyFile);
         });
         keys.add(this._useKey);
+        keys.add(this._createdKeyPath);
         keys.add(this._keyPath);
         keys.add(this._passphrase);
         page.add(keys);
@@ -469,7 +503,7 @@ export class SetupWizard {
         profile.ssh = {...profile.ssh, host: candidate.host, port: candidate.port, user: this._user.text.trim()};
         profile.ssh.identityFile = this._useKey.active && this._existingKey?.path
             ? this._existingKey.path
-            : `~/.MyDGX/keys/${this._profileID}`;
+            : (this._identityFile || `~/.MyDGX/keys/${this._profileID}`);
         profile.tunnel.enabled = true;
         const active = Config.activeConnection(this._config());
         profile.deployment.sourcePath = active?.deployment.sourcePath ?? '';
@@ -516,9 +550,12 @@ export class SetupWizard {
             this._renderChecklist(items);
         };
         let current = 'identity';
+        const session = new Setup.SharedSession();
+        let sessionOpen = false;
         try {
             const profile = this._buildProfile(this._selected);
             const password = this._password.text;
+            Setup.setupLog(`connect start host=${profile.ssh.host} port=${profile.ssh.port} user=${profile.ssh.user}`);
             mark('identity', 'running');
             const scan = await Setup.scanHostKeys(profile.ssh.host, profile.ssh.port);
             const stored = await Setup.knownFingerprints(profile.ssh.host, profile.ssh.port);
@@ -551,35 +588,56 @@ export class SetupWizard {
                 this._passphrase.visible = false;
             } else {
                 profile.ssh.identityFile = homeRelative(await Setup.generateKeyPair(this._profileID, profile.alias));
+                this._createdKeyFile = GLib.path_get_basename(Config.expandHome(profile.ssh.identityFile));
+                this._createdKeyPath.subtitle = escape(this._createdKeyFile);
+                this._createdKeyPath.tooltip_text = Config.expandHome(profile.ssh.identityFile);
+                this._createdKeyPath.visible = !this._useKey.active;
+                Setup.setupLog(`authorize new key ${profile.ssh.identityFile}`);
             }
             mark('key', 'done');
 
             current = 'authorize';
             mark('authorize', 'running');
-            let authorized = true;
+            Setup.setupLog(`authorize start ${profile.ssh.user}@${profile.ssh.host}:${profile.ssh.port} existing=${ownKey}`);
             try {
-                await Setup.verifyKeyAccess(profile);
-            } catch {
-                authorized = false;
-            }
-            if (authorized) {
+                await session.open(profile);
+                sessionOpen = true;
+                Setup.setupLog('authorize skipped, key already accepted');
                 mark('authorize', 'skipped');
-            } else if (!password) {
-                throw ownKey ? Setup.Errors.ownKeyNotAuthorized() : Setup.Errors.passwordRequired();
-            } else {
-                const key = info ? await Setup.publicKey(profile.ssh.identityFile, info) : null;
-                await Setup.installPublicKey(profile, password, key);
+            } catch (error) {
+                const rejected = [Setup.Errors.keyRejected().message, Setup.Errors.sshFailed().message]
+                    .includes(error?.message);
+                if (!rejected)
+                    throw error;
+                if (!password)
+                    throw ownKey ? Setup.Errors.ownKeyNotAuthorized() : Setup.Errors.passwordRequired();
+                const publicKey = info
+                    ? await Setup.publicKey(profile.ssh.identityFile, info)
+                    : (Config.readTextFile(`${Config.expandHome(profile.ssh.identityFile)}.pub`) ?? '').trim();
+                try {
+                    await Setup.installPublicKey(profile, password, publicKey);
+                } catch (installError) {
+                    if (installError?.message !== Setup.Errors.passwordLoginDisabled().message)
+                        throw installError;
+                    const donors = this._config().connections.filter(c =>
+                        c.ssh?.host === profile.ssh.host && c.ssh?.port === profile.ssh.port &&
+                        c.ssh?.identityFile && c.id !== profile.id);
+                    Setup.setupLog(`authorize password refused, donors=${donors.map(c => c.ssh.user).join(',')}`);
+                    await Setup.installPublicKeyThroughExistingLogin(profile, publicKey, donors);
+                }
+                await session.open(profile);
+                sessionOpen = true;
                 mark('authorize', 'done');
             }
 
             current = 'login';
             mark('login', 'running');
-            await Setup.verifyKeyAccess(profile);
+            await Setup.verifyKeyAccess(profile, {attempts: 1, session});
             mark('login', 'done');
 
             current = 'inspect';
             mark('inspect', 'running');
-            const facts = await Setup.inspect(profile);
+            const facts = await Setup.inspect(profile, {session});
             this._facts = facts;
             const guessed = this._suggestedAlias(this._selected);
             const previous = this._existingProfile;
@@ -596,6 +654,7 @@ export class SetupWizard {
             }
             this._selected.identityFile = profile.ssh.identityFile;
             this._identityFile = profile.ssh.identityFile;
+            this._refreshTargetBanner();
             mark('inspect', 'done');
 
             current = 'sudo';
@@ -604,17 +663,26 @@ export class SetupWizard {
                 mark('sudo', 'done');
             else if (!password)
                 mark('sudo', 'skipped');
-            else if (await Setup.checkSudo(profile, password))
+            else if (await Setup.checkSudo(profile, password, {session}))
                 mark('sudo', 'done');
             else
                 throw Setup.Errors.wrongSudoPassword();
+            if (sessionOpen) {
+                await session.close();
+                sessionOpen = false;
+            }
+            const ready = this._finalProfile();
+            Setup.stageSetupProfile(ready, {makeActive: !this._existingProfile});
             this._busy = false;
             this._prepareInstall();
             this._show('install');
         } catch (error) {
+            if (sessionOpen)
+                await session.close().catch(() => {});
             mark(current, 'failed');
             this._busy = false;
             this._syncButtons();
+            Setup.setupLog(`connect failed step=${current} ${error?.message ?? error}`);
             throw error;
         }
     }
@@ -729,10 +797,11 @@ export class SetupWizard {
         const ready = facts.mydgxInstalled && facts.mydgxRunning;
         this._installRow.title = ready ? _('MyDGX ya está instalado y funcionando') : _('Instalar MyDGX');
         this._installRow.subtitle = ready
-            ? _('Solo se enlaza este equipo con el Spark; no se despliega nada.')
-            : _('Instala controladores, el motor de IA, Open WebUI, ComfyUI y los servicios. Tarda entre 20 y 45 minutos y sigue aunque cierres Preferencias.');
+            ? _('El perfil ya está en Preferencias. MyDGX ya funciona en este Spark. Pulsa Conectar para empezar a usarlo, o Reinstalar para actualizarlo con la versión de esta app.')
+            : _('El perfil ya está guardado en Preferencias. Ahora se instala el panel MyDGX en el equipo de arriba. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el escritorio; no apagues el Spark.');
         this._installButton.label = ready ? _('Conectar este equipo') : _('Instalar MyDGX');
         this._reinstallButton.visible = ready;
+        this._refreshTargetBanner();
         // Only a first install picks components: on a reinstall deploy.sh removes the unchecked ones.
         this._componentsGroup.visible = !facts.mydgxInstalled;
         this._sudo.visible = !facts.sudoWithoutPassword && !this._password.text;

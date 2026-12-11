@@ -263,6 +263,31 @@ print(gateway_runtime_config()[sys.argv[1]])
 PY
 }
 
+# A uvicorn started by hand (nohup) from this same checkout keeps the port, and systemd
+# then retries every few seconds forever, restarting every PartOf unit with it.
+# Only processes of this user, running this app module from this ROOT, are stopped.
+reclaim_port_from_stray() {
+  local port="$1" module="$2"
+  [[ -d /proc && "$port" =~ ^[0-9]+$ ]] || return 0
+  command -v ss >/dev/null 2>&1 || return 0
+  local pids pid cmdline cwd
+  pids="$(ss -ltnpH "sport = :${port}" 2>/dev/null | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | sort -u || true)"
+  for pid in $pids; do
+    [[ "$pid" != "$$" && -O "/proc/$pid" ]] || continue
+    cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    [[ "$cmdline" == *"uvicorn $module"* && "$cwd" == "$ROOT" ]] || continue
+    say "Deteniendo $module huérfano (PID $pid) que ocupaba el puerto $port." \
+      "Stopping stray $module (PID $pid) holding port $port." >&2
+    kill "$pid" 2>/dev/null || true
+    for _ in {1..40}; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    kill -9 "$pid" 2>/dev/null || true
+  done
+}
+
 serve() {
   ensure_env
   [[ -x "$PYTHON" && -f "$ROOT/frontend/dist/index.html" ]] || {
@@ -272,6 +297,8 @@ serve() {
   local host port
   host="$(cd "$ROOT" && runtime_value host)"
   port="$(cd "$ROOT" && runtime_value port)"
+  reclaim_port_from_stray "$port" backend.main:app
+  rm -f "$PID_FILE"
   cd "$ROOT"
   exec "$PYTHON" -m uvicorn backend.main:app --host "$host" --port "$port"
 }
@@ -289,6 +316,8 @@ serve_gateway() {
   local gateway_host gateway_port
   gateway_host="$(cd "$ROOT" && gateway_value host)"
   gateway_port="$(cd "$ROOT" && gateway_value port)"
+  reclaim_port_from_stray "$gateway_port" backend.gateway:app
+  rm -f "$GATEWAY_PID"
   cd "$ROOT"
   exec "$PYTHON" -m uvicorn backend.gateway:app --host "$gateway_host" --port "$gateway_port"
 }

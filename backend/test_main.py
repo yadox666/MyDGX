@@ -9331,6 +9331,10 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertEqual(identity["avatar"], "ember")
                 self.assertEqual(identity["accent"], "#e85d4c")
                 self.assertEqual(identity["display_name"], "Cliq")
+                boot = main_module.spark_accent_boot_html()
+                self.assertIn('setProperty(\'--accent\',"#e85d4c")', boot)
+                self.assertIn('setProperty(\'--accent-strong\',"#c94436")', boot)
+                self.assertNotIn("<script><script>", boot)
 
                 cleared = client.put("/api/settings/instance", json={"alias": "", "avatar": "tide"}).json()
                 self.assertEqual(cleared["alias"], "")
@@ -12248,6 +12252,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
                 raise asyncio.CancelledError
 
         scheduler = MagicMock(done=MagicMock(return_value=False))
+        main_module._comfyui_preload_waiting.clear()
         with patch.object(main_module, "_benchmark_background_tasks", {scheduler}), \
                 patch("backend.main.asyncio.sleep", side_effect=tick), \
                 patch("backend.main.benchmark_is_active", return_value=False), \
@@ -12257,6 +12262,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
             with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(main_module.comfyui_preload_watcher())
             self.assertEqual(preload.await_count, 2)
+            # Without a waiting-kind mark, a False preload does not stamp the process yet.
             self.assertNotEqual(observed[1], "4242:1700")
             self.assertEqual(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY), "4242:1700")
 
@@ -12268,6 +12274,42 @@ class ComfyUIImageModelTests(unittest.TestCase):
                     asyncio.run(main_module.comfyui_preload_watcher())
             preload.assert_not_awaited()
 
+    def test_boot_preload_marks_process_while_a_large_model_waits_for_ram(self) -> None:
+        """Image warm-up must not repeat every 20s when only video still waits for free memory."""
+        process = {"kind": "comfyui", "pid": 55, "started_at": 9.0}
+        calls: list[dict[str, Any]] = []
+
+        async def preload(reason: str, *, kinds: Optional[list[str]] = None) -> bool:
+            calls.append({"reason": reason, "kinds": None if kinds is None else list(kinds)})
+            if kinds is None:
+                main_module._comfyui_preload_waiting.add("video")
+                return False
+            main_module._comfyui_preload_waiting.discard("video")
+            return True
+
+        observed: list[str] = []
+
+        async def tick(_seconds: float) -> None:
+            observed.append(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY))
+            if len(observed) == 3:
+                raise asyncio.CancelledError
+
+        main_module._comfyui_preload_waiting.clear()
+        main_module.save_preference(main_module.COMFYUI_PRELOAD_KEY, "")
+        with patch("backend.main.asyncio.sleep", side_effect=tick), \
+                patch("backend.main.benchmark_is_active", return_value=False), \
+                patch("backend.main.memory_runtime_processes", return_value=[process]), \
+                patch("backend.main.comfyui_answers", new=AsyncMock(return_value=True)), \
+                patch("backend.main.preload_comfyui_defaults", side_effect=preload):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(main_module.comfyui_preload_watcher())
+        self.assertEqual(calls[0]["reason"], "arranque de ComfyUI")
+        self.assertIsNone(calls[0]["kinds"])
+        self.assertEqual(observed[1], "55:9")
+        self.assertEqual(calls[1]["reason"], "reintento memoria ComfyUI")
+        self.assertEqual(calls[1]["kinds"], ["video"])
+        self.assertEqual(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY), "55:9")
+        self.assertFalse(main_module._comfyui_preload_waiting)
     def test_a_manual_release_keeps_comfyui_empty_until_it_restarts(self) -> None:
         process = {"kind": "comfyui", "pid": 77, "started_at": 12.0}
 

@@ -130,6 +130,31 @@ function storedThemePreference(): ThemePreference {
 function resolveTheme(preference: ThemePreference, systemTheme: Theme): Theme {
   return preference === "system" ? systemTheme : preference;
 }
+
+const SPARK_ACCENT_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+function applySparkAccent(accent: string, accentStrong: string) {
+  const root = document.documentElement;
+  root.style.setProperty("--accent", accent);
+  root.style.setProperty("--accent-strong", accentStrong);
+  root.style.setProperty("--accent-soft", `color-mix(in srgb, ${accent} 18%, var(--surface))`);
+}
+
+function rememberSparkAccent(accent: string, accentStrong: string) {
+  if (!SPARK_ACCENT_COLOR.test(accent) || !SPARK_ACCENT_COLOR.test(accentStrong)) return;
+  localStorage.setItem("mydgx-accent", accent);
+  localStorage.setItem("mydgx-accent-strong", accentStrong);
+  applySparkAccent(accent, accentStrong);
+}
+
+function clearSparkAccent() {
+  const root = document.documentElement;
+  root.style.removeProperty("--accent");
+  root.style.removeProperty("--accent-strong");
+  root.style.removeProperty("--accent-soft");
+  localStorage.removeItem("mydgx-accent");
+  localStorage.removeItem("mydgx-accent-strong");
+}
 type LocalModelFilter = "all" | "loaded" | "text" | "vision" | "audio" | "embeddings" | "ollama" | "huggingface" | "compact" | "medium" | "large";
 type ModelTask = "chat" | "vision" | "embeddings" | "image-generation" | "asr" | "tts" | "video-generation" | "reranking" | "redaction";
 type InputModality = "text" | "image" | "audio" | "video";
@@ -489,6 +514,39 @@ type FirmwareStatus = {
   message: string;
 };
 
+type MyDGXReleaseSummary = {
+  version: string;
+  tag: string;
+  page_url: string;
+  published_at?: string | null;
+  notes_preview: string;
+  has_notes: boolean;
+  newer_than_installed: boolean;
+  is_installed: boolean;
+};
+
+type MyDGXChangelogCommit = {
+  sha: string;
+  short_sha: string;
+  message: string;
+  author: string;
+  date?: string | null;
+  url: string;
+};
+
+type MyDGXChangelog = {
+  version: string;
+  tag: string;
+  page_url: string;
+  published_at?: string | null;
+  notes: string;
+  base_tag?: string | null;
+  base_version?: string | null;
+  commits: MyDGXChangelogCommit[];
+  commit_count: number;
+  repository: string;
+};
+
 type MyDGXUpdateStatus = {
   installed: { version: string; stamp: string; updated_at?: string | null; source: string; tag?: string | null };
   latest: {
@@ -499,6 +557,7 @@ type MyDGXUpdateStatus = {
     notes: string;
     published_at?: string | null;
   } | null;
+  releases?: MyDGXReleaseSummary[];
   update_available: boolean;
   can_update: boolean;
   confirm: string;
@@ -3763,14 +3822,7 @@ function InstanceAvatar({ id, size = 36, title }: { id?: string; size?: number; 
   );
 }
 
-function Logo({ identity }: { identity?: Overview["host"]["instance"] | null }) {
-  if (identity?.avatar) {
-    return (
-      <div className="brand-mark brand-mark-avatar" aria-label={identity.display_name || "MyDGX"}>
-        <InstanceAvatar id={identity.avatar} size={36} title={identity.avatar_name} />
-      </div>
-    );
-  }
+function Logo() {
   return (
     <div className="brand-mark" aria-label="MyDGX">
       <div className="spark-device">
@@ -13408,6 +13460,10 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   const [mydgxUpdate, setMydgxUpdate] = useState<MyDGXUpdateStatus | null>(null);
   const [mydgxUpdateChecking, setMydgxUpdateChecking] = useState(false);
   const [mydgxUpdateLock, setMydgxUpdateLock] = useState<string | null>(null);
+  const [mydgxChangelogOpen, setMydgxChangelogOpen] = useState<string | null>(null);
+  const [mydgxChangelogs, setMydgxChangelogs] = useState<Record<string, MyDGXChangelog>>({});
+  const [mydgxChangelogLoading, setMydgxChangelogLoading] = useState<string | null>(null);
+  const [mydgxChangelogError, setMydgxChangelogError] = useState<Record<string, string>>({});
   const loadFirmware = useCallback((refresh = false) => {
     setFirmwareChecking(true);
     api<FirmwareStatus>(`/api/updates/firmware${refresh ? "?refresh=true" : ""}`)
@@ -13548,6 +13604,29 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
     } catch (error) {
       setMydgxUpdateLock(null);
       notify((error as Error).message, true);
+    }
+  }
+
+  async function toggleMydgxChangelog(version: string) {
+    if (mydgxChangelogOpen === version) {
+      setMydgxChangelogOpen(null);
+      return;
+    }
+    setMydgxChangelogOpen(version);
+    if (mydgxChangelogs[version] || mydgxChangelogLoading === version) return;
+    setMydgxChangelogLoading(version);
+    setMydgxChangelogError((prev) => {
+      const next = { ...prev };
+      delete next[version];
+      return next;
+    });
+    try {
+      const log = await api<MyDGXChangelog>(`/api/mydgx/update/changelog?version=${encodeURIComponent(version)}`);
+      setMydgxChangelogs((prev) => ({ ...prev, [version]: log }));
+    } catch (error) {
+      setMydgxChangelogError((prev) => ({ ...prev, [version]: (error as Error).message }));
+    } finally {
+      setMydgxChangelogLoading((current) => (current === version ? null : current));
     }
   }
 
@@ -13725,6 +13804,99 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
                 message: mydgxUpdateJob.message || t("Actualizando MyDGX"),
               })}
             </p>
+          )}
+          {(mydgxUpdate?.releases?.length ?? 0) > 0 && (
+            <div className="mydgx-release-list" role="list" aria-label={t("Historial de releases MyDGX")}>
+              <div className="mydgx-release-list-head">
+                <strong>{t("Releases en GitHub")}</strong>
+                <small>{t("Despliega cada versión para ver el changelog (notas y commits).")}</small>
+              </div>
+              {mydgxUpdate?.releases?.map((release) => {
+                const open = mydgxChangelogOpen === release.version;
+                const log = mydgxChangelogs[release.version];
+                const loading = mydgxChangelogLoading === release.version;
+                const error = mydgxChangelogError[release.version];
+                const published = release.published_at
+                  ? new Date(release.published_at).toLocaleString(locale)
+                  : "";
+                return (
+                  <div
+                    key={release.tag}
+                    className={`mydgx-release-row${open ? " open" : ""}${release.newer_than_installed ? " is-new" : ""}${release.is_installed ? " is-installed" : ""}`}
+                    role="listitem"
+                  >
+                    <button
+                      type="button"
+                      className="mydgx-release-toggle"
+                      aria-expanded={open}
+                      onClick={() => void toggleMydgxChangelog(release.version)}
+                    >
+                      <span className="mydgx-release-chevron" aria-hidden><ChevronRight size={16} /></span>
+                      <span className="mydgx-release-meta">
+                        <strong>tray-v{release.version}</strong>
+                        <small>
+                          {published || t("Sin fecha de publicación")}
+                          {release.notes_preview ? ` · ${release.notes_preview}` : ""}
+                        </small>
+                      </span>
+                      <span className="mydgx-release-badges">
+                        {release.is_installed && <span className="badge live">{t("Instalada")}</span>}
+                        {release.newer_than_installed && !release.is_installed && <span className="badge">{t("Nueva")}</span>}
+                        {!release.is_installed && !release.newer_than_installed && <span className="badge muted">{t("Anterior")}</span>}
+                      </span>
+                    </button>
+                    {open && (
+                      <div className="mydgx-release-changelog">
+                        {loading && <p className="updates-status">{t("Cargando changelog…")}</p>}
+                        {error && <div className="update-message">{error}</div>}
+                        {log && !loading && (
+                          <>
+                            {log.base_version
+                              ? <small className="mydgx-changelog-range">{t("Cambios desde {base} hasta {head}", { base: log.base_version, head: log.version })}</small>
+                              : <small className="mydgx-changelog-range">{t("Primera release listada")}</small>}
+                            {log.notes && (
+                              <pre className="mydgx-release-notes">{log.notes}</pre>
+                            )}
+                            {log.commits.length > 0 ? (
+                              <ul className="mydgx-commit-list">
+                                {log.commits.map((commit) => (
+                                  <li key={commit.sha}>
+                                    <a href={commit.url} target="_blank" rel="noreferrer" className="mydgx-commit-sha">{commit.short_sha}</a>
+                                    <span className="mydgx-commit-msg">{commit.message}</span>
+                                    {(commit.author || commit.date) && (
+                                      <small>
+                                        {[commit.author, commit.date ? new Date(commit.date).toLocaleDateString(locale) : ""]
+                                          .filter(Boolean)
+                                          .join(" · ")}
+                                      </small>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="updates-empty">{t("No hay commits adicionales entre estas versiones.")}</p>
+                            )}
+                            <div className="mydgx-changelog-actions">
+                              <a className="button secondary compact" href={log.page_url} target="_blank" rel="noreferrer">{t("Ver en GitHub")}</a>
+                              {release.newer_than_installed && mydgxUpdate?.latest?.version === release.version && (
+                                <button
+                                  type="button"
+                                  className="button primary compact"
+                                  disabled={!mydgxUpdate?.can_update || mydgxButtonLocked}
+                                  onClick={() => void applyMydgxUpdate()}
+                                >
+                                  {mydgxJobActive ? t("Actualizando MyDGX…") : t("Actualizar a {version}", { version: release.version })}
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </Card>
         <div className="update-stats">
@@ -15452,21 +15624,18 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
     }
   }, [reportError]);
 
+  const instanceAccent = overview?.host.instance?.accent;
+  const instanceAccentStrong = overview?.host.instance?.accent_strong;
+  const overviewReady = overview !== null;
   useEffect(() => {
-    const root = document.documentElement;
-    const identity = overview?.host.instance;
-    if (!identity?.accent) {
-      root.style.removeProperty("--accent");
-      root.style.removeProperty("--accent-strong");
-      root.style.removeProperty("--accent-soft");
-      document.title = "MyDGX";
+    if (!overviewReady) return;
+    document.title = "MyDGX";
+    if (!instanceAccent || !instanceAccentStrong) {
+      clearSparkAccent();
       return;
     }
-    root.style.setProperty("--accent", identity.accent);
-    root.style.setProperty("--accent-strong", identity.accent_strong);
-    root.style.setProperty("--accent-soft", `color-mix(in srgb, ${identity.accent} 18%, var(--surface))`);
-    document.title = `${identity.display_name} · MyDGX`;
-  }, [overview?.host.instance]);
+    rememberSparkAccent(instanceAccent, instanceAccentStrong);
+  }, [overviewReady, instanceAccent, instanceAccentStrong]);
 
   const refreshCore = useCallback(async () => {
     try {
@@ -15684,15 +15853,14 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
     }}
   />;
 
-  const instance = overview?.host.instance;
   return (
     <div className="app-shell">
       <aside className={menuOpen ? "open" : ""}>
         <div className="brand">
-          <Logo identity={instance} />
+          <Logo />
           <div>
-            <strong>{instance?.display_name || "MyDGX"}</strong>
-            <span>{instance?.alias ? "MyDGX" : t("SPARK CONTROL")}</span>
+            <strong>MyDGX</strong>
+            <span>{t("SPARK CONTROL")}</span>
           </div>
           <button className="mobile-close" onClick={() => setMenuOpen(false)}><X /></button>
         </div>

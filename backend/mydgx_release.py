@@ -146,49 +146,83 @@ def write_installed(
     return payload
 
 
+def _github_headers() -> dict[str, str]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+    # Optional private rate-limit token from the Spark .env — never logged.
+    token = (os.environ.get("MYDGX_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def parse_release(release: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a verifiable tray-v* release payload, or None when assets are incomplete."""
+    if release.get("draft") or release.get("prerelease"):
+        return None
+    tag = str(release.get("tag_name") or "")
+    if not tag.startswith(TAG_PREFIX):
+        return None
+    version = tag[len(TAG_PREFIX) :]
+    if not VERSION_RE.match(version):
+        return None
+    name = archive_name(version)
+    assets = release.get("assets") or []
+    archive = next((asset for asset in assets if asset.get("name") == name), None)
+    checksum = next((asset for asset in assets if asset.get("name") == f"{name}.sha256"), None)
+    archive_url = _https_url(archive.get("browser_download_url") if archive else None)
+    checksum_url = _https_url(checksum.get("browser_download_url") if checksum else None)
+    page_url = _https_url(release.get("html_url"))
+    if not archive_url or not checksum_url or not page_url:
+        return None
+    return {
+        "version": version,
+        "tag": tag,
+        "page_url": page_url,
+        "archive_name": name,
+        "archive_url": archive_url,
+        "checksum_url": checksum_url,
+        "notes": str(release.get("body") or "").strip()[:4000],
+        "published_at": release.get("published_at"),
+    }
+
+
+def list_releases(releases: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Verifiable tray-v* releases, newest first."""
+    parsed = [item for item in (parse_release(raw) for raw in releases or []) if item]
+    parsed.sort(key=lambda item: [int(part) if part.isdigit() else 0 for part in item["version"].split(".")], reverse=True)
+    return parsed
+
+
 def newest_release(releases: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    best: dict[str, Any] | None = None
-    for release in releases or []:
-        if release.get("draft") or release.get("prerelease"):
-            continue
-        tag = str(release.get("tag_name") or "")
-        if not tag.startswith(TAG_PREFIX):
-            continue
-        version = tag[len(TAG_PREFIX) :]
-        if not VERSION_RE.match(version):
-            continue
-        name = archive_name(version)
-        assets = release.get("assets") or []
-        archive = next((asset for asset in assets if asset.get("name") == name), None)
-        checksum = next((asset for asset in assets if asset.get("name") == f"{name}.sha256"), None)
-        archive_url = _https_url(archive.get("browser_download_url") if archive else None)
-        checksum_url = _https_url(checksum.get("browser_download_url") if checksum else None)
-        page_url = _https_url(release.get("html_url"))
-        if not archive_url or not checksum_url or not page_url:
-            continue
-        candidate = {
-            "version": version,
-            "tag": tag,
-            "page_url": page_url,
-            "archive_name": name,
-            "archive_url": archive_url,
-            "checksum_url": checksum_url,
-            "notes": str(release.get("body") or "").strip()[:4000],
-            "published_at": release.get("published_at"),
-        }
-        if best is None or compare_versions(candidate["version"], best["version"]) > 0:
-            best = candidate
-    return best
+    items = list_releases(releases)
+    return items[0] if items else None
+
+
+def release_summary(item: dict[str, Any], *, installed_version: str) -> dict[str, Any]:
+    version = str(item["version"])
+    newer = bool(not installed_version or compare_versions(version, installed_version) > 0)
+    current = bool(installed_version and compare_versions(version, installed_version) == 0)
+    notes = str(item.get("notes") or "").strip()
+    return {
+        "version": version,
+        "tag": item["tag"],
+        "page_url": item["page_url"],
+        "published_at": item.get("published_at"),
+        "notes_preview": notes.splitlines()[0][:160] if notes else "",
+        "has_notes": bool(notes),
+        "newer_than_installed": newer,
+        "is_installed": current,
+    }
 
 
 def fetch_releases(client: httpx.Client | None = None) -> list[dict[str, Any]]:
     owns = client is None
     http = client or httpx.Client(
         timeout=30.0,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/vnd.github+json",
-        },
+        headers=_github_headers(),
         follow_redirects=True,
     )
     try:
@@ -201,12 +235,130 @@ def fetch_releases(client: httpx.Client | None = None) -> list[dict[str, Any]]:
             http.close()
 
 
+def _commit_summary(raw: dict[str, Any]) -> dict[str, Any] | None:
+    sha = str(raw.get("sha") or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        return None
+    commit = raw.get("commit") if isinstance(raw.get("commit"), dict) else {}
+    message = str(commit.get("message") or "").strip()
+    headline = message.splitlines()[0].strip() if message else ""
+    if not headline:
+        return None
+    author_block = commit.get("author") if isinstance(commit.get("author"), dict) else {}
+    author_login = ""
+    if isinstance(raw.get("author"), dict):
+        author_login = str(raw["author"].get("login") or "").strip()
+    author = author_login or str(author_block.get("name") or "").strip()
+    html_url = _https_url(raw.get("html_url")) or f"https://github.com/{GITHUB_REPO}/commit/{sha}"
+    return {
+        "sha": sha,
+        "short_sha": sha[:7],
+        "message": headline[:240],
+        "author": author[:80],
+        "date": author_block.get("date"),
+        "url": html_url,
+    }
+
+
+def fetch_commits_between(
+    base_ref: str,
+    head_ref: str,
+    *,
+    client: httpx.Client | None = None,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Commits reachable from head but not base (GitHub compare API)."""
+    if not base_ref or not head_ref or base_ref == head_ref:
+        return []
+    if ".." in base_ref or ".." in head_ref:
+        raise ValueError("referencia no válida")
+    owns = client is None
+    http = client or httpx.Client(timeout=30.0, headers=_github_headers(), follow_redirects=True)
+    try:
+        response = http.get(
+            f"https://api.github.com/repos/{GITHUB_REPO}/compare/{base_ref}...{head_ref}",
+            params={"per_page": min(100, max(1, limit))},
+        )
+        if response.status_code == 404:
+            return []
+        response.raise_for_status()
+        data = response.json()
+        commits = data.get("commits") if isinstance(data, dict) else None
+        if not isinstance(commits, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for raw in commits[-limit:]:
+            if not isinstance(raw, dict):
+                continue
+            item = _commit_summary(raw)
+            if item:
+                out.append(item)
+        # GitHub returns oldest→newest; show newest first in the UI.
+        out.reverse()
+        return out
+    finally:
+        if owns:
+            http.close()
+
+
+def changelog_for_version(
+    version: str,
+    *,
+    client: httpx.Client | None = None,
+    releases: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Release notes + GitHub commits since the previous tray-v* tag."""
+    if not VERSION_RE.match(version):
+        raise ValueError(f"versión no válida: {version}")
+    owns = False
+    http = client
+    try:
+        if releases is None:
+            owns = http is None
+            http = http or httpx.Client(timeout=30.0, headers=_github_headers(), follow_redirects=True)
+            catalog = list_releases(fetch_releases(http))
+        else:
+            catalog = list_releases(releases)
+        target = next((item for item in catalog if item["version"] == version), None)
+        if target is None:
+            raise LookupError(f"No hay release verificable tray-v{version}")
+        older = [
+            item
+            for item in catalog
+            if compare_versions(item["version"], version) < 0
+        ]
+        base = older[0] if older else None
+        commits: list[dict[str, Any]] = []
+        if base:
+            if http is None:
+                owns = True
+                http = httpx.Client(timeout=30.0, headers=_github_headers(), follow_redirects=True)
+            commits = fetch_commits_between(base["tag"], target["tag"], client=http)
+        return {
+            "version": target["version"],
+            "tag": target["tag"],
+            "page_url": target["page_url"],
+            "published_at": target.get("published_at"),
+            "notes": target.get("notes") or "",
+            "base_tag": base["tag"] if base else None,
+            "base_version": base["version"] if base else None,
+            "commits": commits,
+            "commit_count": len(commits),
+            "repository": GITHUB_REPO,
+        }
+    finally:
+        if owns and http is not None:
+            http.close()
+
+
 def update_status(client: httpx.Client | None = None) -> dict[str, Any]:
     installed = read_installed()
     message = ""
     latest: dict[str, Any] | None = None
+    catalog: list[dict[str, Any]] = []
     try:
-        latest = newest_release(fetch_releases(client))
+        catalog = list_releases(fetch_releases(client))
+        latest = catalog[0] if catalog else None
     except httpx.HTTPError as exc:
         message = f"No se pudo consultar GitHub: {type(exc).__name__}"
     installed_version = str(installed.get("version") or "")
@@ -227,6 +379,7 @@ def update_status(client: httpx.Client | None = None) -> dict[str, Any]:
     return {
         "installed": installed,
         "latest": latest,
+        "releases": [release_summary(item, installed_version=installed_version) for item in catalog],
         "update_available": update_available,
         "can_update": can_update,
         "confirm": CONFIRM_PHRASE,

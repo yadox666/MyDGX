@@ -166,6 +166,8 @@ git clone.
 
 Without a tray (headless / Cliq), open the dashboard and use
 **System → Updates → MyDGX** (same GitHub + SHA-256 flow on the Spark).
+It lists `tray-v*` releases: expand each one for notes and GitHub commits, then
+update to the latest with one click.
 
 ### Stable public address with DuckDNS
 

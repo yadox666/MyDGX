@@ -17,8 +17,18 @@
         }
         var dark = preference === "dark" || (preference === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.dataset.theme = dark ? "dark" : "light";
+        var accent = localStorage.getItem("mydgx-accent");
+        var accentStrong = localStorage.getItem("mydgx-accent-strong");
+        var hex = /^#[0-9a-fA-F]{6}$/;
+        if (accent && accentStrong && hex.test(accent) && hex.test(accentStrong)) {
+          var root = document.documentElement;
+          root.style.setProperty("--accent", accent);
+          root.style.setProperty("--accent-strong", accentStrong);
+          root.style.setProperty("--accent-soft", "color-mix(in srgb, " + accent + " 18%, var(--surface))");
+        }
       })();
     </script>
+    <!-- mydgx-accent-boot -->
   </head>
   <body>
     <div id="root"></div>

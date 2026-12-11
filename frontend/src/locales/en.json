@@ -2945,5 +2945,15 @@
   "MyDGX al día": "MyDGX is up to date",
   "Actualizar a {version}": "Update to {version}",
   "Se descargará la release tray-v{version} desde GitHub, se verificará el SHA-256 y se actualizará MyDGX sin tocar .env, datos ni modelos. Los servicios se reiniciarán.": "Release tray-v{version} will be downloaded from GitHub, verified with SHA-256, and MyDGX will be updated without touching .env, data or models. Services will restart.",
-  "Novedades": "Release notes"
+  "Novedades": "Release notes",
+  "Historial de releases MyDGX": "MyDGX release history",
+  "Releases en GitHub": "GitHub releases",
+  "Despliega cada versión para ver el changelog (notas y commits).": "Expand each version to see the changelog (notes and commits).",
+  "Sin fecha de publicación": "No publish date",
+  "Nueva": "New",
+  "Cargando changelog…": "Loading changelog…",
+  "Cambios desde {base} hasta {head}": "Changes from {base} to {head}",
+  "Primera release listada": "First listed release",
+  "No hay commits adicionales entre estas versiones.": "No additional commits between these versions.",
+  "Ver en GitHub": "View on GitHub"
 }

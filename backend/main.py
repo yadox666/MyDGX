@@ -5267,6 +5267,31 @@ def instance_identity(language: str | None = None) -> dict[str, Any]:
     }
 
 
+_ACCENT_HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+ACCENT_BOOT_MARKER = "<!-- mydgx-accent-boot -->"
+
+
+def spark_accent_boot_html() -> str:
+    """Inline the saved avatar color so the first paint is not the default green."""
+    try:
+        identity = instance_identity()
+    except Exception:
+        return ""
+    accent = str(identity.get("accent") or "")
+    accent_strong = str(identity.get("accent_strong") or "")
+    if not _ACCENT_HEX.fullmatch(accent) or not _ACCENT_HEX.fullmatch(accent_strong):
+        return ""
+    accent_js = json.dumps(accent)
+    strong_js = json.dumps(accent_strong)
+    return (
+        "<script>(function(){var r=document.documentElement;"
+        f"r.style.setProperty('--accent',{accent_js});"
+        f"r.style.setProperty('--accent-strong',{strong_js});"
+        f"r.style.setProperty('--accent-soft','color-mix(in srgb, '+{accent_js}+' 18%, var(--surface))');"
+        "})();</script>"
+    )
+
+
 class InstanceIdentityPayload(BaseModel):
     alias: str = Field(default="", max_length=32)
     avatar: str = Field(default=INSTANCE_DEFAULT_AVATAR, min_length=2, max_length=32)
@@ -14122,15 +14147,19 @@ async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
 
 
 _comfyui_preload_waiting: set[str] = set()
+_comfyui_preload_last_log: dict[str, str] = {}
 
 
-async def preload_comfyui_defaults(reason: str) -> bool:
+async def preload_comfyui_defaults(reason: str, *, kinds: list[str] | None = None) -> bool:
     """Preload preferred image and video models; False while one still waits for memory."""
     global _comfyui_preload_lock
     _comfyui_preload_lock = _comfyui_preload_lock or asyncio.Lock()
     settled = True
+    selected = kinds or list(COMFYUI_PRELOAD_INPUTS)
     async with _comfyui_preload_lock:
-        for kind in COMFYUI_PRELOAD_INPUTS:
+        for kind in selected:
+            if kind not in COMFYUI_PRELOAD_INPUTS:
+                continue
             label = COMFYUI_PRELOAD_KIND_NAMES[kind]
             try:
                 result, retry = await preload_comfyui_model(kind)
@@ -14141,9 +14170,10 @@ async def preload_comfyui_defaults(reason: str) -> bool:
                 level, action = "warning", "comfyui.preload_failed"
                 message = f"Precarga de {label} ({reason}): {redact_log_text(str(detail), 300)}"
             settled = settled and not retry
-            # A model waiting for memory is checked again every few seconds; its log line is written once.
-            if not retry or kind not in _comfyui_preload_waiting:
+            # Identical status lines (e.g. image already warm while video waits for RAM) log once.
+            if _comfyui_preload_last_log.get(kind) != message:
                 db.log(level, "comfyui", action, message)
+                _comfyui_preload_last_log[kind] = message
             if retry:
                 _comfyui_preload_waiting.add(kind)
             else:
@@ -14155,7 +14185,10 @@ def schedule_comfyui_preload(reason: str) -> None:
     if not managed_comfyui_enabled():
         return
     async def preload() -> None:
-        if await preload_comfyui_defaults(reason):
+        settled = await preload_comfyui_defaults(reason)
+        # Remember the process even when a preferred model still waits for free RAM, so the
+        # watcher does not re-run warm-ups that already succeeded.
+        if settled or _comfyui_preload_waiting:
             await mark_comfyui_process_preloaded()
 
     task = asyncio.create_task(preload())
@@ -14192,6 +14225,8 @@ async def comfyui_preload_watcher() -> None:
     """Preload the active image and video models for each ComfyUI process, retrying while memory is short.
 
     A manual free keeps memory empty until ComfyUI restarts, and profiles restored at boot load first.
+    When only a large preferred model is waiting for RAM, the process is still marked so finished
+    warm-ups are not repeated; the watcher retries only the waiting kinds.
     """
     while True:
         await asyncio.sleep(COMFYUI_PRELOAD_INTERVAL_SECONDS)
@@ -14200,10 +14235,25 @@ async def comfyui_preload_watcher() -> None:
             if not managed_comfyui_enabled() or _boot_restore["state"] == "restoring" or benchmark_work_running():
                 continue
             identity = comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes))
-            if not identity or preference_value(COMFYUI_PRELOAD_KEY) == identity or not await comfyui_answers():
+            if not identity or not await comfyui_answers():
                 continue
-            if await preload_comfyui_defaults("arranque de ComfyUI"):
+            marked = preference_value(COMFYUI_PRELOAD_KEY) == identity
+            if marked and not _comfyui_preload_waiting:
+                continue
+            if marked:
+                settled = await preload_comfyui_defaults(
+                    "reintento memoria ComfyUI",
+                    kinds=sorted(_comfyui_preload_waiting),
+                )
+            else:
+                # New ComfyUI process: allow the first status line for each kind again.
+                _comfyui_preload_last_log.clear()
+                _comfyui_preload_waiting.clear()
+                settled = await preload_comfyui_defaults("arranque de ComfyUI")
+            if settled or _comfyui_preload_waiting:
                 save_preference(COMFYUI_PRELOAD_KEY, identity)
+            if settled:
+                _comfyui_preload_waiting.clear()
         except Exception as exc:
             with suppress(Exception):
                 db.log("error", "comfyui", "comfyui.preload_watcher_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
@@ -37013,6 +37063,25 @@ async def mydgx_update_status() -> dict[str, Any]:
     return await asyncio.to_thread(mydgx_release.update_status)
 
 
+@app.get("/api/mydgx/update/changelog", dependencies=secure)
+async def mydgx_update_changelog(version: str) -> dict[str, Any]:
+    """Release notes + GitHub commits since the previous tray-v* tag."""
+    version = (version or "").strip()
+    if not mydgx_release.VERSION_RE.match(version):
+        raise HTTPException(status_code=400, detail="Versión no válida")
+    try:
+        return await asyncio.to_thread(mydgx_release.changelog_for_version, version)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"No se pudo leer el changelog en GitHub: {type(exc).__name__}",
+        ) from exc
+
+
 async def run_mydgx_update(job_id: str, release: dict[str, Any]) -> None:
     version = str(release.get("version") or "")
     try:
@@ -37117,14 +37186,16 @@ if dist.exists():
     if assets.exists():
         app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
-    @app.get("/{path:path}", include_in_schema=False)
-    async def spa(path: str) -> FileResponse:
+    @app.get("/{path:path}", include_in_schema=False, response_model=None)
+    async def spa(path: str) -> FileResponse | HTMLResponse:
         if path == "api" or path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Ruta API no encontrada")
         target = (dist / path).resolve()
         if path and dist.resolve() in target.parents and target.is_file():
             return FileResponse(target)
-        return FileResponse(
-            dist / "index.html",
+        html = (dist / "index.html").read_text(encoding="utf-8")
+        html = html.replace(ACCENT_BOOT_MARKER, spark_accent_boot_html(), 1)
+        return HTMLResponse(
+            html,
             headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
         )

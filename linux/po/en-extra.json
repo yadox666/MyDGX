@@ -1,5 +1,7 @@
 {
   "Actualizar ahora": "Refresh now",
+  "Todas": "All",
+  "Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh.": "In Local project, select a MyDGX folder that contains start.sh.",
   "La cuenta de la clave API no es válida.": "The API key account is not valid.",
   "La clave API debe tener entre 16 y 512 caracteres imprimibles, sin espacios.": "The API key must have 16 to 512 printable characters, without spaces.",
   "El archivo de credenciales no es un archivo normal.": "The credentials file is not a regular file.",
@@ -179,5 +181,13 @@
   "Destino": "Target",
   "El perfil ya está en Preferencias. MyDGX ya funciona en este Spark. Pulsa Conectar para empezar a usarlo, o Reinstalar para actualizarlo con la versión de esta app.": "The profile is already in Preferences. MyDGX is already running on this Spark. Tap Connect to start using it, or Reinstall to update it with this app’s version.",
   "El perfil ya está guardado en Preferencias. Ahora se instala el panel MyDGX en el equipo de arriba. La primera vez tarda entre 20 y 40 minutos. Puedes seguir usando el escritorio; no apagues el Spark.": "The profile is already saved in Preferences. Now MyDGX is installed on the device above. The first time takes 20 to 40 minutes. You can keep using the desktop; don’t power off the Spark.",
-  "Espera de reinicio cancelada": "Reboot wait cancelled"
+  "Espera de reinicio cancelada": "Reboot wait cancelled",
+  "Túnel estancado · reconstruyendo…": "Stalled tunnel · rebuilding…",
+  "Túnel reconstruido · reconectando…": "Tunnel rebuilt · reconnecting…",
+  "El Spark ya tiene MyDGX %s (última release publicada).": "This Spark already has MyDGX %s (latest published release).",
+  "No se pudo extraer el código de MyDGX de la release.": "Couldn’t extract the MyDGX source from the release.",
+  "El paquete descargado no es un proyecto MyDGX válido.": "The downloaded package is not a valid MyDGX project.",
+  "No se pudo preparar ~/.MyDGX/source.": "Couldn’t prepare ~/.MyDGX/source.",
+  "Actualizar MyDGX en el Spark": "Update MyDGX on the Spark",
+  "Descarga la última release de GitHub, verifica SHA-256 y despliega sin Terminal": "Downloads the latest GitHub release, verifies SHA-256 and deploys without Terminal"
 }

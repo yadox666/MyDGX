@@ -63,11 +63,50 @@ msgstr "Restart…"
 msgid "Actualizar ahora"
 msgstr "Refresh now"
 
-msgid "Actualización disponible: %s…"
-msgstr "Update available: %s…"
+msgid "Actualización del tray: %s…"
+msgstr "Tray update: %s…"
+
+msgid "Actualizar MyDGX a %s…"
+msgstr "Update MyDGX to %s…"
+
+msgid "Actualizar MyDGX…"
+msgstr "Update MyDGX…"
 
 msgid "Preferencias…"
 msgstr "Settings…"
+
+msgid "¿Actualizar MyDGX en %s?"
+msgstr "Update MyDGX on %s?"
+
+msgid "Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 y se desplegará en el Spark sin abrir Terminal. Se conservan .env, datos, modelos y credenciales."
+msgstr "The latest tray-v* release will be downloaded from GitHub, verified with SHA-256 and deployed to the Spark without opening Terminal. .env, data, models and credentials are kept."
+
+msgid "Actualizar MyDGX"
+msgstr "Update MyDGX"
+
+msgid "Consultando GitHub…"
+msgstr "Checking GitHub…"
+
+msgid "No hay una release tray-v* verificable en GitHub."
+msgstr "No verifiable tray-v* release on GitHub."
+
+msgid "MyDGX ya está en %s."
+msgstr "MyDGX is already on %s."
+
+msgid "MyDGX al día"
+msgstr "MyDGX is up to date"
+
+msgid "El Spark ya tiene MyDGX %s (última release publicada)."
+msgstr "This Spark already has MyDGX %s (latest published release)."
+
+msgid "Descargando y verificando MyDGX %s…"
+msgstr "Downloading and verifying MyDGX %s…"
+
+msgid "Actualización de MyDGX iniciada; consulta el progreso en Despliegue."
+msgstr "MyDGX update started; check progress under Deployment."
+
+msgid "No se pudo actualizar MyDGX"
+msgstr "Couldn’t update MyDGX"
 
 msgid "Perfiles cargados: %d/2"
 msgstr "Loaded profiles: %d/2"
@@ -645,6 +684,9 @@ msgstr "MyDGX isn’t connected."
 msgid "Certificado no válido"
 msgstr "Invalid certificate"
 
+msgid "Túnel reconstruido · reconectando…"
+msgstr "Tunnel rebuilt · reconnecting…"
+
 msgid "Spark saturado (memoria)"
 msgstr "Spark saturated (memory)"
 
@@ -672,27 +714,6 @@ msgstr "Undeployed"
 msgid "Clave API importada · conectando…"
 msgstr "API key imported · connecting…"
 
-msgid "en la red local"
-msgstr "on the local network"
-
-msgid "por internet"
-msgstr "over the internet"
-
-msgid "%s seleccionado (%s)"
-msgstr "%s selected (%s)"
-
-msgid "Equipo seleccionado automáticamente"
-msgstr "Device selected automatically"
-
-msgid "%s está disponible %s; MyDGX lo usa en lugar de %s."
-msgstr "%s is available %s; MyDGX uses it instead of %s."
-
-msgid "%s no responde; MyDGX usa %s %s."
-msgstr "%s does not respond; MyDGX uses %s %s."
-
-msgid "Buscando equipos disponibles…"
-msgstr "Looking for available devices…"
-
 msgid "Conectando…"
 msgstr "Connecting…"
 
@@ -711,11 +732,20 @@ msgstr "MyDGX reconnected automatically to %s."
 msgid "Reintentando conexión…"
 msgstr "Retrying connection…"
 
+msgid "LAN no disponible · cambiando a internet…"
+msgstr "LAN unavailable · switching to the internet…"
+
 msgid "LAN disponible · cambiando ruta…"
 msgstr "LAN available · switching route…"
 
+msgid "No se pudo cambiar a internet"
+msgstr "Couldn’t switch to the internet"
+
 msgid "No se pudo cambiar a LAN"
 msgstr "Couldn’t switch to LAN"
+
+msgid "Túnel estancado · reconstruyendo…"
+msgstr "Stalled tunnel · rebuilding…"
 
 msgid "El túnel SSH no pudo iniciarse. Revisa el log del perfil en ~/.MyDGX/logs."
 msgstr "The SSH tunnel couldn’t start. Check the profile’s log in ~/.MyDGX/logs."
@@ -1158,17 +1188,29 @@ msgstr "python3 is needed to check the downloaded package."
 msgid "El paquete descargado no es una extensión MyDGX Tray válida."
 msgstr "The downloaded package is not a valid MyDGX Tray extension."
 
-msgid "Falta gnome-extensions (paquete gnome-shell) para instalar la actualización."
-msgstr "gnome-extensions (gnome-shell package) is needed to install the update."
-
 msgid "La release no tiene un checksum SHA-256 válido."
 msgstr "The release doesn’t have a valid SHA-256 checksum."
 
 msgid "La descarga no coincide con su checksum SHA-256; se ha descartado."
 msgstr "The download doesn’t match its SHA-256 checksum and was discarded."
 
+msgid "Falta gnome-extensions (paquete gnome-shell) para instalar la actualización."
+msgstr "gnome-extensions (gnome-shell package) is needed to install the update."
+
 msgid "gnome-extensions no pudo instalar la actualización: %s"
 msgstr "gnome-extensions could not install the update: %s"
+
+msgid "El paquete descargado no incluye el código de MyDGX."
+msgstr "The downloaded package does not include the MyDGX source."
+
+msgid "No se pudo extraer el código de MyDGX de la release."
+msgstr "Couldn’t extract the MyDGX source from the release."
+
+msgid "El paquete descargado no es un proyecto MyDGX válido."
+msgstr "The downloaded package is not a valid MyDGX project."
+
+msgid "No se pudo preparar ~/.MyDGX/source."
+msgstr "Couldn’t prepare ~/.MyDGX/source."
 
 msgid "Abrir registro"
 msgstr "Open log"
@@ -1353,6 +1395,9 @@ msgstr "Syncs the project, prepares MyDGX and restarts its services. Keeps going
 msgid "Desplegar"
 msgstr "Deploy"
 
+msgid "Descarga la última release de GitHub, verifica SHA-256 y despliega en el Spark sin Terminal"
+msgstr "Downloads the latest GitHub release, verifies SHA-256 and deploys to the Spark without Terminal"
+
 msgid "Actualizar desde GitHub (main)…"
 msgstr "Update from GitHub (main)…"
 
@@ -1463,6 +1508,12 @@ msgstr "Verifying and installing…"
 
 msgid "MyDGX Tray %s instalado. Cierra la sesión y vuelve a entrar para cargarlo."
 msgstr "MyDGX Tray %s installed. Log out and back in to load it."
+
+msgid "Actualizar MyDGX en el Spark"
+msgstr "Update MyDGX on the Spark"
+
+msgid "Descarga la última release de GitHub, verifica SHA-256 y despliega sin Terminal"
+msgstr "Downloads the latest GitHub release, verifies SHA-256 and deploys without Terminal"
 
 msgid "Pulsa una tecla para cerrar…"
 msgstr "Press any key to close…"

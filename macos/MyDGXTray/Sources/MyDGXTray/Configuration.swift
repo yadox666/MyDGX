@@ -297,6 +297,8 @@ struct TunnelConfiguration: Codable, Equatable {
 struct DeploymentConfiguration: Codable, Equatable {
     var sourcePath = ""
     var remoteDirectory = "MyDGX-Dashboard"
+    /// Bundled MyDGX stamp (`version` or `version+commit`) last deployed successfully to this Spark.
+    var lastDeployedBundleStamp: String? = nil
 
     func validate() throws {
         guard remoteDirectory.range(
@@ -305,6 +307,15 @@ struct DeploymentConfiguration: Codable, Equatable {
         ) != nil else {
             throw ConfigurationError.invalidDeployment
         }
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourcePath = try container.decodeIfPresent(String.self, forKey: .sourcePath) ?? ""
+        remoteDirectory = try container.decodeIfPresent(String.self, forKey: .remoteDirectory) ?? "MyDGX-Dashboard"
+        lastDeployedBundleStamp = try container.decodeIfPresent(String.self, forKey: .lastDeployedBundleStamp)
     }
 }
 

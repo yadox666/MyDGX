@@ -14,6 +14,7 @@ import * as Config from './lib/config.js';
 import * as Dialogs from './lib/dialogs.js';
 import * as Doctor from './lib/doctor.js';
 import * as Jobs from './lib/jobs.js';
+import * as Updater from './lib/updater.js';
 import {_, fmt, formatBytes, formatGB, setGettext, setLanguage} from './lib/i18n.js';
 import {
     CODING_AGENTS, TrayModel, isProfileReadOnly, profileAvailabilitySuffix, profilePlanFailure,
@@ -103,18 +104,21 @@ class MyDGXIndicator extends PanelMenu.Button {
         super._init(0.5, 'MyDGX', false);
         this._extension = extension;
         this._model = model;
+        this._nvidiaGicon = gicon;
+        this._avatarKey = '';
 
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box mydgx-panel'});
-        const iconBin = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: Clutter.ActorAlign.CENTER});
-        iconBin.add_child(new St.Icon({gicon, style_class: 'system-status-icon mydgx-panel-icon'}));
+        this._iconBin = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: Clutter.ActorAlign.CENTER});
+        this._icon = new St.Icon({gicon, style_class: 'system-status-icon mydgx-panel-icon'});
+        this._iconBin.add_child(this._icon);
         this._dot = new St.Widget({
             style_class: 'mydgx-dot mydgx-dot-off',
             x_align: Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.END,
         });
-        iconBin.add_child(this._dot);
+        this._iconBin.add_child(this._dot);
         this._label = new St.Label({text: 'MyDGX', y_align: Clutter.ActorAlign.CENTER, style_class: 'mydgx-panel-label'});
-        box.add_child(iconBin);
+        box.add_child(this._iconBin);
         box.add_child(this._label);
         this.add_child(box);
 
@@ -133,12 +137,41 @@ class MyDGXIndicator extends PanelMenu.Button {
         super.destroy();
     }
 
+    _avatarGicon(avatarId) {
+        if (!avatarId)
+            return null;
+        try {
+            const file = this._extension.dir.get_child('icons').get_child('avatars').get_child(`${avatarId}.svg`);
+            if (!file.query_exists(null))
+                return null;
+            return Gio.FileIcon.new(file);
+        } catch {
+            return null;
+        }
+    }
+
+    _applyAvatarIcon() {
+        const instance = this._model.overview?.host?.instance;
+        const connected = Boolean(this._model.overview);
+        const avatarId = connected ? (instance?.avatar || '') : '';
+        const key = connected ? avatarId || 'default' : 'nvidia';
+        if (key === this._avatarKey)
+            return;
+        this._avatarKey = key;
+        this._icon.gicon = this._avatarGicon(avatarId) || this._nvidiaGicon;
+    }
+
     _sync() {
         const model = this._model;
+        this._applyAvatarIcon();
         this._label.text = model.panelLabel;
         this._label.visible = model.settings.showPanelLabel !== false;
         this._dot.style_class = `mydgx-dot mydgx-dot-${model.statusLevel}`;
-        this.accessible_name = `NVIDIA MyDGX, ${model.panelLabel}`;
+        const identity = model.overview?.host?.instance?.display_name
+            || model.overview?.host?.instance?.alias
+            || model.overview?.host?.hostname
+            || 'MyDGX';
+        this.accessible_name = `${identity}, ${model.panelLabel}`;
         // Rebuilding an open menu moves items under the pointer: refresh the header only.
         if (this.menu.isOpen) {
             this._header?.update(model);
@@ -272,11 +305,75 @@ class MyDGXIndicator extends PanelMenu.Button {
 
         this._action(this.menu, _('Actualizar ahora'), 'view-refresh-symbolic', () => model.requestRefresh());
         if (model.updateRelease) {
-            this._action(this.menu, fmt(_('Actualización disponible: %s…'), model.updateRelease.version),
+            this._action(this.menu, fmt(_('Actualización del tray: %s…'), model.updateRelease.version),
                 'software-update-available-symbolic', () => this._openPreferences('general'));
+        }
+        if (Jobs.canUpdateSpark(model.connection, this._extension.dir.get_path())) {
+            const githubVersion = model.updateRelease?.version
+                || Updater.readState()?.release?.version
+                || null;
+            const labelVersion = githubVersion
+                || Jobs.versionFromStamp(Jobs.stagedSourceStamp())
+                || Jobs.bundledSourceVersion(this._extension.dir.get_path())
+                || '';
+            this._action(this.menu,
+                labelVersion ? fmt(_('Actualizar MyDGX a %s…'), labelVersion) : _('Actualizar MyDGX…'),
+                'folder-download-symbolic', () => this._confirmUpdateSpark(),
+                !model.operationInProgress && !model.jobRunning);
         }
         this._action(this.menu, _('Preferencias…'), 'preferences-system-symbolic',
             () => this._openPreferences(null));
+    }
+
+    async _confirmUpdateSpark() {
+        const model = this._model;
+        const profile = model.connection;
+        const ext = this._extension.dir.get_path();
+        if (!(await Dialogs.confirm({
+            title: fmt(_('¿Actualizar MyDGX en %s?'), profile.alias),
+            body: _('Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 y se desplegará en el Spark sin abrir Terminal. Se conservan .env, datos, modelos y credenciales.'),
+            confirmLabel: _('Actualizar MyDGX'),
+        })))
+            return;
+        this._model.statusMessage = _('Consultando GitHub…');
+        this._sync();
+        try {
+            const trayVersion = this._extension.metadata['version-name'] ?? '0';
+            const checked = await Updater.check(trayVersion);
+            const release = checked.release;
+            if (!release)
+                throw new Error(_('No hay una release tray-v* verificable en GitHub.'));
+            Updater.writeState({release, current: trayVersion});
+            const deployed = Jobs.versionFromStamp(profile.deployment.lastDeployedBundleStamp);
+            if (deployed && Updater.compareVersions(release.version, deployed) <= 0
+                && !Jobs.sparkUpdatePending(profile, ext, null)) {
+                this._model.statusMessage = fmt(_('MyDGX ya está en %s.'), release.version);
+                this._sync();
+                await Dialogs.alert({
+                    title: _('MyDGX al día'),
+                    body: fmt(_('El Spark ya tiene MyDGX %s (última release publicada).'), release.version),
+                });
+                return;
+            }
+            this._model.statusMessage = fmt(_('Descargando y verificando MyDGX %s…'), release.version);
+            this._sync();
+            const staged = await Updater.stageMyDGX(release, trayVersion, () => {});
+            Jobs.startJob(ext, {
+                kind: 'deploy',
+                alias: profile.alias,
+                profile,
+                language: model.settings?.language,
+                preferStaged: true,
+                bundleStamp: staged.stamp,
+            });
+            this._model.statusMessage = _('Actualización de MyDGX iniciada; consulta el progreso en Despliegue.');
+            this._sync();
+        } catch (error) {
+            this._model.statusMessage = _('No se pudo actualizar MyDGX');
+            this._model.lastError = error.message;
+            this._sync();
+            await Dialogs.alert({title: _('No se pudo actualizar MyDGX'), body: error.message});
+        }
     }
 
     _openPreferences(page) {

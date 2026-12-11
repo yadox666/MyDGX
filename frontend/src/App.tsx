@@ -181,11 +181,55 @@ type ModelMetricsResponse = {
   retention_hours: number;
 };
 
+type InstanceAvatarInfo = {
+  id: string;
+  name: string;
+  names?: { es?: string; en?: string };
+  accent: string;
+  accent_strong: string;
+  glyph: string;
+};
+
+type InstanceIdentity = {
+  alias: string;
+  display_name: string;
+  hostname?: string;
+  avatar: string;
+  glyph: string;
+  accent: string;
+  accent_strong: string;
+  avatar_name: string;
+  avatars?: InstanceAvatarInfo[];
+};
+
+type ActiveConsumer = {
+  id: string;
+  kind: string;
+  name: string;
+  app?: string | null;
+  model?: string | null;
+  models?: string[];
+  active?: boolean;
+  source: "gateway" | "gpu" | "comfyui" | string;
+  detail?: string | null;
+  gpu_utilization?: number | null;
+  gpu_memory_bytes?: number | null;
+  last_used?: string | null;
+  engine?: string | null;
+};
+
+type GpuActivity = {
+  now: ActiveConsumer[];
+  previous: ActiveConsumer[];
+};
+
 type Overview = {
   metrics: Metrics;
   running_profiles?: Array<{ id: string; name: string; app: string; models?: string[] }>;
   restoring_profiles?: string[];
   web_apps?: WebApp[];
+  gpu_activity?: GpuActivity;
+  active_consumers?: ActiveConsumer[];
   host: {
     hostname: string;
     platform: string;
@@ -204,6 +248,7 @@ type Overview = {
     gpu_name: string;
     boot_time: string;
     cpu_count: number;
+    instance?: Omit<InstanceIdentity, "avatars" | "hostname">;
   };
   services: Record<string, boolean>;
   memory?: Partial<MemoryBreakdown>;
@@ -441,6 +486,23 @@ type FirmwareStatus = {
   reboot_pending: boolean;
   connectx: { name: string; package_version: string; running_version: string; state: "cable_required" | "pending" | "current" | "unknown" } | null;
   checked_at: string;
+  message: string;
+};
+
+type MyDGXUpdateStatus = {
+  installed: { version: string; stamp: string; updated_at?: string | null; source: string; tag?: string | null };
+  latest: {
+    version: string;
+    tag: string;
+    page_url: string;
+    archive_name: string;
+    notes: string;
+    published_at?: string | null;
+  } | null;
+  update_available: boolean;
+  can_update: boolean;
+  confirm: string;
+  repository: string;
   message: string;
 };
 
@@ -782,7 +844,11 @@ const SPEC_LABELS: Record<string, string> = {
   "draft-simple": t("Drafter"),
 };
 
-const ROLE_LABELS: Record<string, string> = { main: t("Modelo principal"), mmproj: t("Proyector visual") };
+const ROLE_LABELS: Record<string, string> = {
+  main: t("Modelo principal"),
+  mmproj: t("Proyector visual"),
+  engram: t("Engram · mmap"),
+};
 
 function shortContext(value?: number) {
   return value ? `${Math.round(value / 1024)}K` : "—";
@@ -1218,7 +1284,24 @@ function hfFileGroups(files: HfRemoteFile[]): HfFileGroup[] {
       group.sizeKnown = group.sizeKnown && engram.sizeKnown;
       attached = true;
     }
-    if (attached) groups.delete(engram.id);
+    if (attached) {
+      groups.delete(engram.id);
+      continue;
+    }
+    // Orphan Engram (no multi-shard main) is mmap companion data, not a chat model.
+    groups.delete(engram.id);
+    const aux = groups.get("auxiliary") ?? {
+      id: "auxiliary",
+      label: t("Archivos auxiliares"),
+      kind: "auxiliary" as const,
+      files: [] as HfRemoteFile[],
+      size: 0,
+      sizeKnown: true,
+    };
+    aux.files.push(...engram.files);
+    aux.size += engram.size;
+    aux.sizeKnown = aux.sizeKnown && engram.sizeKnown;
+    groups.set("auxiliary", aux);
   }
   const preferred = ["Q4_K_M", "Q5_K_M", "Q6_K", "Q4_K_S", "Q5_K_S", "Q4_0", "IQ4_XS", "IQ4_NL", "Q3_K_M", "Q8_0", "Q3_K_S", "Q2_K"];
   const rank = (group: HfFileGroup) => {
@@ -2158,6 +2241,7 @@ function jobLabel(kind: string): string {
     "system.firmware": t("Instalando firmware"),
     "system.reboot": t("Reiniciando el equipo"),
     "component.install": t("Instalando componente"),
+    "mydgx.update": t("Actualizando MyDGX"),
   } as Record<string, string>)[kind] || kind.replaceAll(".", " · ");
 }
 
@@ -3664,7 +3748,29 @@ function SegmentedMap({ title, badge, summary, ariaLabel, total, segments, class
   );
 }
 
-function Logo() {
+function InstanceAvatar({ id, size = 36, title }: { id?: string; size?: number; title?: string }) {
+  const avatar = id || "meadow";
+  return (
+    <img
+      className="instance-avatar"
+      src={`/brand/avatars/${encodeURIComponent(avatar)}.svg`}
+      width={size}
+      height={size}
+      alt=""
+      title={title}
+      draggable={false}
+    />
+  );
+}
+
+function Logo({ identity }: { identity?: Overview["host"]["instance"] | null }) {
+  if (identity?.avatar) {
+    return (
+      <div className="brand-mark brand-mark-avatar" aria-label={identity.display_name || "MyDGX"}>
+        <InstanceAvatar id={identity.avatar} size={36} title={identity.avatar_name} />
+      </div>
+    );
+  }
   return (
     <div className="brand-mark" aria-label="MyDGX">
       <div className="spark-device">
@@ -4164,6 +4270,81 @@ function StatusDot({ online }: { online: boolean }) {
   return <span className={`status-dot ${online ? "online" : "offline"}`} />;
 }
 
+function consumerTitle(item: ActiveConsumer): string {
+  const model = item.model || item.models?.[0] || "";
+  if (item.source === "gateway") return model || item.name;
+  if (model && item.app && model !== item.app) return `${item.app} · ${model}`;
+  return model || item.app || item.name;
+}
+
+function consumerSourceLabel(item: ActiveConsumer): string {
+  if (item.source === "gateway") return t("Gateway");
+  if (item.source === "comfyui") return "ComfyUI";
+  if (item.app && !/^pid\s/i.test(item.app)) return item.app;
+  return item.kind || t("Proceso");
+}
+
+function GpuActivityPanel({ activity, fallback }: { activity?: GpuActivity; fallback?: ActiveConsumer[] }) {
+  const now = activity?.now ?? (fallback ?? []).filter((item) => item.active);
+  const previous = activity?.previous ?? (fallback ?? []).filter((item) => !item.active);
+  return (
+    <div className="gpu-activity">
+      <div className="gpu-activity-head">
+        <div className="card-kicker"><Activity size={14} />{" "}{t("Actividad GPU")}</div>
+        <span className={`gpu-activity-live ${now.length ? "busy" : ""}`}>
+          <i />{now.length ? t("En curso") : t("En reposo")}
+        </span>
+      </div>
+      <div className="gpu-activity-columns">
+        <section className="gpu-activity-col now">
+          <header><small>{t("Ahora")}</small></header>
+          {now.length === 0 ? (
+            <p className="gpu-activity-empty">{t("Nadie generando. La VRAM en el mapa de abajo es residencia.")}</p>
+          ) : (
+            <ul>
+              {now.slice(0, 4).map((item) => (
+                <li key={item.id} className="busy">
+                  <span className={`gpu-activity-tag ${item.source}`}>{consumerSourceLabel(item)}</span>
+                  <div>
+                    <strong title={consumerTitle(item)}>{consumerTitle(item)}</strong>
+                    {(item.detail || item.gpu_utilization != null) && (
+                      <small>
+                        {item.gpu_utilization != null && item.gpu_utilization >= 1
+                          ? `${Math.round(item.gpu_utilization)}% GPU`
+                          : null}
+                        {item.gpu_utilization != null && item.gpu_utilization >= 1 && item.detail ? " · " : null}
+                        {item.detail}
+                      </small>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <section className="gpu-activity-col previous">
+          <header><small>{t("Anteriores")}</small></header>
+          {previous.length === 0 ? (
+            <p className="gpu-activity-empty">{t("Sin actividad reciente en esta sesión.")}</p>
+          ) : (
+            <ul>
+              {previous.slice(0, 4).map((item) => (
+                <li key={item.id}>
+                  <span className={`gpu-activity-tag ${item.source}`}>{consumerSourceLabel(item)}</span>
+                  <div>
+                    <strong title={consumerTitle(item)}>{consumerTitle(item)}</strong>
+                    {item.detail && <small>{item.detail}</small>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
 function Dashboard({
   overview,
   models,
@@ -4359,6 +4540,7 @@ function Dashboard({
           <ProgressRing value={m.cpu_percent} label="CPU" detail={t("{cpu_count} núcleos", { cpu_count: overview.host.cpu_count })} />
           <ProgressRing value={m.memory_percent} label={t("Memoria unificada")} detail={`${bytes(m.memory_used)} / ${bytes(m.memory_total)}`} />
           <ProgressRing value={m.disk_percent} label={t("Disco")} detail={`${bytes(m.disk_used)} / ${bytes(m.disk_total)}`} />
+          <GpuActivityPanel activity={overview.gpu_activity} fallback={overview.active_consumers} />
         </Card>
         <UnifiedMemoryMap models={models} overview={overview} modelMetrics={modelMetrics} className="dashboard-memory-map" />
         <Card className="quick-grid">
@@ -4417,6 +4599,19 @@ function Dashboard({
             <span><small>{t("PUERTO")}</small><strong>{gateway?.port ?? "—"}</strong></span>
             <span><small>{t("AUTENTICACIÓN")}</small><strong>{gateway?.api_key_configured ? t("Bearer token") : t("Sin token")}</strong></span>
             <span className="gateway-summary-models"><small>{t("MODELOS PUBLICADOS")}</small><GatewayModelList gateway={gateway} empty={t("Ningún modelo cargado")} /></span>
+            {(() => {
+              const recent = [
+                ...(overview.gpu_activity?.now ?? []),
+                ...(overview.gpu_activity?.previous ?? overview.active_consumers ?? []),
+              ].filter((item) => item.source === "gateway");
+              if (!recent.length) return null;
+              return (
+                <span className="gateway-summary-models gateway-summary-active">
+                  <small>{t("ACTIVIDAD RECIENTE")}</small>
+                  <strong>{recent.slice(0, 3).map((item) => item.model || item.name).join(" · ")}</strong>
+                </span>
+              );
+            })()}
           </div>
           <div className="gateway-token-hint">
             <ShieldCheck size={14} />
@@ -5773,6 +5968,27 @@ function ModelsView({
     }
   }
 
+  async function continueHfDownload(repoId: string) {
+    setDownloadBusy(repoId);
+    downloads.track(repoId);
+    try {
+      const result = await api<{ job_id: string; deduplicated?: boolean }>("/api/models/huggingface/resume", {
+        method: "POST",
+        body: JSON.stringify({ repo_id: repoId }),
+      });
+      downloads.track(repoId, result.job_id);
+      notify(result.deduplicated
+        ? t("La descarga de {repoId} ya estaba en curso; no se ha duplicado", { repoId })
+        : t("Descarga reanudada: {repoId}", { repoId }));
+      refresh();
+    } catch (error) {
+      downloads.untrack(repoId);
+      notify((error as Error).message, true);
+    } finally {
+      setDownloadBusy(null);
+    }
+  }
+
   async function preflightDownload(pending: PendingDownload) {
     setDownloadBusy(pending.repoId);
     try {
@@ -6660,6 +6876,12 @@ function ModelsView({
                   </>}
                   help={<ModelTermsButton text={`${model.repo_id} ${model.formats.join(" ")} ${model.quantizations.join(" ")} ${architectureLabel} ${(model.tasks ?? []).join(" ")}`} label={model.repo_id} onOpen={setGlossaryRequest} />}
                   actions={<>
+                    {(incomplete || model.health?.status === "incomplete") && <button
+                      className="button primary compact"
+                      disabled={downloads.isDownloading(model.repo_id) || downloadBusy === model.repo_id}
+                      title={t("Sigue con los archivos que faltan. Lo ya descargado se conserva.")}
+                      onClick={() => void continueHfDownload(model.repo_id)}
+                    ><Download className={downloads.isDownloading(model.repo_id) || downloadBusy === model.repo_id ? "spin" : ""} size={13} />{" "}{downloads.isDownloading(model.repo_id) || downloadBusy === model.repo_id ? t("Descargando…") : t("Continuar descarga")}</button>}
                     <label className={`persistence-toggle ${model.quantizations.length ? "" : "disabled"}`} title={model.quantizations.length ? t("Incluir en el perfil Default, que arranca siempre con MyDGX") : t("El perfil Default requiere un GGUF")}>
                       <input type="checkbox" disabled={!model.quantizations.length} checked={model.persistent} onChange={(event) => void togglePersistence("huggingface", model.repo_id, event.target.checked, chosenContexts[model.repo_id])} />
                       <span>{t("Arrancar por defecto")}</span>
@@ -13183,12 +13405,22 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   const [comfyUpdateLock, setComfyUpdateLock] = useState<string | null>(null);
   const [firmware, setFirmware] = useState<FirmwareStatus | null>(null);
   const [firmwareChecking, setFirmwareChecking] = useState(false);
+  const [mydgxUpdate, setMydgxUpdate] = useState<MyDGXUpdateStatus | null>(null);
+  const [mydgxUpdateChecking, setMydgxUpdateChecking] = useState(false);
+  const [mydgxUpdateLock, setMydgxUpdateLock] = useState<string | null>(null);
   const loadFirmware = useCallback((refresh = false) => {
     setFirmwareChecking(true);
     api<FirmwareStatus>(`/api/updates/firmware${refresh ? "?refresh=true" : ""}`)
       .then(setFirmware)
       .catch((error) => notify(error.message, true))
       .finally(() => setFirmwareChecking(false));
+  }, [notify]);
+  const loadMydgxUpdate = useCallback(() => {
+    setMydgxUpdateChecking(true);
+    api<MyDGXUpdateStatus>("/api/mydgx/update/status")
+      .then(setMydgxUpdate)
+      .catch((error) => notify(error.message, true))
+      .finally(() => setMydgxUpdateChecking(false));
   }, [notify]);
   const readinessGroups = useMemo(() => {
     return (readiness?.checks ?? []).reduce<Record<string, ReadinessCheck[]>>((groups, check) => {
@@ -13217,7 +13449,8 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
       })
       .catch((error) => notify(error.message, true));
     loadFirmware();
-  }, [notify, loadFirmware]);
+    loadMydgxUpdate();
+  }, [notify, loadFirmware, loadMydgxUpdate]);
   const fetchHealth = useCallback((refresh: boolean, silent: boolean) => (
     api<HealthCenter>(`/api/system/health-center${refresh ? "?refresh=true" : ""}`)
       .then(setHealthCenter)
@@ -13236,12 +13469,16 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
     return () => window.clearInterval(timer);
   }, [systemTab, fetchHealth]);
   const maintenanceStatus = jobs
-    .filter((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "component.install"].includes(job.kind))
+    .filter((job) => ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "component.install", "mydgx.update"].includes(job.kind))
     .map((job) => `${job.id}:${job.status}`)
     .join("|");
   useEffect(() => {
     if (maintenanceStatus.includes(":completed") || maintenanceStatus.includes(":failed")) load();
   }, [load, maintenanceStatus]);
+  useEffect(() => {
+    const active = jobs.find((job) => job.kind === "mydgx.update" && ["queued", "running"].includes(job.status));
+    setMydgxUpdateLock(active?.id ?? null);
+  }, [jobs]);
   useEffect(() => {
     if (!focusLlama) return;
     setSystemTab("overview");
@@ -13289,6 +13526,27 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
       await api("/api/updates/apply", { method: "POST", body: JSON.stringify({ confirm: "ACTUALIZAR MYDGX" }) });
       notify(t("Actualización iniciada; al terminar se verificarán kernel, driver, CUDA, DKMS y llama.cpp"));
     } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
+
+  async function applyMydgxUpdate() {
+    if (mydgxUpdateLock || !mydgxUpdate?.can_update || !mydgxUpdate.latest) return;
+    const version = mydgxUpdate.latest.version;
+    if (!await confirmDialog(
+      t("Se descargará la release tray-v{version} desde GitHub, se verificará el SHA-256 y se actualizará MyDGX sin tocar .env, datos ni modelos. Los servicios se reiniciarán.", { version }),
+      { tone: "danger", confirmLabel: t("Actualizar MyDGX") },
+    )) return;
+    setMydgxUpdateLock("pending");
+    try {
+      const started = await api<{ job_id: string }>("/api/mydgx/update", {
+        method: "POST",
+        body: JSON.stringify({ confirm: "ACTUALIZAR CODIGO MYDGX" }),
+      });
+      setMydgxUpdateLock(started.job_id);
+      notify(t("Actualización de MyDGX iniciada"));
+    } catch (error) {
+      setMydgxUpdateLock(null);
       notify((error as Error).message, true);
     }
   }
@@ -13352,9 +13610,16 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
   }
 
   const maintenanceActive = jobs.some((job) =>
-    ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "component.install"].includes(job.kind) &&
+    ["system.update", "system.repair", "system.llama_update", "system.firmware", "system.reboot", "component.install", "mydgx.update"].includes(job.kind) &&
     ["queued", "running"].includes(job.status)
   );
+  const mydgxUpdateJob = jobs.find((job) => (
+    mydgxUpdateLock && mydgxUpdateLock !== "pending"
+      ? job.id === mydgxUpdateLock
+      : job.kind === "mydgx.update" && ["queued", "running", "completed", "failed"].includes(job.status)
+  ));
+  const mydgxJobActive = Boolean(mydgxUpdateJob && ["queued", "running"].includes(mydgxUpdateJob.status));
+  const mydgxButtonLocked = Boolean(mydgxUpdateLock) || mydgxJobActive || maintenanceActive;
   const rebootPending = Boolean(updates?.reboot_required || firmware?.reboot_pending || integrity?.reboot_required);
   const llamaUpdateJob = jobs.find((job) => (
     llamaUpdateLock && llamaUpdateLock !== "pending"
@@ -13413,6 +13678,55 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
         ? <BackupsPanel notify={notify} />
         : systemTab === "updates"
         ? <>
+        <Card className="updates-card">
+          <div className="updates-card-head">
+            <div>
+              <div className="card-kicker"><Download size={16} />{" "}{t("MyDGX")}</div>
+              <small className="updates-checked">
+                {mydgxUpdateChecking
+                  ? t("Comprobando actualizaciones de MyDGX…")
+                  : mydgxUpdate?.installed.version
+                    ? t("Instalado {version}", { version: mydgxUpdate.installed.version })
+                    : mydgxUpdate?.installed.stamp
+                      ? t("Instalado (git {stamp})", { stamp: mydgxUpdate.installed.stamp })
+                      : t("Versión instalada desconocida")}
+                {mydgxUpdate?.latest ? ` · ${t("Última release {version}", { version: mydgxUpdate.latest.version })}` : ""}
+              </small>
+            </div>
+            <div className="update-actions">
+              <div className="update-action-row">
+                <button className="button secondary" disabled={mydgxUpdateChecking || mydgxButtonLocked} onClick={loadMydgxUpdate}>
+                  {t("Buscar MyDGX")}
+                </button>
+                {mydgxUpdate?.latest?.page_url && (
+                  <a className="button secondary" href={mydgxUpdate.latest.page_url} target="_blank" rel="noreferrer">
+                    {t("Novedades")}
+                  </a>
+                )}
+                <button
+                  className="button primary"
+                  disabled={!mydgxUpdate?.can_update || mydgxButtonLocked}
+                  onClick={() => void applyMydgxUpdate()}
+                >
+                  {mydgxJobActive
+                    ? t("Actualizando MyDGX…")
+                    : mydgxUpdate?.update_available
+                      ? t("Actualizar a {version}", { version: mydgxUpdate.latest?.version || "" })
+                      : t("MyDGX al día")}
+                </button>
+              </div>
+            </div>
+          </div>
+          {mydgxUpdate?.message && <div className="update-message">{mydgxUpdate.message}</div>}
+          {mydgxUpdateJob && ["queued", "running"].includes(mydgxUpdateJob.status) && (
+            <p className="updates-status">
+              {t("En curso ({progress}%): {message}", {
+                progress: Math.round(Number(mydgxUpdateJob.progress) || 0),
+                message: mydgxUpdateJob.message || t("Actualizando MyDGX"),
+              })}
+            </p>
+          )}
+        </Card>
         <div className="update-stats">
           <Card className="total"><small>{updates?.supported ? t("Total") : t("APT no disponible")}</small><strong>{updates?.supported ? updates.packages.length : "—"}</strong></Card>
           <Card className={(updates?.summary.security ?? 0) > 0 ? "warning" : ""}><small>{t("Seguridad")}</small><strong>{updates?.summary.security ?? 0}</strong></Card>
@@ -13567,7 +13881,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
         </details>
         {(() => {
           const maintenanceJobs = jobs.filter((job) =>
-            ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install"].includes(job.kind)
+            ["system.update", "system.repair", "system.llama_update", "system.firmware", "component.install", "mydgx.update"].includes(job.kind)
           );
           const activeMaintenance = maintenanceJobs.find((job) => ["queued", "running"].includes(job.status));
           const lastMaintenance = activeMaintenance || maintenanceJobs[0];
@@ -14760,7 +15074,96 @@ function SparkLanguageRow({ notify }: { notify: (message: string, error?: boolea
   return <div className="settings-row"><div><Server /><span><strong>{t("Idioma del DGX")}</strong><small>{t("Por defecto en el panel, las bandejas, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro.")}</small></span></div><div className="segmented theme-preference"><button disabled={!current || busy} className={current?.language === "es" ? "active" : ""} onClick={() => choose("es")}>{t("Español")}</button><button disabled={!current || busy} className={current?.language === "en" ? "active" : ""} onClick={() => choose("en")}>{t("English")}</button></div></div>;
 }
 
-function SettingsView({ config, themePreference, setThemePreference, notify }: { config: Config | null; themePreference: ThemePreference; setThemePreference: (preference: ThemePreference) => void; notify: (message: string, error?: boolean) => void }) {
+function InstanceIdentityCard({ notify, onSaved }: { notify: (message: string, error?: boolean) => void; onSaved?: (identity: InstanceIdentity) => void }) {
+  const [identity, setIdentity] = useState<InstanceIdentity | null>(null);
+  const [alias, setAlias] = useState("");
+  const [avatar, setAvatar] = useState("meadow");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api<InstanceIdentity>("/api/settings/instance")
+      .then((value) => {
+        setIdentity(value);
+        setAlias(value.alias);
+        setAvatar(value.avatar);
+      })
+      .catch((error) => notify(error.message, true));
+  }, [notify]);
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const saved = await api<InstanceIdentity>("/api/settings/instance", {
+        method: "PUT",
+        body: JSON.stringify({ alias: alias.trim(), avatar }),
+      });
+      setIdentity(saved);
+      setAlias(saved.alias);
+      setAvatar(saved.avatar);
+      onSaved?.(saved);
+      notify(t("Identidad de este MyDGX guardada"));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Card className="gateway-settings instance-identity-card">
+    <div className="gateway-settings-head">
+      <div>
+        <InstanceAvatar id={avatar} size={22} />
+        <span>
+          <strong>{t("Identidad de este MyDGX")}</strong>
+          <small>{t("Para no confundir dos Sparks; el systray usa el avatar al conectar.")}</small>
+        </span>
+      </div>
+      <button className="button primary" type="submit" form="instance-identity-form" disabled={!identity || busy}>
+        {busy ? t("Guardando…") : t("Guardar")}
+      </button>
+    </div>
+    {identity && <form id="instance-identity-form" onSubmit={save}>
+      <label className="instance-alias-field">
+        <span className="instance-alias-label">
+          {t("Alias")}
+          <small>{t("Vacío = {host}", { host: identity.hostname || "—" })}</small>
+        </span>
+        <input value={alias} maxLength={32} onChange={(event) => setAlias(event.target.value)} placeholder={identity.hostname || t("p. ej. Casa o Cliq")} autoComplete="off" />
+      </label>
+      <div className="instance-avatar-picker" role="radiogroup" aria-label={t("Avatar")}>
+        {(identity.avatars ?? []).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="radio"
+            aria-checked={avatar === item.id}
+            className={avatar === item.id ? "selected" : ""}
+            title={item.name}
+            aria-label={item.name}
+            onClick={() => setAvatar(item.id)}
+            style={{ "--instance-swatch": item.accent } as CSSProperties}
+          >
+            <InstanceAvatar id={item.id} size={28} />
+          </button>
+        ))}
+      </div>
+    </form>}
+  </Card>;
+}
+
+function SettingsView({
+  config,
+  themePreference,
+  setThemePreference,
+  notify,
+  onInstanceSaved,
+}: {
+  config: Config | null;
+  themePreference: ThemePreference;
+  setThemePreference: (preference: ThemePreference) => void;
+  notify: (message: string, error?: boolean) => void;
+  onInstanceSaved?: (identity: InstanceIdentity) => void;
+}) {
   const [languagePreference, setLanguageChoice] = useState<LanguagePreference>(storedLanguagePreference);
   const chooseLanguage = (preference: LanguagePreference) => {
     setLanguageChoice(preference);
@@ -14804,6 +15207,7 @@ function SettingsView({ config, themePreference, setThemePreference, notify }: {
   return (
     <div className="view-stack settings-view">
       <SectionHeading eyebrow={t("PREFERENCIAS")} title={t("Configuración")} />
+      <InstanceIdentityCard notify={notify} onSaved={onInstanceSaved} />
       <Card>
         <div className="settings-row"><div><Sun /><span><strong>{t("Apariencia")}</strong><small>{t("Sigue el modo del sistema o fija día o noche")}</small></span></div><div className="segmented theme-preference"><button className={themePreference === "system" ? "active" : ""} onClick={() => setThemePreference("system")}>{t("Automático")}</button><button className={themePreference === "light" ? "active" : ""} onClick={() => setThemePreference("light")}>{t("Día")}</button><button className={themePreference === "dark" ? "active" : ""} onClick={() => setThemePreference("dark")}>{t("Noche")}</button></div></div>
         <div className="settings-row"><div><Languages /><span><strong>{t("Idioma")}</strong><small>{languagePreference !== "system" ? t("Idioma fijo para este navegador") : sparkLanguage() ? t("Según el DGX: {language}", { language: language === "es" ? "Español" : "English" }) : t("Según el navegador: {language}", { language: language === "es" ? "Español" : "English" })}</small></span></div><div className="segmented theme-preference"><button className={languagePreference === "system" ? "active" : ""} onClick={() => chooseLanguage("system")}>{t("Automático")}</button><button className={languagePreference === "es" ? "active" : ""} onClick={() => chooseLanguage("es")}>{t("Español")}</button><button className={languagePreference === "en" ? "active" : ""} onClick={() => chooseLanguage("en")}>{t("English")}</button></div></div>
@@ -15048,6 +15452,22 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
     }
   }, [reportError]);
 
+  useEffect(() => {
+    const root = document.documentElement;
+    const identity = overview?.host.instance;
+    if (!identity?.accent) {
+      root.style.removeProperty("--accent");
+      root.style.removeProperty("--accent-strong");
+      root.style.removeProperty("--accent-soft");
+      document.title = "MyDGX";
+      return;
+    }
+    root.style.setProperty("--accent", identity.accent);
+    root.style.setProperty("--accent-strong", identity.accent_strong);
+    root.style.setProperty("--accent-soft", `color-mix(in srgb, ${identity.accent} 18%, var(--surface))`);
+    document.title = `${identity.display_name} · MyDGX`;
+  }, [overview?.host.instance]);
+
   const refreshCore = useCallback(async () => {
     try {
       const [modelMetricsData, configData] = await Promise.all([
@@ -15240,12 +15660,42 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   else if (view === "storage") content = <StorageView notify={notify} />;
   else if (view === "system") content = <SystemView key={systemTabRequest} config={config} jobs={jobs} overview={overview} notify={notify} initialTab={systemTabRequest} focusLlama={focusLlamaUpdate} onFocusLlamaConsumed={() => setFocusLlamaUpdate(false)} onOpenLab={() => { setView("multimodal"); window.scrollTo({ top: 0 }); }} />;
   else if (view === "logs") content = <LogsView notify={notify} notifications={notifications} onReadNotifications={readNotifications} onOpenHealth={openHealthCenter} onOpenLlamaUpdate={openLlamaUpdate} />;
-  else content = <SettingsView config={config} themePreference={themePreference} setThemePreference={setThemePreference} notify={notify} />;
+  else content = <SettingsView
+    config={config}
+    themePreference={themePreference}
+    setThemePreference={setThemePreference}
+    notify={notify}
+    onInstanceSaved={(identity) => {
+      setOverview((current) => current ? {
+        ...current,
+        host: {
+          ...current.host,
+          instance: {
+            alias: identity.alias,
+            display_name: identity.display_name,
+            avatar: identity.avatar,
+            glyph: identity.glyph,
+            accent: identity.accent,
+            accent_strong: identity.accent_strong,
+            avatar_name: identity.avatar_name,
+          },
+        },
+      } : current);
+    }}
+  />;
 
+  const instance = overview?.host.instance;
   return (
     <div className="app-shell">
       <aside className={menuOpen ? "open" : ""}>
-        <div className="brand"><Logo /><div><strong>MyDGX</strong><span>{t("SPARK CONTROL")}</span></div><button className="mobile-close" onClick={() => setMenuOpen(false)}><X /></button></div>
+        <div className="brand">
+          <Logo identity={instance} />
+          <div>
+            <strong>{instance?.display_name || "MyDGX"}</strong>
+            <span>{instance?.alias ? "MyDGX" : t("SPARK CONTROL")}</span>
+          </div>
+          <button className="mobile-close" onClick={() => setMenuOpen(false)}><X /></button>
+        </div>
         <nav>
           <span className="nav-label">{t("MENÚ PRINCIPAL")}</span>
           {navItems.map((item) => {
@@ -15267,9 +15717,9 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
         </nav>
         <div className="sidebar-bottom">
           <div className="device-mini">
-            <div className="device-image"><Cpu /></div>
+            <div className="device-image">{overview?.host.instance ? <InstanceAvatar id={overview.host.instance.avatar} size={28} /> : <Cpu />}</div>
             <div>
-              <strong title={overview?.host.hostname || undefined}>{overview ? overview.host.hostname : t("Detectando equipo")}</strong>
+              <strong title={overview?.host.hostname || undefined}>{overview ? (overview.host.instance?.display_name || overview.host.hostname) : t("Detectando equipo")}</strong>
               <span><StatusDot online={Boolean(overview) && connection.online} /> {!connection.online ? t("DGX desconectado") : overview ? `${overview.host.is_dgx_spark ? overview.host.device_model : t("No DGX Spark")} · ${overview.host.is_dgx_os ? "DGX OS" : overview.host.os_family}` : t("Conectando")}</span>
             </div>
             {overview?.running_profiles?.length ? (
@@ -15298,10 +15748,14 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
           <button className="menu-button" onClick={() => setMenuOpen(true)}><Menu /></button>
           <span className="header-title">{currentLabel}</span>
           {overview?.host.hostname ? (
-            <span className="header-host" title={t("Equipo conectado: {host}", { host: overview.host.hostname })}>
-              <Server size={14} />
-              <b>{overview.host.hostname}</b>
-              {overview.host.is_dgx_spark ? <small>DGX Spark</small> : null}
+            <span
+              className="header-host"
+              title={t("Equipo conectado: {host}", { host: overview.host.hostname })}
+              style={overview.host.instance ? { "--instance-accent": overview.host.instance.accent } as CSSProperties : undefined}
+            >
+              {overview.host.instance ? <InstanceAvatar id={overview.host.instance.avatar} size={18} /> : <Server size={14} />}
+              <b>{overview.host.instance?.display_name || overview.host.hostname}</b>
+              {overview.host.instance?.alias ? <small>{overview.host.hostname}</small> : overview.host.is_dgx_spark ? <small>DGX Spark</small> : null}
             </span>
           ) : null}
           <div className="appearance-row">

@@ -164,4 +164,20 @@ else
     { say "Open WebUI no respondió en el puerto 3000." "Open WebUI did not respond on port 3000." >&2; exit 1; }
 fi
 
+# Persist the tray/release version so Sistema → Actualizaciones and /api/health agree.
+if [[ -n "${MYDGX_BUNDLE_VERSION:-}" ]]; then
+  ./.venv/bin/python - "$ROOT" "$MYDGX_BUNDLE_VERSION" "${MYDGX_BUNDLE_STAMP:-}" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from backend.mydgx_release import write_installed
+
+version = sys.argv[2].strip()
+stamp = (sys.argv[3] or "").strip() or None
+write_installed(version, stamp=stamp, source="tray-deploy")
+PY
+fi
+
 ./start.sh status

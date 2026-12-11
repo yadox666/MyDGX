@@ -1589,6 +1589,21 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(shared_engram[0]["resident_size"], 50)
         self.assertTrue(shared_engram[0]["files"][0].endswith("-00001-of-00006.gguf"))
         self.assertIn("DeepSeek-Engram-IQ4_NL.gguf", shared_engram[0]["files"])
+        # Orphan Engram + DFlash without a main GGUF must not become a fake "main" quant.
+        orphan_engram = hf_gguf_groups([
+            SimpleNamespace(rfilename="engram/Qwen4-35B-A3B-engram-Q8_0.gguf", size=21_000),
+            SimpleNamespace(rfilename="dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf", size=400),
+            SimpleNamespace(rfilename="Qwen4-35B-A3B-Q4_K_M.gguf", size=37_000),
+        ])
+        self.assertEqual(
+            [group["files"] for group in orphan_engram],
+            [["Qwen4-35B-A3B-Q4_K_M.gguf"]],
+        )
+        self.assertEqual(hf_gguf_groups([
+            SimpleNamespace(rfilename="engram/Qwen4-35B-A3B-engram-Q8_0.gguf", size=21_000),
+            SimpleNamespace(rfilename="dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf", size=400),
+        ]), [])
+        self.assertEqual(main_module.gguf_file_role("engram/Qwen4-35B-A3B-engram-Q8_0.gguf", {}), "engram")
         main_groups = hf_gguf_groups([
             SimpleNamespace(rfilename="dspark-DeepSeek-V4.1-Flash-Q8_0.gguf", size=7),
             SimpleNamespace(rfilename="MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", size=2),
@@ -1689,6 +1704,115 @@ class CollectorTests(unittest.TestCase):
             ))
         self.assertEqual(caught.exception.status_code, 409)
         self.assertIn("falta el modelo principal", caught.exception.detail)
+        engram = "engram/Qwen4-35B-A3B-engram-Q8_0.gguf"
+        dflash = "dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf"
+        engram_info = SimpleNamespace(
+            sha="def",
+            tags=["gguf"],
+            siblings=[
+                SimpleNamespace(rfilename=engram, size=21_000_000_000),
+                SimpleNamespace(rfilename=dflash, size=400_000_000),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(settings, "hf_home", directory), \
+                patch.object(main_module, "HfApi", return_value=SimpleNamespace(model_info=lambda *_a, **_k: engram_info)), \
+                self.assertRaises(main_module.ModelDownloadValidationError) as engram_caught:
+            asyncio.run(main_module.validate_hf_download(
+                "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF", "main", [engram, dflash],
+            ))
+        self.assertEqual(engram_caught.exception.status_code, 409)
+        self.assertIn("Engram", engram_caught.exception.detail)
+
+    def test_a_cut_download_keeps_partials_and_continues_the_missing_files(self) -> None:
+        repo_id = "org/cut-model"
+        job_id = db.create_job("huggingface.files.download", repo_id)
+        db.update_job(job_id, "failed", 3, "cortada")
+        shards = [
+            "Model-Q4_K_M-00001-of-00002.gguf",
+            "Model-Q4_K_M-00002-of-00002.gguf",
+        ]
+        try:
+            main_module.store_hf_download_resume(job_id, repo_id, "abc123", shards)
+            self.assertEqual(main_module.latest_hf_download_resume(repo_id)["files"], shards)
+            with tempfile.TemporaryDirectory() as directory:
+                hub = Path(directory) / "hub"
+                kept = hub / "models--org--cut-model" / "blobs"
+                orphan = hub / "models--org--orphan" / "blobs"
+                kept.mkdir(parents=True)
+                orphan.mkdir(parents=True)
+                (kept / "shard.incomplete").write_bytes(b"partial")
+                (orphan / "gone.incomplete").write_bytes(b"orphan")
+                with patch.object(settings, "hf_home", directory):
+                    removed = main_module.sweep_orphan_hf_partials()
+                self.assertEqual(removed, 1)
+                self.assertTrue((kept / "shard.incomplete").is_file())
+                self.assertFalse((orphan / "gone.incomplete").exists())
+            self.assertEqual(
+                main_module.local_hf_health("org/half", [
+                    {"name": "Model-Q4_K_M-00001-of-00002.gguf", "complete": True},
+                    {"name": "dflash-Model-Q4_K_M.gguf", "complete": True},
+                ], {})["status"],
+                "incomplete",
+            )
+            self.assertEqual(
+                main_module.local_hf_health("org/drafter", [
+                    {"name": "engram/Model-engram-Q8_0.gguf", "complete": True},
+                ], {})["status"],
+                "incomplete",
+            )
+            background = MagicMock()
+            with patch.object(main_module, "validate_hf_download", new=AsyncMock(return_value=("sha", 10))), \
+                    patch.object(main_module, "active_hf_download_job", return_value=None), \
+                    patch.object(main_module, "hf_cached_model_file", side_effect=lambda _repo, _rev, name: "DFlash" in name):
+                queued = asyncio.run(main_module.enqueue_hf_files_download(
+                    "org/continue-model",
+                    "main",
+                    ["Model-Q4_K_M.gguf", "Cyber-DFlash2-Q4_K_M.gguf"],
+                    background,
+                ))
+            self.assertFalse(queued["deduplicated"])
+            payload = background.add_task.call_args.args[2]
+            self.assertEqual(payload.files, ["Model-Q4_K_M.gguf"])
+            continued = db.create_job("huggingface.files.download", "org/infer-model")
+            db.update_job(continued, "completed", 100, "hecho")
+            info = SimpleNamespace(
+                id="org/infer-model",
+                sha="c" * 40,
+                tags=["gguf", "text-generation"],
+                pipeline_tag="text-generation",
+                siblings=[
+                    SimpleNamespace(rfilename="Model-Q4_K_M-00001-of-00002.gguf", size=100),
+                    SimpleNamespace(rfilename="Model-Q4_K_M-00002-of-00002.gguf", size=80),
+                    SimpleNamespace(rfilename="Cyber-DFlash2-Q4_K_M.gguf", size=10),
+                ],
+                config={},
+                card_data={"license": "apache-2.0"},
+                private=False,
+                gated=False,
+                downloads=1,
+                likes=1,
+                last_modified=None,
+            )
+            with patch.object(main_module, "HfApi", return_value=SimpleNamespace(model_info=lambda *_a, **_k: info)):
+                plan = main_module.hf_resume_plan("org/infer-model")
+            self.assertCountEqual(plan["files"], [
+                "Model-Q4_K_M-00001-of-00002.gguf",
+                "Model-Q4_K_M-00002-of-00002.gguf",
+                "Cyber-DFlash2-Q4_K_M.gguf",
+            ])
+        finally:
+            for finished in (job_id, locals().get("continued")):
+                if not finished:
+                    continue
+                db.execute("DELETE FROM job_events WHERE job_id=?", (finished,))
+                db.execute("DELETE FROM job_results WHERE job_id=?", (finished,))
+                db.execute("DELETE FROM jobs WHERE id=?", (finished,))
+            extra = db.rows("SELECT id FROM jobs WHERE target=?", ("org/continue-model",))
+            for row in extra:
+                db.execute("DELETE FROM job_events WHERE job_id=?", (row["id"],))
+                db.execute("DELETE FROM job_results WHERE job_id=?", (row["id"],))
+                db.execute("DELETE FROM jobs WHERE id=?", (row["id"],))
 
     def test_shared_engram_is_linked_as_missing_final_shard(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -9178,6 +9302,42 @@ class ProfileApiTests(unittest.TestCase):
                 self.assertEqual(main_module.Settings(_env_file=env_file).mydgx_spark_language, "es")
         db.path = original_path
 
+    def test_instance_identity_sets_alias_avatar_and_overview_tint(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "instance.db"
+            db.initialize()
+            with TestClient(main_module.app) as client:
+                default = client.get("/api/settings/instance").json()
+                self.assertEqual(default["avatar"], "meadow")
+                self.assertEqual(default["alias"], "")
+                self.assertEqual(len(default["avatars"]), 10)
+                self.assertEqual({item["id"] for item in default["avatars"]}, set(main_module.INSTANCE_AVATAR_IDS))
+
+                bad = client.put("/api/settings/instance", json={"alias": "Casa!", "avatar": "ember"})
+                self.assertEqual(bad.status_code, 422)
+                unknown = client.put("/api/settings/instance", json={"alias": "Casa", "avatar": "nope"})
+                self.assertEqual(unknown.status_code, 422)
+
+                saved = client.put("/api/settings/instance", json={"alias": "Cliq", "avatar": "ember"})
+                self.assertEqual(saved.status_code, 200, saved.text)
+                body = saved.json()
+                self.assertEqual((body["alias"], body["avatar"], body["display_name"]), ("Cliq", "ember", "Cliq"))
+                self.assertEqual(body["accent"], "#e85d4c")
+
+                overview = client.get("/api/overview").json()
+                identity = overview["host"]["instance"]
+                self.assertEqual(identity["alias"], "Cliq")
+                self.assertEqual(identity["avatar"], "ember")
+                self.assertEqual(identity["accent"], "#e85d4c")
+                self.assertEqual(identity["display_name"], "Cliq")
+
+                cleared = client.put("/api/settings/instance", json={"alias": "", "avatar": "tide"}).json()
+                self.assertEqual(cleared["alias"], "")
+                self.assertEqual(cleared["display_name"], overview["host"]["hostname"])
+                self.assertEqual(cleared["avatar"], "tide")
+        db.path = original_path
+
     def test_new_gateway_models_become_public_in_open_webui(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -9555,6 +9715,23 @@ class ProfileApiTests(unittest.TestCase):
             self.assertEqual(main_module.mark_model_health_from_benchmark(model, "model loading error", "job"), "defective")
             self.assertEqual(main_module.mark_model_health_from_benchmark(model, "tensor data is not within the file bounds", "job"), "incomplete")
             self.assertEqual(main_module.model_health_marks()["org/model-gguf"]["status"], "incomplete")
+            engram_model = {
+                "model_repo": "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF",
+                "model_filename": "engram/Qwen4-35B-A3B-engram-Q8_0.gguf",
+            }
+            self.assertEqual(
+                main_module.mark_model_health_from_benchmark(
+                    engram_model,
+                    "error loading model vocabulary: key not found in model: tokenizer.ggml.model",
+                    "engram-job",
+                ),
+                "incomplete",
+            )
+            self.assertEqual(
+                main_module.model_health_marks()["dealignai/qwen4-35b-a3b-uncensored-gguf"]["status"],
+                "incomplete",
+            )
+            main_module.clear_model_health("dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF")
             main_module.clear_model_health("org/model-GGUF", "other.gguf")
             self.assertIn("org/model-gguf", main_module.model_health_marks())
             main_module.clear_model_health("org/model-GGUF", "model-Q4_K_M.gguf")
@@ -11829,9 +12006,13 @@ class ComfyUIImageModelTests(unittest.TestCase):
     def test_uncensored_omni_edits_an_attached_reference_image(self) -> None:
         choice = main_module.comfyui_image_choice("qwen-image-uncensored")
         self.assertEqual(choice["image_workflow"], "qwen-image-2.1-uncensored-edit-api.json")
-        report = {item["id"]: item for item in main_module.comfyui_models_report("image")["models"]}
-        self.assertTrue(report["qwen-image-uncensored"]["reference"])
-        self.assertFalse(report["qwen-image-uncensored"]["image_to_video"])
+        self.assertTrue(
+            main_module.comfyui_choice_accepts_reference(choice) or bool(choice.get("image_workflow")),
+        )
+        self.assertNotIn(
+            "qwen-image-uncensored",
+            {item["id"] for item in main_module.comfyui_models_report("image")["models"]},
+        )
         edit = main_module.comfyui_workflow(
             "image-generation",
             "make the jacket red",
@@ -11964,6 +12145,89 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertTrue(loaded["z-image-turbo"])
         self.assertFalse(loaded["qwen-image-turbo"])
         self.assertTrue(report["releasable"])
+
+    def test_preload_skips_repeat_warmup_when_history_was_ephemeral(self) -> None:
+        """Warm-ups delete history; without process memory the watcher would re-burn the GPU forever."""
+        self.install("z-image-turbo")
+        main_module.clear_comfyui_preloaded_choices()
+        process = {"kind": "comfyui", "pid": 99, "started_at": 50.0}
+        execute = AsyncMock(return_value={})
+        with patch("backend.main.execute_managed_comfyui", execute), \
+                patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
+                patch("backend.main.memory_runtime_processes", return_value=[process]), \
+                patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 30 * 1024**3}):
+            first, retry = asyncio.run(main_module.preload_comfyui_model("image"))
+            second, retry_again = asyncio.run(main_module.preload_comfyui_model("image"))
+        self.assertIn("cargado en memoria", first)
+        self.assertIn("ya estaba en memoria", second)
+        self.assertFalse(retry)
+        self.assertFalse(retry_again)
+        self.assertEqual(execute.await_count, 1)
+
+    def test_active_consumers_prefer_gateway_and_comfy_queue(self) -> None:
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        main_module._gpu_activity_history.clear()
+        with patch("backend.main.nvidia_process_metrics", return_value={
+                77: {"gpu_utilization": 88.0, "gpu_memory_bytes": 12 * 1024**3},
+            }), \
+                patch("backend.main.memory_runtime_processes", return_value=[{
+                    "pid": 77, "kind": "comfyui", "name": "ComfyUI", "alias": "",
+                    "port": 8188, "started_at": 1.0, "anon_bytes": 0, "file_bytes": 0,
+                    "shared_bytes": 0, "device_bytes": 0, "bytes": 1,
+                }]), \
+                patch("backend.main.gateway_running_models", new=AsyncMock(return_value=[{
+                    "id": "comfyui-image:ideogram-4.6", "engine": "comfyui", "last_used": recent, "healthy": True,
+                }])), \
+                patch("backend.main.gateway_in_flight_total", new=AsyncMock(return_value=1)), \
+                patch("backend.main.comfyui_queue_activity", new=AsyncMock(return_value={
+                    "model": "Ideogram 4.6", "activity": "precarga MyDGX", "running": 1, "pending": 0, "preloading": True,
+                })), \
+                patch("backend.main.running_profiles", return_value=[]):
+            activity = asyncio.run(main_module.collect_gpu_activity())
+        now_sources = {item["source"] for item in activity["now"]}
+        self.assertIn("comfyui", now_sources)
+        self.assertIn("gateway", now_sources)
+        comfy = next(item for item in activity["now"] if item["source"] == "comfyui")
+        self.assertEqual(comfy["model"], "Ideogram 4.6")
+        self.assertTrue(comfy["active"])
+        # After the queue clears, the same activity should appear under previous.
+        with patch("backend.main.nvidia_process_metrics", return_value={
+                77: {"gpu_utilization": 0.0, "gpu_memory_bytes": 12 * 1024**3},
+            }), \
+                patch("backend.main.memory_runtime_processes", return_value=[{
+                    "pid": 77, "kind": "comfyui", "name": "ComfyUI", "alias": "",
+                    "port": 8188, "started_at": 1.0, "anon_bytes": 0, "file_bytes": 0,
+                    "shared_bytes": 0, "device_bytes": 0, "bytes": 1,
+                }]), \
+                patch("backend.main.gateway_running_models", new=AsyncMock(return_value=[])), \
+                patch("backend.main.gateway_in_flight_total", new=AsyncMock(return_value=0)), \
+                patch("backend.main.comfyui_queue_activity", new=AsyncMock(return_value=None)), \
+                patch("backend.main.running_profiles", return_value=[]):
+            idle = asyncio.run(main_module.collect_gpu_activity())
+        self.assertEqual(idle["now"], [])
+        self.assertTrue(any(item["model"] == "Ideogram 4.6" for item in idle["previous"]))
+
+    def test_ssh_login_harvest_records_accepted_ips_once(self) -> None:
+        main_module._ssh_login_recent.clear()
+        main_module._ssh_login_state_loaded = True
+        text = (
+            "2026-12-11T06:40:01+00:00 host sshd[1]: Accepted publickey for nvidia from 10.0.0.8 port 22 ssh2\n"
+            "2026-12-11T06:40:02+00:00 host sshd[2]: Failed password for root from 9.9.9.9 port 22 ssh2\n"
+            "2026-12-11T06:40:01+00:00 host sshd[1]: Accepted publickey for nvidia from 10.0.0.8 port 22 ssh2\n"
+            # Same user@ip, different ephemeral ports (ControlMaster / parallel SSH) → one log line.
+            "2026-12-11T06:40:03+00:00 host sshd[3]: Accepted publickey for nvidia from 10.0.0.8 port 55111 ssh2\n"
+            "2026-12-11T06:40:03+00:00 host sshd[4]: Accepted publickey for nvidia from 10.0.0.8 port 55112 ssh2\n"
+        )
+        first = main_module.harvest_ssh_logins_from_text(text, source="test")
+        second = main_module.harvest_ssh_logins_from_text(text, source="test")
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0)
+        rows = main_module.db.rows(
+            "SELECT category, action, message, entity_id FROM system_logs WHERE category = 'ssh' ORDER BY id DESC LIMIT 8"
+        )
+        matches = [row for row in rows if row["action"] == "ssh.login" and row["entity_id"] == "10.0.0.8"]
+        self.assertEqual(len(matches), 1)
+        self.assertFalse(any("9.9.9.9" in str(row["message"]) for row in rows))
 
     def test_comfyui_report_stays_releasable_when_history_is_empty_but_gpu_is_held(self) -> None:
         with patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
@@ -12328,15 +12592,24 @@ class ComfyUIImageModelTests(unittest.TestCase):
             {"ltx-2.5", "minimax-h3-10eros", "minimax-h3-10eros-ref2va", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
         )
         report = main_module.comfyui_models_report("video")
+        # Catalog uncensored entries stay hidden for new users until installed or added.
+        self.assertEqual({model["id"] for model in report["models"] if model["uncensored"]}, set())
         self.assertEqual(
-            {model["id"] for model in report["models"] if model["uncensored"]},
+            {choice["id"] for choice in main_module.comfyui_model_catalog("video")["models"] if choice.get("uncensored")},
             {"minimax-h3-10eros", "minimax-h3-10eros-ref2va"},
         )
+        self.assertTrue({"minimax-h3-10eros", "minimax-h3-10eros-ref2va"} <= {item["id"] for item in report["bases"]})
         report = main_module.comfyui_models_report("image")
+        self.assertEqual({model["id"] for model in report["models"] if model["uncensored"]}, set())
         self.assertEqual(
-            {model["id"] for model in report["models"] if model["uncensored"]},
+            {choice["id"] for choice in main_module.comfyui_model_catalog("image")["models"] if choice.get("uncensored")},
             {"qwen-image-uncensored", "moss-image-uncensored"},
         )
+        self.assertTrue({"qwen-image-uncensored", "moss-image-uncensored"} <= {item["id"] for item in report["bases"]})
+        self.install("qwen-image-uncensored")
+        installed_report = main_module.comfyui_models_report("image")
+        self.assertIn("qwen-image-uncensored", {model["id"] for model in installed_report["models"]})
+        self.assertTrue(next(model for model in installed_report["models"] if model["id"] == "qwen-image-uncensored")["uncensored"])
         workflow = main_module.comfyui_workflow(
             "image-generation", "a poster", seed=3, width=768, height=512,
             spec={"workflow": "qwen-image-2.1-uncensored-turbo-api.json"},

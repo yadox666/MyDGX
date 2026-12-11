@@ -67,12 +67,12 @@ struct MyDGXTrayApp: App {
             MenuContentView(model: model)
         } label: {
             HStack(spacing: 4) {
-                Image(nsImage: TrayImages.nvidia)
+                Image(nsImage: model.menuBarIcon)
                     .resizable()
                     .frame(width: 18, height: 18)
                 Text(model.menuBarLabel)
             }
-            .accessibilityLabel("NVIDIA MyDGX, \(model.menuBarLabel)")
+            .accessibilityLabel("\(model.menuBarIdentity), \(model.menuBarLabel)")
         }
     }
 }

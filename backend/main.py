@@ -36,6 +36,7 @@ import unicodedata
 import uuid
 import wave
 import zlib
+from collections import deque
 from contextlib import asynccontextmanager, closing, suppress
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -64,11 +65,12 @@ from huggingface_hub.utils import (
     RevisionNotFoundError,
     filter_repo_objects,
 )
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend import recovery as backup_recovery
 from backend import model_vault
+from backend import mydgx_release
 from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
 from backend.i18n import (
@@ -293,17 +295,113 @@ def discard_failed_hf_download(repo_id: str, before: set[str]) -> int:
     return removed
 
 
+def store_hf_download_resume(job_id: str, repo_id: str, revision: str, files: list[str] | None) -> None:
+    """Remember the exact file list so Continuar descarga can pick up a cut transfer."""
+    db.execute(
+        "INSERT OR REPLACE INTO job_results(job_id,result_json,created_at) VALUES(?,?,?)",
+        (
+            job_id,
+            json.dumps({"resume": {"repo_id": repo_id, "revision": revision, "files": files}}, ensure_ascii=False),
+            utc_now(),
+        ),
+    )
+
+
+def hf_download_resume_payload(job_id: str) -> dict[str, Any] | None:
+    rows = db.rows("SELECT result_json FROM job_results WHERE job_id=?", (job_id,))
+    if not rows:
+        return None
+    try:
+        data = json.loads(rows[0]["result_json"] or "")
+    except (TypeError, json.JSONDecodeError):
+        return None
+    resume = data.get("resume") if isinstance(data, dict) else None
+    if not isinstance(resume, dict) or not str(resume.get("repo_id") or "").strip():
+        return None
+    files = resume.get("files")
+    if files is not None and (
+        not isinstance(files, list)
+        or any(not isinstance(name, str) or not name for name in files)
+    ):
+        return None
+    return {
+        "repo_id": str(resume["repo_id"]),
+        "revision": str(resume.get("revision") or "main"),
+        "files": files,
+    }
+
+
+def latest_hf_download_resume(repo_id: str) -> dict[str, Any] | None:
+    """Resume record of the newest Hugging Face download for this repo, when that job did not finish."""
+    rows = db.rows(
+        """
+        SELECT id, status FROM jobs
+        WHERE target=? AND kind IN ('huggingface.download','huggingface.files.download')
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
+        (repo_id,),
+    )
+    if not rows or rows[0]["status"] not in ("failed", "queued", "running"):
+        return None
+    return hf_download_resume_payload(str(rows[0]["id"]))
+
+
+def repos_keeping_hf_partials() -> set[str]:
+    """Repos whose incomplete blobs still belong to a live or continuable download."""
+    kept: set[str] = set()
+    rows = db.rows(
+        """
+        SELECT id, target, status, cancel_requested FROM jobs
+        WHERE kind IN ('huggingface.download','huggingface.files.download')
+          AND status IN ('queued','running','cancelling','failed')
+        ORDER BY created_at DESC
+        """
+    )
+    seen: set[str] = set()
+    for row in rows:
+        repo_id = str(row.get("target") or "")
+        if not repo_id or repo_id in seen:
+            continue
+        seen.add(repo_id)
+        cancelled = bool(row.get("cancel_requested")) or row["status"] == "cancelling"
+        if cancelled:
+            continue
+        if row["status"] in ("queued", "running") or hf_download_resume_payload(str(row["id"])):
+            kept.add(repo_id)
+    return kept
+
+
 def sweep_orphan_hf_partials() -> int:
-    """Partial blobs from transfers that died with the process; only safe while no download is running."""
+    """Partial blobs from transfers that died with the process. Continuable downloads keep theirs."""
     removed = 0
     hub = huggingface_cache_dir()
     if not hub.is_dir():
         return removed
+    keep = {
+        f"models--{repo_id.replace('/', '--')}"
+        for repo_id in repos_keeping_hf_partials()
+    }
     for partial in hub.glob("models--*/blobs/*.incomplete"):
+        if partial.parent.parent.name in keep:
+            continue
         with suppress(OSError):
             partial.unlink()
             removed += 1
     return removed
+
+
+def hf_failure_keeps_partials(exc: BaseException) -> bool:
+    """A cut transfer can continue; a refusal or a missing file cannot."""
+    if isinstance(exc, (GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError, EntryNotFoundError)):
+        return False
+    if isinstance(exc, OSError) and exc.errno == 28:
+        return False
+    if isinstance(exc, HfHubHTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status in (401, 403, 404):
+            return False
+    return True
 
 
 async def cleanup_failed_hf_download(repo_ids: list[str], before: dict[str, set[str]]) -> int:
@@ -5094,6 +5192,104 @@ def save_preference(key: str, value: str) -> None:
     )
 
 
+INSTANCE_IDENTITY_KEY = "instance.identity"
+INSTANCE_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ][A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ ._/-]{0,31}$")
+# Ten fixed avatars with distinct accents; glyphs are geometric so they stay clear at 16–18 px in the tray.
+INSTANCE_AVATARS: tuple[dict[str, Any], ...] = (
+    {"id": "ember", "names": {"es": "Calavera", "en": "Skull"}, "accent": "#e85d4c", "accent_strong": "#c94436", "glyph": "skull"},
+    {"id": "tide", "names": {"es": "Marea", "en": "Tide"}, "accent": "#2a9d8f", "accent_strong": "#1f7a70", "glyph": "wave"},
+    {"id": "orchid", "names": {"es": "Orquídea", "en": "Orchid"}, "accent": "#9b5de5", "accent_strong": "#7a3fc0", "glyph": "hex"},
+    {"id": "citrus", "names": {"es": "Cítrico", "en": "Citrus"}, "accent": "#f0a202", "accent_strong": "#c78400", "glyph": "sun"},
+    {"id": "arctic", "names": {"es": "Ártico", "en": "Arctic"}, "accent": "#4d9de0", "accent_strong": "#2f7abb", "glyph": "diamond"},
+    {"id": "meadow", "names": {"es": "Casa", "en": "Home"}, "accent": "#68b929", "accent_strong": "#4d9819", "glyph": "house"},
+    {"id": "magma", "names": {"es": "Magma", "en": "Magma"}, "accent": "#e76f51", "accent_strong": "#c45338", "glyph": "mountain"},
+    {"id": "ink", "names": {"es": "Tinta", "en": "Ink"}, "accent": "#5c6bc0", "accent_strong": "#3f4fa0", "glyph": "bolt"},
+    {"id": "rose", "names": {"es": "Rosa", "en": "Rose"}, "accent": "#e91e8c", "accent_strong": "#b8146e", "glyph": "spark"},
+    {"id": "slate", "names": {"es": "Oficina", "en": "Office"}, "accent": "#607d8b", "accent_strong": "#455a64", "glyph": "office"},
+)
+INSTANCE_AVATAR_IDS = {str(item["id"]) for item in INSTANCE_AVATARS}
+INSTANCE_DEFAULT_AVATAR = "meadow"
+
+
+def instance_avatar_by_id(avatar_id: str) -> dict[str, Any]:
+    wanted = (avatar_id or "").strip().casefold()
+    for item in INSTANCE_AVATARS:
+        if str(item["id"]) == wanted:
+            return item
+    return next(item for item in INSTANCE_AVATARS if item["id"] == INSTANCE_DEFAULT_AVATAR)
+
+
+def instance_avatar_catalog(language: str | None = None) -> list[dict[str, Any]]:
+    lang = (language or spark_language() or "es").casefold()
+    if lang not in {"es", "en"}:
+        lang = "es"
+    return [
+        {
+            "id": item["id"],
+            "name": item["names"].get(lang) or item["names"]["en"],
+            "names": dict(item["names"]),
+            "accent": item["accent"],
+            "accent_strong": item["accent_strong"],
+            "glyph": item["glyph"],
+        }
+        for item in INSTANCE_AVATARS
+    ]
+
+
+def instance_identity(language: str | None = None) -> dict[str, Any]:
+    """Friendly alias + avatar for this MyDGX, so two Sparks are unmistakable at a glance."""
+    stored: dict[str, Any] = {}
+    try:
+        raw = preference_value(INSTANCE_IDENTITY_KEY) or ""
+        parsed = json.loads(raw) if raw else {}
+        if isinstance(parsed, dict):
+            stored = parsed
+    except (TypeError, json.JSONDecodeError):
+        stored = {}
+    avatar = instance_avatar_by_id(str(stored.get("avatar") or INSTANCE_DEFAULT_AVATAR))
+    alias = str(stored.get("alias") or "").strip()
+    if alias and not INSTANCE_ALIAS_PATTERN.fullmatch(alias):
+        alias = ""
+    lang = (language or spark_language() or "es").casefold()
+    if lang not in {"es", "en"}:
+        lang = "es"
+    hostname = os.uname().nodename
+    return {
+        "alias": alias,
+        "display_name": alias or hostname,
+        "hostname": hostname,
+        "avatar": avatar["id"],
+        "glyph": avatar["glyph"],
+        "accent": avatar["accent"],
+        "accent_strong": avatar["accent_strong"],
+        "avatar_name": avatar["names"].get(lang) or avatar["names"]["en"],
+        "avatars": instance_avatar_catalog(lang),
+    }
+
+
+class InstanceIdentityPayload(BaseModel):
+    alias: str = Field(default="", max_length=32)
+    avatar: str = Field(default=INSTANCE_DEFAULT_AVATAR, min_length=2, max_length=32)
+
+    @field_validator("alias")
+    @classmethod
+    def validate_alias(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            return ""
+        if not INSTANCE_ALIAS_PATTERN.fullmatch(text):
+            raise ValueError("Usa hasta 32 caracteres: letras, números, espacios, . _ / -")
+        return text
+
+    @field_validator("avatar")
+    @classmethod
+    def validate_avatar(cls, value: str) -> str:
+        avatar_id = value.strip().casefold()
+        if avatar_id not in INSTANCE_AVATAR_IDS:
+            raise ValueError("Avatar no válido")
+        return avatar_id
+
+
 def detect_unclean_shutdown_on_startup() -> bool:
     """A reboot since the last run without MyDGX's clean-stop mark means the system went down hard."""
     boot = current_boot_id()
@@ -5149,6 +5345,241 @@ def record_nvme_unsafe_shutdowns(devices: list[dict[str, Any]]) -> list[str]:
     if current != known:
         save_preference(NVME_UNSAFE_SHUTDOWNS_KEY, json.dumps(current, sort_keys=True))
     return alerts
+
+
+SSH_LOGIN_INTERVAL_SECONDS = 20
+# ControlMaster / parallel SSH opens many ports from the same IP within seconds.
+SSH_LOGIN_DEDUP_SECONDS = 15 * 60
+SSH_ACCEPTED_RE = re.compile(
+    r"Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)",
+    re.IGNORECASE,
+)
+SSH_IP_RE = re.compile(
+    r"^(?:"
+    r"(?:\d{1,3}\.){3}\d{1,3}"
+    r"|"
+    r"[0-9a-fA-F:]+"
+    r")$"
+)
+_ssh_login_recent: dict[str, float] = {}
+_ssh_login_state_loaded = False
+_ssh_login_warned = False
+
+
+def ssh_journal_cursor_path() -> Path:
+    return Path(settings.database_path).expanduser().resolve().parent / "ssh-journal.cursor"
+
+
+def ssh_login_state_path() -> Path:
+    return Path(settings.database_path).expanduser().resolve().parent / "ssh-logins-seen.json"
+
+
+def normalize_ssh_ip(value: str) -> str | None:
+    ip = value.strip().strip("[]")
+    if not ip or not SSH_IP_RE.match(ip):
+        return None
+    if ip.startswith("::ffff:"):
+        ip = ip.removeprefix("::ffff:")
+    return ip[:80]
+
+
+def ssh_login_fingerprint(user: str, ip: str, method: str) -> str:
+    """One entry per user@ip@method — ignore port so multiplexed SSH does not spam Logs."""
+    return f"{user.casefold()}|{ip}|{method.casefold()}"
+
+
+def load_ssh_login_state() -> None:
+    global _ssh_login_state_loaded
+    if _ssh_login_state_loaded:
+        return
+    _ssh_login_state_loaded = True
+    path = ssh_login_state_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, json.JSONDecodeError, TypeError):
+        raw = {}
+    now = time.time()
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            try:
+                stamp = float(value)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp <= SSH_LOGIN_DEDUP_SECONDS * 4:
+                _ssh_login_recent[str(key)[:200]] = stamp
+
+
+def save_ssh_login_state() -> None:
+    path = ssh_login_state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        payload = {
+            key: stamp
+            for key, stamp in _ssh_login_recent.items()
+            if now - stamp <= SSH_LOGIN_DEDUP_SECONDS * 4
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def ssh_login_recently_logged(fingerprint: str, *, user: str, ip: str) -> bool:
+    """True when memory, on-disk state, or system_logs already has this login in the dedupe window."""
+    load_ssh_login_state()
+    now = time.time()
+    last = _ssh_login_recent.get(fingerprint)
+    if last is not None and now - last < SSH_LOGIN_DEDUP_SECONDS:
+        return True
+    cutoff = datetime.fromtimestamp(now - SSH_LOGIN_DEDUP_SECONDS, timezone.utc).isoformat()
+    try:
+        rows = db.rows(
+            """
+            SELECT id FROM system_logs
+            WHERE category = 'ssh' AND action = 'ssh.login'
+              AND entity_id = ?
+              AND created_at >= ?
+              AND message LIKE ?
+            LIMIT 1
+            """,
+            (ip, cutoff, f"SSH {user}@{ip} (%"),
+        )
+    except Exception:
+        rows = []
+    if rows:
+        _ssh_login_recent[fingerprint] = now
+        return True
+    return False
+
+
+def record_ssh_login(*, user: str, ip: str, method: str, port: str, raw: str, source: str) -> bool:
+    """Persist one successful SSH login; False when the same user@ip was logged recently."""
+    fingerprint = ssh_login_fingerprint(user, ip, method)
+    if ssh_login_recently_logged(fingerprint, user=user, ip=ip):
+        return False
+    now = time.time()
+    _ssh_login_recent[fingerprint] = now
+    if len(_ssh_login_recent) > 2000:
+        cutoff = now - SSH_LOGIN_DEDUP_SECONDS * 4
+        for key in [item for item, stamp in _ssh_login_recent.items() if stamp < cutoff]:
+            _ssh_login_recent.pop(key, None)
+    safe_user = redact_log_text(user, 64)
+    safe_ip = redact_log_text(ip, 80)
+    safe_method = redact_log_text(method, 40)
+    db.log(
+        "info",
+        "ssh",
+        "ssh.login",
+        f"SSH {safe_user}@{safe_ip} ({safe_method})",
+        entity_type="ssh",
+        entity_id=safe_ip,
+        detail={
+            "user": safe_user,
+            "ip": safe_ip,
+            "method": safe_method,
+            "port": int(port) if port.isdigit() else port,
+            "source": source,
+        },
+    )
+    save_ssh_login_state()
+    return True
+
+
+def harvest_ssh_logins_from_text(text: str, *, source: str) -> int:
+    recorded = 0
+    for line in text.splitlines():
+        payload = line.strip()
+        if payload.startswith("{"):
+            with suppress(json.JSONDecodeError, TypeError):
+                data = json.loads(payload)
+                if isinstance(data, dict):
+                    payload = str(data.get("MESSAGE") or data.get("message") or "")
+        match = SSH_ACCEPTED_RE.search(payload)
+        if not match:
+            continue
+        ip = normalize_ssh_ip(match.group("ip"))
+        if not ip:
+            continue
+        if record_ssh_login(
+            user=match.group("user"),
+            ip=ip,
+            method=match.group("method"),
+            port=match.group("port"),
+            raw=payload,
+            source=source,
+        ):
+            recorded += 1
+    return recorded
+
+
+def harvest_ssh_logins() -> int:
+    """Read new sshd Accepted lines from the journal (preferred) or auth.log."""
+    global _ssh_login_warned
+    load_ssh_login_state()
+    recorded = 0
+    journal_ok = False
+    if shutil.which("journalctl"):
+        cursor = ssh_journal_cursor_path()
+        cursor.parent.mkdir(parents=True, exist_ok=True)
+        # Units only (not -t sshd as well): overlapping filters re-emit the same Accepted line.
+        command = [
+            "journalctl",
+            "-u", "ssh",
+            "-u", "sshd",
+            "--no-pager",
+            "-o", "json",
+            "--output-fields=MESSAGE",
+            "--cursor-file", str(cursor),
+        ]
+        if not cursor.exists() or not cursor.read_text(encoding="utf-8", errors="ignore").strip():
+            # First run: catch recent sessions without dumping weeks of history into Logs.
+            command.extend(["--since", "24 hours ago"])
+        result = run_command(command, 12)
+        if result.returncode == 0:
+            journal_ok = True
+            recorded += harvest_ssh_logins_from_text(result.stdout, source="journalctl")
+        elif not _ssh_login_warned:
+            _ssh_login_warned = True
+            db.log(
+                "warning",
+                "ssh",
+                "ssh.journal_unavailable",
+                "No se pudo leer el journal de sshd; se intentará auth.log si existe",
+                detail={"returncode": result.returncode},
+            )
+    if journal_ok:
+        return recorded
+    for path in (Path("/var/log/auth.log"), Path("/var/log/secure")):
+        if not path.is_file() or not os.access(path, os.R_OK):
+            continue
+        try:
+            # Tail only: full auth.log can be huge; last 256 KiB covers recent logins.
+            with path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - 256 * 1024))
+                chunk = handle.read().decode("utf-8", errors="ignore")
+            recorded += harvest_ssh_logins_from_text(chunk, source=str(path))
+        except OSError:
+            continue
+        break
+    return recorded
+
+
+async def ssh_login_watcher() -> None:
+    """Persist successful SSH logins (user + IP) into system_logs for the Logs view."""
+    while True:
+        try:
+            await asyncio.to_thread(harvest_ssh_logins)
+        except Exception as exc:
+            with suppress(Exception):
+                db.log(
+                    "warning",
+                    "ssh",
+                    "ssh.watcher_failed",
+                    redact_log_text(f"{type(exc).__name__}: {exc}", 300),
+                )
+        await asyncio.sleep(SSH_LOGIN_INTERVAL_SECONDS)
 
 
 async def watch_nvme_unsafe_shutdowns() -> None:
@@ -8006,6 +8437,32 @@ def close_jobs_interrupted_by_restart() -> None:
         )
 
 
+def close_mydgx_updates_interrupted_by_restart() -> None:
+    """Self-update restarts MyDGX; if the release stamp already matches, count as success."""
+    for stale in db.rows(
+        """
+        SELECT id, target FROM jobs
+        WHERE kind='mydgx.update' AND status IN ('queued','running')
+        """
+    ):
+        target = str(stale.get("target") or "")
+        if mydgx_release.recover_interrupted_job_target(target):
+            db.update_job(
+                stale["id"],
+                "completed",
+                100,
+                f"MyDGX actualizado a {target} (recuperado tras reinicio)",
+            )
+            db.audit("mydgx.update", target, True, "recovered-after-restart")
+        else:
+            db.update_job(
+                stale["id"],
+                "failed",
+                0,
+                "Actualización de MyDGX interrumpida al reiniciar; vuelve a lanzarla",
+            )
+
+
 def close_component_installs_interrupted_by_restart() -> None:
     """Component installs are detached; if the pin already matches after a restart, count as success."""
     for stale in db.rows(
@@ -8092,6 +8549,7 @@ async def lifespan(_: FastAPI):
             "Suite interrumpida; MyDGX restaurará los perfiles guardados",
         )
     close_component_installs_interrupted_by_restart()
+    close_mydgx_updates_interrupted_by_restart()
     db.log(
         "info",
         "application",
@@ -8142,6 +8600,7 @@ async def lifespan(_: FastAPI):
     openwebui_share_task = asyncio.create_task(openwebui_model_share_watcher())
     comfyui_preload_task = asyncio.create_task(comfyui_preload_watcher())
     comfyui_adopt_task = asyncio.create_task(adopt_comfyui_catalog_files_on_startup())
+    ssh_login_task = asyncio.create_task(ssh_login_watcher())
     yield
     mark_clean_stop()
     comfyui_adopt_task.cancel()
@@ -8150,6 +8609,7 @@ async def lifespan(_: FastAPI):
     health_task.cancel()
     openwebui_share_task.cancel()
     comfyui_preload_task.cancel()
+    ssh_login_task.cancel()
     for task in list(_comfyui_preload_tasks):
         task.cancel()
     db.log(
@@ -8407,7 +8867,19 @@ async def ollama_payload(path: str, method: str = "GET", payload: dict[str, Any]
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "name": settings.app_name, "version": app.version}
+    installed = mydgx_release.read_installed()
+    version = str(installed.get("version") or "").strip() or app.version
+    return {
+        "status": "ok",
+        "name": settings.app_name,
+        "version": version,
+        "mydgx_release": {
+            "version": installed.get("version") or None,
+            "stamp": installed.get("stamp") or None,
+            "source": installed.get("source"),
+            "updated_at": installed.get("updated_at"),
+        },
+    }
 
 
 @app.get("/api/config", dependencies=secure)
@@ -8748,6 +9220,19 @@ def spark_language_snapshot() -> dict[str, Any]:
     }
 
 
+@app.get("/api/settings/instance", dependencies=secure)
+async def get_instance_identity() -> dict[str, Any]:
+    return await asyncio.to_thread(instance_identity)
+
+
+@app.put("/api/settings/instance", dependencies=secure)
+async def put_instance_identity(payload: InstanceIdentityPayload) -> dict[str, Any]:
+    value = {"alias": payload.alias, "avatar": payload.avatar}
+    await asyncio.to_thread(save_preference, INSTANCE_IDENTITY_KEY, json.dumps(value, ensure_ascii=False))
+    db.audit("instance.identity", f"alias={payload.alias or '-'} avatar={payload.avatar}", True)
+    return await asyncio.to_thread(instance_identity)
+
+
 @app.get("/api/settings/language", dependencies=secure)
 async def get_spark_language() -> dict[str, Any]:
     return spark_language_snapshot()
@@ -8934,15 +9419,369 @@ async def update_gateway_grounding(payload: GroundingConfigPayload) -> dict[str,
     return {**grounding_config(), "default_text": GROUNDING_PROMPT_DEFAULT}
 
 
+GATEWAY_RECENT_SECONDS = 180
+GATEWAY_PREVIOUS_SECONDS = 3600
+ACTIVE_CONSUMER_LIMIT = 6
+GPU_ACTIVITY_HISTORY_LIMIT = 24
+GPU_ACTIVITY_HISTORY_SECONDS = 3600
+_gpu_activity_history: deque[dict[str, Any]] = deque(maxlen=GPU_ACTIVITY_HISTORY_LIMIT)
+
+
+async def gateway_running_models() -> list[dict[str, Any]]:
+    """Models published on the local gateway with last_used (loopback needs no API key)."""
+    if not gateway_runtime_config().get("enabled", True):
+        return []
+    port = int(gateway_runtime_config()["port"])
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"http://127.0.0.1:{port}/running")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return []
+    models = payload.get("models") if isinstance(payload, dict) else None
+    return [item for item in models or [] if isinstance(item, dict) and item.get("id")]
+
+
+async def gateway_in_flight_total() -> int:
+    if not gateway_runtime_config().get("enabled", True):
+        return 0
+    port = int(gateway_runtime_config()["port"])
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"http://127.0.0.1:{port}/metrics")
+            response.raise_for_status()
+            text = response.text
+    except (httpx.HTTPError, ValueError):
+        return 0
+    total = 0
+    for line in text.splitlines():
+        if not line.startswith("mydgx_gateway_in_flight_requests{"):
+            continue
+        try:
+            total += int(float(line.rsplit(" ", 1)[-1]))
+        except ValueError:
+            continue
+    return total
+
+
+def comfyui_graph_activity(graph: dict[str, Any]) -> tuple[str, str]:
+    """Best-effort model label and activity hint from a ComfyUI prompt graph."""
+    files: list[str] = []
+    texts: list[str] = []
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+        for key in ("unet_name", "ckpt_name", "model_name", "lora_name"):
+            value = inputs.get(key)
+            if isinstance(value, str) and value.strip():
+                files.append(Path(value).name)
+        for key in ("string", "text", "prompt"):
+            value = inputs.get(key)
+            if isinstance(value, str) and value.strip():
+                texts.append(value.strip())
+    names = {Path(name).name.casefold() for name in files}
+    label = ""
+    for kind in ("image", "video"):
+        for choice in comfyui_base_choices(kind):
+            weights = comfyui_choice_weight_files(kind, choice)
+            if weights and weights <= names:
+                label = str(choice.get("name") or choice["id"])
+                break
+            if weights and weights & names:
+                label = str(choice.get("name") or choice["id"])
+                break
+        if label:
+            break
+    if not label and files:
+        stem = Path(files[0]).stem.replace("_", " ").replace("-", " ")
+        label = stem[:60]
+    activity = next((text for text in texts if text), "")
+    if activity.casefold() == "mydgx warm-up":
+        activity = "precarga MyDGX"
+    elif len(activity) > 80:
+        activity = activity[:77] + "…"
+    return label or "ComfyUI", activity
+
+
+async def comfyui_queue_activity() -> dict[str, Any] | None:
+    if not managed_comfyui_enabled():
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{settings.comfyui_url.rstrip('/')}/queue")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    running = payload.get("queue_running") or []
+    pending = payload.get("queue_pending") or []
+    if not isinstance(running, list):
+        running = []
+    if not isinstance(pending, list):
+        pending = []
+    if not running and not pending:
+        return None
+    model, activity = "ComfyUI", ""
+    if running and isinstance(running[0], list) and len(running[0]) > 2 and isinstance(running[0][2], dict):
+        model, activity = comfyui_graph_activity(running[0][2])
+    return {
+        "model": model,
+        "activity": activity,
+        "running": len(running),
+        "pending": len(pending),
+        "preloading": bool(_comfyui_preload_lock and _comfyui_preload_lock.locked()),
+    }
+
+
+def gateway_last_used_age(last_used: Any) -> float | None:
+    if not last_used:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(last_used).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, time.time() - stamp.timestamp())
+    except ValueError:
+        return None
+
+
+def gpu_consumer_identity(entry: dict[str, Any]) -> str:
+    app = str(entry.get("app") or entry.get("kind") or "")
+    model = str(entry.get("model") or entry.get("name") or "")
+    source = str(entry.get("source") or "")
+    return f"{source}:{app}:{model}".casefold()
+
+
+def format_consumer_age(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    age = max(0, int(seconds))
+    if age < 60:
+        return f"hace {age} s"
+    if age < 3600:
+        return f"hace {age // 60} min"
+    hours = age // 3600
+    return f"hace {hours} h"
+
+
+def remember_gpu_activity(now_items: list[dict[str, Any]]) -> None:
+    """Keep a short ring of who was actively computing so Resumen can show Anteriores."""
+    now = time.time()
+    for item in now_items:
+        if not item.get("active"):
+            continue
+        identity = gpu_consumer_identity(item)
+        snapshot = {
+            "id": identity,
+            "kind": item.get("kind"),
+            "name": item.get("name"),
+            "app": item.get("app"),
+            "model": item.get("model"),
+            "models": list(item.get("models") or []),
+            "active": False,
+            "source": item.get("source"),
+            "detail": item.get("detail"),
+            "gpu_utilization": item.get("gpu_utilization"),
+            "gpu_memory_bytes": item.get("gpu_memory_bytes"),
+            "last_used": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "engine": item.get("engine"),
+            "seen_at": now,
+        }
+        for index, previous in enumerate(_gpu_activity_history):
+            if previous.get("id") == identity:
+                _gpu_activity_history[index] = {**previous, **snapshot}
+                break
+        else:
+            _gpu_activity_history.appendleft(snapshot)
+    while _gpu_activity_history and now - float(_gpu_activity_history[-1].get("seen_at") or 0) > GPU_ACTIVITY_HISTORY_SECONDS:
+        _gpu_activity_history.pop()
+
+
+def previous_gpu_activity(now_ids: set[str]) -> list[dict[str, Any]]:
+    now = time.time()
+    previous: list[dict[str, Any]] = []
+    seen: set[str] = set(now_ids)
+    for item in list(_gpu_activity_history):
+        identity = str(item.get("id") or "")
+        age = now - float(item.get("seen_at") or 0)
+        if not identity or identity in seen or age > GPU_ACTIVITY_HISTORY_SECONDS:
+            continue
+        seen.add(identity)
+        entry = dict(item)
+        entry["active"] = False
+        entry["detail"] = format_consumer_age(age)
+        entry.pop("seen_at", None)
+        previous.append(entry)
+        if len(previous) >= ACTIVE_CONSUMER_LIMIT:
+            break
+    return previous
+
+
+async def collect_active_consumers() -> list[dict[str, Any]]:
+    """Flat list kept for tests; prefer collect_gpu_activity() for the dashboard."""
+    activity = await collect_gpu_activity()
+    return list(activity.get("now") or []) + list(activity.get("previous") or [])
+
+
+async def collect_gpu_activity() -> dict[str, list[dict[str, Any]]]:
+    """Ahora = computing right now; Anteriores = recent compute / gateway use. Idle VRAM is omitted."""
+    gpu_by_pid, processes, gateway_models, in_flight, comfy_queue = await asyncio.gather(
+        asyncio.to_thread(nvidia_process_metrics),
+        asyncio.to_thread(memory_runtime_processes),
+        gateway_running_models(),
+        gateway_in_flight_total(),
+        comfyui_queue_activity(),
+    )
+    by_pid = {int(item["pid"]): item for item in processes}
+    managed_names: dict[int, str] = {}
+    profile_apps: dict[int, str] = {}
+    for profile in running_profiles():
+        mapping = _runtime_profile_models.get(profile["id"], {})
+        app = str(profile.get("app") or profile.get("name") or "")
+        for model in running_profile_models(profile):
+            process = _profile_processes.get(mapping.get(str(model["id"]), ""))
+            if process and process.returncode is None:
+                managed_names[process.pid] = str(model.get("name") or model.get("model_ref") or model["id"])
+                profile_apps[process.pid] = app
+
+    now_items: list[dict[str, Any]] = []
+    previous_items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(bucket: list[dict[str, Any]], entry: dict[str, Any]) -> None:
+        identity = gpu_consumer_identity(entry)
+        if identity in seen:
+            return
+        # Skip anonymous CUDA PIDs unless they are actively burning the GPU.
+        name = str(entry.get("name") or "")
+        if name.startswith("PID ") and not entry.get("active"):
+            return
+        seen.add(identity)
+        entry = {**entry, "id": identity}
+        bucket.append(entry)
+
+    if comfy_queue:
+        add(now_items, {
+            "kind": "comfyui",
+            "name": "ComfyUI",
+            "app": "ComfyUI",
+            "model": comfy_queue["model"],
+            "models": [comfy_queue["model"]],
+            "active": True,
+            "source": "comfyui",
+            "detail": comfy_queue["activity"] or (
+                f"cola {comfy_queue['running']} en curso"
+                + (f" · {comfy_queue['pending']} en espera" if comfy_queue["pending"] else "")
+            ),
+            "gpu_utilization": None,
+            "gpu_memory_bytes": None,
+            "last_used": None,
+        })
+
+    for pid, metrics in sorted(
+        gpu_by_pid.items(),
+        key=lambda item: (
+            -(float(item[1].get("gpu_utilization") or 0)),
+            -(int(item[1].get("gpu_memory_bytes") or 0)),
+        ),
+    ):
+        runtime = by_pid.get(pid)
+        util = metrics.get("gpu_utilization")
+        mem = metrics.get("gpu_memory_bytes")
+        util_value = float(util) if isinstance(util, (int, float)) else None
+        mem_value = int(mem) if isinstance(mem, (int, float)) else None
+        computing = util_value is not None and util_value >= 5
+        if not computing:
+            continue
+        kind = str(runtime["kind"]) if runtime else "cuda"
+        if kind == "comfyui" and comfy_queue:
+            continue  # already represented by the queue row
+        name = (
+            managed_names.get(pid)
+            or (str(runtime["name"]) if runtime else None)
+            or f"PID {pid}"
+        )
+        app = profile_apps.get(pid) or (
+            "ComfyUI" if kind == "comfyui"
+            else kind if kind not in {"cuda", "llama-server"} else name
+        )
+        models: list[str] = []
+        if managed_names.get(pid):
+            models = [managed_names[pid]]
+        elif runtime and runtime.get("alias"):
+            models = [str(runtime["alias"])]
+        add(now_items, {
+            "kind": kind,
+            "name": name,
+            "app": app,
+            "model": models[0] if models else name,
+            "models": models or [name],
+            "active": True,
+            "source": "gpu",
+            "detail": f"{int(util_value)}% GPU" if util_value is not None else None,
+            "gpu_utilization": util_value,
+            "gpu_memory_bytes": mem_value,
+            "last_used": None,
+        })
+
+    for model in gateway_models:
+        alias = str(model.get("id") or "")
+        age = gateway_last_used_age(model.get("last_used"))
+        if age is None:
+            continue
+        serving = in_flight > 0 and age <= GATEWAY_RECENT_SECONDS
+        current = serving or age <= 30
+        recent = age <= GATEWAY_PREVIOUS_SECONDS
+        if not current and not recent:
+            continue
+        entry = {
+            "kind": "gateway",
+            "name": alias,
+            "app": "Gateway",
+            "model": alias,
+            "models": [alias],
+            "active": current,
+            "source": "gateway",
+            "detail": "sirviendo ahora" if serving else format_consumer_age(age),
+            "gpu_utilization": None,
+            "gpu_memory_bytes": None,
+            "last_used": model.get("last_used"),
+            "engine": model.get("engine"),
+        }
+        add(now_items if current else previous_items, entry)
+
+    remember_gpu_activity(now_items)
+    now_ids = {gpu_consumer_identity(item) for item in now_items}
+    for item in previous_gpu_activity(now_ids):
+        add(previous_items, item)
+
+    now_items.sort(key=lambda item: (
+        0 if item.get("source") == "comfyui" else 1 if item.get("source") == "gateway" else 2,
+        -(float(item.get("gpu_utilization") or 0)),
+    ))
+    previous_items.sort(key=lambda item: gateway_last_used_age(item.get("last_used")) or 10**9)
+    return {
+        "now": now_items[:ACTIVE_CONSUMER_LIMIT],
+        "previous": previous_items[:ACTIVE_CONSUMER_LIMIT],
+    }
+
+
 @app.get("/api/overview", dependencies=secure)
 async def overview() -> dict[str, Any]:
     sample = await asyncio.to_thread(collect_metrics)
-    ollama_ok, openwebui_ok, comfyui_ok, dgx_ok = await asyncio.gather(
+    ollama_ok, openwebui_ok, comfyui_ok, dgx_ok, memory, gpu_activity = await asyncio.gather(
         service_probe(settings.ollama_url, "/api/tags"),
         service_probe(settings.openwebui_url),
         service_probe(settings.comfyui_url, "/system_stats"),
         service_probe(settings.dgx_dashboard_url),
+        safe_memory_breakdown(),
+        collect_gpu_activity(),
     )
+    identity = await asyncio.to_thread(instance_identity)
     return {
         "metrics": sample,
         "host": {
@@ -8953,6 +9792,15 @@ async def overview() -> dict[str, Any]:
             **device_identity(),
             "boot_time": boot_time_iso(),
             "cpu_count": safe_cpu_count(),
+            "instance": {
+                "alias": identity["alias"],
+                "display_name": identity["display_name"],
+                "avatar": identity["avatar"],
+                "glyph": identity["glyph"],
+                "accent": identity["accent"],
+                "accent_strong": identity["accent_strong"],
+                "avatar_name": identity["avatar_name"],
+            },
         },
         "services": {
             "ollama": ollama_ok,
@@ -8961,7 +9809,9 @@ async def overview() -> dict[str, Any]:
             "dgx_dashboard": dgx_ok,
         },
         "benchmark_suite": active_benchmark_suite(),
-        "memory": await safe_memory_breakdown(),
+        "memory": memory,
+        "gpu_activity": gpu_activity,
+        "active_consumers": list(gpu_activity.get("now") or []) + list(gpu_activity.get("previous") or []),
         "running_profiles": [
             {
                 "id": profile["id"], "name": profile["name"], "app": profile.get("app") or "",
@@ -9777,16 +10627,27 @@ def hf_card_task_hints(front_matter: str) -> tuple[str | None, list[str]]:
 
 def local_hf_health(repo_id: str, files: list[dict[str, Any]], marks: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     ggufs = [file for file in files if str(file["name"]).lower().endswith(".gguf")]
-    has_main = any(
-        file["complete"]
-        and "mmproj" not in str(file["name"]).casefold()
-        and not GGUF_AUXILIARY_PATTERN.search(str(file["name"]))
-        for file in ggufs
-    )
+    shard_groups: dict[str, dict[str, Any]] = {}
+    has_main = False
+    for file in ggufs:
+        if not file["complete"] or gguf_file_role(str(file["name"]), {}) != "main":
+            continue
+        has_main = True
+        shard = GGUF_SHARD_PATTERN.match(Path(str(file["name"])).name)
+        if not shard:
+            continue
+        entry = shard_groups.setdefault(shard.group(1), {"expected": int(shard.group(3)), "present": set()})
+        entry["present"].add(int(shard.group(2)))
+    if any(len(entry["present"]) != entry["expected"] for entry in shard_groups.values()):
+        return {
+            "status": "incomplete",
+            "reason": "Faltan shards del modelo. Continuar descarga completa los que faltan.",
+            "file": "",
+        }
     if ggufs and not has_main:
         return {
             "status": "incomplete",
-            "reason": "Solo hay drafter o proyector de visión: falta el modelo principal",
+            "reason": "Solo hay drafter, Engram o proyector de visión: falta el modelo principal",
             "file": "",
         }
     return marks.get(repo_id.casefold())
@@ -11374,10 +12235,12 @@ def mark_model_health_from_benchmark(model: dict[str, Any], reason: str, job_id:
         # The weights are fine; the installed llama.cpp is too old. Do not brand the model DEFECTUOSO.
         record_llama_binary_outdated(reason=reason, repo_id=repo_id, filename=filename)
         return ""
+    # Engram / drafter / mmproj selected as "the model" is a selection error → INCOMPLETO, not DEFECTUOSO.
+    role = gguf_file_role(filename, {}) if filename else "main"
     incomplete = (
         bool(MODEL_TRUNCATION_PATTERN.search(reason))
         or hf_repo_lacks_complete_files(repo_id)
-        or (filename and gguf_file_role(filename, {}) != "main")
+        or role != "main"
     )
     status = "incomplete" if incomplete else "defective"
     marks = model_health_marks()
@@ -11603,9 +12466,12 @@ def gguf_tensor_count(metadata: dict[str, Any]) -> int:
 
 
 def gguf_file_role(filename: str, metadata: dict[str, Any], main_metadata: dict[str, Any] | None = None) -> str:
-    """'main', 'mmproj' or the llama.cpp `--spec-type` a drafter GGUF is for, from its path, header and tensors."""
+    """'main', 'mmproj', 'engram' or the llama.cpp `--spec-type` a drafter GGUF is for, from its path, header and tensors."""
     if "mmproj" in filename.casefold() or metadata.get("general.architecture") == "clip":
         return "mmproj"
+    # Shared Engram tables are mmap companions for split/main weights — never a standalone chat model.
+    if GGUF_SHARED_ENGRAM_PATTERN.search(filename) and not GGUF_SHARD_PATTERN.match(filename):
+        return "engram"
     match = GGUF_AUXILIARY_PATTERN.search(filename)
     prefix = match.group(1).casefold() if match else ""
     if prefix in SPEC_TYPE_BY_PREFIX:
@@ -11624,7 +12490,12 @@ def hf_has_local_main_gguf(repo_id: str) -> bool:
     if not snapshots.is_dir():
         return False
     return any(
-        "mmproj" not in path.name.casefold() and not GGUF_AUXILIARY_PATTERN.search(path.name)
+        "mmproj" not in path.name.casefold()
+        and not GGUF_AUXILIARY_PATTERN.search(str(path.relative_to(snapshots)))
+        and not (
+            GGUF_SHARED_ENGRAM_PATTERN.search(str(path.relative_to(snapshots)))
+            and not GGUF_SHARD_PATTERN.match(path.name)
+        )
         for path in snapshots.rglob("*.gguf")
     )
 
@@ -11694,20 +12565,8 @@ def hf_gguf_groups(siblings: list[Any], auxiliary: bool = False) -> list[dict[st
                     # A locally materialized final-shard alias points to this same
                     # Engram file. It is mmap-backed on NVMe, not resident weights.
                     group["resident_size"] = max(0, group["resident_size"] - shared_size)
-        else:
-            for filename, size in shared_engrams:
-                groups[filename] = {
-                    "name": filename,
-                    "files": [filename],
-                    "size": size,
-                    "resident_size": size,
-                    "quantization": (
-                        match.group(1).upper()
-                        if (match := QUANTIZATION_PATTERN.search(filename))
-                        else "GGUF"
-                    ),
-                    "expected_shards": 1,
-                }
+        # Orphan Engram files without a multi-shard main set are companions (mmap tables),
+        # not loadable chat models — never promote them to standalone main groups.
     for group in groups.values():
         group["files"].sort(key=lambda filename: (
             bool(GGUF_SHARED_ENGRAM_PATTERN.search(filename) and not GGUF_SHARD_PATTERN.match(filename)),
@@ -13012,13 +13871,60 @@ async def release_comfyui_memory() -> dict[str, Any]:
     return {"released": True, "models": sorted(before)}
 
 
+def comfyui_model_visible_in_profile(
+    choice: dict[str, Any],
+    *,
+    installed: bool,
+    preferred_ids: set[str],
+) -> bool:
+    """Catalog uncensored choices stay off new-user rosters until installed, preferred, or user-added.
+
+    Add model still exposes them as bases; users can also add any Hugging Face uncensored weights.
+    """
+    if not choice.get("uncensored"):
+        return True
+    if choice.get("user") or installed or str(choice.get("id") or "") in preferred_ids:
+        return True
+    return False
+
+
 def comfyui_models_report(kind: str) -> dict[str, Any]:
     catalog = comfyui_model_catalog(kind)
     preferred = preferred_comfyui_model_ids(kind)
+    preferred_ids = set(preferred)
     actives = selected_comfyui_model_choices(kind)
     active = actives[0]
     active_ids = [choice["id"] for choice in actives]
     managed = comfyui_managed_alias(kind)
+    models: list[dict[str, Any]] = []
+    for choice in catalog["models"]:
+        installed = comfyui_model_choice_installed(kind, choice)
+        if not comfyui_model_visible_in_profile(choice, installed=installed, preferred_ids=preferred_ids):
+            continue
+        models.append({
+            "id": choice["id"],
+            "name": choice.get("name") or choice["id"],
+            "license": choice.get("license") or "",
+            "gated": bool(choice.get("gated")),
+            "uncensored": bool(choice.get("uncensored")),
+            "size_gb": float(choice.get("size_gb") or 0),
+            "seconds": int(choice.get("seconds") or 0),
+            "description": choice.get("description") or {},
+            "installed": installed,
+            "downloadable": bool(choice.get("files")),
+            "user": bool(choice.get("user")),
+            "base": str(choice.get("base") or ""),
+            "repo": str((comfyui_diffusion_file(choice) or {}).get("repo") or ""),
+            "steps": choice.get("steps"),
+            "alias": comfyui_choice_tool_alias(kind, str(choice["id"])) if installed else "",
+            "image_to_video": kind == "video" and bool(choice.get("image_workflow")),
+            "reference": (
+                comfyui_choice_accepts_reference(choice)
+                or (kind == "image" and bool(choice.get("image_workflow")))
+            ),
+            "in_use": choice["id"] in active_ids,
+            "primary": choice["id"] == active["id"],
+        })
     return {
         "enabled": managed_comfyui_enabled(),
         "default": catalog["default"],
@@ -13028,34 +13934,7 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
         "active": active["id"],
         "active_ids": active_ids,
         "alias": managed,
-        "models": [
-            {
-                "id": choice["id"],
-                "name": choice.get("name") or choice["id"],
-                "license": choice.get("license") or "",
-                "gated": bool(choice.get("gated")),
-                "uncensored": bool(choice.get("uncensored")),
-                "size_gb": float(choice.get("size_gb") or 0),
-                "seconds": int(choice.get("seconds") or 0),
-                "description": choice.get("description") or {},
-                "installed": installed,
-                "downloadable": bool(choice.get("files")),
-                "user": bool(choice.get("user")),
-                "base": str(choice.get("base") or ""),
-                "repo": str((comfyui_diffusion_file(choice) or {}).get("repo") or ""),
-                "steps": choice.get("steps"),
-                "alias": comfyui_choice_tool_alias(kind, str(choice["id"])) if installed else "",
-                "image_to_video": kind == "video" and bool(choice.get("image_workflow")),
-                "reference": (
-                    comfyui_choice_accepts_reference(choice)
-                    or (kind == "image" and bool(choice.get("image_workflow")))
-                ),
-                "in_use": choice["id"] in active_ids,
-                "primary": choice["id"] == active["id"],
-            }
-            for choice in catalog["models"]
-            for installed in [comfyui_model_choice_installed(kind, choice)]
-        ],
+        "models": models,
         "bases": [
             {"id": choice["id"], "name": choice.get("name") or choice["id"], "steps": comfyui_base_steps(choice)}
             for choice in comfyui_base_choices(kind)
@@ -13110,6 +13989,7 @@ async def set_comfyui_model(kind: str, choice_id: str, enabled: bool | None = No
         # Residents from a deselected recipe would otherwise stay until ComfyUI needs the space.
         await release_comfyui_models()
         # Pending until the preload completes, so the watcher retries it if memory is short now.
+        clear_comfyui_preloaded_choices()
         save_preference(COMFYUI_PRELOAD_KEY, "")
         schedule_comfyui_preload(f"cambio de modelo de {COMFYUI_PRELOAD_KIND_NAMES[kind]}")
     db.audit(f"comfyui.{kind}_model", format_comfyui_selected_ids(new_ids), True, format_comfyui_selected_ids(previous_ids))
@@ -13128,6 +14008,35 @@ COMFYUI_PRELOAD_INPUTS: dict[str, tuple[str, dict[str, int]]] = {
 }
 _comfyui_preload_lock: asyncio.Lock | None = None
 _comfyui_preload_tasks: set[asyncio.Task[None]] = set()
+# Warm-ups use persist_output=False, so ComfyUI history cannot prove weights stayed loaded.
+# Remember successes per ComfyUI process so the watcher does not re-run Ideogram/MOSS every 20s
+# while a large video preferred model is still waiting for free RAM.
+_comfyui_preloaded_choices: dict[str, set[str]] = {}
+
+
+def comfyui_preload_choice_key(kind: str, choice_id: str) -> str:
+    return f"{kind}:{choice_id}"
+
+
+def clear_comfyui_preloaded_choices(identity: str | None = None) -> None:
+    if identity is None:
+        _comfyui_preloaded_choices.clear()
+        return
+    for key in [item for item in _comfyui_preloaded_choices if item != identity]:
+        _comfyui_preloaded_choices.pop(key, None)
+    _comfyui_preloaded_choices.pop(identity, None)
+
+
+def remember_comfyui_preloaded_choice(identity: str, kind: str, choice_id: str) -> None:
+    if not identity:
+        return
+    for key in [item for item in _comfyui_preloaded_choices if item != identity]:
+        _comfyui_preloaded_choices.pop(key, None)
+    _comfyui_preloaded_choices.setdefault(identity, set()).add(comfyui_preload_choice_key(kind, choice_id))
+
+
+def comfyui_choice_already_preloaded(identity: str, kind: str, choice_id: str) -> bool:
+    return bool(identity) and comfyui_preload_choice_key(kind, choice_id) in _comfyui_preloaded_choices.get(identity, set())
 
 
 def comfyui_choice_weight_files(kind: str, choice: dict[str, Any] | None) -> set[str]:
@@ -13171,10 +14080,15 @@ async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str
     Returns the outcome and whether it is worth trying again later (only when memory is short).
     """
     name = str(choice.get("name") or choice["id"])
+    choice_id = str(choice["id"])
+    identity = comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes))
     if not await asyncio.to_thread(comfyui_model_choice_installed, kind, choice):
         return f"{name}: no está descargado", False
+    if comfyui_choice_already_preloaded(identity, kind, choice_id):
+        return f"{name}: ya estaba en memoria", False
     weights = comfyui_choice_weight_files(kind, choice)
     if weights and weights <= await comfyui_loaded_model_files():
+        remember_comfyui_preloaded_choice(identity, kind, choice_id)
         return f"{name}: ya estaba en memoria", False
     available = (await asyncio.to_thread(meminfo_bytes)).get("MemAvailable", 0)
     required = int(float(choice.get("size_gb") or 0) * 1.1 * 1024**3) + COMFYUI_PRELOAD_RESERVE_BYTES
@@ -13183,7 +14097,7 @@ async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str
             f"{name}: en espera, necesita ~{required / 1024**3:.0f} GiB libres "
             f"y hay {available / 1024**3:.0f} GiB; se precargará cuando haya sitio o al generar"
         ), True
-    alias = comfyui_choice_tool_alias(kind, str(choice["id"]))
+    alias = comfyui_choice_tool_alias(kind, choice_id)
     model = managed_comfyui_choice_model(kind, choice, alias=alias)
     task, inputs = COMFYUI_PRELOAD_INPUTS[kind]
     await execute_managed_comfyui(
@@ -13191,6 +14105,7 @@ async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str
         model_endpoint(model) or settings.comfyui_url,
         seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
     )
+    remember_comfyui_preloaded_choice(identity, kind, choice_id)
     return f"{name}: cargado en memoria", False
 
 
@@ -15939,8 +16854,15 @@ async def validate_hf_download(
         groups = hf_gguf_groups(selected_siblings)
         selects_gguf = any(filename.lower().endswith(".gguf") for filename in requested)
         if filenames is not None and selects_gguf and not groups and not hf_has_local_main_gguf(repo_id):
+            has_engram = any(
+                GGUF_SHARED_ENGRAM_PATTERN.search(name) and not GGUF_SHARD_PATTERN.match(name)
+                for name in requested
+            )
             raise ModelDownloadValidationError(
                 (
+                    "La selección solo contiene Engram, drafters o el proyector de visión: falta el modelo principal. "
+                    "Elige una cuantización del GGUF principal (por ejemplo Q4_K_M o IQ2_XXS), no solo engram/ o dflash2/."
+                    if has_engram else
                     "La selección solo contiene drafters o el proyector de visión: falta el modelo principal. "
                     "Elige también una cuantización del modelo que quepa en la memoria del equipo."
                 ),
@@ -16312,7 +17234,9 @@ async def download_hf_files(job_id: str, payload: HfFilesDownloadRequest, total_
     except Exception as exc:
         message = huggingface_failure_reason(exc, payload.repo_id) or f"{type(exc).__name__}: descarga no completada"
         await stop_hf_progress(stop, monitor)
-        if await cleanup_failed_hf_download([payload.repo_id], before):
+        if hf_failure_keeps_partials(exc):
+            message = f"{message} · puedes continuarla desde el modelo"
+        elif await cleanup_failed_hf_download([payload.repo_id], before):
             message = f"{message} · se borraron los archivos incompletos"
         db.update_job(job_id, "failed", 0, message)
         db.audit("huggingface.files.download", payload.repo_id, False, type(exc).__name__)
@@ -16324,58 +17248,109 @@ async def download_hf_files(job_id: str, payload: HfFilesDownloadRequest, total_
         await stop_hf_progress(stop, monitor)
 
 
+async def enqueue_hf_files_download(
+    repo_id: str,
+    revision: str,
+    files: list[str],
+    background: BackgroundTasks,
+) -> dict[str, str | bool]:
+    """Queue the files that are not already in the cache. A cut job can be continued with the same list."""
+    if existing_job_id := active_hf_download_job(repo_id):
+        return {"job_id": existing_job_id, "deduplicated": True}
+    for filename in files:
+        if len(filename) > 1000 or filename.startswith("/") or ".." in Path(filename).parts:
+            raise HTTPException(status_code=400, detail="Nombre de archivo inválido")
+    try:
+        resolved_revision, total_bytes = await validate_hf_download(repo_id, revision, files)
+    except ModelDownloadValidationError as exc:
+        db.audit("huggingface.files.download.rejected", repo_id, False, exc.detail)
+        notify_safely("download.failed", "Descarga fallida", f"{repo_id}: {exc.detail}", target=repo_id, log=", ".join(files))
+        raise download_validation_http_error(exc) from exc
+    if existing_job_id := active_hf_download_job(repo_id):
+        return {"job_id": existing_job_id, "deduplicated": True}
+    already_downloaded = [
+        filename for filename in files
+        if hf_cached_model_file(repo_id, resolved_revision, filename)
+    ]
+    if already_downloaded and len(already_downloaded) == len(files):
+        detail = (
+            f"El archivo ya está descargado: {already_downloaded[0]}"
+            if len(already_downloaded) == 1
+            else f"{len(already_downloaded)} archivos seleccionados ya están descargados"
+        )
+        db.audit("huggingface.files.download.rejected", repo_id, False, detail)
+        raise HTTPException(status_code=409, detail=detail)
+    pending = [filename for filename in files if filename not in already_downloaded]
+    if len(pending) != len(files):
+        try:
+            _revision, total_bytes = await validate_hf_download(repo_id, resolved_revision, pending)
+        except ModelDownloadValidationError as exc:
+            db.audit("huggingface.files.download.rejected", repo_id, False, exc.detail)
+            raise download_validation_http_error(exc) from exc
+    payload = HfFilesDownloadRequest(repo_id=repo_id, revision=resolved_revision, files=pending)
+    job_id = db.create_job("huggingface.files.download", repo_id)
+    store_hf_download_resume(job_id, repo_id, resolved_revision, pending)
+    background.add_task(download_hf_files, job_id, payload, total_bytes)
+    return {"job_id": job_id, "deduplicated": False}
+
+
 @app.post("/api/models/huggingface/files/download", dependencies=secure)
 async def start_hf_files_download(
     payload: HfFilesDownloadRequest,
     background: BackgroundTasks,
 ) -> dict[str, str | bool]:
     ensure_benchmark_inference_available()
+    return await enqueue_hf_files_download(payload.repo_id, payload.revision, payload.files, background)
+
+
+def hf_resume_plan(repo_id: str) -> dict[str, Any]:
+    """Files a cut download still needs. A stored list wins; otherwise the quant MyDGX would recommend."""
+    if saved := latest_hf_download_resume(repo_id):
+        return saved
+    info = HfApi(token=huggingface_token()).model_info(repo_id, revision="main", files_metadata=True)
+    revision = str(getattr(info, "sha", None) or "main")
+    recommended = hf_spark_recommendation(info, "any", "any")["recommended_files"]
+    if recommended:
+        return {"repo_id": repo_id, "revision": revision, "files": list(recommended)}
+    names = [str(getattr(sibling, "rfilename", "") or "") for sibling in (info.siblings or [])]
+    return {"repo_id": repo_id, "revision": revision, "files": hf_snapshot_files(names), "snapshot": True}
+
+
+class HfResumeRequest(BaseModel):
+    repo_id: str = Field(pattern=r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", max_length=200)
+
+
+@app.post("/api/models/huggingface/resume", dependencies=secure)
+async def resume_hf_model_download(payload: HfResumeRequest, background: BackgroundTasks) -> dict[str, str | bool]:
+    """Continue a cut download from the model card. Cached files and partial blobs stay."""
+    ensure_benchmark_inference_available()
+    directory = hf_repo_cache_dir(payload.repo_id)
+    if directory is None or not directory.is_dir():
+        raise HTTPException(status_code=404, detail="Modelo no encontrado")
     if existing_job_id := active_hf_download_job(payload.repo_id):
         return {"job_id": existing_job_id, "deduplicated": True}
-    for filename in payload.files:
-        if (
-            len(filename) > 1000
-            or filename.startswith("/")
-            or ".." in Path(filename).parts
-        ):
-            raise HTTPException(status_code=400, detail="Nombre de archivo inválido")
     try:
-        resolved_revision, total_bytes = await validate_hf_download(
-            payload.repo_id,
-            payload.revision,
-            payload.files,
-        )
+        plan = await asyncio.to_thread(hf_resume_plan, payload.repo_id)
     except ModelDownloadValidationError as exc:
-        db.audit("huggingface.files.download.rejected", payload.repo_id, False, exc.detail)
-        notify_safely("download.failed", "Descarga fallida", f"{payload.repo_id}: {exc.detail}", target=payload.repo_id, log=", ".join(payload.files))
         raise download_validation_http_error(exc) from exc
-    payload = payload.model_copy(update={"revision": resolved_revision})
-    if existing_job_id := active_hf_download_job(payload.repo_id):
-        return {"job_id": existing_job_id, "deduplicated": True}
-    already_downloaded = [
-        filename for filename in payload.files
-        if hf_cached_model_file(payload.repo_id, resolved_revision, filename)
-    ]
-    if already_downloaded and len(already_downloaded) == len(payload.files):
-        detail = (
-            f"El archivo ya está descargado: {already_downloaded[0]}"
-            if len(already_downloaded) == 1
-            else f"{len(already_downloaded)} archivos seleccionados ya están descargados"
-        )
-        db.audit("huggingface.files.download.rejected", payload.repo_id, False, detail)
-        raise HTTPException(status_code=409, detail=detail)
-    if already_downloaded:
-        payload = payload.model_copy(update={
-            "files": [filename for filename in payload.files if filename not in already_downloaded],
-        })
+    except Exception as exc:
+        if reason := huggingface_failure_reason(exc, payload.repo_id):
+            raise HTTPException(status_code=502, detail=reason) from exc
+        raise HTTPException(status_code=502, detail=f"No se pudo preparar la continuación: {type(exc).__name__}") from exc
+    files = plan.get("files")
+    revision = str(plan.get("revision") or "main")
+    if files is None or plan.get("snapshot"):
         try:
-            _revision, total_bytes = await validate_hf_download(payload.repo_id, resolved_revision, payload.files)
+            resolved_revision, total_bytes = await validate_hf_download(payload.repo_id, revision, None)
         except ModelDownloadValidationError as exc:
-            db.audit("huggingface.files.download.rejected", payload.repo_id, False, exc.detail)
             raise download_validation_http_error(exc) from exc
-    job_id = db.create_job("huggingface.files.download", payload.repo_id)
-    background.add_task(download_hf_files, job_id, payload, total_bytes)
-    return {"job_id": job_id, "deduplicated": False}
+        job_id = db.create_job("huggingface.download", payload.repo_id)
+        store_hf_download_resume(job_id, payload.repo_id, resolved_revision, None)
+        background.add_task(download_hf, job_id, payload.repo_id, resolved_revision, total_bytes)
+        return {"job_id": job_id, "deduplicated": False}
+    if not files:
+        raise HTTPException(status_code=409, detail="No hay archivos pendientes para continuar este modelo")
+    return await enqueue_hf_files_download(payload.repo_id, revision, list(files), background)
 
 
 PREFLIGHT_MAX_HEADERS = 6
@@ -16488,7 +17463,14 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
         )
     mmproj = [name for name in filenames if "mmproj" in name.casefold()]
     if files and "main" not in roles:
-        warnings.insert(0, "La selección solo contiene drafters o proyectores: falta el modelo principal")
+        if "engram" in roles:
+            warnings.insert(
+                0,
+                "La selección es un Engram (tablas mmap) y/o drafters: no es un modelo de chat. "
+                "Añade el GGUF principal del repositorio (por ejemplo Qwen4-…-Q4_K_M.gguf o IQ2_XXS).",
+            )
+        else:
+            warnings.insert(0, "La selección solo contiene drafters o proyectores: falta el modelo principal")
     if sum(1 for item in files if item["role"] == "main") > 1:
         warnings.append("Hay varias cuantizaciones principales; Encender usará una sola")
     spec_roles = roles & set(SPEC_TYPES)
@@ -17257,7 +18239,9 @@ async def download_hf(job_id: str, repo_id: str, revision: str, total_bytes: int
     except Exception as exc:
         message = huggingface_failure_reason(exc, repo_id) or f"{type(exc).__name__}: operación no completada"
         await stop_hf_progress(stop, monitor)
-        if await cleanup_failed_hf_download([repo_id], before):
+        if hf_failure_keeps_partials(exc):
+            message = f"{message} · puedes continuarla desde el modelo"
+        elif await cleanup_failed_hf_download([repo_id], before):
             message = f"{message} · se borraron los archivos incompletos"
         db.update_job(job_id, "failed", 0, message)
         db.audit("huggingface.download", repo_id, False, type(exc).__name__)
@@ -17297,6 +18281,7 @@ async def start_hf_download(payload: HfDownloadRequest, background: BackgroundTa
             "companion_jobs": [],
         }
     job_id = db.create_job("huggingface.download", payload.repo_id)
+    store_hf_download_resume(job_id, payload.repo_id, resolved_revision, None)
     background.add_task(download_hf, job_id, payload.repo_id, resolved_revision, total_bytes)
     companion_jobs: list[dict[str, Any]] = []
     if payload.include_companions:
@@ -17316,6 +18301,7 @@ async def start_hf_download(payload: HfDownloadRequest, background: BackgroundTa
                 })
                 continue
             companion_job = db.create_job("huggingface.download", companion)
+            store_hf_download_resume(companion_job, companion, companion_revision, None)
             background.add_task(download_hf, companion_job, companion, companion_revision, companion_bytes)
             companion_jobs.append({"repo_id": companion, "job_id": companion_job, "deduplicated": False})
     return {
@@ -28169,6 +29155,7 @@ async def release_comfyui_models() -> None:
     except httpx.HTTPError:
         return
     _comfyui_freed_at = time.time()
+    clear_comfyui_preloaded_choices()
 
 
 def comfyui_holding_gpu() -> bool:
@@ -35570,6 +36557,10 @@ class ComfyUIUpdateRequest(BaseModel):
     confirm: Literal["ACTUALIZAR COMFYUI"]
 
 
+class MyDGXUpdateRequest(BaseModel):
+    confirm: Literal["ACTUALIZAR CODIGO MYDGX"]
+
+
 def comfyui_engine_status() -> dict[str, Any]:
     """Installed ComfyUI pin vs catalog target; Sistema uses this like llama.cpp."""
     pins = component_pins()
@@ -36014,6 +37005,80 @@ async def update_llama_cpp(payload: LlamaCppUpdateRequest, background: Backgroun
     job_id = db.create_job("system.llama_update", LLAMA_CPP_TARGET_REF)
     db.audit("system.llama_update.requested", LLAMA_CPP_TARGET_REF, True)
     background.add_task(run_llama_cpp_update, job_id)
+    return {"job_id": job_id}
+
+
+@app.get("/api/mydgx/update/status", dependencies=secure)
+async def mydgx_update_status() -> dict[str, Any]:
+    return await asyncio.to_thread(mydgx_release.update_status)
+
+
+async def run_mydgx_update(job_id: str, release: dict[str, Any]) -> None:
+    version = str(release.get("version") or "")
+    try:
+        def progress(pct: int, message: str) -> None:
+            db.update_job(job_id, "running", max(1, min(99, int(pct))), message)
+
+        db.update_job(job_id, "running", 2, f"Actualizando MyDGX a {version}")
+        installed = await asyncio.to_thread(
+            mydgx_release.apply_release,
+            release,
+            progress=progress,
+            run_prepare=True,
+        )
+        db.update_job(job_id, "completed", 100, f"MyDGX actualizado a {installed.get('version') or version}")
+        db.audit("mydgx.update", version, True)
+        notify_safely(
+            "mydgx.updated",
+            "MyDGX actualizado",
+            f"La instalación quedó en {installed.get('version') or version}.",
+            target="system:mydgx",
+            level="info",
+        )
+    except Exception as exc:
+        message = str(exc).strip() or f"{type(exc).__name__}: actualización no completada"
+        db.update_job(job_id, "failed", 0, message[-2000:])
+        db.audit("mydgx.update", version, False, type(exc).__name__)
+        notify_safely(
+            "mydgx.update_failed",
+            "No se pudo actualizar MyDGX",
+            message[-500:],
+            target="system:mydgx",
+            level="error",
+        )
+
+
+@app.post("/api/mydgx/update", dependencies=secure)
+async def mydgx_update(payload: MyDGXUpdateRequest, background: BackgroundTasks) -> dict[str, str]:
+    if payload.confirm != mydgx_release.CONFIRM_PHRASE:
+        raise HTTPException(status_code=400, detail="Confirmación incorrecta")
+    status = await asyncio.to_thread(mydgx_release.update_status)
+    if not status.get("can_update") or not status.get("latest"):
+        raise HTTPException(
+            status_code=409,
+            detail=status.get("message") or "No hay una actualización de MyDGX disponible",
+        )
+    busy = db.rows(
+        """
+        SELECT id FROM jobs
+        WHERE kind IN (
+            'mydgx.update','component.install','system.update','system.repair',
+            'system.llama_update','system.firmware','system.desktop_ui','system.reboot'
+        )
+          AND status IN ('queued','running')
+        LIMIT 1
+        """
+    )
+    if busy:
+        raise HTTPException(status_code=409, detail="Ya hay una instalación o un mantenimiento en curso")
+    free = psutil.disk_usage("/").free
+    if free < 2 * 1024 ** 3:
+        raise HTTPException(status_code=409, detail="Se necesitan al menos 2 GB libres para actualizar MyDGX")
+    release = status["latest"]
+    version = str(release["version"])
+    job_id = db.create_job("mydgx.update", version)
+    db.audit("mydgx.update.requested", version, True)
+    background.add_task(run_mydgx_update, job_id, release)
     return {"job_id": job_id}
 
 

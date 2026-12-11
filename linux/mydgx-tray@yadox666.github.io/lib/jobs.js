@@ -193,6 +193,89 @@ export function canDeploy(connection, extensionDir) {
     return configured ? Config.isDeploySource(configured) : bundledSourceVersion(extensionDir) !== null;
 }
 
+/** Stamp of the MyDGX bundled in this tray build (`VERSION` from stage-assets). */
+export function bundledSourceStamp(extensionDir) {
+    return bundledSourceVersion(extensionDir);
+}
+
+/** Stamp written when a GitHub release (or bundle) was staged into ~/.MyDGX/source. */
+export function stagedSourceStamp() {
+    const path = GLib.build_filenamev([Config.SOURCE_DIR, '.mydgx-bundle-version']);
+    return (Config.readTextFile(path) ?? '').trim();
+}
+
+/** Leading semver from a stamp like `0.4.12 (abc)` or `0.4.12+abc`. */
+export function versionFromStamp(stamp) {
+    const match = String(stamp ?? '').trim().match(/^(\d+(?:\.\d+){1,3})/);
+    return match ? match[1] : '';
+}
+
+/**
+ * Profiles without a custom Proyecto local can update MyDGX from GitHub Releases
+ * (or the tray bundle) with one click.
+ */
+export function canUpdateSpark(connection, extensionDir) {
+    if ((connection.deployment.sourcePath ?? '').trim())
+        return false;
+    if (!(connection.ssh?.host ?? '').trim())
+        return false;
+    return canDeploy(connection, extensionDir) || Config.isDeploySource(Config.SOURCE_DIR);
+}
+
+/**
+ * True when the Spark should receive a newer MyDGX: local bundle pending, staged
+ * release pending, or a cached GitHub tray-v* newer than lastDeployed.
+ */
+export function sparkUpdatePending(connection, extensionDir, githubVersion = null) {
+    if (!canUpdateSpark(connection, extensionDir) && !canDeploy(connection, extensionDir))
+        return false;
+    if ((connection.deployment.sourcePath ?? '').trim())
+        return false;
+    if (!(connection.ssh?.host ?? '').trim())
+        return false;
+    const deployed = connection.deployment.lastDeployedBundleStamp ?? '';
+    const deployedVersion = versionFromStamp(deployed);
+    if (githubVersion && (!deployedVersion || compareSemver(githubVersion, deployedVersion) > 0))
+        return true;
+    const staged = stagedSourceStamp();
+    if (staged && staged !== deployed)
+        return true;
+    const stamp = bundledSourceStamp(extensionDir);
+    if (stamp && stamp !== deployed)
+        return true;
+    return false;
+}
+
+function compareSemver(left, right) {
+    const a = String(left).split('.').map(part => Number.parseInt(part, 10) || 0);
+    const b = String(right).split('.').map(part => Number.parseInt(part, 10) || 0);
+    for (let index = 0; index < Math.max(a.length, b.length); index++) {
+        const difference = (a[index] ?? 0) - (b[index] ?? 0);
+        if (difference !== 0)
+            return Math.sign(difference);
+    }
+    return 0;
+}
+
+/** Persist that a silent deploy finished for this connection. */
+export function recordBundledDeploy(connectionId, extensionDir, stampOverride = null) {
+    const stamp = (stampOverride ?? '').trim() || stagedSourceStamp() || bundledSourceStamp(extensionDir);
+    if (!stamp)
+        return;
+    const config = Config.loadConfig();
+    const index = config.connections.findIndex(item => item.id === connectionId);
+    if (index < 0)
+        return;
+    const current = config.connections[index];
+    if ((current.deployment?.lastDeployedBundleStamp ?? '') === stamp)
+        return;
+    config.connections[index] = Config.normalizeConnection({
+        ...current,
+        deployment: {...current.deployment, lastDeployedBundleStamp: stamp},
+    });
+    Config.saveConfig(config);
+}
+
 /** Local git clone used by "Actualizar desde GitHub"; null for the bundled source. */
 export function gitHubUpdateSource(connection) {
     const path = Config.expandHome((connection.deployment.sourcePath ?? '').trim());
@@ -201,14 +284,20 @@ export function gitHubUpdateSource(connection) {
     return path;
 }
 
-/** Configured checkout, or the bundled code unpacked once per version into ~/.MyDGX/source. */
-export async function deploymentSource(connection, extensionDir) {
+/**
+ * Configured checkout, staged GitHub release in ~/.MyDGX/source, or the tray-bundled
+ * code unpacked once per version.
+ */
+export async function deploymentSource(connection, extensionDir, {preferStaged = false} = {}) {
     const configured = (connection.deployment.sourcePath ?? '').trim();
     if (configured) {
         if (!Config.isDeploySource(configured))
             throw new Error(_('Selecciona en Proyecto local una carpeta de MyDGX que contenga start.sh.'));
         return Config.expandHome(configured);
     }
+    const staged = stagedSourceStamp();
+    if ((preferStaged || staged) && staged && Config.isDeploySource(Config.SOURCE_DIR))
+        return Config.SOURCE_DIR;
     const version = bundledSourceVersion(extensionDir);
     if (version === null)
         throw new Error(_('Esta extensión no incluye el proyecto MyDGX. Reinstálala con el paquete que embebe start.sh, o indica Proyecto local en Preferencias.'));

@@ -156,15 +156,16 @@ restrict the source with the firewall.
 
 ## Later updates
 
-Install the new version of MyDGXTray from Releases, replacing the previous one
-in `Applications`, and use:
+From the tray, press **Update MyDGX…** (menu or Settings). It downloads the
+latest `tray-v*` release from GitHub, verifies SHA-256, deploys MyDGX to the
+Spark without Terminal, and keeps `.env`, databases, models and credentials.
 
-**Settings → Deployment → Save and deploy**
+Optional: update the tray app itself from **Settings → Updates** (new menu
+features). **Update from GitHub (main)…** remains an advanced option for a local
+git clone.
 
-The version of MyDGX bundled with the new app will be deployed.
-
-This deployment is incremental: it keeps the Spark's `.env`, databases, models,
-credentials, and caches.
+Without a tray (headless / Cliq), open the dashboard and use
+**System → Updates → MyDGX** (same GitHub + SHA-256 flow on the Spark).
 
 ### Stable public address with DuckDNS
 

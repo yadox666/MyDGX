@@ -340,12 +340,43 @@ struct MenuContentView: View {
             }
         }
 
+        if model.canUpdateSpark(for: model.configuration.activeConnection) {
+            let staged = SupportLayout.versionFromStamp(SupportLayout.stagedSourceStamp)
+            let version = updater.availableRelease?.version
+                ?? (staged.isEmpty ? SupportLayout.bundledSourceVersion : staged)
+            let label = version.isEmpty
+                ? String(localized: "Actualizar MyDGX…")
+                : String(localized: "Actualizar MyDGX a \(version)…")
+            Button {
+                confirmUpdateSpark()
+            } label: {
+                Label(label, systemImage: "shippingbox.and.arrow.backward")
+            }
+            .disabled(model.operationInProgress)
+        }
+
         Button {
             if model.settingsMayClose() { NSApp.terminate(nil) }
         } label: {
             Label("Salir de MyDGX", systemImage: "xmark.circle")
         }
         .keyboardShortcut("q")
+    }
+
+    private func confirmUpdateSpark() {
+        let profile = model.configuration.activeConnection
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = String(localized: "¿Actualizar MyDGX en \(profile.alias)?")
+        alert.informativeText = String(localized: """
+        Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 \
+        y se desplegará en el Spark sin abrir Terminal. \
+        Se conservan .env, datos, modelos y credenciales.
+        """)
+        alert.addButton(withTitle: String(localized: "Actualizar MyDGX"))
+        alert.addButton(withTitle: String(localized: "Cancelar"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        model.updateSpark(id: profile.id)
     }
 
     // The menu is rebuilt on every poll, so an item can move under the pointer while profiles reload.

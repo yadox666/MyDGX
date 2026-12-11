@@ -215,6 +215,7 @@ export class TrayModel {
         this._selectedEndpoints = new Map();
         this._activeTunnelEndpoints = new Map();
         this._nextAutoReconnectAt = 0;
+        this._nextTunnelHealAt = 0;
         this._manualSelectionUntil = 0;
         this._lastKeyImportAt = 0;
         this._apiKeys = new Map();
@@ -528,7 +529,7 @@ export class TrayModel {
         while (!this._destroyed) {
             await this._guard(() => this.refresh());
             await this._guard(() => this._refreshConnectionAvailability());
-            await this._guard(() => this._preferLANIfAvailable());
+            await this._guard(() => this._followSelectedRoute());
             await this._guard(() => this._recoverConnectionIfNeeded());
             if (this._refreshRequested) {
                 this._refreshRequested = false;
@@ -563,6 +564,7 @@ export class TrayModel {
 
     requestRefresh() {
         this._nextAutoReconnectAt = 0;
+        this._nextTunnelHealAt = 0;
         if (this._waitId) {
             GLib.source_remove(this._waitId);
             this._waitId = 0;
@@ -787,10 +789,10 @@ export class TrayModel {
                 this._updateObservedProfileJob(jobs, this.profiles);
                 heavyJob = jobs.some(job =>
                     ['queued', 'running', 'cancelling'].includes(job.status) &&
-                    [
+                    ([
                         'component.install', 'comfyui.download', 'profile.download',
                         'system.update', 'system.repair', 'system.llama_update', 'system.reboot', 'system.desktop_ui',
-                    ].includes(job.kind));
+                    ].includes(job.kind) || String(job.kind || '').startsWith('huggingface.')));
             }
             if (!this.pendingProfileName && this.runtime.running && this.machineActivityIsError) {
                 const loaded = this.profiles.find(profile => profile.active === 1);
@@ -810,13 +812,21 @@ export class TrayModel {
             } else if (heavyJob) {
                 this._expectSlowAPI = true;
                 const route = this._activeTunnelEndpoints.get(connection.id)?.isPublic ? _('Internet') : _('LAN');
-                this.statusMessage = fmt(_('Conectado a %s · %s'), overview.host?.hostname ?? connection.alias, route);
+                const identity = overview.host?.instance?.display_name
+                    || overview.host?.instance?.alias
+                    || overview.host?.hostname
+                    || connection.alias;
+                this.statusMessage = fmt(_('Conectado a %s · %s'), identity, route);
                 if (this.machineActivity?.startsWith(_('Suite de benchmarks')))
                     this._setActivity(null);
             } else {
                 this._expectSlowAPI = false;
                 const route = this._activeTunnelEndpoints.get(connection.id)?.isPublic ? _('Internet') : _('LAN');
-                this.statusMessage = fmt(_('Conectado a %s · %s'), overview.host?.hostname ?? connection.alias, route);
+                const identity = overview.host?.instance?.display_name
+                    || overview.host?.instance?.alias
+                    || overview.host?.hostname
+                    || connection.alias;
+                this.statusMessage = fmt(_('Conectado a %s · %s'), identity, route);
                 if (this.machineActivity?.startsWith(_('Suite de benchmarks')))
                     this._setActivity(null);
             }
@@ -846,7 +856,14 @@ export class TrayModel {
             return;
         }
         // GPU-heavy work often drops or stalls the API while SSH still answers; treat that as busy, not offline.
+        // First try healing a ControlMaster whose local ports still listen but no longer forward.
         if ((error?.timeout || error?.transient) && !(await this._sshIsUnavailable())) {
+            if (await this._healStalledTunnelIfNeeded(connection)) {
+                // Next poll cycle re-reads overview over the rebuilt forwards.
+                this.statusMessage = _('Túnel reconstruido · reconectando…');
+                this._changed();
+                return;
+            }
             this.apiReachable = false;
             this._expectSlowAPI = true;
             if (await this._remoteMemoryIsSaturated()) {
@@ -987,39 +1004,10 @@ export class TrayModel {
         return Config.isEnabled(connection) && connection.tunnel.enabled && Ssh.hasSSH(connection);
     }
 
-    /** Another profile only when the current one does not answer; keeps internet rentals. */
-    _selectReachableProfile(preferCurrent = true) {
-        const current = this.connection;
-        const usable = this.config.connections.filter(c => this._usable(c));
-        const onLAN = c => Ssh.endpointIsLocal(this._selectedEndpoints.get(c.id));
-        const online = c => this._selectedEndpoints.has(c.id);
-        if (preferCurrent && Config.isEnabled(current) && online(current))
-            return false;
-        const target = usable.find(onLAN) ?? usable.find(online);
-        if (!target || target.id === current.id)
-            return false;
-        const config = cloneConfig(this.config);
-        config.activeConnectionID = target.id;
-        try {
-            this._saveConfig(config);
-        } catch {
-            return false;
-        }
-        this._resetConnectionState();
-        this.tunnelStateKnown = true;
-        const route = onLAN(target) ? _('en la red local') : _('por internet');
-        this.statusMessage = fmt(_('%s seleccionado (%s)'), target.alias, route);
-        this._notify(_('Equipo seleccionado automáticamente'), online(current)
-            ? fmt(_('%s está disponible %s; MyDGX lo usa en lugar de %s.'), target.alias, route, current.alias)
-            : fmt(_('%s no responde; MyDGX usa %s %s.'), current.alias, target.alias, route));
-        return true;
-    }
-
     async _connectOnLaunch() {
-        this.statusMessage = _('Buscando equipos disponibles…');
+        this.statusMessage = _('Conectando…');
         this._changed();
         await this._refreshConnectionAvailability();
-        this._selectReachableProfile();
         const connection = this.connection;
         if (!this._usable(connection))
             return;
@@ -1036,29 +1024,35 @@ export class TrayModel {
         }
     }
 
+    _selectedRouteShouldReplaceTunnel(connection) {
+        const selected = this._selectedEndpoints.get(connection.id);
+        if (!selected)
+            return false;
+        const active = this._activeTunnelEndpoints.get(connection.id);
+        if (!active)
+            return true;
+        return selected.host !== active.host || selected.port !== active.port;
+    }
+
     async _recoverConnectionIfNeeded() {
-        let connection = this.connection;
-        // Unresponsive/saturated means SSH still works and the tunnel is fine — MyDGX is just busy
-        // (Comfy install, GPU load). Rebuilding the tunnel only flaps “Conexión restaurada”.
-        if ([State.UNRESPONSIVE, State.SATURATED].includes(this._lastConnectionState))
-            return;
+        const connection = this.connection;
+        // Unresponsive/saturated usually means MyDGX is busy — but a ControlMaster can keep
+        // listening locally while its forwards are dead (common when HF fills a rented WAN).
+        // A dead LAN route is different: the same device may already be answering on WAN.
+        if ([State.UNRESPONSIVE, State.SATURATED].includes(this._lastConnectionState)) {
+            if (!this._selectedRouteShouldReplaceTunnel(connection)) {
+                if (await this._healStalledTunnelIfNeeded(connection))
+                    await this.refresh();
+                return;
+            }
+        }
         // A reboot/shutdown wait owns this profile; do not steal it with reconnect loops.
         if (this.powerWaitProfileID === connection.id)
             return;
         if (this._userStopped || this.apiReachable || this.overview || this.operationInProgress ||
             this.powerWaitProfileID || Date.now() < this._nextAutoReconnectAt)
             return;
-        // Switch profiles only when the active one is unusable or its SSH does not answer.
-        // Do not abandon a selected internet rental (Cliq, VPS, …) just because a LAN Spark
-        // is also online — that prevented the tray from ever opening the remote tunnel.
-        if ((!this._usable(connection) || this.connectionAvailability.get(connection.id) !== true) &&
-            Date.now() >= this._manualSelectionUntil) {
-            const previous = connection;
-            if (this._selectReachableProfile()) {
-                await this._discardStaleTunnel(previous);
-                connection = this.connection;
-            }
-        }
+        // The device the user selected stays selected. Reconnect tries its LAN, then its WAN.
         if (Doctor.issueNeedsUser(this.connectionIssue) || !this._usable(connection))
             return;
         this._nextAutoReconnectAt = Date.now() + 15000;
@@ -1073,6 +1067,7 @@ export class TrayModel {
             await this._discardStaleTunnel(connection);
             await this._startTunnel(connection);
             this._nextAutoReconnectAt = 0;
+        this._nextTunnelHealAt = 0;
             this.operationInProgress = false;
             await this.refresh();
             this._notifyConnectionRestored(_('Conexión restaurada'),
@@ -1085,14 +1080,19 @@ export class TrayModel {
         }
     }
 
-    async _preferLANIfAvailable() {
+    /** The probe prefers LAN and falls back to WAN. Move the open tunnel when that choice changes. */
+    async _followSelectedRoute() {
         const connection = this.connection;
-        if (!connection.tunnel.enabled || this.operationInProgress || !this.managedTunnelRunning ||
-            this._activeTunnelEndpoints.get(connection.id)?.isPublic !== true ||
-            this._selectedEndpoints.get(connection.id)?.isPublic !== false)
+        const selected = this._selectedEndpoints.get(connection.id);
+        const active = this._activeTunnelEndpoints.get(connection.id);
+        if (!connection.tunnel.enabled || this.operationInProgress ||
+            !(this.managedTunnelRunning || this.tunnelRunning) || !selected || !active ||
+            (selected.host === active.host && selected.port === active.port))
             return;
         this.operationInProgress = true;
-        this.statusMessage = _('LAN disponible · cambiando ruta…');
+        this.statusMessage = selected.isPublic
+            ? _('LAN no disponible · cambiando a internet…')
+            : _('LAN disponible · cambiando ruta…');
         this._changed();
         try {
             await this._discardStaleTunnel(connection);
@@ -1101,7 +1101,9 @@ export class TrayModel {
             await this.refresh();
         } catch (error) {
             this.lastError = errorMessage(error);
-            this.statusMessage = _('No se pudo cambiar a LAN');
+            this.statusMessage = selected.isPublic
+                ? _('No se pudo cambiar a internet')
+                : _('No se pudo cambiar a LAN');
         } finally {
             this.operationInProgress = false;
         }
@@ -1123,6 +1125,30 @@ export class TrayModel {
     _controlMasterRunning(connection) {
         return Ssh.runControl(connection, this._selectedEndpoints.get(connection.id), 'check')
             .then(status => status === 0);
+    }
+
+    /** ControlPersist masters often keep accepting on 127.0.0.1 while multiplexed
+     *  forwards are wedged (HF downloads saturating a rented WAN). Rebuild once. */
+    async _healStalledTunnelIfNeeded(connection) {
+        if (!connection.tunnel?.enabled || this.operationInProgress || Date.now() < this._nextTunnelHealAt)
+            return false;
+        const health = `http://127.0.0.1:${connection.tunnel.localAPIPort}/api/health`;
+        const master = this.tunnelRunning || this.managedTunnelRunning || await this._controlMasterRunning(connection);
+        if (!master)
+            return false;
+        if (await httpReachable(health))
+            return false;
+        this._nextTunnelHealAt = Date.now() + 20000;
+        this.statusMessage = _('Túnel estancado · reconstruyendo…');
+        this._changed();
+        await this._discardStaleTunnel(connection);
+        try {
+            await this._startTunnel(connection);
+            return await httpReachable(health);
+        } catch (error) {
+            this.lastError = errorMessage(error);
+            return false;
+        }
     }
 
     async _detectTunnel() {

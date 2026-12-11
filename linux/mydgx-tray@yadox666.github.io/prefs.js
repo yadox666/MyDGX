@@ -459,6 +459,7 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             const button = new Gtk.Button({label, valign: Gtk.Align.CENTER});
             row.add_suffix(button);
             project.add(row);
+            button._row = row;
             return button;
         };
         const firstDeploy = actionRow(_('Primer despliegue completo…'),
@@ -467,6 +468,10 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             _('Sincroniza el proyecto, prepara MyDGX y reinicia sus servicios. Sigue aunque cierres Preferencias.'),
             _('Desplegar'));
         deploy.add_css_class('suggested-action');
+        const updateSpark = actionRow(_('Actualizar MyDGX…'),
+            _('Descarga la última release de GitHub, verifica SHA-256 y despliega en el Spark sin Terminal'),
+            _('Actualizar MyDGX'));
+        updateSpark.add_css_class('suggested-action');
         const gitHub = actionRow(_('Actualizar desde GitHub (main)…'),
             _('Despliega en Terminal el último commit de origin/main, con copia de seguridad y vuelta atrás'), _('Abrir'));
         const deployProgress = new JobProgress(['deploy'], original.id);
@@ -504,6 +509,9 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             const hasHost = Boolean(c.ssh.host);
             deploy.sensitive = !busy && hasHost && Jobs.canDeploy(c, this.path);
             firstDeploy.sensitive = !busy && hasHost && Jobs.canDeploy(c, this.path);
+            const canUpdate = Jobs.canUpdateSpark(c, this.path);
+            updateSpark._row.visible = canUpdate;
+            updateSpark.sensitive = !busy && canUpdate;
             gitHub.sensitive = !busy && hasHost && Jobs.gitHubUpdateSource(c) !== null;
             backup.sensitive = !busy && hasHost;
         };
@@ -690,6 +698,28 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             }
         });
 
+        updateSpark.connect('clicked', () => {
+            let c;
+            try {
+                c = collect();
+            } catch (error) {
+                this._toast(error.message);
+                return;
+            }
+            this._confirm({
+                heading: fmt(_('¿Actualizar MyDGX en %s?'), c.alias),
+                body: _('Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 y se desplegará en el Spark sin abrir Terminal. Se conservan .env, datos, modelos y credenciales.'),
+                confirm: _('Actualizar MyDGX'),
+            }, async () => {
+                try {
+                    const profile = await persist();
+                    await this._updateMyDGXFromGitHub(profile);
+                } catch (error) {
+                    this._toast(error.message);
+                }
+            });
+        });
+
         gitHub.connect('clicked', () => {
             let c;
             try {
@@ -804,7 +834,71 @@ export default class MyDGXPreferences extends ExtensionPreferences {
             progress.visible = false;
             button.sensitive = true;
         });
+
+        const sparkRow = new Adw.ActionRow({
+            title: _('Actualizar MyDGX en el Spark'),
+            subtitle: _('Descarga la última release de GitHub, verifica SHA-256 y despliega sin Terminal'),
+        });
+        const sparkButton = new Gtk.Button({
+            label: _('Actualizar MyDGX…'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['suggested-action'],
+        });
+        sparkRow.add_suffix(sparkButton);
+        group.add(sparkRow);
+        const refreshSparkCta = () => {
+            const config = Config.loadConfig();
+            const active = Config.activeConnection(config);
+            const canUpdate = active && Jobs.canUpdateSpark(active, this.path);
+            sparkRow.visible = Boolean(canUpdate);
+            sparkButton.sensitive = Boolean(canUpdate) && !Jobs.isRunning();
+        };
+        sparkButton.connect('clicked', () => {
+            const config = Config.loadConfig();
+            const profile = Config.activeConnection(config);
+            if (!profile || !Jobs.canUpdateSpark(profile, this.path))
+                return;
+            this._confirm({
+                heading: fmt(_('¿Actualizar MyDGX en %s?'), profile.alias),
+                body: _('Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 y se desplegará en el Spark sin abrir Terminal. Se conservan .env, datos, modelos y credenciales.'),
+                confirm: _('Actualizar MyDGX'),
+            }, async () => {
+                try {
+                    await this._updateMyDGXFromGitHub(profile);
+                    refreshSparkCta();
+                } catch (error) {
+                    this._toast(error.message);
+                }
+            });
+        });
+        refreshSparkCta();
         return group;
+    }
+
+    async _updateMyDGXFromGitHub(profile) {
+        const trayVersion = this.metadata['version-name'] ?? '0';
+        this._toast(_('Consultando GitHub…'));
+        const checked = await Updater.check(trayVersion);
+        const release = checked.release;
+        if (!release)
+            throw new Error(_('No hay una release tray-v* verificable en GitHub.'));
+        Updater.writeState({release, current: trayVersion});
+        const deployed = Jobs.versionFromStamp(profile.deployment.lastDeployedBundleStamp);
+        if (deployed && Updater.compareVersions(release.version, deployed) <= 0
+            && !Jobs.sparkUpdatePending(profile, this.path, null)) {
+            this._toast(fmt(_('MyDGX ya está en %s.'), release.version));
+            return;
+        }
+        this._toast(fmt(_('Descargando y verificando MyDGX %s…'), release.version));
+        const staged = await Updater.stageMyDGX(release, trayVersion);
+        Jobs.startJob(this.path, {
+            kind: 'deploy',
+            profile,
+            language: this._settings.language,
+            preferStaged: true,
+            bundleStamp: staged.stamp,
+        });
+        this._toast(_('Actualización de MyDGX iniciada; consulta el progreso en Despliegue.'));
     }
 
     /** Same launcher as MyDGXTray: start.sh deploy in a terminal, waiting for a key at the end. */

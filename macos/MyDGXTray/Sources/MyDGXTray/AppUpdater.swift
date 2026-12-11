@@ -92,6 +92,52 @@ final class AppUpdater: ObservableObject {
         }
     }
 
+    /// Latest published tray-v* with a macOS zip + SHA-256, or nil.
+    static func fetchNewestRelease() async throws -> Release? {
+        try await newestRelease()
+    }
+
+    /// Downloads tray-v*, verifies SHA-256, and stages the embedded MyDGX into ~/.MyDGX/source
+    /// without replacing the running tray app.
+    func stageMyDGX(_ release: Release, onProgress: ((Double) -> Void)? = nil) async throws -> (version: String, stamp: String) {
+        try SupportLayout.install()
+        let work = SupportLayout.run.appendingPathComponent("spark-update-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: work,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: work) }
+        onProgress?(0.05)
+        let checksumText = try await Self.fetchText(release.checksumURL)
+        guard let expected = checksumText.split(whereSeparator: \.isWhitespace).first.map(String.init),
+              expected.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
+            throw UpdateError.badChecksumFile
+        }
+        onProgress?(0.15)
+        let archive = work.appendingPathComponent(release.archiveName)
+        let digest = try await download(release.archiveURL, to: archive, reportProgress: onProgress)
+        guard digest == expected else { throw UpdateError.checksumMismatch }
+        onProgress?(0.8)
+        let unpacked = work.appendingPathComponent("unpacked", isDirectory: true)
+        try await Self.run("/usr/bin/ditto", ["-x", "-k", archive.path, unpacked.path])
+        let embedded = unpacked
+            .appendingPathComponent("MyDGXTray.app", isDirectory: true)
+            .appendingPathComponent("Contents/Resources/MyDGX-Dashboard", isDirectory: true)
+        guard SupportLayout.isDeploySource(embedded.path) else {
+            throw UpdateError.missingEmbeddedSource
+        }
+        var stamp = release.version
+        let commitURL = embedded.appendingPathComponent(".mydgx-source-commit")
+        if let raw = try? String(contentsOf: commitURL, encoding: .utf8) {
+            let commit = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !commit.isEmpty { stamp = "\(release.version)+\(String(commit.prefix(40)))" }
+        }
+        try SupportLayout.replaceStagedSource(with: embedded, stamp: stamp)
+        onProgress?(1)
+        return (release.version, stamp)
+    }
+
     /// Downloads, verifies and swaps the app bundle, then relaunches it.
     func install(_ release: Release) async {
         guard !isBusy else { return }
@@ -134,7 +180,11 @@ final class AppUpdater: ObservableObject {
         }
     }
 
-    private func download(_ url: URL, to destination: URL) async throws -> String {
+    private func download(
+        _ url: URL,
+        to destination: URL,
+        reportProgress: ((Double) -> Void)? = nil
+    ) async throws -> String {
         var request = URLRequest(url: url)
         request.setValue("MyDGXTray/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
@@ -154,12 +204,19 @@ final class AppUpdater: ObservableObject {
                 try handle.write(contentsOf: buffer)
                 received += Int64(buffer.count)
                 buffer.removeAll(keepingCapacity: true)
-                state = .downloading(min(1, Double(received) / Double(expectedLength)))
+                let fraction = min(1, Double(received) / Double(expectedLength))
+                if let reportProgress {
+                    reportProgress(0.15 + fraction * 0.6)
+                } else {
+                    state = .downloading(fraction)
+                }
             }
         }
         hasher.update(data: buffer)
         try handle.write(contentsOf: buffer)
-        state = .downloading(1)
+        if reportProgress == nil {
+            state = .downloading(1)
+        }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -299,6 +356,7 @@ enum UpdateError: LocalizedError {
     case badChecksumFile
     case checksumMismatch
     case invalidBundle
+    case missingEmbeddedSource
     case notWritable(String)
 
     var errorDescription: String? {
@@ -313,6 +371,8 @@ enum UpdateError: LocalizedError {
             return String(localized: "La descarga no coincide con su checksum SHA-256; se ha descartado.")
         case .invalidBundle:
             return String(localized: "El paquete descargado no es una MyDGXTray válida y firmada.")
+        case .missingEmbeddedSource:
+            return String(localized: "El paquete descargado no incluye el código de MyDGX.")
         case .notWritable(let path):
             return String(localized: "No se puede escribir en \(path). Mueve MyDGXTray a Aplicaciones y vuelve a intentarlo.")
         }

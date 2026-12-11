@@ -175,7 +175,9 @@ async function deploy(request) {
     const rsync = findProgram('rsync');
     if (!rsync)
         throw new Error(_('Falta rsync en este equipo: instálalo con sudo apt install rsync.'));
-    const source = await Jobs.deploymentSource(profile, request.extensionDir);
+    const source = await Jobs.deploymentSource(profile, request.extensionDir, {
+        preferStaged: Boolean(request.preferStaged),
+    });
     const log = openLog(`deploy-${profile.id}.log`);
     try {
         const sshCommand = [Ssh.sshBinary(), ...Ssh.baseArguments(profile, endpoint)].map(shellQuote).join(' ');
@@ -200,10 +202,20 @@ async function deploy(request) {
             throw new Error(diagnostic(profile, status.log) ?? fmt(_('rsync terminó con el código %d.'), synced));
         update({progress: 0.38, phase: _('Proyecto sincronizado'), detail: _('Iniciando la preparación remota de MyDGX.')}, true);
         const t = profile.tunnel;
+        const stagedStamp = Jobs.stagedSourceStamp();
+        const bundleStamp = !(profile.deployment.sourcePath ?? '').trim()
+            ? ((request.bundleStamp ?? '').trim() || stagedStamp || Jobs.bundledSourceStamp(request.extensionDir) || '')
+            : '';
+        const bundleVersion = Jobs.versionFromStamp(bundleStamp)
+            || Jobs.bundledSourceVersion(request.extensionDir)
+            || '';
         const remote = `cd ${shellQuote(profile.deployment.remoteDirectory)} && chmod +x scripts/deploy-from-tray.sh && ` +
             `MYDGX_LANGUAGE=${activeLanguage()} ` +
             `MYDGX_OPENWEBUI_PUBLIC_URL=${shellQuote(`http://127.0.0.1:${t.localOpenWebUIPort}`)} ` +
             `MYDGX_COMFYUI_PUBLIC_URL=${shellQuote(`http://127.0.0.1:${t.localComfyUIPort}`)} ` +
+            (bundleVersion
+                ? `MYDGX_BUNDLE_VERSION=${shellQuote(bundleVersion)} MYDGX_BUNDLE_STAMP=${shellQuote(bundleStamp || bundleVersion)} `
+                : '') +
             './scripts/deploy-from-tray.sh';
         const prepared = await run(inhibited([
             Ssh.sshBinary(), ...Ssh.baseArguments(profile, endpoint), Ssh.remoteTarget(profile, endpoint), remote,
@@ -218,6 +230,12 @@ async function deploy(request) {
             throw new Error(diagnostic(profile, status.log) ?? fmt(_('El despliegue remoto terminó con el código %d.'), prepared));
     } finally {
         log.close(null);
+    }
+    if (!(profile.deployment.sourcePath ?? '').trim()) {
+        const stamp = (request.bundleStamp ?? '').trim()
+            || Jobs.stagedSourceStamp()
+            || Jobs.bundledSourceStamp(request.extensionDir);
+        Jobs.recordBundledDeploy(profile.id, request.extensionDir, stamp);
     }
     update({progress: 1, phase: _('Despliegue completado'), detail: _('MyDGX se sincronizó, preparó y reinició correctamente.')});
 }

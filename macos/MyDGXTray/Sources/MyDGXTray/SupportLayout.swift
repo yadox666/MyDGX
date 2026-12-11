@@ -26,6 +26,24 @@ enum SupportLayout {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
 
+    /// Short git commit written next to the bundled tree by package-release.sh, when present.
+    static var bundledSourceCommit: String? {
+        guard let url = bundledSource?.appendingPathComponent(".mydgx-source-commit"),
+              let raw = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+        let commit = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return commit.isEmpty ? nil : String(commit.prefix(40))
+    }
+
+    /// Stable stamp used to know whether the active Spark still needs the bundled MyDGX.
+    static var bundledSourceStamp: String {
+        let version = bundledSourceVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !version.isEmpty else { return "" }
+        if let commit = bundledSourceCommit { return "\(version)+\(commit)" }
+        return version
+    }
+
     static func isDeploySource(_ path: String) -> Bool {
         var isDirectory: ObjCBool = false
         return !path.isEmpty
@@ -40,10 +58,31 @@ enum SupportLayout {
         guard let bundled = bundledSource else {
             throw CocoaError(.fileNoSuchFile)
         }
+        return try replaceStagedSource(with: bundled, stamp: bundledSourceStamp)
+    }
+
+    /// Stamp written next to a staged ~/.MyDGX/source tree (bundle or GitHub release).
+    static var stagedSourceStamp: String {
+        let url = source.appendingPathComponent(".mydgx-bundle-version")
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func versionFromStamp(_ stamp: String) -> String {
+        let pattern = #"^(\d+(?:\.\d+){1,3})"#
+        guard let match = stamp.range(of: pattern, options: .regularExpression) else { return "" }
+        return String(stamp[match])
+    }
+
+    /// Replaces ~/.MyDGX/source with a copy of `tree` and writes the deploy stamp.
+    @discardableResult
+    static func replaceStagedSource(with tree: URL, stamp: String) throws -> URL {
         try install()
         let staging = root.appendingPathComponent(".source-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: staging) }
-        try FileManager.default.copyItem(at: bundled, to: staging)
+        try FileManager.default.copyItem(at: tree, to: staging)
+        let stampFile = staging.appendingPathComponent(".mydgx-bundle-version")
+        try "\(stamp)\n".write(to: stampFile, atomically: true, encoding: .utf8)
         if FileManager.default.fileExists(atPath: source.path) {
             try FileManager.default.removeItem(at: source)
         }

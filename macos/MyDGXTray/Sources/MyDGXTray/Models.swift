@@ -94,11 +94,29 @@ struct HostInformation: Decodable {
     let hostname: String
     let deviceModel: String?
     let deviceVariant: String?
+    let instance: InstanceIdentity?
 
     enum CodingKeys: String, CodingKey {
-        case hostname
+        case hostname, instance
         case deviceModel = "device_model"
         case deviceVariant = "device_variant"
+    }
+}
+
+struct InstanceIdentity: Decodable {
+    let alias: String?
+    let displayName: String?
+    let avatar: String?
+    let glyph: String?
+    let accent: String?
+    let accentStrong: String?
+    let avatarName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case alias, avatar, glyph, accent
+        case displayName = "display_name"
+        case accentStrong = "accent_strong"
+        case avatarName = "avatar_name"
     }
 }
 

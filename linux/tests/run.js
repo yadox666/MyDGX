@@ -205,17 +205,17 @@ function testDisabledDevices() {
     rented.disabled = true;
     model._saveConfig({version: 2, activeConnectionID: spark.id, connections: [spark, rented]});
     model._selectedEndpoints = new Map([[rented.id, {host: '203.0.113.7', port: 22, isPublic: true}]]);
-    check('a disabled device is never picked automatically', !model._selectReachableProfile() &&
-        model.config.activeConnectionID === spark.id);
+    check('a disabled device does not replace the selected one',
+        model.config.activeConnectionID === spark.id && !Config.isEnabled(model.config.connections[1]));
 
     delete model.config.connections[1].disabled;
     model._saveConfig(model.config);
-    check('an enabled internet device is picked while the LAN one is off', model._selectReachableProfile() &&
-        model.config.activeConnectionID === rented.id);
+    check('another online device does not replace the selected one',
+        model.config.activeConnectionID === spark.id);
     model.connectionIssue = {kind: 'keyRejected', host: '203.0.113.7'};
     model._selectedEndpoints.set(spark.id, {host: '192.168.1.200', port: 65022, isPublic: false});
-    check('a rejected key on the fallback does not block the LAN device', model._selectReachableProfile() &&
-        model.config.activeConnectionID === spark.id && model.connectionIssue === null);
+    check('the selected device stays selected when both routes exist',
+        model.config.activeConnectionID === spark.id && model.connectionIssue?.kind === 'keyRejected');
 
     // Reboot/shutdown wait must not grey out other devices in "Cambiar equipo".
     model.powerWaitProfileID = rented.id;
@@ -638,6 +638,20 @@ async function testJobs() {
     const profile = Config.defaultConnection();
     check('bundled version', Jobs.bundledSourceVersion(fake) === '9.9.9 (abc)');
     check('can deploy bundled', Jobs.canDeploy(profile, fake) && !Jobs.canDeploy(profile, tree));
+    check('bundled stamp', Jobs.bundledSourceStamp(fake) === '9.9.9 (abc)');
+    check('spark update not pending without host', !Jobs.sparkUpdatePending(profile, fake));
+    profile.ssh = {...profile.ssh, host: '10.0.0.2', user: 'nvidia'};
+    check('spark update pending for bundled', Jobs.sparkUpdatePending(profile, fake));
+    const withSource = Config.normalizeConnection({
+        ...profile,
+        deployment: {...profile.deployment, sourcePath: tree},
+    });
+    check('spark update not pending with local source', !Jobs.sparkUpdatePending(withSource, fake));
+    Config.saveConfig({version: 2, connections: [profile], activeConnectionID: profile.id});
+    Jobs.recordBundledDeploy(profile.id, fake);
+    const recorded = Config.loadConfig().connections.find(item => item.id === profile.id);
+    check('record bundled deploy stamp', recorded?.deployment?.lastDeployedBundleStamp === '9.9.9 (abc)');
+    check('spark update cleared after record', !Jobs.sparkUpdatePending(recorded, fake));
     const source = await Jobs.deploymentSource(profile, fake);
     check('bundled source unpacked', source === Config.SOURCE_DIR && Config.isDeploySource(source));
     check('setup phases', Jobs.setupPhases().length === 8);

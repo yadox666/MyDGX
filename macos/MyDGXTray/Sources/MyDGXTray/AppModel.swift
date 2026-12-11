@@ -173,6 +173,8 @@ final class AppModel: ObservableObject {
     private var selectedSSHEndpoints: [String: SSHEndpoint] = [:]
     private var activeTunnelEndpoints: [String: SSHEndpoint] = [:]
     private var nextAutomaticReconnectAt = Date.distantPast
+    /// Rate-limit ControlMaster rebuilds when forwards stall under WAN saturation (HF downloads).
+    private var nextTunnelHealAt = Date.distantPast
     /// A profile the user just picked is not swapped out automatically before this date.
     private var manualSelectionUntil = Date.distantPast
     /// Open menus (the tray menu and its submenus). Any `@Published` write rebuilds the
@@ -347,6 +349,21 @@ final class AppModel: ObservableObject {
         return "GPU \(gpu) · RAM \(memory)%"
     }
 
+    var menuBarIdentity: String {
+        overview?.host.instance?.displayName
+            ?? overview?.host.instance?.alias
+            ?? overview?.host.hostname
+            ?? "MyDGX"
+    }
+
+    var menuBarIcon: NSImage {
+        if let instance = overview?.host.instance,
+           let avatar = TrayAvatar.image(id: instance.avatar, accentHex: instance.accent) {
+            return avatar
+        }
+        return TrayImages.nvidia
+    }
+
     var canStopManagedTunnel: Bool {
         managedTunnelRunning
     }
@@ -435,7 +452,7 @@ final class AppModel: ObservableObject {
                 await waitWhileMenuIsOpen()
                 await refresh()
                 await refreshConnectionAvailability()
-                await preferLANIfAvailable()
+                await followSelectedRoute()
                 await recoverConnectionIfNeeded()
                 let seconds = UInt64(max(1, configuration.refreshIntervalSeconds))
                 try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
@@ -444,13 +461,17 @@ final class AppModel: ObservableObject {
     }
 
     private func recoverConnectionIfNeeded() async {
-        var profile = configuration.activeConnection
-        // Unresponsive/saturated means SSH still works and the tunnel is fine — MyDGX is just busy
-        // (Comfy install, GPU load). Rebuilding the tunnel only flaps “Conexión restaurada”.
-        // If the tunnel died (remote reboot from the dashboard, ControlPersist expiry), recover.
-        if (lastConnectionState == .unresponsive || lastConnectionState == .saturated)
-            && (tunnelRunning || managedTunnelRunning) {
-            return
+        let profile = configuration.activeConnection
+        // Unresponsive/saturated usually means MyDGX is busy — but a ControlMaster can keep
+        // listening locally while its forwards are dead (common when HF fills a rented WAN).
+        // A dead LAN route is different: the same device may already be answering on WAN.
+        if lastConnectionState == .unresponsive || lastConnectionState == .saturated {
+            if !selectedRouteShouldReplaceTunnel(profile) {
+                if await healStalledTunnelIfNeeded(profile) {
+                    await refresh()
+                }
+                return
+            }
         }
         // A reboot/shutdown wait owns this profile; do not steal it with reconnect loops.
         if let waiting = powerWaitProfileID, waiting == profile.id {
@@ -463,18 +484,7 @@ final class AppModel: ObservableObject {
               Date() >= nextAutomaticReconnectAt else {
             return
         }
-        let unusable = !profile.isEnabled || !profile.tunnel.enabled || profile.ssh.host.isEmpty || profile.ssh.user.isEmpty
-        // Switch profiles only when the active one is unusable or its SSH does not answer.
-        // Do not abandon a selected internet rental (Cliq, VPS, …) just because a LAN Spark
-        // is also online — that prevented the tray from ever opening the remote tunnel.
-        if (unusable || connectionAvailability[profile.id] != true) && Date() >= manualSelectionUntil {
-            let previous = profile
-            if selectReachableProfile() {
-                await discardStaleTunnel(previous)
-                connectionIssue = nil
-                profile = configuration.activeConnection
-            }
-        }
+        // The device the user selected stays selected. Reconnect tries its LAN, then its WAN.
         guard !(connectionIssue?.needsUser ?? false) else { return }
         guard profile.isEnabled,
               profile.tunnel.enabled,
@@ -505,17 +515,21 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func preferLANIfAvailable() async {
+    /// The probe prefers LAN and falls back to WAN. Move the open tunnel when that choice changes.
+    private func followSelectedRoute() async {
         let profile = configuration.activeConnection
         guard profile.tunnel.enabled,
               !operationInProgress,
-              managedTunnelRunning,
-              activeTunnelEndpoints[profile.id]?.isPublic == true,
-              selectedSSHEndpoints[profile.id]?.isPublic == false else {
+              managedTunnelRunning || tunnelRunning,
+              let selected = selectedSSHEndpoints[profile.id],
+              let active = activeTunnelEndpoints[profile.id],
+              selected.host != active.host || selected.port != active.port else {
             return
         }
         operationInProgress = true
-        statusMessage = String(localized: "LAN disponible · cambiando ruta…")
+        statusMessage = selected.isPublic
+            ? String(localized: "LAN no disponible · cambiando a internet…")
+            : String(localized: "LAN disponible · cambiando ruta…")
         defer { operationInProgress = false }
         do {
             await discardStaleTunnel(profile)
@@ -523,52 +537,22 @@ final class AppModel: ObservableObject {
             await refresh()
         } catch {
             lastError = error.localizedDescription
-            statusMessage = String(localized: "No se pudo cambiar a LAN")
+            statusMessage = selected.isPublic
+                ? String(localized: "No se pudo cambiar a internet")
+                : String(localized: "No se pudo cambiar a LAN")
         }
     }
 
-    /// Picks another profile only when the current one does not answer.
-    /// Keeps a selected internet rental (Cliq, VPS, …) even if a LAN Spark is also online.
-    /// Relies on `selectedSSHEndpoints` from the last `refreshConnectionAvailability()`.
-    @discardableResult
-    private func selectReachableProfile(preferCurrent: Bool = true) -> Bool {
-        let current = configuration.activeConnection
-        let usable = configuration.connections.filter {
-            $0.isEnabled && $0.tunnel.enabled && !$0.ssh.host.isEmpty && !$0.ssh.user.isEmpty
-        }
-        func onLAN(_ profile: ConnectionProfile) -> Bool {
-            selectedSSHEndpoints[profile.id]?.isLocalNetwork == true
-        }
-        func online(_ profile: ConnectionProfile) -> Bool {
-            selectedSSHEndpoints[profile.id] != nil
-        }
-        if preferCurrent, current.isEnabled, online(current) { return false }
-        let target = usable.first(where: onLAN) ?? usable.first(where: online)
-        guard let target, target.id != current.id else { return false }
-        var updated = configuration
-        updated.activeConnectionID = target.id
-        guard (try? ConfigurationStore.save(updated)) != nil else { return false }
-        configuration = updated
-        overview = nil
-        profiles = []
-        runtime = nil
-        apiReachable = false
-        clearConnectionStateTracking()
-        let route = onLAN(target) ? String(localized: "en la red local") : String(localized: "por internet")
-        statusMessage = String(localized: "\(target.alias) seleccionado (\(route))")
-        AppNotifications.send(
-            title: String(localized: "Equipo seleccionado automáticamente"),
-            body: online(current)
-                ? String(localized: "\(target.alias) está disponible \(route); MyDGXTray lo usa en lugar de \(current.alias).")
-                : String(localized: "\(current.alias) no responde; MyDGXTray usa \(target.alias) \(route).")
-        )
-        return true
+    /// SSH for this device answers on a route the open tunnel is not using.
+    private func selectedRouteShouldReplaceTunnel(_ profile: ConnectionProfile) -> Bool {
+        guard let selected = selectedSSHEndpoints[profile.id] else { return false }
+        guard let active = activeTunnelEndpoints[profile.id] else { return true }
+        return selected.host != active.host || selected.port != active.port
     }
 
     private func connectOnLaunch() async {
-        statusMessage = String(localized: "Buscando equipos disponibles…")
+        statusMessage = String(localized: "Conectando…")
         await refreshConnectionAvailability()
-        selectReachableProfile()
         let profile = configuration.activeConnection
         guard profile.isEnabled,
               profile.tunnel.enabled,
@@ -595,7 +579,7 @@ final class AppModel: ObservableObject {
             await refresh()
             await refreshConnectionAvailability()
             nextAutomaticReconnectAt = .distantPast
-            await preferLANIfAvailable()
+            await followSelectedRoute()
             await recoverConnectionIfNeeded()
         }
     }
@@ -629,10 +613,13 @@ final class AppModel: ObservableObject {
                 updateObservedProfileJob(recentJobs, profiles: profileResponse.profiles)
                 heavyJob = recentJobs.contains {
                     ["queued", "running", "cancelling"].contains($0.status)
-                        && [
-                            "component.install", "comfyui.download", "profile.download",
-                            "system.update", "system.repair", "system.llama_update", "system.reboot",
-                        ].contains($0.kind)
+                        && (
+                            [
+                                "component.install", "comfyui.download", "profile.download",
+                                "system.update", "system.repair", "system.llama_update", "system.reboot",
+                            ].contains($0.kind)
+                                || $0.kind.hasPrefix("huggingface.")
+                        )
                 }
             }
             if pendingProfileName == nil,
@@ -654,7 +641,7 @@ final class AppModel: ObservableObject {
                 let route = activeTunnelEndpoints[configuration.activeConnectionID]?.isPublic == true
                     ? String(localized: "Internet")
                     : String(localized: "LAN")
-                statusMessage = String(localized: "Conectado a \(newOverview.host.hostname) · \(route)")
+                statusMessage = String(localized: "Conectado a \(menuBarIdentity) · \(route)")
                 if machineActivity?.hasPrefix(String(localized: "Suite de benchmarks")) == true {
                     machineActivity = nil
                 }
@@ -663,7 +650,7 @@ final class AppModel: ObservableObject {
                 let route = activeTunnelEndpoints[configuration.activeConnectionID]?.isPublic == true
                     ? String(localized: "Internet")
                     : String(localized: "LAN")
-                statusMessage = String(localized: "Conectado a \(newOverview.host.hostname) · \(route)")
+                statusMessage = String(localized: "Conectado a \(menuBarIdentity) · \(route)")
                 if machineActivity?.hasPrefix(String(localized: "Suite de benchmarks")) == true {
                     machineActivity = nil
                 }
@@ -688,7 +675,34 @@ final class AppModel: ObservableObject {
                 return
             }
             // GPU-heavy work often drops or stalls the API while SSH still answers; treat that as busy, not offline.
+            // First try healing a ControlMaster whose local ports still listen but no longer forward.
             if Self.isTransientAPIFailure(error), !(await sshIsUnavailable()) {
+                if await healStalledTunnelIfNeeded(configuration.activeConnection) {
+                    do {
+                        let client = try MyDGXClient(configuration: configuration)
+                        let apiTimeout: TimeInterval = 20
+                        async let overviewRequest = client.overview(timeoutInterval: apiTimeout)
+                        async let profilesRequest = client.profiles(timeoutInterval: apiTimeout)
+                        let (newOverview, profileResponse) = try await (overviewRequest, profilesRequest)
+                        apiReachable = true
+                        overview = newOverview
+                        AppLanguage.rememberSparkLanguage(newOverview.language)
+                        cacheDetectedDevice(newOverview.host)
+                        profiles = profileResponse.profiles
+                        runtime = profileResponse.runtime
+                        expectSlowAPI = true
+                        let route = activeTunnelEndpoints[configuration.activeConnectionID]?.isPublic == true
+                            ? String(localized: "Internet")
+                            : String(localized: "LAN")
+                        statusMessage = String(localized: "Conectado a \(menuBarIdentity) · \(route)")
+                        lastError = nil
+                        connectionIssue = nil
+                        notifyConnectionState(.connected)
+                        return
+                    } catch {
+                        // Fall through to the busy/offline messaging below.
+                    }
+                }
                 apiReachable = false
                 expectSlowAPI = true
                 if await remoteMemoryIsSaturated() {
@@ -1002,7 +1016,8 @@ final class AppModel: ObservableObject {
                             HostInformation(
                                 hostname: profile.ssh.host,
                                 deviceModel: device.model,
-                                deviceVariant: device.variant
+                                deviceVariant: device.variant,
+                                instance: nil
                             )
                         )
                     }
@@ -1071,6 +1086,148 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Profiles without a custom Proyecto local can one-click update MyDGX from GitHub Releases.
+    func canUpdateSpark(for profile: ConnectionProfile) -> Bool {
+        guard !profile.ssh.host.isEmpty, Self.configuredSourcePath(profile).isEmpty else { return false }
+        return canDeploy(profile) || SupportLayout.isDeploySource(SupportLayout.source.path)
+    }
+
+    /// True when the Spark should receive a newer MyDGX (local bundle, staged release, or GitHub).
+    func sparkUpdatePending(for profile: ConnectionProfile, githubVersion: String? = nil) -> Bool {
+        guard canUpdateSpark(for: profile) else { return false }
+        let deployed = profile.deployment.lastDeployedBundleStamp ?? ""
+        let deployedVersion = SupportLayout.versionFromStamp(deployed)
+        if let githubVersion, !githubVersion.isEmpty {
+            if deployedVersion.isEmpty
+                || AppUpdater.compare(githubVersion, deployedVersion) == .orderedDescending {
+                return true
+            }
+        }
+        let staged = SupportLayout.stagedSourceStamp
+        if !staged.isEmpty, staged != deployed { return true }
+        let stamp = SupportLayout.bundledSourceStamp
+        return !stamp.isEmpty && stamp != deployed
+    }
+
+    var sparkUpdatePending: Bool {
+        let github = AppUpdater.shared.availableRelease?.version
+        return sparkUpdatePending(for: configuration.activeConnection, githubVersion: github)
+    }
+
+    /// One-click: GitHub tray-v* → SHA-256 → stage → silent deploy to Spark (no Terminal).
+    func updateSpark(id: String? = nil) {
+        let profileID = id ?? configuration.activeConnectionID
+        guard !operationInProgress else { return }
+        guard let profile = configuration.connections.first(where: { $0.id == profileID }) else {
+            lastError = ConfigurationError.profileNotFound.localizedDescription
+            return
+        }
+        guard canUpdateSpark(for: profile) else {
+            lastError = ConfigurationError.profileNotFound.localizedDescription
+            return
+        }
+        operationInProgress = true
+        deploymentStatus = DeploymentStatus(
+            progress: 0.02,
+            phase: String(localized: "Consultando GitHub"),
+            detail: String(localized: "Buscando la última release tray-v* publicada."),
+            error: nil,
+            completed: false
+        )
+        statusMessage = String(localized: "Actualizando MyDGX · \(profile.alias)")
+        lastError = nil
+        operationTask = Task {
+            defer { operationInProgress = false }
+            var deploymentCompleted = false
+            do {
+                let release = try await AppUpdater.fetchNewestRelease()
+                guard let release else {
+                    throw UpdateError.githubUnavailable
+                }
+                let deployedVersion = SupportLayout.versionFromStamp(
+                    profile.deployment.lastDeployedBundleStamp ?? ""
+                )
+                if !deployedVersion.isEmpty,
+                   AppUpdater.compare(release.version, deployedVersion) != .orderedDescending,
+                   !sparkUpdatePending(for: profile, githubVersion: nil) {
+                    statusMessage = String(localized: "MyDGX ya está en \(release.version)")
+                    deploymentStatus = DeploymentStatus(
+                        progress: 1,
+                        phase: String(localized: "MyDGX al día"),
+                        detail: String(localized: "El Spark ya tiene MyDGX \(release.version) (última release publicada)."),
+                        error: nil,
+                        completed: true
+                    )
+                    return
+                }
+                updateDeployment(
+                    progress: 0.08,
+                    phase: String(localized: "Descargando MyDGX"),
+                    detail: String(localized: "Descargando y verificando \(release.tag)…")
+                )
+                let staged = try await AppUpdater.shared.stageMyDGX(release) { [weak self] fraction in
+                    self?.updateDeployment(
+                        progress: 0.08 + fraction * 0.25,
+                        phase: String(localized: "Descargando MyDGX"),
+                        detail: String(localized: "Verificando SHA-256…")
+                    )
+                }
+                updateDeployment(
+                    progress: 0.36,
+                    phase: String(localized: "Preparando despliegue"),
+                    detail: String(localized: "Desplegando MyDGX \(staged.version) en el Spark.")
+                )
+                try await deploy(profile, preferStaged: true, bundleStamp: staged.stamp)
+                deploymentCompleted = true
+                recordBundledDeploy(for: profile, stamp: staged.stamp)
+                if profile.id == configuration.activeConnectionID, profile.tunnel.enabled {
+                    updateDeployment(
+                        progress: 0.99,
+                        phase: String(localized: "Conectando"),
+                        detail: String(localized: "Iniciando la conexión y los túneles seguros.")
+                    )
+                    try await startTunnel(profile)
+                }
+                statusMessage = String(localized: "Despliegue completado · \(profile.alias)")
+                deploymentStatus = DeploymentStatus(
+                    progress: 1,
+                    phase: String(localized: "Despliegue completado"),
+                    detail: String(localized: "MyDGX \(staged.version) se sincronizó, preparó y reinició correctamente."),
+                    error: nil,
+                    completed: true
+                )
+                lastError = nil
+                AppNotifications.send(
+                    title: String(localized: "MyDGX actualizado"),
+                    body: String(localized: "MyDGX \(staged.version) está preparado en \(profile.alias).")
+                )
+                if profile.id == configuration.activeConnectionID {
+                    await refresh()
+                }
+            } catch {
+                let diagnostic = deploymentDiagnostic(profile: profile)
+                lastError = diagnostic ?? error.localizedDescription
+                await offerDeploymentFix(profile: profile)
+                statusMessage = deploymentCompleted
+                    ? String(localized: "Desplegado · Falló la conexión")
+                    : String(localized: "No se pudo actualizar MyDGX")
+                deploymentStatus = DeploymentStatus(
+                    progress: deploymentStatus?.progress ?? 0,
+                    phase: deploymentCompleted
+                        ? String(localized: "Error de conexión")
+                        : String(localized: "Error de actualización"),
+                    detail: deploymentStatus?.detail ?? String(localized: "La operación no se completó."),
+                    error: lastError,
+                    completed: false
+                )
+                AppNotifications.send(
+                    title: String(localized: "No se pudo actualizar MyDGX"),
+                    body: String(localized: "Revisa Preferencias para ver el diagnóstico de \(profile.alias).")
+                )
+            }
+        }
+    }
+
     func deployConnection(id: String) {
         guard !operationInProgress else { return }
         guard let profile = configuration.connections.first(where: { $0.id == id }) else {
@@ -1093,6 +1250,7 @@ final class AppModel: ObservableObject {
             do {
                 try await deploy(profile)
                 deploymentCompleted = true
+                recordBundledDeploy(for: profile)
                 if profile.id == configuration.activeConnectionID, profile.tunnel.enabled {
                     updateDeployment(
                         progress: 0.99,
@@ -1787,19 +1945,38 @@ final class AppModel: ObservableObject {
         return String(localized: "la versión \(SupportLayout.bundledSourceVersion) incluida en MyDGXTray")
     }
 
+    /// Remembers that this Spark already has the staged / bundled MyDGX stamp.
+    private func recordBundledDeploy(for profile: ConnectionProfile, stamp: String? = nil) {
+        guard Self.configuredSourcePath(profile).isEmpty else { return }
+        let resolved = (stamp?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? SupportLayout.stagedSourceStamp
+        let finalStamp = resolved.isEmpty ? SupportLayout.bundledSourceStamp : resolved
+        guard !finalStamp.isEmpty else { return }
+        var updated = configuration
+        guard let index = updated.connections.firstIndex(where: { $0.id == profile.id }) else { return }
+        guard updated.connections[index].deployment.lastDeployedBundleStamp != finalStamp else { return }
+        updated.connections[index].deployment.lastDeployedBundleStamp = finalStamp
+        guard (try? ConfigurationStore.save(updated)) != nil else { return }
+        configuration = updated
+    }
+
     private static func configuredSourcePath(_ profile: ConnectionProfile) -> String {
         let path = NSString(string: profile.deployment.sourcePath).expandingTildeInPath
         // Older builds stored the launch directory, which is "/" when opened from Finder.
         return path == "/" ? "" : path
     }
 
-    private func deploymentSource(_ profile: ConnectionProfile) throws -> String {
+    private func deploymentSource(_ profile: ConnectionProfile, preferStaged: Bool = false) throws -> String {
         let configured = Self.configuredSourcePath(profile)
         if !configured.isEmpty {
             guard SupportLayout.isDeploySource(configured) else {
                 throw RemoteActionError.invalidDeploySource
             }
             return configured
+        }
+        let staged = SupportLayout.stagedSourceStamp
+        if (preferStaged || !staged.isEmpty), SupportLayout.isDeploySource(SupportLayout.source.path) {
+            return SupportLayout.source.path
         }
         guard SupportLayout.bundledSource != nil else {
             throw RemoteActionError.invalidDeploySource
@@ -2876,6 +3053,38 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// ControlPersist masters often keep accepting on 127.0.0.1 while multiplexed
+    /// forwards are wedged (HF downloads saturating a rented WAN). Rebuild once.
+    @discardableResult
+    private func healStalledTunnelIfNeeded(_ profile: ConnectionProfile) async -> Bool {
+        guard profile.tunnel.enabled,
+              !operationInProgress,
+              Date() >= nextTunnelHealAt,
+              let healthURL = URL(
+                string: "http://127.0.0.1:\(profile.tunnel.localAPIPort)/api/health"
+              ) else {
+            return false
+        }
+        var masterAlive = tunnelRunning || managedTunnelRunning
+        if !masterAlive {
+            masterAlive = await controlMasterRunning(profile)
+        }
+        guard masterAlive else { return false }
+        if await endpointReachable(healthURL) {
+            return false
+        }
+        nextTunnelHealAt = Date().addingTimeInterval(20)
+        statusMessage = String(localized: "Túnel estancado · reconstruyendo…")
+        await discardStaleTunnel(profile)
+        do {
+            try await startTunnel(profile)
+            return await endpointReachable(healthURL)
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
     private func detectTunnel() async -> (available: Bool, managed: Bool) {
         let profile = configuration.activeConnection
         guard profile.tunnel.enabled else { return (false, false) }
@@ -3190,7 +3399,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func deploy(_ profile: ConnectionProfile) async throws {
+    private func deploy(
+        _ profile: ConnectionProfile,
+        preferStaged: Bool = false,
+        bundleStamp: String? = nil
+    ) async throws {
         guard !profile.ssh.host.isEmpty, !profile.ssh.user.isEmpty else {
             throw RemoteActionError.incompleteSSH
         }
@@ -3198,7 +3411,7 @@ final class AppModel: ObservableObject {
             throw RemoteActionError.tunnelFailed
         }
         try validateSSHCredentials(profile)
-        let source = try deploymentSource(profile)
+        let source = try deploymentSource(profile, preferStaged: preferStaged)
         try SupportLayout.install()
         let sshCommand = (["/usr/bin/ssh"] + sshBaseArguments(profile))
             .map(shellQuote)
@@ -3243,7 +3456,16 @@ final class AppModel: ObservableObject {
         let remoteDirectory = profile.deployment.remoteDirectory
         let openWebUIPublicURL = "http://127.0.0.1:\(profile.tunnel.localOpenWebUIPort)"
         let comfyUIPublicURL = "http://127.0.0.1:\(profile.tunnel.localComfyUIPort)"
-        let remoteCommand = "cd \(shellQuote(remoteDirectory)) && chmod +x scripts/deploy-from-tray.sh && MYDGX_LANGUAGE=\(AppLanguage.active.rawValue) MYDGX_OPENWEBUI_PUBLIC_URL=\(shellQuote(openWebUIPublicURL)) MYDGX_COMFYUI_PUBLIC_URL=\(shellQuote(comfyUIPublicURL)) ./scripts/deploy-from-tray.sh"
+        let bundleEnv: String = {
+            guard Self.configuredSourcePath(profile).isEmpty else { return "" }
+            let stamp = (bundleStamp?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? SupportLayout.stagedSourceStamp
+            let resolvedStamp = stamp.isEmpty ? SupportLayout.bundledSourceStamp : stamp
+            let version = SupportLayout.versionFromStamp(resolvedStamp)
+            guard !version.isEmpty else { return "" }
+            return " MYDGX_BUNDLE_VERSION=\(shellQuote(version)) MYDGX_BUNDLE_STAMP=\(shellQuote(resolvedStamp))"
+        }()
+        let remoteCommand = "cd \(shellQuote(remoteDirectory)) && chmod +x scripts/deploy-from-tray.sh && MYDGX_LANGUAGE=\(AppLanguage.active.rawValue) MYDGX_OPENWEBUI_PUBLIC_URL=\(shellQuote(openWebUIPublicURL)) MYDGX_COMFYUI_PUBLIC_URL=\(shellQuote(comfyUIPublicURL))\(bundleEnv) ./scripts/deploy-from-tray.sh"
         let sshStatus = try await runProcess(
             executable: "/usr/bin/ssh",
             arguments: sshBaseArguments(profile) + [remoteTarget(profile), remoteCommand],

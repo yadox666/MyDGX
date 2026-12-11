@@ -390,6 +390,15 @@ struct SettingsView: View {
                         || !model.canDeploy(profile.wrappedValue)
                         || profile.wrappedValue.ssh.host.isEmpty
                 )
+                if model.canUpdateSpark(for: profile.wrappedValue) {
+                    Button {
+                        confirmUpdateSpark(profile.wrappedValue)
+                    } label: {
+                        Label("Actualizar MyDGX…", systemImage: "arrow.down.app")
+                    }
+                    .disabled(model.operationInProgress || profile.wrappedValue.ssh.host.isEmpty)
+                    .help(String(localized: "Descarga la última release de GitHub, verifica SHA-256 y despliega en el Spark sin Terminal"))
+                }
                 Button {
                     confirmGitHubDeploy(profile.wrappedValue)
                 } label: {
@@ -599,6 +608,22 @@ struct SettingsView: View {
         model.deployConnection(id: profile.id)
     }
 
+    private func confirmUpdateSpark(_ profile: ConnectionProfile) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = String(localized: "¿Actualizar MyDGX en \(profile.alias)?")
+        alert.informativeText = String(localized: """
+        Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 \
+        y se desplegará en el Spark sin abrir Terminal. \
+        Se conservan .env, datos, modelos y credenciales.
+        """)
+        alert.addButton(withTitle: String(localized: "Actualizar MyDGX"))
+        alert.addButton(withTitle: String(localized: "Cancelar"))
+        guard alert.runModal() == .alertFirstButtonReturn, save() else { return }
+        show(String(localized: "Actualización de MyDGX iniciada; consulta el progreso en Despliegue."))
+        model.updateSpark(id: profile.id)
+    }
+
     private func confirmGitHubDeploy(_ profile: ConnectionProfile) {
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -637,8 +662,35 @@ struct UpdateRow: View {
             status
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if model.canUpdateSpark(for: model.configuration.activeConnection) {
+                HStack {
+                    Text("Descarga la última MyDGX de GitHub, verifica SHA-256 y actualiza el Spark.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Actualizar MyDGX…") { confirmUpdateSpark() }
+                        .disabled(model.operationInProgress)
+                }
+                .padding(.top, 2)
+            }
         }
         .onAppear { updater.checkIfStale() }
+    }
+
+    private func confirmUpdateSpark() {
+        let profile = model.configuration.activeConnection
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = String(localized: "¿Actualizar MyDGX en \(profile.alias)?")
+        alert.informativeText = String(localized: """
+        Se descargará la última release tray-v* de GitHub, se verificará el SHA-256 \
+        y se desplegará en el Spark sin abrir Terminal. \
+        Se conservan .env, datos, modelos y credenciales.
+        """)
+        alert.addButton(withTitle: String(localized: "Actualizar MyDGX"))
+        alert.addButton(withTitle: String(localized: "Cancelar"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        model.updateSpark(id: profile.id)
     }
 
     @ViewBuilder

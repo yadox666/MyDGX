@@ -515,6 +515,8 @@ BENCHMARK_PROTOCOL: dict[str, Any] = {
 }
 BENCHMARK_PROTOCOL_ID_V2 = "mydgx-text-generation-v2"
 BENCHMARK_SCORE_ALGORITHM_V2 = "spark-text-v3"
+# v4 keeps the same prompts. Throughput tok/s ignores early stops, and the summary publishes TPOT.
+BENCHMARK_SCORE_ALGORITHM_V3 = "spark-text-v4"
 BENCHMARK_PROTOCOL_V2: dict[str, Any] = {
     **BENCHMARK_PROTOCOL,
     "id": BENCHMARK_PROTOCOL_ID_V2,
@@ -532,7 +534,7 @@ BENCHMARK_PROTOCOL_V2: dict[str, Any] = {
 }
 # New text runs use v2 (prefill TTFT); v1 stays immutable in the published registry.
 ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID = BENCHMARK_PROTOCOL_ID_V2
-ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM = BENCHMARK_SCORE_ALGORITHM_V2
+ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM = BENCHMARK_SCORE_ALGORITHM_V3
 ASR_BENCHMARK_PROTOCOL_ID = "mydgx-asr-v1"
 ASR_BENCHMARK_SCORE_ALGORITHM = "asr-quality-v1"
 ASR_BENCHMARK_PROTOCOL: dict[str, Any] = {
@@ -1399,7 +1401,7 @@ BENCHMARK_PROTOCOLS = {
 }
 BENCHMARK_SCORE_ALGORITHMS = {
     BENCHMARK_PROTOCOL_ID: BENCHMARK_SCORE_ALGORITHM,
-    BENCHMARK_PROTOCOL_ID_V2: BENCHMARK_SCORE_ALGORITHM_V2,
+    BENCHMARK_PROTOCOL_ID_V2: BENCHMARK_SCORE_ALGORITHM_V3,
     ASR_BENCHMARK_PROTOCOL_ID: ASR_BENCHMARK_SCORE_ALGORITHM,
     IMAGE_BENCHMARK_LEGACY_PROTOCOL_ID: IMAGE_BENCHMARK_LEGACY_SCORE_ALGORITHM,
     IMAGE_BENCHMARK_PROTOCOL_ID: IMAGE_BENCHMARK_SCORE_ALGORITHM,
@@ -2281,6 +2283,10 @@ class Database:
             entity_id=safe_target,
             detail={"success": success, "detail": safe_detail},
         )
+        if success and action.startswith("profile."):
+            clearer = globals().get("invalidate_profiles_snapshot")
+            if callable(clearer):
+                clearer()
 
     def notify(
         self,
@@ -6559,12 +6565,62 @@ def resident_service_memory_mb(ollama_running: list[dict[str, Any]] | None = Non
     return resident
 
 
-async def resident_service_memory() -> dict[str, int]:
+# Short TTLs for dashboard paint paths: concurrent UI polls reuse recent snapshots.
+DASHBOARD_SNAPSHOT_TTL_SECONDS = 1.5
+PROFILES_SNAPSHOT_TTL_SECONDS = 2.0
+MEMORY_RUNTIME_TTL_SECONDS = 1.5
+_memory_runtime_lock = threading.Lock()
+_memory_runtime_cache: tuple[float, list[dict[str, Any]]] | None = None
+_overview_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+_profiles_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+_memory_breakdown_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+_gpu_activity_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+_resident_memory_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+
+
+def invalidate_profiles_snapshot() -> None:
+    _profiles_cache["at"] = 0.0
+    _profiles_cache["value"] = None
+
+
+async def _cached_async_snapshot(
+    holder: dict[str, Any],
+    ttl_seconds: float,
+    factory: Callable[[], Any],
+) -> Any:
+    """Reuse a recent async snapshot and coalesce in-flight builds."""
+    now = time.monotonic()
+    value = holder.get("value")
+    if value is not None and now - float(holder.get("at") or 0.0) < ttl_seconds:
+        return value
+    task = holder.get("task")
+    if isinstance(task, asyncio.Task) and not task.done():
+        return await task
+
+    async def _build() -> Any:
+        payload = await factory()
+        holder["at"] = time.monotonic()
+        holder["value"] = payload
+        return payload
+
+    task = asyncio.create_task(_build())
+    holder["task"] = task
     try:
-        running = (await ollama_payload("/api/ps", timeout=5)).get("models", [])
-    except HTTPException:
-        running = []
-    return await asyncio.to_thread(resident_service_memory_mb, running)
+        return await task
+    finally:
+        if holder.get("task") is task:
+            holder["task"] = None
+
+
+async def resident_service_memory() -> dict[str, int]:
+    async def _build() -> dict[str, int]:
+        try:
+            running = (await ollama_payload("/api/ps", timeout=5)).get("models", [])
+        except HTTPException:
+            running = []
+        return await asyncio.to_thread(resident_service_memory_mb, running)
+
+    return await _cached_async_snapshot(_resident_memory_cache, PROFILES_SNAPSHOT_TTL_SECONDS, _build)
 
 
 def resident_credit_key(signature: str) -> str:
@@ -9654,6 +9710,14 @@ async def collect_active_consumers() -> list[dict[str, Any]]:
 
 async def collect_gpu_activity() -> dict[str, list[dict[str, Any]]]:
     """Ahora = computing right now; Anteriores = recent compute / gateway use. Idle VRAM is omitted."""
+    return await _cached_async_snapshot(
+        _gpu_activity_cache,
+        DASHBOARD_SNAPSHOT_TTL_SECONDS,
+        _collect_gpu_activity_uncached,
+    )
+
+
+async def _collect_gpu_activity_uncached() -> dict[str, list[dict[str, Any]]]:
     gpu_by_pid, processes, gateway_models, in_flight, comfy_queue = await asyncio.gather(
         asyncio.to_thread(nvidia_process_metrics),
         asyncio.to_thread(memory_runtime_processes),
@@ -9797,6 +9861,10 @@ async def collect_gpu_activity() -> dict[str, list[dict[str, Any]]]:
 
 @app.get("/api/overview", dependencies=secure)
 async def overview() -> dict[str, Any]:
+    return await _cached_async_snapshot(_overview_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build_overview)
+
+
+async def _build_overview() -> dict[str, Any]:
     sample = await asyncio.to_thread(collect_metrics)
     ollama_ok, openwebui_ok, comfyui_ok, dgx_ok, memory, gpu_activity = await asyncio.gather(
         service_probe(settings.ollama_url, "/api/tags"),
@@ -9862,10 +9930,13 @@ def profile_model_labels(profile: dict[str, Any]) -> list[str]:
 
 
 async def safe_memory_breakdown() -> dict[str, Any]:
-    try:
-        return await memory_breakdown()
-    except Exception:
-        return {}
+    async def _build() -> dict[str, Any]:
+        try:
+            return await memory_breakdown()
+        except Exception:
+            return {}
+
+    return await _cached_async_snapshot(_memory_breakdown_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build)
 
 
 @app.get("/api/metrics/history", dependencies=secure)
@@ -10753,6 +10824,7 @@ def local_hf_models() -> list[dict[str, Any]]:
             "shard_count": len(details["shards"]),
             "partial_downloads": len(details["partials"]),
             "incomplete_shards": sum(1 for item in details["shards"] if not item["complete"]),
+            "has_mmproj": any("mmproj" in name for name in filenames),
             "health": local_hf_health(repo_id, files, health_marks) or next(
                 (file_health_marks[Path(str(file["name"])).name.casefold()] for file in files
                  if Path(str(file["name"])).name.casefold() in file_health_marks),
@@ -11201,6 +11273,22 @@ def runtime_memory_entry(
 
 
 def memory_runtime_processes() -> list[dict[str, Any]]:
+    global _memory_runtime_cache
+    now = time.monotonic()
+    cached = _memory_runtime_cache
+    if cached is not None and now - cached[0] < MEMORY_RUNTIME_TTL_SECONDS:
+        return cached[1]
+    with _memory_runtime_lock:
+        now = time.monotonic()
+        cached = _memory_runtime_cache
+        if cached is not None and now - cached[0] < MEMORY_RUNTIME_TTL_SECONDS:
+            return cached[1]
+        result = _memory_runtime_processes_uncached()
+        _memory_runtime_cache = (now, result)
+        return result
+
+
+def _memory_runtime_processes_uncached() -> list[dict[str, Any]]:
     matched: dict[int, tuple[str, str, list[str]]] = {}
     try:
         listed = list(psutil.process_iter(["pid", "cmdline"]))
@@ -12388,17 +12476,25 @@ def hf_model_formats(siblings: list[Any]) -> list[str]:
     return sorted(formats)
 
 
+def hf_mmproj_preference(filename: str) -> int:
+    """Lower is better. BF16 is the projector llama.cpp should load when a repo publishes more than one."""
+    folded = filename.casefold()
+    if "bf16" in folded:
+        return 0
+    if "f16" in folded or "fp16" in folded:
+        return 1
+    if "q8" in folded:
+        return 2
+    return 3
+
+
 def hf_mmproj_files(siblings: list[Any]) -> list[dict[str, Any]]:
     files = []
     for sibling in siblings:
         filename = str(getattr(sibling, "rfilename", "") or "")
         if filename.lower().endswith(".gguf") and "mmproj" in filename.casefold():
             files.append({"name": filename, "size": integer_value(getattr(sibling, "size", None)) or 0})
-    return sorted(files, key=lambda item: (
-        "f16" not in item["name"].casefold(),
-        "q8" not in item["name"].casefold(),
-        item["size"] or sys.maxsize,
-    ))
+    return sorted(files, key=lambda item: (hf_mmproj_preference(item["name"]), item["size"] or sys.maxsize))
 
 
 def hf_recommended_engines(tasks: list[str], formats: list[str]) -> list[str]:
@@ -14770,13 +14866,10 @@ def hf_spark_recommendation(
     selected = None if runtime == "external" else (fitting[0] if fitting else (groups[0] if groups else None))
     architecture = hf_architecture_profile(info, selected["resident_size"] if selected else 0)
     drafter = hf_named_drafter(siblings) if selected else None
-    mmproj_files_all = mmproj_files
     drafter_keeps_vision = bool(drafter and drafter["spec_type"] in SPEC_TYPES_WITH_MMPROJ)
     prefer_drafter = bool(drafter and (task != "vision" or drafter_keeps_vision))
     vision_dropped = prefer_drafter and not drafter_keeps_vision
     if prefer_drafter:
-        if vision_dropped:
-            mmproj_files = []
         label = SPEC_LABELS[drafter["spec_type"]]
         architecture["speculative_methods"] = [label, *(item for item in architecture["speculative_methods"] if item != label)]
         architecture["speculative_memory_mb"] = max(1536, math.ceil(drafter["size"] / (1024 * 1024) * 1.25))
@@ -15019,9 +15112,9 @@ def hf_spark_recommendation(
     if drafter and prefer_drafter:
         recommended_files.extend(drafter["files"])
         reasons.append(f"Drafter {drafter['spec_type']} incluido: {Path(drafter['files'][0]).name}")
-        if vision_dropped and mmproj_files_all:
+        if vision_dropped and mmproj:
             reasons.append(
-                f"Visión opcional: {mmproj_files_all[0]['name']} (llama.cpp solo combina el mmproj con la especulativa MTP)"
+                f"Proyector visual incluido: {Path(mmproj['name']).name}. llama.cpp lo usa con MTP; este drafter queda para texto"
             )
     return {
         "id": repo_id,
@@ -15048,7 +15141,7 @@ def hf_spark_recommendation(
         "recommended_files": recommended_files,
         "recommended_mmproj_file": mmproj["name"] if mmproj else None,
         "recommended_draft_file": drafter["files"][0] if drafter and prefer_drafter else None,
-        "optional_mmproj_file": mmproj_files_all[0]["name"] if vision_dropped and mmproj_files_all else None,
+        "optional_mmproj_file": None,
         "recommended_context": target_context,
         "recommended_slots": slots,
         "architecture": architecture["architecture"],
@@ -17354,11 +17447,20 @@ async def start_hf_files_download(
 
 
 def hf_resume_plan(repo_id: str) -> dict[str, Any]:
-    """Files a cut download still needs. A stored list wins; otherwise the quant MyDGX would recommend."""
-    if saved := latest_hf_download_resume(repo_id):
+    """Files a cut download still needs. A stored list wins; a missing mmproj is added when the repo has one."""
+    saved = latest_hf_download_resume(repo_id)
+    if saved and not saved.get("files"):
+        return saved
+    if saved and any("mmproj" in str(name).casefold() for name in saved.get("files") or []):
         return saved
     info = HfApi(token=huggingface_token()).model_info(repo_id, revision="main", files_metadata=True)
     revision = str(getattr(info, "sha", None) or "main")
+    if saved:
+        files = [str(name) for name in saved.get("files") or []]
+        mmproj = hf_mmproj_files(list(getattr(info, "siblings", None) or []))
+        if mmproj and not any("mmproj" in name.casefold() for name in files):
+            files.append(mmproj[0]["name"])
+        return {**saved, "revision": str(saved.get("revision") or revision), "files": files}
     recommended = hf_spark_recommendation(info, "any", "any")["recommended_files"]
     if recommended:
         return {"repo_id": repo_id, "revision": revision, "files": list(recommended)}
@@ -18980,6 +19082,10 @@ def retire_recipe_profiles(recipe_ids: set[str]) -> list[str]:
 
 @app.get("/api/profiles", dependencies=secure)
 async def profiles() -> dict[str, Any]:
+    return await _cached_async_snapshot(_profiles_cache, PROFILES_SNAPSHOT_TTL_SECONDS, _build_profiles)
+
+
+async def _build_profiles() -> dict[str, Any]:
     profile_rows = db.rows(
         "SELECT * FROM profiles ORDER BY favorite DESC, active DESC, name COLLATE NOCASE"
     )
@@ -21460,15 +21566,7 @@ def ideogram_edit_instruction_caption(prompt: str) -> str:
         "instruction_caption": {
             "high_level_instruction": text,
             "content_change_instructions": [{"type": "edit", "desc": text}],
-            "content_that_stay_the_same": [
-                {
-                    "type": "subject",
-                    "desc": (
-                        "Keep people, faces, clothing, pose, camera framing, and background unchanged "
-                        "unless the edit request requires otherwise."
-                    ),
-                }
-            ],
+            "content_that_stay_the_same": [],
             "style_change_instructions": [],
             "style_that_stay_the_same": [],
         }
@@ -23944,6 +24042,106 @@ def semantic_benchmark_summary(
     }
 
 
+def sample_native_metrics(sample: dict[str, Any]) -> dict[str, Any]:
+    native = sample.get("native_metrics")
+    if isinstance(native, dict):
+        return native
+    raw = sample.get("native_metrics_json") or "{}"
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def sample_stopped_early(sample: dict[str, Any]) -> bool:
+    return bool(sample_native_metrics(sample).get("early_stop"))
+
+
+def sample_counts_for_decode_rate(sample: dict[str, Any], *, full_throughput_only: bool) -> bool:
+    """Decode tok/s and TPOT share one sample set.
+
+    Prefill is a TTFT probe. On spark-text-v4 the sustained case only counts
+    samples that filled the token budget; interactive and code may stop early.
+    """
+    if sample.get("phase") not in (None, "measured"):
+        return False
+    if not sample.get("valid"):
+        return False
+    if sample.get("case_id") == "prefill":
+        return False
+    if sample.get("output_tps") is None:
+        return False
+    if full_throughput_only and sample.get("case_id") == "throughput" and sample_stopped_early(sample):
+        return False
+    return True
+
+
+def tpot_ms_values(samples: list[dict[str, Any]]) -> list[float]:
+    values: list[float] = []
+    for sample in samples:
+        try:
+            tokens_per_second = float(sample["output_tps"])
+        except (TypeError, ValueError):
+            continue
+        if tokens_per_second > 0:
+            values.append(1000.0 / tokens_per_second)
+    return values
+
+
+def tpot_block(values: list[float]) -> dict[str, float] | None:
+    if not values:
+        return None
+    mean = benchmark_mean(values)
+    p50 = benchmark_percentile(values, 0.5)
+    if mean is None or p50 is None:
+        return None
+    return {"mean": round(mean, 2), "p50": round(p50, 2)}
+
+
+def attach_measured_tpot(summary: dict[str, Any], samples: list[dict[str, Any]]) -> None:
+    """Fill TPOT on a stored summary from samples already measured. Does not rescore."""
+    if "time_per_output_token_ms" in summary or "output_tokens_per_second" not in summary:
+        return
+    full_throughput_only = summary.get("score_algorithm") == BENCHMARK_SCORE_ALGORITHM_V3
+    rated = [
+        sample for sample in samples
+        if sample_counts_for_decode_rate(sample, full_throughput_only=full_throughput_only)
+    ]
+    block = tpot_block(tpot_ms_values(rated))
+    if block:
+        summary["time_per_output_token_ms"] = block
+
+
+def attach_tpot_to_runs(runs: list[dict[str, Any]]) -> None:
+    pending = [
+        run for run in runs
+        if isinstance(run.get("summary"), dict)
+        and "time_per_output_token_ms" not in run["summary"]
+        and "output_tokens_per_second" in run["summary"]
+        and run.get("protocol_id") in {BENCHMARK_PROTOCOL_ID, BENCHMARK_PROTOCOL_ID_V2}
+        and run.get("id")
+    ]
+    if not pending:
+        return
+    placeholders = ",".join("?" for _ in pending)
+    samples = db.rows(
+        f"""
+        SELECT run_id, case_id, phase, output_tps, valid, native_metrics_json
+        FROM benchmark_samples
+        WHERE phase='measured' AND valid=1 AND run_id IN ({placeholders})
+        """,
+        tuple(str(run["id"]) for run in pending),
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for sample in samples:
+        grouped.setdefault(str(sample["run_id"]), []).append(sample)
+    for run in pending:
+        attach_measured_tpot(run["summary"], grouped.get(str(run["id"]), []))
+
+
 def benchmark_summary(run_id: str) -> dict[str, Any]:
     samples = db.rows(
         """
@@ -23978,19 +24176,29 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
             RERANKING_BENCHMARK_PROTOCOL_ID,
         }:
             return semantic_benchmark_summary(samples, protocol_rows[0]["protocol_id"])
+    protocol_id = (
+        protocol_rows[0]["protocol_id"] if protocol_rows else ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID
+    )
+    # spark-text-v4: a short answer in the sustained case is not a 192-token decode.
+    full_throughput_only = (
+        BENCHMARK_SCORE_ALGORITHMS.get(protocol_id) == BENCHMARK_SCORE_ALGORITHM_V3
+    )
     valid = [sample for sample in samples if sample["valid"]]
-    # Prefill is a cold-TTFT probe with a tiny decode budget; keep it out of tok/s.
-    decode_valid = [sample for sample in valid if sample["case_id"] != "prefill"]
+    rated = [
+        sample for sample in valid
+        if sample_counts_for_decode_rate(sample, full_throughput_only=full_throughput_only)
+    ]
     ttft_values = [float(sample["ttft_ms"]) for sample in valid if sample["ttft_ms"] is not None]
     prefill_ttft_values = [
         float(sample["ttft_ms"])
         for sample in valid
         if sample["case_id"] == "prefill" and sample["ttft_ms"] is not None
     ]
-    tps_values = [float(sample["output_tps"]) for sample in decode_valid if sample["output_tps"] is not None]
+    tps_values = [float(sample["output_tps"]) for sample in rated]
+    tpot_values = tpot_ms_values(rated)
     chars_values = [
         float(sample["chars_per_second"])
-        for sample in decode_valid
+        for sample in rated
         if sample["chars_per_second"] is not None
     ]
     total_values = [float(sample["total_ms"]) for sample in valid]
@@ -24000,25 +24208,38 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
     for case_id in dict.fromkeys(sample["case_id"] for sample in samples):
         case_samples = [sample for sample in samples if sample["case_id"] == case_id]
         case_valid = [sample for sample in case_samples if sample["valid"]]
-        case_tps = [float(item["output_tps"]) for item in case_valid if item["output_tps"] is not None]
+        case_rated = [
+            item for item in case_valid
+            if sample_counts_for_decode_rate(item, full_throughput_only=full_throughput_only)
+        ]
+        case_tps = [float(item["output_tps"]) for item in case_rated]
         case_ttft = [float(item["ttft_ms"]) for item in case_valid if item["ttft_ms"] is not None]
         case_mean = benchmark_mean(case_tps) if case_id != "prefill" else None
+        case_tpot = tpot_block(tpot_ms_values(case_rated)) if case_id != "prefill" else None
         case_cv = None
         if case_id != "prefill" and case_mean and len(case_tps) > 1:
             variance = sum((value - case_mean) ** 2 for value in case_tps) / len(case_tps)
             case_cv = math.sqrt(variance) / case_mean
             case_variations.append(case_cv)
-        cases[case_id] = {
+        case_summary: dict[str, Any] = {
             "samples": len(case_samples),
             "valid_samples": len(case_valid),
             "ttft_ms_p50": round(benchmark_percentile(case_ttft, 0.5), 2) if case_ttft else None,
             "output_tokens_per_second_mean": round(case_mean, 2) if case_mean is not None else None,
+            "time_per_output_token_ms_mean": case_tpot["mean"] if case_tpot else None,
             "coefficient_of_variation": round(case_cv, 4) if case_cv is not None else None,
-            "early_stops": sum(
-                1 for item in case_valid
-                if json.loads(item.get("native_metrics_json") or "{}").get("early_stop")
-            ),
+            "early_stops": sum(1 for item in case_valid if sample_stopped_early(item)),
         }
+        if case_id == "throughput" and full_throughput_only:
+            case_summary["budget_samples"] = sum(
+                1 for item in case_valid if not sample_stopped_early(item)
+            )
+        cases[case_id] = case_summary
+    throughput_gap = bool(
+        full_throughput_only
+        and any(sample["case_id"] == "throughput" for sample in valid)
+        and cases.get("throughput", {}).get("budget_samples") == 0
+    )
     tps_cv = benchmark_mean(case_variations)
     reliability = len(valid) / max(1, len(samples)) * 100
     # Prefer cold prefill TTFT for latency when the case ran; fall back to all-sample p50.
@@ -24095,6 +24316,7 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
             "p50": round(benchmark_percentile(tps_values, 0.5), 2) if tps_values else None,
             "coefficient_of_variation": round(tps_cv, 4) if tps_cv is not None else None,
         },
+        "time_per_output_token_ms": tpot_block(tpot_values),
         "characters_per_second": {
             "mean": round(benchmark_mean(chars_values), 2) if chars_values else None,
         },
@@ -24115,12 +24337,14 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
         } if drafted else None,
         "cases": cases,
         "score": round(score, 1),
-        "score_provisional": stability_score is None,
+        "score_provisional": stability_score is None or throughput_gap,
         "score_dimensions": {
             key: round(value, 1) if value is not None else None
             for key, value in dimensions.items()
         },
-        "score_algorithm": ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM,
+        "score_algorithm": BENCHMARK_SCORE_ALGORITHMS.get(
+            protocol_id, ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM,
+        ),
     }
 
 
@@ -30399,6 +30623,7 @@ def benchmark_run_rows(limit: int) -> list[dict[str, Any]]:
             model_infos[run["model_id"]] = benchmark_model_info(run, metadata if isinstance(metadata, dict) else {})
         run.pop("card_text", None)
         run["model_info"] = model_infos[run["model_id"]]
+    attach_tpot_to_runs(runs)
     return runs
 
 
@@ -30714,6 +30939,11 @@ async def benchmark_run(run_id: str) -> dict[str, Any]:
     for sample in samples:
         sample["native_metrics"] = json.loads(sample.pop("native_metrics_json") or "{}")
     result["samples"] = samples
+    if (
+        isinstance(result.get("summary"), dict)
+        and result.get("protocol_id") in {BENCHMARK_PROTOCOL_ID, BENCHMARK_PROTOCOL_ID_V2}
+    ):
+        attach_measured_tpot(result["summary"], samples)
     result["telemetry"] = db.rows(
         "SELECT * FROM benchmark_telemetry WHERE run_id=? ORDER BY id",
         (run_id,),
@@ -30792,6 +31022,15 @@ def report_cell(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value if value is not None else "—")).replace("|", "\\|")[:120]
 
 
+def report_text_row(runs: dict[str, Any]) -> dict[str, Any] | None:
+    """Latest text run, preferring the active protocol over the immutable v1 history."""
+    for protocol_id in (ACTIVE_TEXT_BENCHMARK_PROTOCOL_ID, BENCHMARK_PROTOCOL_ID):
+        row = runs.get(protocol_id)
+        if row:
+            return row
+    return None
+
+
 def report_score(summary: dict[str, Any] | None, key: str = "score") -> str:
     if not summary or summary.get(key) is None:
         return "—"
@@ -30826,7 +31065,9 @@ def benchmark_report_rows() -> list[dict[str, Any]]:
         row["hardware"] = json.loads(row.pop("hardware_json") or "{}")
         row["model_info"] = benchmark_model_info(row, metadata if isinstance(metadata, dict) else {})
         latest[key] = row
-    return list(latest.values())
+    rows_out = list(latest.values())
+    attach_tpot_to_runs(rows_out)
+    return rows_out
 
 
 def build_benchmark_report(language: str = DEFAULT_LANGUAGE) -> str:
@@ -30871,25 +31112,28 @@ def build_benchmark_report(language: str = DEFAULT_LANGUAGE) -> str:
             report_cell(item["name"]),
             report_cell(item["engine"]),
             report_cell(item["quantization"]),
-            report_score((runs.get(BENCHMARK_PROTOCOL_ID) or {}).get("summary")),
+            report_score((report_text_row(runs) or {}).get("summary")),
             report_score((runs.get(TOOL_CALLING_BENCHMARK_PROTOCOL_ID) or {}).get("summary")),
             report_score((runs.get(CYBER_BENCHMARK_PROTOCOL_ID) or {}).get("summary")),
         )) + " |")
     lines += ["", t("* Puntuación provisional: faltan muestras o casos válidos.")]
 
-    text_rows = [item for item in ordered if BENCHMARK_PROTOCOL_ID in item["runs"]]
+    text_rows = [item for item in ordered if report_text_row(item["runs"])]
     if text_rows:
         lines += [
-            "", f"## {t('Rendimiento de texto')} ({BENCHMARK_PROTOCOL_ID})", "",
-            "| " + " | ".join((t("Modelo"), "Score", t("tok/s medio"), "TTFT p50 (ms)", t("Fiabilidad"))) + " |",
-            "|---|---:|---:|---:|---:|",
+            "", f"## {t('Rendimiento de texto')}", "",
+            "| " + " | ".join((
+                t("Modelo"), "Score", t("tok/s medio"), t("TPOT medio (ms)"), "TTFT p50 (ms)", t("Fiabilidad"),
+            )) + " |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
         for item in text_rows:
-            summary = item["runs"][BENCHMARK_PROTOCOL_ID]["summary"]
+            summary = report_text_row(item["runs"])["summary"]
             lines.append("| " + " | ".join((
                 report_cell(item["name"]),
                 report_score(summary),
                 report_cell((summary.get("output_tokens_per_second") or {}).get("mean")),
+                report_cell((summary.get("time_per_output_token_ms") or {}).get("mean")),
                 report_cell((summary.get("ttft_ms") or {}).get("p50")),
                 report_cell(f"{summary.get('reliability_percent', 0):.0f} %"),
             )) + " |")
@@ -32780,19 +33024,22 @@ async def call_assistant_model(
     messages: list[dict[str, Any]],
     *,
     tools_enabled: bool = True,
+    max_tokens: int | None = None,
+    disable_thinking: bool = False,
 ) -> tuple[dict[str, Any], str]:
     model = assistant_profile_model(candidate) if candidate.startswith("profile:") else None
     if candidate.startswith("profile:") and not model:
         raise HTTPException(status_code=404, detail="Modelo de asistente no encontrado")
     if model and model.get("task", "chat") not in {"chat", "vision"}:
         raise HTTPException(status_code=400, detail="El modelo configurado no admite chat")
+    reply_limit = int(max_tokens or CHAT_MAX_REPLY_TOKENS)
     if not model or model["engine"] == "ollama":
         model_name = model["model_ref"] if model else candidate
         ollama_request: dict[str, Any] = {
             "model": model_name,
             "messages": assistant_provider_messages(messages, "ollama"),
             "stream": False,
-            "options": {"temperature": 0.2, "num_predict": CHAT_MAX_REPLY_TOKENS},
+            "options": {"temperature": 0.2, "num_predict": reply_limit},
         }
         if tools_enabled:
             ollama_request["tools"] = assistant_tools_for_messages(messages)
@@ -32815,9 +33062,11 @@ async def call_assistant_model(
         "model": model.get("model_alias") or model["model_ref"],
         "messages": assistant_provider_messages(messages, "openai"),
         "temperature": 0.2,
-        "max_tokens": CHAT_MAX_REPLY_TOKENS,
+        "max_tokens": reply_limit,
         "stream": False,
     }
+    if disable_thinking:
+        request_payload["chat_template_kwargs"] = {"enable_thinking": False}
     if tools_enabled:
         request_payload["tools"] = assistant_tools_for_messages(messages)
         request_payload["tool_choice"] = "auto"

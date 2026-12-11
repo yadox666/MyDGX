@@ -153,6 +153,7 @@ def catalog_entry(run: dict[str, Any]) -> dict[str, Any]:
     }
     for key, fields in {
         "output_tokens_per_second": ("mean", "p50"),
+        "time_per_output_token_ms": ("mean", "p50"),
         "ttft_ms": ("p50", "p95"),
         "total_ms": ("mean", "p50", "p95"),
         "real_time_factor": ("mean",),

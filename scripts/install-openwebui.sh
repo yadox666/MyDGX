@@ -136,7 +136,7 @@ DOCUMENT_DEFAULTS_VERSION = "1"
 # Bump when the audio defaults below change.
 AUDIO_DEFAULTS_VERSION = "1"
 # Bump when the managed Enhance prompt Filter changes.
-PROMPTER_FILTER_VERSION = "7"
+PROMPTER_FILTER_VERSION = "9"
 PROMPTER_FILTER_ID = "mydgx-prompter"
 # Fixed gateway aliases for the resident Whisper and TTS services (AUDIO_STT_ALIAS / AUDIO_TTS_ALIAS in backend/gateway.py).
 STT_MODEL = "mydgx-stt"

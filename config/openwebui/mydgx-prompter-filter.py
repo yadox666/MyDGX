@@ -1,7 +1,7 @@
 """
 title: MyDGX Enhance prompt
 author: MyDGX
-version: 1.6.0
+version: 1.8.0
 description: Rewrites multimedia prompts via the MyDGX gateway /v1/prompter endpoint.
 """
 
@@ -25,7 +25,7 @@ class Filter:
         enabled: bool = Field(default=True, description="Enhance prompts for multimedia models")
         target: str = Field(
             default="auto",
-            description="auto | image | video | audio | edit",
+            description="auto | image | video | i2v | audio | edit",
         )
         preserve_identity: bool = Field(
             default=True,
@@ -67,6 +67,26 @@ class Filter:
             "minimax",
         )
         return any(item in hint for item in needles)
+
+    @staticmethod
+    def _is_speech_io(model: str) -> bool:
+        """TTS/STT read the user text aloud; do not rewrite it into a voice brief."""
+        hint = (model or "").casefold()
+        speech = (
+            "mydgx-tts",
+            "mydgx-stt",
+            "qwen3-tts",
+            "f5-tts",
+            "chatterbox",
+            "omnivoice",
+            "/v1/audio/speech",
+            "/v1/audio/transcriptions",
+        )
+        if any(item in hint for item in speech):
+            return True
+        if "whisper" in hint and "comfyui" not in hint:
+            return True
+        return hint.endswith("-tts") or hint.endswith("-stt")
 
     @staticmethod
     def _instruction_text(text: str) -> str:
@@ -221,7 +241,7 @@ class Filter:
             return body
 
         model = str(body.get("model") or "")
-        if not self._is_multimedia(model):
+        if self._is_speech_io(model) or not self._is_multimedia(model):
             return body
 
         raw_prompt = ""
@@ -246,9 +266,9 @@ class Filter:
             return body
 
         has_image = bool(user_message and self._message_has_image(user_message, raw_prompt))
+        # auto stays auto. The gateway decides edit versus image-to-video from the
+        # loaded ComfyUI model. Forcing edit here rewrote video reference frames.
         target = self.valves.target or "auto"
-        if target in {"", "auto"} and has_image:
-            target = "edit"
 
         await self._emit(__event_emitter__, "Enhancing prompt…", done=False)
 

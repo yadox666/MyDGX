@@ -1,42 +1,58 @@
-"""Prompt enhancer for image / video / audio models via the strongest loaded chat LLM."""
+"""Prompt enhancer for image, video, image-to-video, audio and edit models.
+
+The rewriter is chosen only from models already in memory. A specialist wins
+when it is loaded. Otherwise the largest loaded chat model is used. The
+assistant llama is last, and only when nothing else is loaded.
+
+- Image: PromptEnhancer-32B, then PromptEnhancer-7B, then Qwen3.6-27B, then Qwen3.5-9B.
+- Image edit: PromptEnhancer-Img2img, then Qwen3.5-9B.
+- Video and image-to-video: Qwen3.5-9B, then Qwen3.6-27B.
+  PromptEnhancer is an image rewriter and is not used for motion prompts.
+- Qwen3.5-9B (Apache-2.0, about 6 GB at Q4) is the resident writer. It fits
+  beside LTX or MiniMax on a 128 GB DGX Spark. PromptEnhancer-32B (Apache-2.0,
+  about 20 GB at Q4) is used for stills only when that model is actually loaded.
+
+PromptEnhancer checkpoints emit a plain rewrite. Qwen writers emit JSON.
+"""
 
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import HTTPException
 
 from backend.main import (
-    assistant_model_candidates,
     assistant_parameter_size_b,
     assistant_profile_model,
     call_assistant_model,
+    comfyui_model_catalog,
     gateway_model_full_name,
     running_profile_models,
     running_profiles,
+    selected_comfyui_model_choice,
     settings,
 )
 
-PROMPTER_TARGETS = frozenset({"image", "video", "audio", "edit"})
+PROMPTER_TARGETS = frozenset({"image", "video", "i2v", "audio", "edit"})
 PROMPTER_MAX_INPUT_CHARS = 8000
+PROMPTER_MAX_REPLY_TOKENS = 400
+_IDENTITY_HINT = re.compile(
+    r"(?i)\b(?:person|people|face|faces|portrait|selfie|character|identity|"
+    r"woman|man|girl|boy|child|kid|him|her|them|his|hers|their|"
+    r"same\s+person|who\s+is)\b",
+)
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK = re.compile(r"<(?:think|redacted_thinking)>.*?</(?:think|redacted_thinking)>", re.DOTALL | re.IGNORECASE)
+_VIDEO_HINTS = ("video", "wan", "ltx", "minimax", "hunyuanvideo")
+_ALIAS_KIND = (("comfyui-video", "video"), ("comfyui-image", "image"))
 
 PROMPTER_SYSTEM = {
-    "image": (
-        "You write English prompts for text-to-image models (Flux, Ideogram, SD, etc.). "
-        "Keep subject identity when asked. Be concrete about scene, lighting, composition, and style. "
-        "Do not invent brand logos or readable UI text unless the user asked for text in the image."
-    ),
-    "video": (
-        "You write English prompts for text-to-video / image-to-video models. "
-        "Describe subject, motion, camera, pacing, and atmosphere. Keep identity when asked. "
-        "Avoid shot lists longer than needed; prefer one coherent cinematic sentence block."
-    ),
     "audio": (
-        "You write English prompts for speech / sound generation. "
-        "Describe voice, tone, pacing, language, and ambience clearly. Keep the user's intent."
+        "You write English prompts for speech and sound generation. "
+        "Describe voice, tone, pacing, language, and ambience. Keep the user's intent."
     ),
     "edit": (
         "You write English edit prompts for reference-image editors (Ideogram edit, img2img, inpaint). "
@@ -52,21 +68,294 @@ PROMPTER_SYSTEM = {
     ),
 }
 
+_INTENT = (
+    "Preserve the user's intent. Do not add subjects, readable text, logos, brands, "
+    "or a visual style the user did not ask for. Keep the user's concrete nouns. "
+    "One coherent block, not a shot list and not a comma-separated tag list. "
+    "No weight syntax such as (word:1.2)."
+)
 
-def infer_prompter_target(model: str = "", explicit: str = "") -> str:
+
+@dataclass(frozen=True)
+class Dialect:
+    id: str
+    needles: tuple[str, ...]
+    contract: str
+    uses_negative: bool = False
+    audio: bool = False
+    words: int = 100
+    prefix: str = ""
+
+
+@dataclass(frozen=True)
+class PromptWriter:
+    id: str
+    patterns: tuple[str, ...]
+    output: str
+    ranks: tuple[tuple[str, int], ...]
+    repo: str
+    fit: str
+
+    def rank_for(self, target: str) -> int | None:
+        return dict(self.ranks).get(target)
+
+
+# Order is not priority. best_writer() uses rank_for(); a lower rank wins.
+# Patterns are matched after casefold and after "_" and ":" become "-".
+PROMPTER_WRITERS: tuple[PromptWriter, ...] = (
+    PromptWriter(
+        id="promptenhancer-32b",
+        patterns=("promptenhancer-32b",),
+        output="plain",
+        ranks=(("image", 10), ("edit", 40)),
+        repo="PromptEnhancer/PromptEnhancer-32B",
+        fit="Apache-2.0 image rewriter, about 20 GB at Q4. Use for stills when it is loaded. Too heavy to keep beside MiniMax.",
+    ),
+    PromptWriter(
+        id="promptenhancer-7b",
+        patterns=("promptenhancer-7b", "hunyuanimage-2.1"),
+        output="plain",
+        ranks=(("image", 20),),
+        repo="tencent/HunyuanImage-2.1",
+        fit="Hunyuan image rewriter (community license on the 7B checkpoint). The weights live under the reprompt folder.",
+    ),
+    PromptWriter(
+        id="promptenhancer-img2img",
+        patterns=("promptenhancer-img2img", "img2img-edit"),
+        output="plain",
+        ranks=(("edit", 10),),
+        repo="PromptEnhancer/PromptEnhancer-Img2img-Edit",
+        fit="Edit specialist from the PromptEnhancer release. Preferred when the target is an image edit and this checkpoint is loaded.",
+    ),
+    PromptWriter(
+        id="qwen3.6-27b",
+        patterns=("qwen3.6-27b",),
+        output="json",
+        ranks=(("image", 30), ("edit", 30), ("video", 20), ("i2v", 20), ("audio", 20)),
+        repo="",
+        fit="Heavier multimodal art director. Used when Qwen3.5-9B is not loaded.",
+    ),
+    PromptWriter(
+        id="qwen3.5-9b",
+        patterns=("qwen3.5-9b",),
+        output="json",
+        ranks=(("image", 40), ("edit", 20), ("video", 10), ("i2v", 10), ("audio", 10)),
+        repo="unsloth/Qwen3.5-9B-GGUF",
+        fit="Apache-2.0 resident writer, about 6 GB at Q4. Default for video and image-to-video, and the image fallback.",
+    ),
+)
+
+GENERAL_WRITER = PromptWriter(
+    id="general",
+    patterns=(),
+    output="json",
+    ranks=(),
+    repo="",
+    fit="Largest loaded chat model when no prompt writer is in memory. The assistant llama is only used when nothing is loaded.",
+)
+
+_DIALECTS: tuple[Dialect, ...] = (
+    Dialect(
+        "ref2va",
+        ("ref2va", "minimax-h3-10eros-ref2va"),
+        "Prompt for MiniMax reference-to-video. The first reference image is the person and clothing. "
+        "The second is the place. Describe the action, one camera move, and the stereo sound. "
+        "Do not restate the person or the place the references already show.",
+        audio=True,
+        words=90,
+    ),
+    Dialect(
+        "wan",
+        ("wan2", "wan-2", "wan 2"),
+        "Prompt for Wan. One continuous shot of a few seconds, no cuts and no audio. "
+        "For text-to-video, describe the whole scene: subject, action, place, lighting, and one camera move.",
+        words=80,
+    ),
+    Dialect(
+        "ltx",
+        ("ltx-2", "ltx2", "ltx-video", "ltxv"),
+        "Prompt for LTX. One continuous shot of about five seconds, no cuts, with the sound of the scene. "
+        "Describe subject, action, place, lighting, one camera move, and what should be heard.",
+        audio=True,
+        words=110,
+    ),
+    Dialect(
+        "minimax",
+        ("minimax-h3", "minimax_h3", "minimaxh3", "minimax"),
+        "Prompt for MiniMax. One shot of about five seconds with stereo sound and no cuts. "
+        "Describe the scene, the action, one camera move, and the sound.",
+        audio=True,
+        words=110,
+    ),
+    Dialect(
+        "ideogram",
+        ("ideogram",),
+        "Short English prompt for Ideogram text-to-image. Do not expand or embellish; "
+        "the recipe runs Magic Prompt on this text next. "
+        "If the user wants words in the image, copy them once, exactly, inside double quotes. "
+        "Clarify only ambiguous nouns in one short sentence.",
+        words=55,
+    ),
+    Dialect(
+        "qwen-image",
+        ("qwen-image", "qwenimage"),
+        "Natural-language prompt for Qwen-Image. A short headline is allowed only when the user asked for text, "
+        "and that wording must be copied in double quotes. If the user opens with a style trigger, keep it exactly.",
+        words=110,
+    ),
+    Dialect(
+        "z-image",
+        ("z-image", "zimage"),
+        "Natural-language prompt for Z-Image. One short headline is allowed only when the user asked for text. "
+        "Do not ask for small print or a paragraph of lettering.",
+        words=90,
+    ),
+    Dialect(
+        "moss-uncensored",
+        ("moss-image-uncensored", "moss-xvstyle"),
+        "Prompt for MOSS-Image with the adult photographic LoRA. "
+        "The prompt must start with the trigger moss_xvstyle. "
+        "Layouts and rendered text are allowed only when the user asked for them. Copy requested wording exactly.",
+        words=110,
+        prefix="moss_xvstyle",
+    ),
+    Dialect(
+        "moss",
+        ("moss-image", "mossimage"),
+        "Prompt for MOSS-Image. Layouts, posters and rendered text are allowed only when the user asked for them. "
+        "Copy requested wording exactly.",
+        words=120,
+    ),
+    Dialect(
+        "flux",
+        ("flux",),
+        "Natural-language prompt for Flux. Do not promise text rendered inside the image. "
+        "Do not use quality-tag soup such as masterpiece or 8k.",
+        words=100,
+    ),
+    Dialect(
+        "sd",
+        ("sdxl", "sd3", "stable-diffusion", "stable diffusion"),
+        "Prompt for Stable Diffusion. Subject, medium, lighting and composition. "
+        "negative_prompt lists defects to avoid, not a second scene.",
+        uses_negative=True,
+        words=80,
+    ),
+)
+
+_GENERIC_DIALECT = {
+    "image": Dialect("image", (), "Prompt for a text-to-image model. Subject, place, light, framing and medium, only as far as the user asked."),
+    "edit": Dialect("image", (), "Prompt for a reference-image edit."),
+    "video": Dialect("video", (), "Prompt for a text-to-video model. One shot. Subject, action, place, light and a single camera move."),
+    "i2v": Dialect("video", (), "Prompt for image-to-video."),
+    "audio": Dialect("audio", (), PROMPTER_SYSTEM["audio"], words=80),
+}
+
+
+def _normalize_name(value: str) -> str:
+    return str(value or "").casefold().replace("_", "-").replace(":", "-")
+
+
+def user_requests_identity_preservation(text: str) -> bool:
+    """True when the user prompt mentions people or identity cues worth preserving."""
+    return bool(_IDENTITY_HINT.search(str(text or "").strip()))
+
+
+def infer_prompter_target(model: str = "", explicit: str = "", has_reference_image: bool = False) -> str:
     chosen = str(explicit or "").strip().casefold()
     if chosen in PROMPTER_TARGETS:
         return chosen
-    if chosen in {"auto", ""}:
-        hint = str(model or "").casefold()
-        if "edit" in hint or "inpaint" in hint:
-            return "edit"
-        if "video" in hint or "wan" in hint or "ltx" in hint or "minimax" in hint:
-            return "video"
-        if "tts" in hint or "speech" in hint or "audio" in hint or "whisper" in hint:
-            return "audio"
-        return "image"
-    raise HTTPException(status_code=400, detail="target must be image, video, audio, edit, or auto")
+    if chosen not in {"auto", ""}:
+        raise HTTPException(status_code=400, detail="target must be image, video, i2v, audio, edit, or auto")
+    hint = _normalize_name(model)
+    video = any(token in hint for token in _VIDEO_HINTS)
+    if video and has_reference_image:
+        return "i2v"
+    if video:
+        return "video"
+    if any(token in hint for token in ("edit", "inpaint", "img2img")):
+        return "edit"
+    if any(token in hint for token in ("tts", "speech", "audio", "whisper")):
+        return "audio"
+    if has_reference_image:
+        return "edit"
+    return "image"
+
+
+def resolve_dialect(model: str, target: str = "image") -> Dialect:
+    hint = _normalize_name(model)
+    for dialect in _DIALECTS:
+        if any(needle in hint for needle in dialect.needles):
+            return dialect
+    return _GENERIC_DIALECT.get(target, _GENERIC_DIALECT["image"])
+
+
+def writer_for_evidence(evidence: str, target: str) -> PromptWriter | None:
+    text = _normalize_name(evidence)
+    matches = [
+        writer for writer in PROMPTER_WRITERS
+        if writer.rank_for(target) is not None and any(pattern in text for pattern in writer.patterns)
+    ]
+    if not matches:
+        return None
+    return min(matches, key=lambda writer: writer.rank_for(target) or 0)
+
+
+def best_writer(pairs: list[tuple[str, str]], target: str) -> tuple[str, PromptWriter] | None:
+    ranked: list[tuple[int, str, PromptWriter]] = []
+    for candidate, evidence in pairs:
+        writer = writer_for_evidence(evidence, target)
+        if writer is None:
+            continue
+        ranked.append((writer.rank_for(target) or 0, candidate, writer))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: item[0])
+    return ranked[0][1], ranked[0][2]
+
+
+def _catalog_models(kind: str) -> list[dict[str, Any]]:
+    try:
+        models = comfyui_model_catalog(kind).get("models") or []
+    except Exception:
+        return []
+    return [item for item in models if isinstance(item, dict)]
+
+
+def active_comfy_choice(model: str) -> dict[str, Any] | None:
+    """The ComfyUI choice this gateway alias will actually run, if the hint names one."""
+    hint = _normalize_name(model)
+    found: list[tuple[int, dict[str, Any]]] = []
+    for kind in ("image", "video"):
+        for choice in _catalog_models(kind):
+            choice_id = _normalize_name(str(choice.get("id") or ""))
+            if choice_id and choice_id in hint:
+                found.append((len(choice_id), choice))
+    if found:
+        found.sort(key=lambda item: item[0], reverse=True)
+        return found[0][1]
+    for needle, kind in _ALIAS_KIND:
+        if needle in hint:
+            try:
+                return selected_comfyui_model_choice(kind)
+            except Exception:
+                return None
+    return None
+
+
+def downstream_hint(model: str, choice: dict[str, Any] | None) -> tuple[str, str]:
+    if not choice:
+        return model, ""
+    family = choice.get("family") or []
+    parts = [
+        model,
+        str(choice.get("id") or ""),
+        str(choice.get("name") or ""),
+        str(choice.get("base") or ""),
+        *(str(item) for item in family if isinstance(family, list)),
+    ]
+    prefix = str(choice.get("prompt_prefix") or "").strip()
+    return " ".join(part for part in parts if part), prefix
 
 
 def strongest_loaded_chat_candidate() -> str | None:
@@ -84,20 +373,47 @@ def strongest_loaded_chat_candidate() -> str | None:
     return best[1] if best else None
 
 
-async def resolve_prompter_candidate(requested: str | None = None) -> str:
+def loaded_writer_pairs() -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    try:
+        profiles = running_profiles()
+    except Exception:
+        return []
+    for profile in profiles:
+        try:
+            models = running_profile_models(profile)
+        except Exception:
+            continue
+        for model in models:
+            if model.get("task", "chat") not in {"chat", "vision"}:
+                continue
+            evidence = " ".join(
+                str(model.get(key) or "")
+                for key in ("name", "model_ref", "model_repo", "model_filename", "model_alias", "model_file")
+            )
+            pairs.append((f"profile:{profile['id']}:{model['id']}", evidence))
+    return pairs
+
+
+async def resolve_prompter_candidate(requested: str | None = None, target: str = "image") -> tuple[str, PromptWriter]:
     explicit = str(requested or "").strip()
     if explicit:
-        return explicit
+        return explicit, writer_for_evidence(explicit, target) or GENERAL_WRITER
+    # Specialist only if it is actually loaded. An installed-but-idle writer stays unused.
+    match = best_writer(loaded_writer_pairs(), target)
+    if match:
+        return match
     loaded = strongest_loaded_chat_candidate()
     if loaded:
-        return loaded
-    candidates = await assistant_model_candidates(None)
-    if not candidates:
-        raise HTTPException(
-            status_code=503,
-            detail="No hay un modelo de texto cargado ni un assistant/llama disponible para el prompter",
-        )
-    return candidates[0]
+        return loaded, GENERAL_WRITER
+    # Nothing is in memory: the managed assistant (llama) is the last resort.
+    llama = str(settings.assistant_model or "").strip()
+    if llama and llama.casefold() != "auto":
+        return llama, GENERAL_WRITER
+    raise HTTPException(
+        status_code=503,
+        detail="No hay un modelo de texto cargado ni un assistant/llama disponible para el prompter",
+    )
 
 
 def parse_prompter_json(raw: str) -> dict[str, Any]:
@@ -127,6 +443,57 @@ def parse_prompter_json(raw: str) -> dict[str, Any]:
     return {"prompt": prompt, "negative_prompt": negative, "notes": notes}
 
 
+def parse_prompter_output(raw: str, *, output: str) -> dict[str, Any]:
+    text = _THINK_BLOCK.sub("", str(raw or "")).strip()
+    if output == "json" or text.startswith("{") or "```" in text:
+        try:
+            return parse_prompter_json(text)
+        except HTTPException:
+            if output == "json":
+                raise
+    if not text:
+        raise HTTPException(status_code=502, detail="El modelo del prompter no devolvió texto")
+    return {"prompt": text, "negative_prompt": "", "notes": ""}
+
+
+def _task_contract(target: str, dialect: Dialect) -> str:
+    if target == "edit":
+        return PROMPTER_SYSTEM["edit"]
+    if target == "audio":
+        return PROMPTER_SYSTEM["audio"]
+    if target == "i2v":
+        sound = (
+            "Name the sound that the motion should produce."
+            if dialect.audio
+            else "Do not add a soundtrack."
+        )
+        contract = (
+            "A reference image is already the first frame. Do not redescribe people, clothes, "
+            "the place, or the style in that frame. Write only what moves, how it moves, "
+            "the camera move, and how the scene evolves. One shot, no cuts. "
+            f"{sound}"
+        )
+        if dialect.id == "ref2va":
+            contract += " The first reference is the person and clothing. The second is the place."
+        return contract
+    return dialect.contract
+
+
+def _identity_rule(target: str, preserve_identity: bool) -> str:
+    if target == "i2v":
+        return "Leave identity in the reference frame. Do not restate faces, ages, or clothing."
+    if target == "edit":
+        if preserve_identity:
+            return (
+                "Preserve people/identity cues only when unrelated to the requested change; "
+                "never preserve the attributes being edited."
+            )
+        return "Identity preservation is not required unless the user asked for it."
+    if preserve_identity:
+        return "Preserve the exact same people, faces, ages, clothing, and identity cues."
+    return "Identity preservation is not required unless the user asked for it."
+
+
 def build_prompter_messages(
     *,
     user_input: str,
@@ -135,33 +502,45 @@ def build_prompter_messages(
     preserve_identity: bool,
     language: str,
     has_reference_image: bool = False,
+    writer_output: str = "json",
+    required_prefix: str = "",
 ) -> list[dict[str, Any]]:
-    if target == "edit" or has_reference_image:
-        identity = (
-            "Preserve people/identity cues only when unrelated to the requested change; "
-            "never preserve the attributes being edited."
-            if preserve_identity
-            else "Identity preservation is not required unless the user asked for it."
-        )
-    elif preserve_identity:
-        identity = "Preserve the exact same people, faces, ages, clothing, and identity cues."
-    else:
-        identity = "Identity preservation is not required unless the user asked for it."
+    dialect = resolve_dialect(model, target)
+    prefix = required_prefix or dialect.prefix
+    identity = _identity_rule(target, preserve_identity)
     lang = "English" if str(language or "en").casefold().startswith("en") else str(language or "en")
-    system = (
-        f"{PROMPTER_SYSTEM[target]} {identity} "
-        f"Reply with a single JSON object only, keys: prompt, negative_prompt, notes. "
-        f"prompt must be in {lang}."
-    )
-    reference = (
-        "A reference image is attached. Write an EDIT prompt whose changed region is obvious in the result. "
-        "Do not restate the current look of the edited attributes as something to keep.\n"
-        if has_reference_image or target == "edit"
-        else ""
-    )
+    limit = 70 if target == "i2v" else dialect.words
+    contract = _task_contract(target, dialect)
+    if writer_output == "plain":
+        system = (
+            f"{contract} {_INTENT} {identity} "
+            f"Reply with the rewritten prompt only, in {lang}, under {limit} words. No JSON and no commentary."
+        )
+    else:
+        negative_rule = (
+            "negative_prompt lists visual defects to avoid, not a second scene."
+            if dialect.uses_negative and target == "image"
+            else "negative_prompt must be an empty string."
+        )
+        system = (
+            f"{contract} {_INTENT} {identity} "
+            f"Reply with a single JSON object only, keys: prompt, negative_prompt, notes. "
+            f"prompt must be in {lang} and under {limit} words. {negative_rule}"
+        )
+    if prefix:
+        system += f" The prompt must start with exactly: {prefix}."
+    reference = ""
+    if target == "edit" or (has_reference_image and target != "i2v"):
+        reference = (
+            "A reference image is attached. Write an EDIT prompt whose changed region is obvious in the result. "
+            "Do not restate the current look of the edited attributes as something to keep.\n"
+        )
+    elif target == "i2v":
+        reference = "A reference image is the first frame. Do not redescribe it.\n"
     user = (
         f"Target modality: {target}\n"
         f"Downstream model hint: {model or 'unspecified'}\n"
+        f"Dialect: {dialect.id}\n"
         f"{reference}"
         f"User request:\n{user_input}"
     )
@@ -188,25 +567,42 @@ async def enhance_prompt(
         raise HTTPException(status_code=400, detail="input es obligatorio")
     if len(text) > PROMPTER_MAX_INPUT_CHARS:
         raise HTTPException(status_code=400, detail="input demasiado largo")
-    if has_reference_image and str(target or "").strip().casefold() in {"", "auto"}:
-        target = "edit"
-    resolved_target = infer_prompter_target(model, target)
-    candidate = await resolve_prompter_candidate(llm)
+    choice = active_comfy_choice(model)
+    hint, prefix = downstream_hint(model, choice)
+    resolved_target = infer_prompter_target(hint, target, has_reference_image=bool(has_reference_image))
+    dialect = resolve_dialect(hint, resolved_target)
+    # Identity lock only when the user mentioned a person; i2v still uses reference-frame rules.
+    keep_identity = (
+        bool(preserve_identity)
+        and resolved_target != "i2v"
+        and user_requests_identity_preservation(text)
+    )
+    candidate, writer = await resolve_prompter_candidate(llm, resolved_target)
     messages = build_prompter_messages(
         user_input=text,
         target=resolved_target,
-        model=model,
-        preserve_identity=bool(preserve_identity),
+        model=hint,
+        preserve_identity=keep_identity,
         language=language,
         has_reference_image=bool(has_reference_image),
+        writer_output=writer.output,
+        required_prefix=prefix,
     )
     try:
-        message, used = await call_assistant_model(candidate, messages, tools_enabled=False)
+        message, used = await call_assistant_model(
+            candidate,
+            messages,
+            tools_enabled=False,
+            max_tokens=PROMPTER_MAX_REPLY_TOKENS,
+            disable_thinking=True,
+        )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 — surface provider failures as gateway errors
         raise HTTPException(status_code=502, detail=f"El modelo del prompter falló: {type(exc).__name__}") from exc
-    parsed = parse_prompter_json(str(message.get("content") or ""))
+    parsed = parse_prompter_output(str(message.get("content") or ""), output=writer.output)
+    if not (dialect.uses_negative and resolved_target == "image"):
+        parsed["negative_prompt"] = ""
     display = str(used or "").strip()
     if candidate.startswith("profile:"):
         profile_model = assistant_profile_model(candidate)
@@ -217,6 +613,8 @@ async def enhance_prompt(
         "negative_prompt": parsed["negative_prompt"],
         "notes": parsed["notes"],
         "target": resolved_target,
+        "dialect": dialect.id,
+        "writer_id": writer.id,
         "source_model": display or used,
         "source_candidate": candidate,
         "input": text,

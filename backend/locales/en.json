@@ -1443,6 +1443,7 @@
   "* Puntuación provisional: faltan muestras o casos válidos.": "* Provisional score: valid samples or cases are missing.",
   "Rendimiento de texto": "Text performance",
   "tok/s medio": "Mean tok/s",
+  "TPOT medio (ms)": "Mean TPOT (ms)",
   "Fiabilidad": "Reliability",
   "Uso de herramientas": "Tool calling",
   "Código · tool-eval + vuln finding": "Code · tool-eval + vuln finding",

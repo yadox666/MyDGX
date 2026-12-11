@@ -296,6 +296,10 @@ MyDGX measures with a monotonic clock:
   token limit was reached;
 - input and output tokens when the runtime reports them;
 - output tokens per second;
+- time per output token (TPOT), in milliseconds: decode time divided by output
+  tokens, that is the inverse of each sample's tok/s. The summary publishes the
+  mean and p50 of those per-sample values. Older runs get it from the samples
+  already stored, without a new measurement;
 - characters per second to compare different tokenizers;
 - output hashes, never the generated text;
 - available memory, GPU utilization, temperature, and power.
@@ -434,7 +438,7 @@ credentials or the real hostname.
 
 The `benchmark_runs`, `benchmark_samples`, and `benchmark_telemetry` tables are
 append-only from the API. Scores are derived data with a versioned
-algorithm (`spark-text-v3`) and do not replace the raw metrics.
+algorithm (`spark-text-v4`; `spark-text-v3` stays on runs already stored) and do not replace the raw metrics.
 
 ## Score
 
@@ -463,9 +467,13 @@ Vision uses `vision-concept-recall-v1`; TTS uses
 absence of Whisper keeps the intelligibility weight at zero instead of
 renormalizing it, so it explicitly lowers the maximum possible score.
 
-The `/100` score (`spark-text-v3`) summarizes four dimensions:
+The `/100` score (`spark-text-v4`) summarizes four dimensions:
 
-- throughput: 35% (decode cases only; `prefill` is excluded from tok/s);
+- throughput: 35% (decode cases only; `prefill` is excluded from tok/s). In the
+  sustained `throughput` case only samples that reach the token budget count, so
+  an early stop does not stand in for a 192-token decode. Interactive and code
+  samples still count when they stop early. If every sustained sample stops
+  early, that case contributes no tok/s and the score is provisional;
 - latency: 30% (prefers cold `prefill` TTFT when present, else overall p50);
 - stability: 20%;
 - reliability: 15%.
@@ -475,7 +483,7 @@ and then averages the cases. This way, normal differences between prompts are no
 penalized. With a single repetition stability cannot be measured: the score is
 renormalized with the other three dimensions and marked as `provisional`.
 
-The summary includes a per-case breakdown (`cases`) with TTFT, tok/s, CV, and early
+The summary includes a per-case breakdown (`cases`) with TTFT, tok/s, TPOT, CV, and early
 stops, plus `ttft_ms.prefill_p50`. The UI and the community catalog group runs by
 **artifact + engine**, with their history, and the charts only compare runs from
 the same environment, protocol, and algorithm.

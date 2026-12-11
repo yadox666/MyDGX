@@ -2114,6 +2114,8 @@ if [[ -d /run/systemd/system ]] &&
           "$app_root/scripts/gb10-clock-cap.sh" \
           "$app_root/scripts/socket-owners.sh" \
           "$app_root/scripts/component-installer.sh" \
+          "$app_root/scripts/serverize-os.sh" \
+          "$app_root/scripts/mydgx-serverize-desktop.sh" \
           "$app_root/scripts/install-whisper.sh" \
           "$app_root/scripts/install-tts.sh" \
           "$app_root/scripts/lib/language.sh"; do

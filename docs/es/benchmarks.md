@@ -302,6 +302,10 @@ MyDGX mide con reloj monotónico:
   límite de tokens;
 - tokens de entrada y salida cuando el runtime los informa;
 - tokens de salida por segundo;
+- tiempo por token de salida (TPOT), en milisegundos: tiempo de decode partido
+  por los tokens de salida, el inverso del tok/s de cada muestra. El resumen
+  publica la media y el p50 de esos valores por muestra. Los runs ya guardados
+  lo reciben desde sus muestras, sin una medición nueva;
 - caracteres por segundo para comparar tokenizadores distintos;
 - hashes de salida, nunca el texto generado;
 - memoria, utilización GPU, temperatura y potencia disponibles.
@@ -440,7 +444,7 @@ credenciales ni el hostname real.
 
 Las tablas `benchmark_runs`, `benchmark_samples` y `benchmark_telemetry` son
 append-only desde la API. Los scores son datos derivados con algoritmo
-versionado (`spark-text-v3`) y no sustituyen las métricas crudas.
+versionado (`spark-text-v4`; `spark-text-v3` permanece en los runs ya guardados) y no sustituyen las métricas crudas.
 
 ## Score
 
@@ -469,9 +473,14 @@ Visión usa `vision-concept-recall-v1`; TTS usa
 ausencia de Whisper conserva el peso de inteligibilidad en cero en vez de
 renormalizarlo, por lo que reduce explícitamente el score máximo posible.
 
-El score `/100` (`spark-text-v3`) resume cuatro dimensiones:
+El score `/100` (`spark-text-v4`) resume cuatro dimensiones:
 
-- throughput: 35% (solo casos de decode; `prefill` no entra en tok/s);
+- throughput: 35% (solo casos de decode; `prefill` no entra en tok/s). En el
+  caso sostenido `throughput` solo cuentan las muestras que llegan al presupuesto
+  de tokens, así un fin temprano no sustituye un decode de 192 tokens. Las
+  muestras de chat y de código sí cuentan aunque paren antes. Si todas las
+  muestras sostenidas paran antes, ese caso no aporta tok/s y el score queda
+  provisional;
 - latencia: 30% (prioriza el TTFT frío de `prefill` si existe; si no, el p50 global);
 - estabilidad: 20%;
 - fiabilidad: 15%.
@@ -482,7 +491,7 @@ prompts no penalizan. Con una sola repetición la estabilidad no es medible: el
 score se renormaliza con las otras tres dimensiones y se marca como
 `provisional`.
 
-El resumen incluye un desglose por caso (`cases`) con TTFT, tok/s, CV y fines
+El resumen incluye un desglose por caso (`cases`) con TTFT, tok/s, TPOT, CV y fines
 tempranos, más `ttft_ms.prefill_p50`. La UI y el catálogo comunitario agrupan
 por **artefacto + motor**, con su histórico, y las gráficas solo comparan runs
 del mismo entorno, protocolo y algoritmo.

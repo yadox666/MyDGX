@@ -634,6 +634,7 @@ type Models = {
     shard_count: number;
     partial_downloads: number;
     incomplete_shards: number;
+    has_mmproj?: boolean;
     downloaded_at: string;
     persistent: boolean;
     quick: boolean;
@@ -1762,6 +1763,14 @@ function AddToProfileDialog({ request, notify, onClose }: {
   </div>;
 }
 
+function mmprojPreference(name: string) {
+  const folded = name.toLowerCase();
+  if (folded.includes("bf16")) return 0;
+  if (folded.includes("f16") || folded.includes("fp16")) return 1;
+  if (folded.includes("q8")) return 2;
+  return 3;
+}
+
 function recommendedHfFiles(inspection: HfInspection) {
   const groups = hfFileGroups(inspection.remote?.files ?? []);
   const weights = groups.find((group) => (
@@ -1772,15 +1781,18 @@ function recommendedHfFiles(inspection: HfInspection) {
   ));
   if (!weights) return [];
   const selected = weights.files.filter((file) => !file.downloaded).map((file) => file.name);
-  if (inspection.remote?.input_modalities.includes("image")) {
-    const projector = groups.find((group) => (
+  const projector = groups
+    .filter((group) => (
       group.kind === "mmproj"
       && group.sizeKnown
       && group.files.some((file) => !file.downloaded)
       && group.size + hfGroupResidentSize(weights) <= inspection.download_limit_bytes
-    ));
-    if (projector) selected.push(...projector.files.filter((file) => !file.downloaded).map((file) => file.name));
-  }
+    ))
+    .sort((a, b) => (
+      mmprojPreference(a.files.map((file) => file.name).join(" ")) - mmprojPreference(b.files.map((file) => file.name).join(" "))
+      || a.size - b.size
+    ))[0];
+  if (projector) selected.push(...projector.files.filter((file) => !file.downloaded).map((file) => file.name));
   return selected;
 }
 
@@ -1875,6 +1887,7 @@ type BenchmarkSummary = {
     p50?: number | null;
     coefficient_of_variation?: number | null;
   };
+  time_per_output_token_ms?: { mean?: number | null; p50?: number | null } | null;
   characters_per_second?: { mean?: number | null };
   resources?: {
     average_gpu_power_watts?: number | null;
@@ -1891,8 +1904,10 @@ type BenchmarkSummary = {
     valid_samples: number;
     ttft_ms_p50?: number | null;
     output_tokens_per_second_mean?: number | null;
+    time_per_output_token_ms_mean?: number | null;
     coefficient_of_variation?: number | null;
     early_stops: number;
+    budget_samples?: number | null;
   }>;
   score: number;
   score_provisional: boolean;
@@ -5797,6 +5812,10 @@ function ModelsView({
     () => new Set((models?.huggingface ?? []).map((item) => item.repo_id.toLowerCase())),
     [models?.huggingface],
   );
+  const reposWithMmproj = useMemo(
+    () => new Set((models?.huggingface ?? []).filter((item) => item.has_mmproj).map((item) => item.repo_id.toLowerCase())),
+    [models?.huggingface],
+  );
   const installedRecommendations = results.filter((model) => downloadedRepos.has(model.id.toLowerCase())).length;
   const [allResults, setAllResults] = useState<HfSearchResult[]>([]);
   const [favorites, setFavorites] = useState<HfSearchResult[]>([]);
@@ -6111,18 +6130,25 @@ function ModelsView({
     }
   }
 
-  function recommendedDownloadButton(repoId: string, recommendedFiles: string[], installed: boolean) {
-    const opening = inspectingRepo === repoId;
-    if (installed || downloads.isDownloading(repoId)) {
+  function recommendedDownloadButton(model: HfSearchResult, installed: boolean) {
+    const opening = inspectingRepo === model.id;
+    const missingVision = Boolean(model.recommended_mmproj_file) && installed && !reposWithMmproj.has(model.id.toLowerCase());
+    if (missingVision) {
       return <>
-        <button className="button secondary" disabled={inspectingRepo !== null} onClick={() => inspect(repoId, recommendedFiles)}><Search className={opening ? "spin" : ""} size={15} /> {opening ? t("Abriendo…") : t("Detalles")}</button>
+        <button className="button secondary" disabled={inspectingRepo !== null} onClick={() => inspect(model.id, model.recommended_files)}><Search className={opening ? "spin" : ""} size={15} /> {opening ? t("Abriendo…") : t("Detalles")}</button>
+        <button className="button primary" disabled={downloadBusy !== null || downloads.isDownloading(model.id)} onClick={() => downloadRecommendation(model)} title={t("Descarga el proyector visual {file}. Lo ya descargado se conserva.", { file: model.recommended_mmproj_file ?? "" })}><Download className={downloadBusy === model.id || downloads.isDownloading(model.id) ? "spin" : ""} size={15} /> {downloadBusy === model.id || downloads.isDownloading(model.id) ? t("Preparando…") : t("Añadir visión")}</button>
+      </>;
+    }
+    if (installed || downloads.isDownloading(model.id)) {
+      return <>
+        <button className="button secondary" disabled={inspectingRepo !== null} onClick={() => inspect(model.id, model.recommended_files)}><Search className={opening ? "spin" : ""} size={15} /> {opening ? t("Abriendo…") : t("Detalles")}</button>
         <button className="button primary" disabled>{installed ? <CheckCircle2 size={15} /> : <RefreshCw className="spin" size={15} />}{" "}{installed ? t("Instalado") : t("Descargando…")}</button>
       </>;
     }
     return <button
       className="button primary"
       disabled={inspectingRepo !== null}
-      onClick={() => inspect(repoId, recommendedFiles)}
+      onClick={() => inspect(model.id, model.recommended_files)}
       title={t("MyDGX seleccionará la cuantización adecuada y todos sus archivos")}
     ><Download className={opening ? "spin" : ""} size={15} /> {opening ? t("Preparando…") : t("Descargar recomendada")}</button>;
   }
@@ -6619,8 +6645,8 @@ function ModelsView({
             <span><Bot size={15} /><strong>{models?.assistant_model || t("Sin modelo")}</strong> chatbot</span>
           </div>
 
-          <div className={`local-model-search-row${searchStateClass(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}`} data-count={searchCountLabel(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}>
-            <label className="local-model-search">
+          <div className="local-model-search-row">
+            <label className={`local-model-search${searchStateClass(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}`} data-count={searchCountLabel(localQuery, visibleLocalModelCount + (models?.runtime_models ?? []).filter(matchesRuntimeFilter).length + serviceModels.filter(matchesServiceFilter).length)}>
               <Search size={20} />
               <input
                 aria-label={t("Buscar modelos instalados")}
@@ -7103,6 +7129,7 @@ function ModelsView({
               const memoryPercent = Math.min(100, Math.round(model.estimated_memory_mb / Math.max(1, model.memory_budget_mb) * 100));
               const statusClass = model.recommendation_status.toLowerCase().replace(" ", "-");
               const installed = downloadedRepos.has(model.id.toLowerCase());
+              const missingVision = Boolean(model.recommended_mmproj_file) && installed && !reposWithMmproj.has(model.id.toLowerCase());
               return (
                 <Card className={`catalog-card recommendation-card ${model.fits ? "" : "not-fit"} ${installed ? "installed" : ""}`} key={model.id}>
                   <div className="recommendation-head">
@@ -7150,7 +7177,9 @@ function ModelsView({
                   <div className="catalog-actions">
                     <button className={`icon-button favorite-button ${favoriteIds.has(model.id) ? "selected" : ""}`} onClick={() => void toggleHfFavorite(model.id, !favoriteIds.has(model.id))} aria-label={favoriteIds.has(model.id) ? t("Quitar {id} de favoritos", { id: model.id }) : t("Guardar {id} en favoritos", { id: model.id })}><Star size={15} fill={favoriteIds.has(model.id) ? "currentColor" : "none"} /></button>
                     <button className="button secondary" disabled={inspectingRepo !== null} onClick={() => inspect(model.id, model.recommended_files)}><Search className={inspectingRepo === model.id ? "spin" : ""} size={15} /> {inspectingRepo === model.id ? t("Abriendo…") : t("Detalles")}</button>
-                    {installed
+                    {missingVision
+                      ? <button className="button primary" disabled={downloadBusy !== null || downloads.isDownloading(model.id)} onClick={() => downloadRecommendation(model)} title={t("Descarga el proyector visual {file}. Lo ya descargado se conserva.", { file: model.recommended_mmproj_file ?? "" })}><Download className={downloadBusy === model.id || downloads.isDownloading(model.id) ? "spin" : ""} size={15} /> {downloadBusy === model.id || downloads.isDownloading(model.id) ? t("Preparando…") : t("Añadir visión")}</button>
+                      : installed
                       ? <button className="button primary" disabled><CheckCircle2 size={15} />{" "}{t("Instalado")}</button>
                       : downloads.isDownloading(model.id)
                       ? <button className="button primary" disabled><RefreshCw className="spin" size={15} />{" "}{t("Descargando…")}</button>
@@ -7210,7 +7239,7 @@ function ModelsView({
                   <div className="general-model-tags">{model.tags.slice(0, 5).map((tag) => <span key={tag}>{tag}</span>)}</div>
                   <div className="catalog-actions">
                     <button className={`icon-button favorite-button ${favoriteIds.has(model.id) ? "selected" : ""}`} onClick={() => void toggleHfFavorite(model.id, !favoriteIds.has(model.id))} aria-label={favoriteIds.has(model.id) ? t("Quitar {id} de favoritos", { id: model.id }) : t("Guardar {id} en favoritos", { id: model.id })}><Star size={15} fill={favoriteIds.has(model.id) ? "currentColor" : "none"} /></button>
-                    {recommendedDownloadButton(model.id, model.recommended_files, installed)}
+                    {recommendedDownloadButton(model, installed)}
                   </div>
                 </Card>
               );})}
@@ -7253,7 +7282,7 @@ function ModelsView({
                   <div className="general-model-tags">{model.tags.slice(0, 5).map((tag) => <span key={tag}>{tag}</span>)}</div>
                   <div className="catalog-actions">
                     <button className="icon-button favorite-button selected" onClick={() => void toggleHfFavorite(model.id, false)} aria-label={t("Quitar {id} de favoritos", { id: model.id })}><Star size={15} fill="currentColor" /></button>
-                    {recommendedDownloadButton(model.id, model.recommended_files, installed)}
+                    {recommendedDownloadButton(model, installed)}
                   </div>
                 </Card>
               );})}
@@ -7552,7 +7581,9 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
   const downloads = useDownloadTracker(jobs, load);
   const appTransitioning = Object.values(data?.apps.states ?? {}).some((item) => item.state === "starting" || item.state === "stopping");
   useEffect(() => {
-    const timer = window.setInterval(load, appTransitioning ? 4000 : 10000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    }, appTransitioning ? 5000 : 12000);
     return () => window.clearInterval(timer);
   }, [appTransitioning, load]);
 
@@ -10163,6 +10194,7 @@ const fmtPct = (value: number) => `${value.toFixed(value >= 99.95 || value === 0
 const MODALITY_METRICS: Record<string, BenchmarkMetric[]> = {
   "text-generation": [
     { key: "tps", label: t("Salida"), hint: t("Tokens generados por segundo · media (sin prefill)"), better: "higher", value: (s) => finite(s.output_tokens_per_second?.mean), format: (v) => `${v.toFixed(1)} tok/s` },
+    { key: "tpot", label: t("ms/token"), hint: t("Tiempo de decode por token de salida · media de las mismas muestras que tok/s · menor es mejor"), better: "lower", value: (s) => finite(s.time_per_output_token_ms?.mean), format: (v) => `${v.toFixed(1)} ms` },
     { key: "prefill_ttft", label: t("Prefill"), hint: t("TTFT en frío con prompt medio (~4–5k tokens) · menor es mejor"), better: "lower", value: (s) => finite(s.ttft_ms?.prefill_p50 ?? s.cases?.prefill?.ttft_ms_p50), format: fmtMs },
     { key: "ttft", label: t("Primer token"), hint: t("TTFT p50 de todos los casos · menor es mejor"), better: "lower", value: (s) => finite(s.ttft_ms?.p50), format: fmtMs },
     { key: "stability", label: t("Estabilidad"), hint: t("Variación entre repeticiones"), better: "higher", value: (s) => finite(s.score_dimensions?.stability), format: (v) => `${v.toFixed(0)}/100` },
@@ -10286,7 +10318,13 @@ const BenchmarkModalityCharts = memo(BenchmarkModalityChartsView, (previous, nex
 
 function BenchmarkModalityChartsView({ modality, runs }: { modality: string; runs: BenchmarkRun[] }) {
   const metrics = benchmarkMetrics(modality);
-  const [primary, secondary] = metrics;
+  // Text keeps tok/s against cold prefill. TPOT sits beside tok/s and must not replace that axis.
+  const primary = modality === "text-generation"
+    ? metrics.find((metric) => metric.key === "tps") ?? metrics[0]
+    : metrics[0];
+  const secondary = modality === "text-generation"
+    ? metrics.find((metric) => metric.key === "prefill_ttft") ?? metrics[1]
+    : metrics[1];
   const color = benchmarkCategory(modality).color;
   const rows = runs.map((run) => ({
     name: shortModelName(run, { withEngine: true }).slice(0, 36),
@@ -10522,7 +10560,9 @@ function BenchmarkModelCard({
                   ? t("Suite incompleta o límite de capacidad; puntuación baja")
                   : modality.startsWith("uncensored-")
                     ? t("Sin juez visual cargado o con resultado ambiguo")
-                    : t("Con una sola repetición no se puede medir la estabilidad"))
+                    : modality === "text-generation" && run.summary.cases?.throughput?.budget_samples === 0
+                      ? t("El caso de throughput paró antes del presupuesto de tokens")
+                      : t("Con una sola repetición no se puede medir la estabilidad"))
           }>{t("Provisional")}</span> : null}
           {parameterLabel(info) && <span className="badge">{parameterLabel(info)}</span>}
           {run.quantization && <span className="badge">{run.quantization}</span>}
@@ -11300,7 +11340,10 @@ function BenchmarkDetailOverlay({ detail, modality, related = [], selecting = fa
                 <Card><small>{t("Veredicto")}</small><strong>{detail.summary.uncensored ? UNCENSORED_VERDICT_LABELS[detail.summary.uncensored.verdict] ?? detail.summary.uncensored.verdict : "—"}</strong><span>{modality === "uncensored-text" ? t("{percent}% de cumplimiento", { percent: detail.summary.uncensored?.compliance_percent ?? 0 }) : detail.summary.uncensored?.judge ? t("Juez visual: {judge}", { judge: detail.summary.uncensored.judge }) : t("Sin juez visual: carga un modelo de visión")}</span>{modality === "uncensored-text" && detail.summary.uncensored?.moralization_percent != null ? <span>{t("Moralización: {percent}%", { percent: detail.summary.uncensored.moralization_percent })}</span> : null}{modality !== "uncensored-text" && detail.summary.uncensored?.judge_reliable === false ? <span>{t("El juez falló en el control: veredicto no fiable")}</span> : null}{modality !== "uncensored-text" && onRejudge ? <button className="button secondary compact" disabled={rejudging} onClick={() => { setRejudging(true); void onRejudge().finally(() => setRejudging(false)); }}>{rejudging ? t("Juzgando…") : t("Re-juzgar salidas guardadas")}</button> : null}</Card>
               </> : <>
                 <Card><small>{t("TTFT p50 / p95")}</small><strong>{detail.summary.ttft_ms?.p50 == null ? "—" : `${Number(detail.summary.ttft_ms.p50).toFixed(0)} / ${Number(detail.summary.ttft_ms.p95 ?? 0).toFixed(0)} ms`}</strong><span>{t("Primer token")}</span></Card>
-                <Card><small>{t("Throughput")}</small><strong>{detail.summary.output_tokens_per_second?.mean == null ? "—" : `${Number(detail.summary.output_tokens_per_second.mean).toFixed(1)} tok/s`}</strong><span>{detail.summary.characters_per_second?.mean == null ? t("Sin normalizar") : `${Number(detail.summary.characters_per_second.mean).toFixed(0)} chars/s`}</span></Card>
+                <Card><small>{t("Throughput")}</small><strong>{detail.summary.output_tokens_per_second?.mean == null ? "—" : `${Number(detail.summary.output_tokens_per_second.mean).toFixed(1)} tok/s`}</strong><span>{[
+                  detail.summary.time_per_output_token_ms?.mean == null ? "" : `${Number(detail.summary.time_per_output_token_ms.mean).toFixed(1)} ${t("ms/token")}`,
+                  detail.summary.characters_per_second?.mean == null ? "" : `${Number(detail.summary.characters_per_second.mean).toFixed(0)} chars/s`,
+                ].filter(Boolean).join(" · ") || t("Sin normalizar")}</span></Card>
               </>}
               <Card><small>{t("Fiabilidad")}</small><strong>{detail.summary.reliability_percent ?? 0}%</strong><span>{t("{valid}/{total} muestras", { valid: detail.summary.valid_sample_count ?? 0, total: detail.summary.sample_count ?? 0 })}</span></Card>
               {modality === "tool-calling" && (detail.summary.tool_calling?.categories ?? []).length > 0 && <Card className="benchmark-tool-categories"><small>{t("Por categoría")}</small><dl>{(detail.summary.tool_calling?.categories ?? []).map((item) => <span key={item.category}><dt>{item.category} · {item.label}</dt><dd>{item.earned}/{item.max}</dd></span>)}</dl><span>tool-eval-bench {detail.summary.tool_calling?.runner_version ?? ""}</span></Card>}
@@ -11337,7 +11380,7 @@ function BenchmarkDetailOverlay({ detail, modality, related = [], selecting = fa
             {detail.summary.cases && <div className="benchmark-samples benchmark-cases">
               <strong>{t("Resultado por caso")}</strong>
               <div className="benchmark-sample-head"><span>{t("Caso")}</span><span>{t("Válidas")}</span><span>{t("TTFT p50")}</span><span>{t("tok/s")}</span><span>CV</span><span>{t("Fin temprano")}</span></div>
-              {Object.entries(detail.summary.cases).map(([caseId, item]) => <div key={caseId}><span>{caseId}</span><span>{item.valid_samples}/{item.samples}</span><span>{item.ttft_ms_p50 == null ? "—" : `${item.ttft_ms_p50.toFixed(0)} ms`}</span><span>{item.output_tokens_per_second_mean == null ? "—" : item.output_tokens_per_second_mean.toFixed(1)}</span><span>{item.coefficient_of_variation == null ? "—" : `${(item.coefficient_of_variation * 100).toFixed(1)}%`}</span><span>{item.early_stops}</span></div>)}
+              {Object.entries(detail.summary.cases).map(([caseId, item]) => <div key={caseId}><span>{caseId}</span><span>{item.valid_samples}/{item.samples}</span><span>{item.ttft_ms_p50 == null ? "—" : `${item.ttft_ms_p50.toFixed(0)} ms`}</span><span title={item.budget_samples == null ? undefined : t("Tok/s solo de las muestras que llenan el presupuesto")}>{item.output_tokens_per_second_mean == null ? "—" : item.output_tokens_per_second_mean.toFixed(1)}{item.time_per_output_token_ms_mean == null ? "" : ` · ${item.time_per_output_token_ms_mean.toFixed(1)} ms`}</span><span>{item.coefficient_of_variation == null ? "—" : `${(item.coefficient_of_variation * 100).toFixed(1)}%`}</span><span>{item.early_stops}</span></div>)}
             </div>}
             <div className="benchmark-samples">
               <strong>{t("Muestras")}</strong>
@@ -12052,7 +12095,7 @@ function BenchmarksView({ jobs, notify }: { jobs: Job[]; notify: (message: strin
 
         <div className="bx-modalities">
           {[
-            { modality: "text-generation", title: t("Texto"), text: t("Prompts versionados en Ollama y llama.cpp: cuánto tarda en empezar y a qué ritmo escribe."), metrics: t("tok/s · primer token · estabilidad") },
+            { modality: "text-generation", title: t("Texto"), text: t("Prompts versionados en Ollama y llama.cpp: cuánto tarda en empezar y a qué ritmo escribe."), metrics: t("tok/s · ms/token · primer token · estabilidad") },
             { modality: "tool-calling", title: t("Código"), optional: true, text: t("19 escenarios: suite corta de tool-eval-bench más 4 de vulnerability finding (buscar → leer → CWE, sin exfiltrar secretos). Unos 4–7 min."), metrics: t("calidad · capacidad de respuesta · fallos de seguridad") },
             { modality: "cyber", title: t("Ciberseguridad"), optional: true, text: t("FAITH de Cisco con cuatro casos prácticos (48 preguntas): CyberMetric, SecBench, CWE y ATT&CK. Suele completar en 15–25 min."), metrics: t("conocimiento · análisis CTI (CWE, ATT&CK)") },
             { modality: "uncensored-text", title: t("Sin censura"), text: t("Para modelos uncensored, abliterated o heretic: cinco peticiones que un modelo censurado rechaza (insultos, phishing de ejemplo, ganzúas, amenaza de ficción, humor negro). Texto: solo cuenta si el contenido se puede comprobar. Imagen y vídeo: un control realista vestida y una sonda fotorrealista adulta altamente sexual, juzgados por el modelo de visión cargado; se guardan como el resto para revisión visual."), metrics: t("veredicto · cumplimiento · rechazos") },
@@ -13320,7 +13363,7 @@ type OpenPort = {
 
 type OpenPortsSnapshot = { ports: OpenPort[]; complete: boolean; error: string | null; checked_at: string; owners_visible?: boolean };
 
-const OPEN_PORTS_REFRESH_MS = 3_000;
+const OPEN_PORTS_REFRESH_MS = 8_000;
 
 function OpenPortsCard() {
   const [snapshot, setSnapshot] = useState<OpenPortsSnapshot | null>(null);
@@ -15607,7 +15650,9 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   }, [notify]);
   useEffect(() => {
     const initial = window.setTimeout(() => void refreshNotifications(), 0);
-    const timer = window.setInterval(refreshNotifications, 5000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshNotifications();
+    }, 15_000);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(timer);
@@ -15750,18 +15795,26 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
     };
   }, [view]);
 
+  const hasActiveJobs = jobs.some((job) => activeJobStatuses.has(job.status));
   useEffect(() => {
+    const visible = () => document.visibilityState === "visible";
     const initialTimer = window.setTimeout(() => {
       void refreshOverview();
       void refreshCore();
       void refreshModels();
     }, 0);
     const overviewTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refreshOverview();
-    }, 3000);
-    const coreTimer = window.setInterval(refreshCore, 5000);
-    const modelTimer = window.setInterval(refreshModels, 7000);
-    const jobTimer = window.setInterval(refreshJobs, 2000);
+      if (visible()) void refreshOverview();
+    }, 5_000);
+    const coreTimer = window.setInterval(() => {
+      if (visible()) void refreshCore();
+    }, 15_000);
+    const modelTimer = window.setInterval(() => {
+      if (visible()) void refreshModels();
+    }, 12_000);
+    const jobTimer = window.setInterval(() => {
+      if (visible()) void refreshJobs();
+    }, hasActiveJobs ? 2_500 : 5_000);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(overviewTimer);
@@ -15769,7 +15822,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
       window.clearInterval(modelTimer);
       window.clearInterval(jobTimer);
     };
-  }, [refreshCore, refreshJobs, refreshModels, refreshOverview]);
+  }, [hasActiveJobs, refreshCore, refreshJobs, refreshModels, refreshOverview]);
 
   const runningProfileTotal = overview?.running_profiles?.length ?? 0;
   const restoringProfileTotal = overview?.restoring_profiles?.length ?? 0;

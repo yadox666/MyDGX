@@ -1511,8 +1511,9 @@ class CollectorTests(unittest.TestCase):
 
         dflash = repo("dflash-Model.gguf")
         text = hf_spark_recommendation(dflash, "any", "any", memory_total_mb=128 * 1024, memory_available_mb=120 * 1024)
-        self.assertEqual(text["recommended_files"], ["Model-UD-Q6_K_XL.gguf", "dflash-Model.gguf"])
-        self.assertEqual(text["optional_mmproj_file"], "mmproj-BF16.gguf")
+        self.assertEqual(text["recommended_files"], ["Model-UD-Q6_K_XL.gguf", "mmproj-BF16.gguf", "dflash-Model.gguf"])
+        self.assertEqual(text["recommended_mmproj_file"], "mmproj-BF16.gguf")
+        self.assertIsNone(text["optional_mmproj_file"])
         vision = hf_spark_recommendation(dflash, "vision", "any", memory_total_mb=128 * 1024, memory_available_mb=120 * 1024)
         self.assertIn("mmproj-BF16.gguf", vision["recommended_files"])
         self.assertNotIn("dflash-Model.gguf", vision["recommended_files"])
@@ -1612,7 +1613,9 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual([group["files"] for group in main_groups], [["UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00001.gguf"]])
         self.assertEqual(hf_mmproj_files([
             SimpleNamespace(rfilename="mmproj-model-f16.gguf", size=3),
-        ])[0]["name"], "mmproj-model-f16.gguf")
+            SimpleNamespace(rfilename="mmproj-BF16.gguf", size=4),
+            SimpleNamespace(rfilename="mmproj-Q8_0.gguf", size=2),
+        ])[0]["name"], "mmproj-BF16.gguf")
         self.assertEqual(hf_model_formats([
             SimpleNamespace(rfilename="model.safetensors"),
             SimpleNamespace(rfilename="model.onnx"),
@@ -3701,6 +3704,12 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(summary["valid_sample_count"], 3)
             self.assertEqual(summary["ttft_ms"]["p50"], 110)
             self.assertEqual(summary["output_tokens_per_second"]["mean"], 21)
+            self.assertEqual(summary["time_per_output_token_ms"]["p50"], round(1000 / 21, 2))
+            self.assertAlmostEqual(
+                summary["time_per_output_token_ms"]["mean"],
+                (1000 / 20 + 1000 / 22 + 1000 / 21) / 3,
+                places=2,
+            )
             self.assertGreater(summary["score"], 0)
             self.assertEqual(summary["resources"]["joules_per_output_token"], 2.5)
         db.path = original_path
@@ -4851,7 +4860,8 @@ class BenchmarkTests(unittest.TestCase):
         cyber_cases = [{"id": case["id"], "score": 70.0} for case in main_module.CYBER_BENCHMARK_PROTOCOL["cases"]]
         return [
             {**common, "protocol_id": main_module.BENCHMARK_PROTOCOL_ID,
-             "summary": {"score": 81.2, "output_tokens_per_second": {"mean": 61.5}, "ttft_ms": {"p50": 210},
+             "summary": {"score": 81.2, "output_tokens_per_second": {"mean": 61.5},
+                         "time_per_output_token_ms": {"mean": 16.26}, "ttft_ms": {"p50": 210},
                          "reliability_percent": 100}},
             {**common, "protocol_id": main_module.TOOL_CALLING_BENCHMARK_PROTOCOL_ID,
              "summary": {"score": 84.0, "tool_calling": {"pass_count": 56, "partial_count": 4, "fail_count": 9,
@@ -4866,6 +4876,9 @@ class BenchmarkTests(unittest.TestCase):
             report = main_module.build_benchmark_report("es")
             english = main_module.build_benchmark_report("en")
         self.assertIn("| Qwen\\|Coder | llama.cpp | Q4_K_M | 81.2 | 84.0 | 70.0 * |", report)
+        self.assertIn("TPOT medio (ms)", report)
+        self.assertIn("16.26", report)
+        self.assertIn("Mean TPOT (ms)", english)
         self.assertIn("TC-58", report)
         self.assertIn("FAITH 1.0.0", report)
         self.assertIn("NVIDIA GB10", report)
@@ -6445,7 +6458,16 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(damaged.status_code, 400)
         db.path = original_path
 
-    def insert_sample(self, run_id: str, case_id: str, repetition: int, tps: float) -> None:
+    def insert_sample(
+        self,
+        run_id: str,
+        case_id: str,
+        repetition: int,
+        tps: float,
+        *,
+        native: str = '{"early_stop": true}',
+        output_tokens: int = 20,
+    ) -> None:
         db.execute(
             """
             INSERT INTO benchmark_samples(
@@ -6456,8 +6478,8 @@ class BenchmarkTests(unittest.TestCase):
             """,
             (
                 run_id, case_id, "measured", repetition,
-                datetime.now(timezone.utc).isoformat(), 100, 1000, 16, 20, tps, 80,
-                80, "f" * 64, '{"early_stop": true}', 1, "",
+                datetime.now(timezone.utc).isoformat(), 100, 1000, 16, output_tokens, tps, 80,
+                80, "f" * 64, native, 1, "",
             ),
         )
 
@@ -6526,14 +6548,64 @@ class BenchmarkTests(unittest.TestCase):
             )
             summary = main_module.benchmark_summary("run-test")
         db.path = original_path
-        self.assertEqual(summary["score_algorithm"], main_module.ACTIVE_TEXT_BENCHMARK_SCORE_ALGORITHM)
+        self.assertEqual(summary["score_algorithm"], main_module.BENCHMARK_SCORE_ALGORITHM)
         self.assertEqual(summary["ttft_ms"]["prefill_p50"], 4000)
         self.assertEqual(summary["cases"]["prefill"]["ttft_ms_p50"], 4000)
         self.assertIsNone(summary["cases"]["prefill"]["output_tokens_per_second_mean"])
         self.assertEqual(summary["output_tokens_per_second"]["mean"], 80)
+        self.assertEqual(summary["time_per_output_token_ms"]["mean"], 12.5)
         self.assertLess(summary["score_dimensions"]["latency"], 55)
         self.assertIn("prefill", main_module.BENCHMARK_PROTOCOL_V2["cases"][-1]["id"])
         self.assertGreater(len(main_module.BENCHMARK_PROTOCOL_V2["cases"][-1]["prompt"]), 10_000)
+
+    def test_v4_throughput_ignores_early_stops_and_old_runs_gain_tpot(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "tpot.db"
+            db.initialize()
+            self.seed_benchmark_run(db)
+            db.execute(
+                "UPDATE benchmark_runs SET protocol_id=? WHERE id='run-test'",
+                (main_module.BENCHMARK_PROTOCOL_ID_V2,),
+            )
+            db.execute("DELETE FROM benchmark_samples WHERE run_id='run-test'")
+            self.insert_sample("run-test", "interactive", 1, 10)
+            self.insert_sample("run-test", "interactive", 2, 10)
+            self.insert_sample("run-test", "throughput", 1, 200)
+            self.insert_sample(
+                "run-test", "throughput", 2, 40,
+                native='{"early_stop": false, "hit_token_limit": true}',
+                output_tokens=192,
+            )
+            self.insert_sample("run-test", "code", 1, 30)
+            self.insert_sample("run-test", "code", 2, 30)
+            summary = main_module.benchmark_summary("run-test")
+            stored = {key: value for key, value in summary.items() if key != "time_per_output_token_ms"}
+            db.execute(
+                "UPDATE benchmark_runs SET summary_json=?,score_algorithm=? WHERE id='run-test'",
+                (main_module.canonical_json(stored), main_module.BENCHMARK_SCORE_ALGORITHM_V3),
+            )
+            rows = main_module.benchmark_run_rows(10)
+            db.execute(
+                "DELETE FROM benchmark_samples WHERE run_id='run-test' AND case_id='throughput' AND output_tokens=192",
+            )
+            short = main_module.benchmark_summary("run-test")
+        db.path = original_path
+        self.assertEqual(summary["score_algorithm"], main_module.BENCHMARK_SCORE_ALGORITHM_V3)
+        self.assertEqual(summary["output_tokens_per_second"]["mean"], 24)
+        self.assertEqual(summary["cases"]["throughput"]["output_tokens_per_second_mean"], 40)
+        self.assertEqual(summary["cases"]["throughput"]["time_per_output_token_ms_mean"], 25)
+        self.assertEqual(summary["cases"]["throughput"]["early_stops"], 1)
+        self.assertEqual(summary["cases"]["throughput"]["budget_samples"], 1)
+        self.assertEqual(summary["cases"]["interactive"]["output_tokens_per_second_mean"], 10)
+        self.assertFalse(summary["score_provisional"])
+        self.assertAlmostEqual(summary["time_per_output_token_ms"]["mean"], (100 + 100 + 25 + 1000 / 30 + 1000 / 30) / 5, places=2)
+        self.assertEqual(rows[0]["summary"]["time_per_output_token_ms"]["mean"], summary["time_per_output_token_ms"]["mean"])
+        self.assertEqual(rows[0]["summary"]["score"], summary["score"])
+        self.assertTrue(short["score_provisional"])
+        self.assertIsNone(short["cases"]["throughput"]["output_tokens_per_second_mean"])
+        self.assertEqual(short["cases"]["throughput"]["budget_samples"], 0)
+        self.assertEqual(short["output_tokens_per_second"]["mean"], 20)
 
     def test_openai_stream_separates_reasoning_and_records_finish_reason(self) -> None:
         events = [
@@ -12414,6 +12486,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(edit["9"]["class_type"], "CLIPTextEncode")
         self.assertIn("instruction_caption", edit["9"]["inputs"]["text"])
         self.assertIn("cambia el fondo", edit["9"]["inputs"]["text"])
+        self.assertNotIn("Keep people, faces", edit["9"]["inputs"]["text"])
         self.assertNotIn("Ideogram46MagicPrompt", json.dumps(edit))
         self.assertEqual(edit["5"]["inputs"]["image"], "ref.png")
         self.assertEqual(edit["6"]["inputs"]["resize_type"], "stretch to multiple")
@@ -13924,6 +13997,10 @@ class GatewayTests(unittest.TestCase):
         try:
             with (
                 patch(
+                    "backend.prompter.loaded_writer_pairs",
+                    return_value=[],
+                ),
+                patch(
                     "backend.prompter.strongest_loaded_chat_candidate",
                     return_value="profile:main:primary",
                 ),
@@ -13942,7 +14019,7 @@ class GatewayTests(unittest.TestCase):
                             "qwen-72b",
                         )
                     ),
-                ),
+                ) as call_mock,
                 TestClient(gateway_app) as gateway,
             ):
                 health = gateway.get("/health").json()
@@ -13958,10 +14035,16 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             body = response.json()
             self.assertEqual(body["prompt"], "A family in a lush forest, soft daylight")
-            self.assertEqual(body["negative_prompt"], "blurry")
+            self.assertEqual(body["negative_prompt"], "")
             self.assertEqual(body["target"], "image")
+            self.assertEqual(body["dialect"], "image")
             self.assertEqual(body["source_model"], "qwen-72b")
             self.assertEqual(body["source_candidate"], "profile:main:primary")
+            call_mock.assert_awaited_once()
+            kwargs = call_mock.await_args.kwargs
+            self.assertFalse(kwargs["tools_enabled"])
+            self.assertEqual(kwargs["max_tokens"], 400)
+            self.assertTrue(kwargs["disable_thinking"])
         finally:
             settings.gateway_prompter_enabled = original
 
@@ -13981,11 +14064,133 @@ class GatewayTests(unittest.TestCase):
         from backend import prompter as prompter_module
 
         self.assertEqual(prompter_module.infer_prompter_target("comfyui-video", "auto"), "video")
+        self.assertEqual(
+            prompter_module.infer_prompter_target("comfyui-video", "auto", has_reference_image=True),
+            "i2v",
+        )
+        self.assertEqual(
+            prompter_module.infer_prompter_target("comfyui-image", "auto", has_reference_image=True),
+            "edit",
+        )
         self.assertEqual(prompter_module.infer_prompter_target("ideogram-4.6", "edit"), "edit")
         parsed = prompter_module.parse_prompter_json(
             'Sure:\n```json\n{"prompt":"clean prompt","negative_prompt":"","notes":""}\n```'
         )
         self.assertEqual(parsed["prompt"], "clean prompt")
+
+    def test_prompter_picks_a_specialist_and_writes_for_the_generator(self) -> None:
+        from backend import prompter as prompter_module
+
+        video_writer = prompter_module.best_writer([
+            ("profile:main:big", "Qwen3-72B"),
+            ("profile:main:writer", "unsloth/Qwen3.5-9B-GGUF"),
+        ], "i2v")
+        self.assertIsNotNone(video_writer)
+        self.assertEqual(video_writer[0], "profile:main:writer")
+        self.assertEqual(video_writer[1].id, "qwen3.5-9b")
+        self.assertIsNone(prompter_module.best_writer([
+            ("profile:main:pe", "PromptEnhancer-32B-Q4_K_M"),
+        ], "video"))
+        image_writer = prompter_module.best_writer([
+            ("profile:main:writer", "Qwen3.5-9B"),
+            ("profile:main:pe", "PromptEnhancer/PromptEnhancer-32B"),
+        ], "image")
+        self.assertEqual(image_writer[1].id, "promptenhancer-32b")
+        self.assertEqual(image_writer[1].output, "plain")
+        edit_writer = prompter_module.best_writer([
+            ("profile:main:pe", "PromptEnhancer-32B"),
+            ("profile:main:edit", "PromptEnhancer-Img2img-Edit"),
+        ], "edit")
+        self.assertEqual(edit_writer[1].id, "promptenhancer-img2img")
+
+        self.assertEqual(prompter_module.resolve_dialect("flux3-klein").id, "flux")
+        self.assertFalse(prompter_module.resolve_dialect("flux1-schnell").uses_negative)
+        self.assertEqual(prompter_module.resolve_dialect("wan2.2-t2v-a14b").id, "wan")
+        self.assertFalse(prompter_module.resolve_dialect("wan2.1-1.3b").audio)
+        self.assertTrue(prompter_module.resolve_dialect("ltx-2.5").audio)
+        self.assertEqual(prompter_module.resolve_dialect("minimax-h3-10eros-ref2va").id, "ref2va")
+        self.assertEqual(prompter_module.resolve_dialect("qwen-image-uncensored").id, "qwen-image")
+        self.assertEqual(prompter_module.resolve_dialect("z-image-turbo").id, "z-image")
+        self.assertEqual(prompter_module.resolve_dialect("moss-image-uncensored").prefix, "moss_xvstyle")
+        self.assertTrue(prompter_module.resolve_dialect("sdxl").uses_negative)
+
+        motion = prompter_module.build_prompter_messages(
+            user_input="the woman turns her head",
+            target="i2v",
+            model="ltx-2.5",
+            preserve_identity=True,
+            language="en",
+            has_reference_image=True,
+        )[0]["content"].casefold()
+        self.assertIn("do not redescribe", motion)
+        self.assertIn("negative_prompt must be an empty string", motion)
+        self.assertIn("sound", motion)
+
+        flux = prompter_module.build_prompter_messages(
+            user_input="a red bicycle",
+            target="image",
+            model="flux3-klein",
+            preserve_identity=False,
+            language="en",
+        )[0]["content"].casefold()
+        self.assertIn("do not promise text", flux)
+        self.assertIn("empty string", flux)
+
+        plain = prompter_module.parse_prompter_output(
+            "<think>planning</think>\nA red bicycle in the rain.",
+            output="plain",
+        )
+        self.assertEqual(plain["prompt"], "A red bicycle in the rain.")
+        self.assertEqual(plain["negative_prompt"], "")
+
+        self.assertFalse(prompter_module.user_requests_identity_preservation("a red bicycle"))
+        self.assertTrue(prompter_module.user_requests_identity_preservation("the same woman by the window"))
+        bicycle_messages = prompter_module.build_prompter_messages(
+            user_input="a red bicycle",
+            target="image",
+            model="flux3-klein",
+            preserve_identity=False,
+            language="en",
+        )[0]["content"].casefold()
+        self.assertNotIn("exact same people", bicycle_messages)
+        woman_messages = prompter_module.build_prompter_messages(
+            user_input="the same woman by the window",
+            target="image",
+            model="flux3-klein",
+            preserve_identity=True,
+            language="en",
+        )[0]["content"].casefold()
+        self.assertIn("exact same people", woman_messages)
+        self.assertEqual(prompter_module.PROMPTER_MAX_REPLY_TOKENS, 400)
+
+    def test_prompter_fallback_is_the_largest_loaded_model_then_llama(self) -> None:
+        from backend import prompter as prompter_module
+
+        original = settings.assistant_model
+        settings.assistant_model = "llama3.2:3b"
+        try:
+            with (
+                patch("backend.prompter.loaded_writer_pairs", return_value=[
+                    ("profile:main:writer", "unsloth/Qwen3.5-9B-GGUF"),
+                ]),
+                patch("backend.prompter.strongest_loaded_chat_candidate", return_value="profile:main:big"),
+            ):
+                candidate, writer = asyncio.run(prompter_module.resolve_prompter_candidate(None, "video"))
+            self.assertEqual((candidate, writer.id), ("profile:main:writer", "qwen3.5-9b"))
+            with (
+                patch("backend.prompter.loaded_writer_pairs", return_value=[]),
+                patch("backend.prompter.strongest_loaded_chat_candidate", return_value="profile:main:big"),
+            ):
+                candidate, writer = asyncio.run(prompter_module.resolve_prompter_candidate(None, "image"))
+            self.assertEqual((candidate, writer.id), ("profile:main:big", "general"))
+            with (
+                patch("backend.prompter.loaded_writer_pairs", return_value=[]),
+                patch("backend.prompter.strongest_loaded_chat_candidate", return_value=None),
+            ):
+                candidate, writer = asyncio.run(prompter_module.resolve_prompter_candidate(None, "image"))
+            self.assertEqual((candidate, writer.id), ("llama3.2:3b", "general"))
+        finally:
+            settings.assistant_model = original
 
     def test_openwebui_installer_ships_the_prompter_filter(self) -> None:
         script = (main_module.ROOT / "scripts" / "install-openwebui.sh").read_text(encoding="utf-8")
@@ -14004,7 +14209,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("PROMPTER_FILTER_ID = \"mydgx-prompter\"", script)
         self.assertIn("apply_prompter_filter", script)
         self.assertIn("MYDGX_PROMPTER_FILTER", script)
-        self.assertIn("PROMPTER_FILTER_VERSION = \"7\"", script)
+        self.assertIn("PROMPTER_FILTER_VERSION = \"9\"", script)
         self.assertIn("self.toggle = True", filter_src)
         self.assertIn("with_prompter_default_filter", script)
         self.assertIn("defaultFilterIds", script)
@@ -14012,6 +14217,10 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("has_reference_image", prompter_src)
         self.assertIn("gateway_model_full_name", prompter_src)
         self.assertIn("never lock attributes that belong to the requested change", prompter_src.casefold())
+        self.assertIn("qwen3.5-9b", prompter_src)
+        self.assertIn("promptenhancer-32b", prompter_src)
+        self.assertNotIn('target = "edit"', filter_src)
+        self.assertIn("_is_speech_io", filter_src)
         self.assertNotIn("_LETTERING_HINT", prompter_src)
         edit_workflow = (main_module.ROOT / "config" / "comfyui" / "ideogram-4.6-edit-api.json").read_text(encoding="utf-8")
         self.assertNotIn("Ideogram46Snapback", edit_workflow)

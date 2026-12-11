@@ -1062,6 +1062,7 @@
   "TEXT NOT NULL DEFAULT 'openai'",
   "TEXT NOT NULL DEFAULT 'text-generation'",
   "TEXT NOT NULL DEFAULT '{0}'",
+  "TPOT medio (ms)",
   "TTS CUDA",
   "Tarea inválida",
   "Telemetría GPU no disponible",

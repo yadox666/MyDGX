@@ -3245,11 +3245,11 @@ async def upstream_passthrough(alias: str, path: str, request: Request) -> Respo
 
 @app.post("/v1/prompter", dependencies=gateway_auth)
 async def prompter(request: Request) -> Response:
-    """Enhance / translate a user prompt for image, video, audio, or edit models.
+    """Enhance a user prompt for image, video, image-to-video, audio, or edit models.
 
     SECURITY NOTES:
-    - Uses the strongest loaded local chat model, otherwise the managed assistant/llama.
-    - Does not persist the user input; callers should treat prompts as sensitive.
+    - Uses a prompt-writer model only when that model is already loaded. Otherwise the largest loaded chat model, and the assistant llama only when nothing is loaded.
+    - Does not persist the user input or log it. Callers should treat prompts as sensitive.
     """
     if not settings.gateway_prompter_enabled:
         return openai_error("El prompter del gateway está desactivado", 403, "prompter_disabled")

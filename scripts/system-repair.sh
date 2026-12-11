@@ -264,7 +264,9 @@ fi
 
 dkms_ok=1
 if command -v dkms >/dev/null 2>&1; then
-  if [[ "$MODE" != "--check" ]]; then
+  if [[ "$MODE" != "--check" ]] && ! dkms status 2>/dev/null | grep -qiE 'added|built'; then
+    log "DKMS: módulos ya instalados para los kernels presentes ($current_kernel → $latest_kernel)"
+  elif [[ "$MODE" != "--check" ]]; then
     log "Verificando módulos DKMS para los kernels instalados ($current_kernel → $latest_kernel)"
     if ! dkms autoinstall; then
       # Same "already installed" trap as apt upgrade on DGX NVIDIA kernels.
@@ -295,7 +297,10 @@ if command -v docker >/dev/null 2>&1; then
   elif [[ "$MODE" != "--check" ]]; then
     log "Verificando runtime NVIDIA para Docker"
     docker_config_before="$(sha256sum /etc/docker/daemon.json 2>/dev/null || true)"
-    nvidia-ctk runtime configure --runtime=docker >/dev/null || container_runtime_ok=0
+    if ! ctk_output="$(nvidia-ctk runtime configure --runtime=docker 2>&1)"; then
+      printf '%s\n' "$ctk_output" >&2
+      container_runtime_ok=0
+    fi
     docker_config_after="$(sha256sum /etc/docker/daemon.json 2>/dev/null || true)"
     if [[ "$docker_config_before" != "$docker_config_after" && -d /run/systemd/system ]] &&
        systemctl is-active docker >/dev/null 2>&1; then

@@ -1557,9 +1557,9 @@ if [[ "$install_containers" == "1" ]]; then
        jq -e '.runtimes.nvidia' /etc/docker/daemon.json >/dev/null 2>&1; then
       nvidia_runtime_configured=1
     fi
-    if [[ "$nvidia_runtime_configured" == "0" ||
-          "$deploy_mode" == "full" ||
-          "$deploy_mode" == "repair" ]]; then
+    # Reconfiguring restarts dockerd and every container (Whisper, TTS, SearXNG), so
+    # --repair only does it when the runtime is missing.
+    if [[ "$nvidia_runtime_configured" == "0" || "$deploy_mode" == "full" ]]; then
       [[ "$privileged_deploy" == "1" ]] || {
         say "El runtime NVIDIA de Docker necesita configuración; usa --repair --interactive." "Docker NVIDIA runtime needs configuration; use --repair --interactive." >&2
         exit 1
@@ -1782,8 +1782,33 @@ component_state() {
 }
 component_state_before="$(component_state)"
 
+# Services the user stopped from the dashboard's memory mode. The backend stops them again
+# within seconds of a start, so the deploy leaves them stopped instead of failing their health check.
+memory_mode_stopped="$(
+  ./.venv/bin/python - 2>/dev/null <<'PY' || true
+from backend.main import memory_mode_state
+print(" ".join(memory_mode_state()["stopped"]))
+PY
+)"
+parked_by_memory_mode() {
+  [[ " $memory_mode_stopped " == *" $1 "* ]]
+}
+wait_openwebui_health() {
+  for _ in {1..300}; do
+    curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+log_memory_mode_kept() {
+  log "$1 sigue detenido por el modo memoria; se conserva así (Restaurar en Memoria lo vuelve a arrancar)" \
+    "$1 stays stopped by memory mode; kept that way (Restore in Memory starts it again)"
+}
+
 if [[ "$install_whisper" == "1" ]]; then
-  if [[ "${docker_ready:-0}" == "1" &&
+  if parked_by_memory_mode whisper; then
+    log_memory_mode_kept Whisper
+  elif [[ "${docker_ready:-0}" == "1" &&
         -d /run/systemd/system ]] &&
        systemctl show-environment >/dev/null 2>&1; then
     if [[ "$privileged_deploy" == "1" ]]; then
@@ -1850,7 +1875,9 @@ PY
   chmod 0600 "$app_root/.env"
 fi
 
-if [[ "$install_tts" == "1" && "${docker_ready:-0}" == "1" && -d /run/systemd/system ]] &&
+if [[ "$install_tts" == "1" ]] && parked_by_memory_mode tts; then
+  log_memory_mode_kept "TTS CUDA"
+elif [[ "$install_tts" == "1" && "${docker_ready:-0}" == "1" && -d /run/systemd/system ]] &&
    sudo -n docker info >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
   hf_hub_dir="$(./.venv/bin/python -c 'from backend.main import huggingface_cache_dir; print(huggingface_cache_dir().resolve())' 2>/dev/null)"
   log "Comprobando el runtime TTS CUDA gestionado" "Checking managed CUDA TTS runtime"
@@ -2174,7 +2201,9 @@ PY
     { say "El gateway MyDGX no respondió en el puerto ${gateway_port}." "MyDGX gateway did not respond on port ${gateway_port}." >&2; exit 1; }
   if [[ "$install_comfyui" == "1" &&
         -f /etc/systemd/system/mydgx-comfyui.service ]]; then
-    if systemctl is-enabled --quiet mydgx-comfyui.service; then
+    if parked_by_memory_mode comfyui; then
+      log_memory_mode_kept ComfyUI
+    elif systemctl is-enabled --quiet mydgx-comfyui.service; then
       sudo -n systemctl start mydgx-comfyui || true
       [[ "$component_restart_required" == "0" ]] ||
         sudo -n systemctl restart mydgx-comfyui || true
@@ -2190,7 +2219,9 @@ PY
   fi
   if [[ "$install_searxng" == "1" &&
         -f /etc/systemd/system/mydgx-searxng.service ]]; then
-    if systemctl is-enabled --quiet mydgx-searxng.service; then
+    if parked_by_memory_mode searxng; then
+      log_memory_mode_kept SearXNG
+    elif systemctl is-enabled --quiet mydgx-searxng.service; then
       sudo -n systemctl start mydgx-searxng || true
       [[ "$component_restart_required" == "0" ]] ||
         sudo -n systemctl restart mydgx-searxng || true
@@ -2206,20 +2237,19 @@ PY
       log "SearXNG permanece desactivado" "SearXNG remains disabled"
     fi
   fi
-  if [[ "$install_openwebui" == "1" ]]; then
+  if [[ "$install_openwebui" == "1" ]] && parked_by_memory_mode open-webui; then
+    log_memory_mode_kept "Open WebUI"
+  elif [[ "$install_openwebui" == "1" ]]; then
     sudo -n systemctl start open-webui || true
     [[ "$component_restart_required" == "0" ]] ||
       sudo -n systemctl restart open-webui || true
-    for _ in {1..300}; do
-      curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 && break
-      sleep 1
-    done
-    curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 ||
-      optional_failed "Open WebUI"
+    wait_openwebui_health || optional_failed "Open WebUI"
   fi
   if [[ "$install_whisper" == "1" &&
         -f /etc/systemd/system/mydgx-whisper.service ]]; then
-    if systemctl is-enabled --quiet mydgx-whisper.service; then
+    if parked_by_memory_mode whisper; then
+      log_memory_mode_kept Whisper
+    elif systemctl is-enabled --quiet mydgx-whisper.service; then
       sudo -n systemctl start mydgx-whisper || true
       [[ "$component_restart_required" == "0" ]] ||
         sudo -n systemctl restart mydgx-whisper || true
@@ -2281,7 +2311,8 @@ fi
 
 # Open WebUI creates its config table on first start. Run the idempotent wiring once more
 # so a fresh installation receives native image/video connections and the Enhance prompt Filter.
-if [[ "$install_openwebui" == "1" && -f "$HOME/.local/share/mydgx/open-webui/data/webui.db" ]]; then
+if [[ "$install_openwebui" == "1" && -f "$HOME/.local/share/mydgx/open-webui/data/webui.db" ]] &&
+   ! parked_by_memory_mode open-webui; then
   log "Aplicando conexiones y Filter Enhance prompt de Open WebUI" \
     "Applying Open WebUI connections and Enhance prompt Filter"
   MYDGX_FORCE_INSTALL=0 ./scripts/install-openwebui.sh \
@@ -2301,6 +2332,7 @@ if [[ "$install_openwebui" == "1" && -f "$HOME/.local/share/mydgx/open-webui/dat
   # Reload Functions after the managed Filter is upserted into webui.db.
   if [[ -d /run/systemd/system ]] && systemctl list-unit-files open-webui.service >/dev/null 2>&1; then
     sudo -n systemctl restart open-webui || true
+    wait_openwebui_health || optional_failed "Open WebUI"
   fi
 fi
 

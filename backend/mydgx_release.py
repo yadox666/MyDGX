@@ -45,6 +45,9 @@ RSYNC_EXCLUDES = [
     ".mydgx-previous-code/",
     ".tmp-mydgx-update/",
 ]
+# The release tarball is a git archive without a frontend build: applying it must keep the
+# running dashboard's build until start.sh setup replaces it. Backup and rollback still carry it.
+CODE_SYNC_EXCLUDES = [*RSYNC_EXCLUDES, "frontend/dist/"]
 
 
 def utc_now() -> str:
@@ -400,9 +403,9 @@ def _parse_sha256_file(text: str, expected_name: str) -> str:
         if name == expected_name or name.endswith(f"/{expected_name}") or Path(name).name == expected_name:
             if re.fullmatch(r"[0-9a-fA-F]{64}", digest):
                 return digest.lower()
-    # Some .sha256 files are "digest  filename" with basename only; also accept sole digest.
+    # A file holding only the digest is accepted; a digest listed for another file is not.
     only = text.strip().split()
-    if only and re.fullmatch(r"[0-9a-fA-F]{64}", only[0]):
+    if len(only) == 1 and re.fullmatch(r"[0-9a-fA-F]{64}", only[0]):
         return only[0].lower()
     raise ValueError("checksum SHA-256 no válido")
 
@@ -451,10 +454,15 @@ def apply_release(
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
     )
+    # Rollback only restores a backup taken by this run: an older .mydgx-previous-code would
+    # silently downgrade the tree when the download or the checksum fails.
+    backed_up = False
+    previous_stamp = RELEASE_PATH.read_bytes() if RELEASE_PATH.is_file() else None
     try:
         report(5, "Descargando checksum")
-        checksum_text = http.get(release["checksum_url"]).text
-        expected = _parse_sha256_file(checksum_text, release["archive_name"])
+        checksum_response = http.get(release["checksum_url"])
+        checksum_response.raise_for_status()
+        expected = _parse_sha256_file(checksum_response.text, release["archive_name"])
         report(12, "Descargando paquete MyDGX")
         archive_path = work / release["archive_name"]
         with http.stream("GET", release["archive_url"]) as response:
@@ -505,13 +513,16 @@ def apply_release(
         )
         if backup.returncode != 0:
             raise RuntimeError(backup.stderr.strip() or "No se pudo respaldar el código actual")
+        backed_up = True
         report(68, "Aplicando código nuevo")
         synced = subprocess.run(
             [
                 "rsync",
                 "-a",
+                # git archive stamps every file with the commit time: size+mtime alone can skip a change.
+                "--checksum",
                 "--delete",
-                *[f"--exclude={item}" for item in RSYNC_EXCLUDES],
+                *[f"--exclude={item}" for item in CODE_SYNC_EXCLUDES],
                 f"{staging}/",
                 f"{ROOT}/",
             ],
@@ -547,11 +558,12 @@ def apply_release(
         report(100, f"MyDGX actualizado a {version}")
         return installed
     except Exception:
-        if previous.is_dir() and any(previous.iterdir()):
+        if backed_up and previous.is_dir() and any(previous.iterdir()):
             subprocess.run(
                 [
                     "rsync",
                     "-a",
+                    "--checksum",
                     "--delete",
                     *[f"--exclude={item}" for item in RSYNC_EXCLUDES],
                     f"{previous}/",
@@ -559,6 +571,15 @@ def apply_release(
                 ],
                 check=False,
             )
+            # data/ is excluded from rsync, so the stamp written before deploy-from-tray.sh
+            # would otherwise report the rolled-back tree as the new version.
+            if previous_stamp is None:
+                RELEASE_PATH.unlink(missing_ok=True)
+            else:
+                temporary = RELEASE_PATH.with_suffix(".json.new")
+                temporary.write_bytes(previous_stamp)
+                temporary.chmod(0o600)
+                temporary.replace(RELEASE_PATH)
         raise
     finally:
         if owns:

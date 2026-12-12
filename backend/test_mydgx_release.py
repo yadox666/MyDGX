@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
+
+import httpx
 
 from backend import mydgx_release
 
@@ -198,6 +205,104 @@ class MyDGXReleaseTests(unittest.TestCase):
             self.assertEqual(status["confirm"], "ACTUALIZAR CODIGO MYDGX")
             self.assertEqual(len(status["releases"]), 1)
             self.assertTrue(status["releases"][0]["newer_than_installed"])
+
+    def test_parse_sha256_file_rejects_a_digest_listed_for_another_file(self) -> None:
+        with self.assertRaises(ValueError):
+            mydgx_release._parse_sha256_file(f"{'b' * 64}  other.zip\n", "MyDGXTray-0.4.8-gnome.zip")
+
+
+@unittest.skipUnless(shutil.which("rsync") and shutil.which("tar"), "rsync and tar are required")
+class ApplyReleaseRollbackTests(unittest.TestCase):
+    version = "0.4.9"
+
+    def build_release(self, workdir: Path, deploy_script: str) -> tuple[dict[str, str], bytes]:
+        tree = workdir / "tree"
+        (tree / "backend").mkdir(parents=True)
+        (tree / "scripts").mkdir()
+        (tree / "start.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (tree / "backend" / "app.py").write_text("NEW = True\n", encoding="utf-8")
+        (tree / "scripts" / "deploy-from-tray.sh").write_text(deploy_script, encoding="utf-8")
+        tarball = workdir / "MyDGX-Dashboard.tar.gz"
+        subprocess.run(["tar", "-czf", str(tarball), "-C", str(tree), "."], check=True)
+        archive_name = mydgx_release.archive_name(self.version)
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.write(tarball, "ext/source/MyDGX-Dashboard.tar.gz")
+            archive.writestr("ext/source/VERSION", f"{self.version} (test)\n")
+        release = {
+            "version": self.version,
+            "tag": f"tray-v{self.version}",
+            "archive_name": archive_name,
+            "archive_url": "https://github.com/yadox666/MyDGX/releases/download/t/archive.zip",
+            "checksum_url": "https://github.com/yadox666/MyDGX/releases/download/t/archive.zip.sha256",
+        }
+        return release, buffer.getvalue()
+
+    def client(self, archive: bytes, digest: str) -> httpx.Client:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith(".sha256"):
+                return httpx.Response(200, text=f"{digest}  {mydgx_release.archive_name(self.version)}\n")
+            return httpx.Response(200, content=archive)
+
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    def installed_root(self, workdir: Path) -> Path:
+        root = workdir / "root"
+        (root / "backend").mkdir(parents=True)
+        (root / "frontend" / "dist").mkdir(parents=True)
+        (root / "data").mkdir()
+        (root / "start.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (root / "backend" / "app.py").write_text("OLD = True\n", encoding="utf-8")
+        (root / "frontend" / "dist" / "index.html").write_text("current build", encoding="utf-8")
+        (root / "data" / "mydgx-release.json").write_text(
+            json.dumps({"version": "0.4.8", "stamp": "0.4.8", "source": "test"}), encoding="utf-8"
+        )
+        return root
+
+    def test_a_failed_download_never_restores_an_older_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            root = self.installed_root(workdir)
+            stale = root / ".mydgx-previous-code" / "backend"
+            stale.mkdir(parents=True)
+            (stale / "app.py").write_text("ANCIENT = True\n", encoding="utf-8")
+            release, archive = self.build_release(workdir, "#!/bin/sh\nexit 0\n")
+            with mock.patch.object(mydgx_release, "ROOT", root), mock.patch.object(
+                mydgx_release, "RELEASE_PATH", root / "data" / "mydgx-release.json"
+            ), self.client(archive, "0" * 64) as http:
+                with self.assertRaises(RuntimeError):
+                    mydgx_release.apply_release(release, client=http, run_prepare=False)
+            self.assertEqual((root / "backend" / "app.py").read_text(encoding="utf-8"), "OLD = True\n")
+
+    def test_a_failed_prepare_restores_code_and_the_previous_release_stamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            root = self.installed_root(workdir)
+            release, archive = self.build_release(workdir, "#!/bin/sh\nexit 3\n")
+            digest = hashlib.sha256(archive).hexdigest()
+            release_path = root / "data" / "mydgx-release.json"
+            with mock.patch.object(mydgx_release, "ROOT", root), mock.patch.object(
+                mydgx_release, "RELEASE_PATH", release_path
+            ), self.client(archive, digest) as http:
+                with self.assertRaises(RuntimeError):
+                    mydgx_release.apply_release(release, client=http, run_prepare=True)
+                self.assertEqual(mydgx_release.read_installed()["version"], "0.4.8")
+            self.assertEqual((root / "backend" / "app.py").read_text(encoding="utf-8"), "OLD = True\n")
+            self.assertEqual((root / "frontend" / "dist" / "index.html").read_text(encoding="utf-8"), "current build")
+
+    def test_applying_a_release_keeps_the_running_frontend_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            root = self.installed_root(workdir)
+            release, archive = self.build_release(workdir, "#!/bin/sh\nexit 0\n")
+            digest = hashlib.sha256(archive).hexdigest()
+            with mock.patch.object(mydgx_release, "ROOT", root), mock.patch.object(
+                mydgx_release, "RELEASE_PATH", root / "data" / "mydgx-release.json"
+            ), self.client(archive, digest) as http:
+                installed = mydgx_release.apply_release(release, client=http, run_prepare=False)
+            self.assertEqual(installed["version"], self.version)
+            self.assertEqual((root / "backend" / "app.py").read_text(encoding="utf-8"), "NEW = True\n")
+            self.assertEqual((root / "frontend" / "dist" / "index.html").read_text(encoding="utf-8"), "current build")
 
 
 if __name__ == "__main__":

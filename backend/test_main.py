@@ -7993,7 +7993,7 @@ class ProfileApiTests(unittest.TestCase):
             patch("backend.main.process_device_rss", return_value=0),
             patch("backend.main.nvidia_compute_pids", return_value=frozenset({22, 30, 31})),
         ):
-            runtimes = main_module.memory_runtime_processes()
+            runtimes = main_module.memory_runtime_processes(fresh=True)
         by_pid = {item["pid"]: item for item in runtimes}
         self.assertNotIn(20, by_pid)
         self.assertNotIn(22, by_pid)
@@ -12243,6 +12243,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
     def test_active_consumers_prefer_gateway_and_comfy_queue(self) -> None:
         recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         main_module._gpu_activity_history.clear()
+        main_module.clear_dashboard_snapshots()
         with patch("backend.main.nvidia_process_metrics", return_value={
                 77: {"gpu_utilization": 88.0, "gpu_memory_bytes": 12 * 1024**3},
             }), \
@@ -12267,6 +12268,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(comfy["model"], "Ideogram 4.6")
         self.assertTrue(comfy["active"])
         # After the queue clears, the same activity should appear under previous.
+        main_module.clear_dashboard_snapshots()
         with patch("backend.main.nvidia_process_metrics", return_value={
                 77: {"gpu_utilization": 0.0, "gpu_memory_bytes": 12 * 1024**3},
             }), \
@@ -12346,27 +12348,33 @@ class ComfyUIImageModelTests(unittest.TestCase):
                     asyncio.run(main_module.comfyui_preload_watcher())
             preload.assert_not_awaited()
 
-    def test_boot_preload_marks_process_while_a_large_model_waits_for_ram(self) -> None:
-        """Image warm-up must not repeat every 20s when only video still waits for free memory."""
+    def test_boot_preload_keeps_retrying_a_model_that_waits_for_ram_until_it_settles(self) -> None:
+        """The process is marked only once settled, so a MyDGX restart mid-wait still retries video."""
         process = {"kind": "comfyui", "pid": 55, "started_at": 9.0}
-        calls: list[dict[str, Any]] = []
+        reasons: list[str] = []
+        outcomes = iter([False, False, True])
 
         async def preload(reason: str, *, kinds: Optional[list[str]] = None) -> bool:
-            calls.append({"reason": reason, "kinds": None if kinds is None else list(kinds)})
-            if kinds is None:
+            reasons.append(reason)
+            settled = next(outcomes)
+            if settled:
+                main_module._comfyui_preload_waiting.discard("video")
+            else:
                 main_module._comfyui_preload_waiting.add("video")
-                return False
-            main_module._comfyui_preload_waiting.discard("video")
-            return True
+            return settled
 
         observed: list[str] = []
 
         async def tick(_seconds: float) -> None:
             observed.append(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY))
-            if len(observed) == 3:
+            if len(observed) == 2:
+                # A MyDGX restart loses the in-memory waiting set but not the preference.
+                main_module._comfyui_preload_waiting.clear()
+            if len(observed) == 4:
                 raise asyncio.CancelledError
 
         main_module._comfyui_preload_waiting.clear()
+        main_module._comfyui_preload_identity = ""
         main_module.save_preference(main_module.COMFYUI_PRELOAD_KEY, "")
         with patch("backend.main.asyncio.sleep", side_effect=tick), \
                 patch("backend.main.benchmark_is_active", return_value=False), \
@@ -12375,12 +12383,9 @@ class ComfyUIImageModelTests(unittest.TestCase):
                 patch("backend.main.preload_comfyui_defaults", side_effect=preload):
             with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(main_module.comfyui_preload_watcher())
-        self.assertEqual(calls[0]["reason"], "arranque de ComfyUI")
-        self.assertIsNone(calls[0]["kinds"])
-        self.assertEqual(observed[1], "55:9")
-        self.assertEqual(calls[1]["reason"], "reintento memoria ComfyUI")
-        self.assertEqual(calls[1]["kinds"], ["video"])
-        self.assertEqual(main_module.preference_value(main_module.COMFYUI_PRELOAD_KEY), "55:9")
+        self.assertEqual(observed[:3], ["", "", ""])
+        self.assertEqual(reasons, ["arranque de ComfyUI", "arranque de ComfyUI", "reintento memoria ComfyUI"])
+        self.assertEqual(observed[3], "55:9")
         self.assertFalse(main_module._comfyui_preload_waiting)
     def test_a_manual_release_keeps_comfyui_empty_until_it_restarts(self) -> None:
         process = {"kind": "comfyui", "pid": 77, "started_at": 12.0}
@@ -12486,7 +12491,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(edit["9"]["class_type"], "CLIPTextEncode")
         self.assertIn("instruction_caption", edit["9"]["inputs"]["text"])
         self.assertIn("cambia el fondo", edit["9"]["inputs"]["text"])
-        self.assertNotIn("Keep people, faces", edit["9"]["inputs"]["text"])
+        self.assertIn("unless the edit request requires otherwise", edit["9"]["inputs"]["text"])
         self.assertNotIn("Ideogram46MagicPrompt", json.dumps(edit))
         self.assertEqual(edit["5"]["inputs"]["image"], "ref.png")
         self.assertEqual(edit["6"]["inputs"]["resize_type"], "stretch to multiple")
@@ -14145,6 +14150,9 @@ class GatewayTests(unittest.TestCase):
 
         self.assertFalse(prompter_module.user_requests_identity_preservation("a red bicycle"))
         self.assertTrue(prompter_module.user_requests_identity_preservation("the same woman by the window"))
+        self.assertTrue(prompter_module.user_requests_identity_preservation("la misma chica junto a la ventana"))
+        self.assertTrue(prompter_module.user_requests_identity_preservation("que él sonría"))
+        self.assertFalse(prompter_module.user_requests_identity_preservation("una bicicleta roja"))
         bicycle_messages = prompter_module.build_prompter_messages(
             user_input="a red bicycle",
             target="image",
@@ -14162,6 +14170,85 @@ class GatewayTests(unittest.TestCase):
         )[0]["content"].casefold()
         self.assertIn("exact same people", woman_messages)
         self.assertEqual(prompter_module.PROMPTER_MAX_REPLY_TOKENS, 400)
+
+    def test_prompter_review_fixes(self) -> None:
+        from backend import prompter as prompter_module
+
+        self.assertTrue(prompter_module.user_requests_identity_preservation("la misma mujer leyendo en un cafe"))
+        self.assertTrue(prompter_module.user_requests_identity_preservation("familia en el bosque"))
+        self.assertFalse(prompter_module.user_requests_identity_preservation("una bicicleta roja"))
+
+        with self.assertRaises(HTTPException):
+            prompter_module.parse_prompter_output("<think>the user wants a bike, so", output="plain")
+        self.assertEqual(
+            prompter_module.parse_prompter_output("reasoning first</think>\nA red bike.", output="plain")["prompt"],
+            "A red bike.",
+        )
+
+        self.assertTrue(prompter_module.answers_chat({"engine": "llama.cpp", "task": "chat"}))
+        self.assertTrue(prompter_module.answers_chat({"engine": "ollama", "task": "chat"}))
+        self.assertFalse(prompter_module.answers_chat(
+            {"engine": "openai-compatible", "task": "chat", "api_protocol": "ragkit"}
+        ))
+        self.assertFalse(prompter_module.answers_chat({"engine": "openai-compatible", "task": "tts"}))
+
+        self.assertIsNone(prompter_module.best_writer([("profile:main:pe", "PromptEnhancer-32B")], "edit"))
+        with patch("backend.prompter.assistant_profile_model", return_value={
+            "name": "Writer", "model_ref": "PromptEnhancer/PromptEnhancer-32B",
+        }):
+            candidate, writer = asyncio.run(
+                prompter_module.resolve_prompter_candidate("profile:main:pe", "image")
+            )
+        self.assertEqual((candidate, writer.id), ("profile:main:pe", "promptenhancer-32b"))
+
+        edit = prompter_module.build_prompter_messages(
+            user_input="change the background to a beach",
+            target="edit",
+            model="moss-image-uncensored ideogram-4.6",
+            preserve_identity=True,
+            language="en",
+            has_reference_image=True,
+            required_prefix="moss_xvstyle",
+        )[0]["content"]
+        self.assertNotIn("moss_xvstyle", edit)
+        self.assertIn(f"under {prompter_module.PROMPTER_EDIT_WORDS} words", edit)
+        image = prompter_module.build_prompter_messages(
+            user_input="a red bike",
+            target="image",
+            model="moss-image-uncensored",
+            preserve_identity=False,
+            language="en",
+            required_prefix="moss_xvstyle",
+        )[0]["content"]
+        self.assertIn("start with exactly: moss_xvstyle", image)
+
+    def test_prompter_keeps_identity_on_edits_and_falls_back_to_llama(self) -> None:
+        from backend import prompter as prompter_module
+
+        original = (settings.gateway_prompter_enabled, settings.assistant_model)
+        settings.gateway_prompter_enabled = True
+        settings.assistant_model = "llama3.2:3b"
+        reply = ({"role": "assistant", "content": json.dumps({"prompt": "A beach background"})}, "llama3.2:3b")
+        call = AsyncMock(side_effect=[HTTPException(status_code=409, detail="no chat"), reply])
+        try:
+            with (
+                patch("backend.prompter.active_comfy_choice", return_value=None),
+                patch("backend.prompter.loaded_writer_pairs", return_value=[]),
+                patch("backend.prompter.strongest_loaded_chat_candidate", return_value="profile:main:big"),
+                patch("backend.prompter.assistant_profile_model", return_value=None),
+                patch("backend.prompter.call_assistant_model", new=call),
+            ):
+                result = asyncio.run(prompter_module.enhance_prompt(
+                    user_input="cambia el fondo por una playa",
+                    model="comfyui-image:ideogram-4.6",
+                    has_reference_image=True,
+                ))
+            self.assertEqual(result["source_candidate"], "llama3.2:3b")
+            self.assertEqual(result["target"], "edit")
+            system = call.await_args_list[0].args[1][0]["content"]
+            self.assertIn("never preserve the attributes being edited", system)
+        finally:
+            settings.gateway_prompter_enabled, settings.assistant_model = original
 
     def test_prompter_fallback_is_the_largest_loaded_model_then_llama(self) -> None:
         from backend import prompter as prompter_module
@@ -15300,6 +15387,50 @@ class GatewayTests(unittest.TestCase):
 
 
 class ReviewRegressionTests(unittest.TestCase):
+    def test_snapshot_cache_drops_builds_started_before_an_invalidation(self) -> None:
+        holder: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+        states = iter(["before", "after"])
+
+        async def scenario() -> tuple[Any, Any, Any]:
+            release = asyncio.Event()
+
+            async def slow_factory() -> str:
+                state = next(states)
+                if state == "before":
+                    await release.wait()
+                return state
+
+            stale = asyncio.create_task(main_module._cached_async_snapshot(holder, 60, slow_factory))
+            await asyncio.sleep(0)
+            holder["generation"] = int(holder.get("generation") or 0) + 1
+            holder.update(at=0.0, value=None, task=None)
+            fresh = await main_module._cached_async_snapshot(holder, 60, slow_factory)
+            release.set()
+            return await stale, fresh, holder["value"]
+
+        stale, fresh, cached = asyncio.run(scenario())
+        self.assertEqual((stale, fresh, cached), ("before", "after", "after"))
+
+    def test_snapshot_cache_survives_a_cancelled_waiter(self) -> None:
+        holder: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+
+        async def scenario() -> str:
+            release = asyncio.Event()
+
+            async def factory() -> str:
+                await release.wait()
+                return "ready"
+
+            first = asyncio.create_task(main_module._cached_async_snapshot(holder, 60, factory))
+            second = asyncio.create_task(main_module._cached_async_snapshot(holder, 60, factory))
+            await asyncio.sleep(0)
+            first.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            return await second
+
+        self.assertEqual(asyncio.run(scenario()), "ready")
+
     def test_browser_requests_from_other_sites_and_rebound_hosts_are_rejected(self) -> None:
         client = TestClient(app)
         path = "/api/jobs/missing-job/cancel"

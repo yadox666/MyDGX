@@ -6136,7 +6136,7 @@ function ModelsView({
     if (missingVision) {
       return <>
         <button className="button secondary" disabled={inspectingRepo !== null} onClick={() => inspect(model.id, model.recommended_files)}><Search className={opening ? "spin" : ""} size={15} /> {opening ? t("Abriendo…") : t("Detalles")}</button>
-        <button className="button primary" disabled={downloadBusy !== null || downloads.isDownloading(model.id)} onClick={() => downloadRecommendation(model)} title={t("Descarga el proyector visual {file}. Lo ya descargado se conserva.", { file: model.recommended_mmproj_file ?? "" })}><Download className={downloadBusy === model.id || downloads.isDownloading(model.id) ? "spin" : ""} size={15} /> {downloadBusy === model.id || downloads.isDownloading(model.id) ? t("Preparando…") : t("Añadir visión")}</button>
+        <button className="button primary" disabled={downloadBusy !== null || downloads.isDownloading(model.id)} onClick={() => void addVision(model)} title={t("Descarga el proyector visual {file}. Lo ya descargado se conserva.", { file: model.recommended_mmproj_file ?? "" })}><Download className={downloadBusy === model.id || downloads.isDownloading(model.id) ? "spin" : ""} size={15} /> {downloadBusy === model.id || downloads.isDownloading(model.id) ? t("Preparando…") : t("Añadir visión")}</button>
       </>;
     }
     if (installed || downloads.isDownloading(model.id)) {
@@ -6199,6 +6199,21 @@ function ModelsView({
     } finally {
       setDownloadBusy(null);
     }
+  }
+
+  async function addVision(model: HfRecommendation) {
+    const projector = model.recommended_mmproj_file;
+    if (!projector) return;
+    if (model.gated) {
+      await inspect(model.id, [projector]);
+      return;
+    }
+    void preflightDownload({
+      repoId: model.id,
+      revision: "main",
+      files: [projector],
+      label: t("Descarga recomendada iniciada: {recommended_quantization}", { recommended_quantization: projector }),
+    });
   }
 
   async function toggleHfFavorite(repoId: string, enabled: boolean) {
@@ -7178,7 +7193,7 @@ function ModelsView({
                     <button className={`icon-button favorite-button ${favoriteIds.has(model.id) ? "selected" : ""}`} onClick={() => void toggleHfFavorite(model.id, !favoriteIds.has(model.id))} aria-label={favoriteIds.has(model.id) ? t("Quitar {id} de favoritos", { id: model.id }) : t("Guardar {id} en favoritos", { id: model.id })}><Star size={15} fill={favoriteIds.has(model.id) ? "currentColor" : "none"} /></button>
                     <button className="button secondary" disabled={inspectingRepo !== null} onClick={() => inspect(model.id, model.recommended_files)}><Search className={inspectingRepo === model.id ? "spin" : ""} size={15} /> {inspectingRepo === model.id ? t("Abriendo…") : t("Detalles")}</button>
                     {missingVision
-                      ? <button className="button primary" disabled={downloadBusy !== null || downloads.isDownloading(model.id)} onClick={() => downloadRecommendation(model)} title={t("Descarga el proyector visual {file}. Lo ya descargado se conserva.", { file: model.recommended_mmproj_file ?? "" })}><Download className={downloadBusy === model.id || downloads.isDownloading(model.id) ? "spin" : ""} size={15} /> {downloadBusy === model.id || downloads.isDownloading(model.id) ? t("Preparando…") : t("Añadir visión")}</button>
+                      ? <button className="button primary" disabled={downloadBusy !== null || downloads.isDownloading(model.id)} onClick={() => void addVision(model)} title={t("Descarga el proyector visual {file}. Lo ya descargado se conserva.", { file: model.recommended_mmproj_file ?? "" })}><Download className={downloadBusy === model.id || downloads.isDownloading(model.id) ? "spin" : ""} size={15} /> {downloadBusy === model.id || downloads.isDownloading(model.id) ? t("Preparando…") : t("Añadir visión")}</button>
                       : installed
                       ? <button className="button primary" disabled><CheckCircle2 size={15} />{" "}{t("Instalado")}</button>
                       : downloads.isDownloading(model.id)
@@ -15650,12 +15665,15 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   }, [notify]);
   useEffect(() => {
     const initial = window.setTimeout(() => void refreshNotifications(), 0);
-    const timer = window.setInterval(() => {
+    const refreshIfVisible = () => {
       if (document.visibilityState === "visible") void refreshNotifications();
-    }, 15_000);
+    };
+    const timer = window.setInterval(refreshIfVisible, 15_000);
+    document.addEventListener("visibilitychange", refreshIfVisible);
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
       window.clearTimeout(popupTimer.current);
     };
   }, [refreshNotifications]);
@@ -15798,11 +15816,12 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   const hasActiveJobs = jobs.some((job) => activeJobStatuses.has(job.status));
   useEffect(() => {
     const visible = () => document.visibilityState === "visible";
-    const initialTimer = window.setTimeout(() => {
+    const refreshAll = () => {
       void refreshOverview();
       void refreshCore();
       void refreshModels();
-    }, 0);
+    };
+    const initialTimer = window.setTimeout(refreshAll, 0);
     const overviewTimer = window.setInterval(() => {
       if (visible()) void refreshOverview();
     }, 5_000);
@@ -15812,17 +15831,25 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
     const modelTimer = window.setInterval(() => {
       if (visible()) void refreshModels();
     }, 12_000);
-    const jobTimer = window.setInterval(() => {
-      if (visible()) void refreshJobs();
-    }, hasActiveJobs ? 2_500 : 5_000);
+    // Hidden tabs skip polls, so a returning user would otherwise see data up to 15 s old.
+    const onVisible = () => {
+      if (visible()) refreshAll();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(overviewTimer);
       window.clearInterval(coreTimer);
       window.clearInterval(modelTimer);
-      window.clearInterval(jobTimer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [hasActiveJobs, refreshCore, refreshJobs, refreshModels, refreshOverview]);
+  }, [refreshCore, refreshModels, refreshOverview]);
+  useEffect(() => {
+    const jobTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshJobs();
+    }, hasActiveJobs ? 2_500 : 5_000);
+    return () => window.clearInterval(jobTimer);
+  }, [hasActiveJobs, refreshJobs]);
 
   const runningProfileTotal = overview?.running_profiles?.length ?? 0;
   const restoringProfileTotal = overview?.restoring_profiles?.length ?? 0;

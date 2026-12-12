@@ -6545,14 +6545,18 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 RESIDENT_SERVICE_URLS = {"comfyui": "comfyui_url", "whisper": "whisper_url", "tts": "tts_url"}
 
 
-def resident_service_memory_mb(ollama_running: list[dict[str, Any]] | None = None) -> dict[str, int]:
+def resident_service_memory_mb(
+    ollama_running: list[dict[str, Any]] | None = None,
+    *,
+    fresh: bool = False,
+) -> dict[str, int]:
     """MiB that engines outside MyDGX's own processes already hold, keyed like resident_credit_key.
 
     That memory is already missing from MemAvailable, so a profile whose engine has its model
     loaded must not be charged for it a second time.
     """
     resident: dict[str, int] = {}
-    for process in memory_runtime_processes():
+    for process in memory_runtime_processes(fresh=fresh):
         setting = RESIDENT_SERVICE_URLS.get(process["kind"])
         port = process.get("port") or (urlparse(str(getattr(settings, setting))).port if setting else None)
         if port:
@@ -6579,48 +6583,69 @@ _resident_memory_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None
 
 
 def invalidate_profiles_snapshot() -> None:
+    # A build already in flight read the old state: it must neither be cached nor joined.
+    _profiles_cache["generation"] = int(_profiles_cache.get("generation") or 0) + 1
     _profiles_cache["at"] = 0.0
     _profiles_cache["value"] = None
+    _profiles_cache["task"] = None
+
+
+def clear_dashboard_snapshots() -> None:
+    global _memory_runtime_cache
+    for holder in (_overview_cache, _profiles_cache, _memory_breakdown_cache, _gpu_activity_cache, _resident_memory_cache):
+        holder["generation"] = int(holder.get("generation") or 0) + 1
+        holder.update(at=0.0, value=None, task=None)
+    _memory_runtime_cache = None
 
 
 async def _cached_async_snapshot(
     holder: dict[str, Any],
     ttl_seconds: float,
     factory: Callable[[], Any],
+    *,
+    fresh: bool = False,
 ) -> Any:
-    """Reuse a recent async snapshot and coalesce in-flight builds."""
+    """Reuse a recent async snapshot and coalesce in-flight builds.
+
+    Callers share the returned object and must not mutate it. fresh=True skips the cached value
+    and any in-flight build, for decisions taken right after memory was freed.
+    """
     now = time.monotonic()
     value = holder.get("value")
-    if value is not None and now - float(holder.get("at") or 0.0) < ttl_seconds:
+    if not fresh and value is not None and now - float(holder.get("at") or 0.0) < ttl_seconds:
         return value
     task = holder.get("task")
-    if isinstance(task, asyncio.Task) and not task.done():
-        return await task
+    # A task from another event loop (a previous TestClient) can never be awaited here.
+    if isinstance(task, asyncio.Task) and task.get_loop() is not asyncio.get_running_loop():
+        holder["task"] = task = None
+    if not fresh and isinstance(task, asyncio.Task) and not task.done():
+        # A disconnected client must not cancel the build the other waiters share.
+        return await asyncio.shield(task)
+
+    generation = holder.get("generation")
 
     async def _build() -> Any:
         payload = await factory()
-        holder["at"] = time.monotonic()
-        holder["value"] = payload
+        if holder.get("generation") == generation:
+            holder["at"] = time.monotonic()
+            holder["value"] = payload
         return payload
 
     task = asyncio.create_task(_build())
     holder["task"] = task
-    try:
-        return await task
-    finally:
-        if holder.get("task") is task:
-            holder["task"] = None
+    task.add_done_callback(lambda done: holder.get("task") is done and holder.update(task=None))
+    return await asyncio.shield(task)
 
 
-async def resident_service_memory() -> dict[str, int]:
+async def resident_service_memory(*, fresh: bool = False) -> dict[str, int]:
     async def _build() -> dict[str, int]:
         try:
             running = (await ollama_payload("/api/ps", timeout=5)).get("models", [])
         except HTTPException:
             running = []
-        return await asyncio.to_thread(resident_service_memory_mb, running)
+        return await asyncio.to_thread(resident_service_memory_mb, running, fresh=fresh)
 
-    return await _cached_async_snapshot(_resident_memory_cache, PROFILES_SNAPSHOT_TTL_SECONDS, _build)
+    return await _cached_async_snapshot(_resident_memory_cache, PROFILES_SNAPSHOT_TTL_SECONDS, _build, fresh=fresh)
 
 
 def resident_credit_key(signature: str) -> str:
@@ -6820,7 +6845,7 @@ async def admitted_runtime_plan(profiles: list[dict[str, Any]]) -> dict[str, Any
     plan = profiles_runtime_plan(profiles, await resident_service_memory())
     if runtime_plan_short_of_memory(plan):
         await wait_for_memory_recovery()
-        plan = profiles_runtime_plan(profiles, await resident_service_memory())
+        plan = profiles_runtime_plan(profiles, await resident_service_memory(fresh=True))
     if not plan["fits"]:
         error = InsufficientMemory if runtime_plan_short_of_memory(plan) else RuntimeError
         raise error(f"No se puede cargar la combinación: {await runtime_plan_refusal(plan)}")
@@ -9929,14 +9954,14 @@ def profile_model_labels(profile: dict[str, Any]) -> list[str]:
     return [short_model_label(model) for model in profile_models(profile) if model.get("enabled", True)]
 
 
-async def safe_memory_breakdown() -> dict[str, Any]:
+async def safe_memory_breakdown(*, fresh: bool = False) -> dict[str, Any]:
     async def _build() -> dict[str, Any]:
         try:
-            return await memory_breakdown()
+            return await memory_breakdown(fresh=fresh)
         except Exception:
             return {}
 
-    return await _cached_async_snapshot(_memory_breakdown_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build)
+    return await _cached_async_snapshot(_memory_breakdown_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build, fresh=fresh)
 
 
 @app.get("/api/metrics/history", dependencies=secure)
@@ -11272,16 +11297,17 @@ def runtime_memory_entry(
     }
 
 
-def memory_runtime_processes() -> list[dict[str, Any]]:
+def memory_runtime_processes(*, fresh: bool = False) -> list[dict[str, Any]]:
+    """Recent snapshot shared by concurrent dashboard polls; callers must not mutate it."""
     global _memory_runtime_cache
     now = time.monotonic()
     cached = _memory_runtime_cache
-    if cached is not None and now - cached[0] < MEMORY_RUNTIME_TTL_SECONDS:
+    if not fresh and cached is not None and now - cached[0] < MEMORY_RUNTIME_TTL_SECONDS:
         return cached[1]
     with _memory_runtime_lock:
         now = time.monotonic()
         cached = _memory_runtime_cache
-        if cached is not None and now - cached[0] < MEMORY_RUNTIME_TTL_SECONDS:
+        if not fresh and cached is not None and now - cached[0] < MEMORY_RUNTIME_TTL_SECONDS:
             return cached[1]
         result = _memory_runtime_processes_uncached()
         _memory_runtime_cache = (now, result)
@@ -11454,11 +11480,11 @@ async def engines_prometheus_metrics(processes: list[dict[str, Any]]) -> dict[in
     return {pid: values for pid, values in results if values}
 
 
-async def memory_breakdown() -> dict[str, Any]:
+async def memory_breakdown(*, fresh: bool = False) -> dict[str, Any]:
     meminfo = await asyncio.to_thread(meminfo_bytes)
     if not meminfo:
         return {}
-    processes = await asyncio.to_thread(memory_runtime_processes)
+    processes = await asyncio.to_thread(memory_runtime_processes, fresh=fresh)
     alias_names = await asyncio.to_thread(profile_model_names_by_alias)
     managed_names: dict[int, str] = {}
     for profile in running_profiles():
@@ -14244,18 +14270,16 @@ async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
 
 _comfyui_preload_waiting: set[str] = set()
 _comfyui_preload_last_log: dict[str, str] = {}
+_comfyui_preload_identity = ""
 
 
-async def preload_comfyui_defaults(reason: str, *, kinds: list[str] | None = None) -> bool:
+async def preload_comfyui_defaults(reason: str) -> bool:
     """Preload preferred image and video models; False while one still waits for memory."""
     global _comfyui_preload_lock
     _comfyui_preload_lock = _comfyui_preload_lock or asyncio.Lock()
     settled = True
-    selected = kinds or list(COMFYUI_PRELOAD_INPUTS)
     async with _comfyui_preload_lock:
-        for kind in selected:
-            if kind not in COMFYUI_PRELOAD_INPUTS:
-                continue
+        for kind in COMFYUI_PRELOAD_INPUTS:
             label = COMFYUI_PRELOAD_KIND_NAMES[kind]
             try:
                 result, retry = await preload_comfyui_model(kind)
@@ -14281,10 +14305,9 @@ def schedule_comfyui_preload(reason: str) -> None:
     if not managed_comfyui_enabled():
         return
     async def preload() -> None:
-        settled = await preload_comfyui_defaults(reason)
-        # Remember the process even when a preferred model still waits for free RAM, so the
-        # watcher does not re-run warm-ups that already succeeded.
-        if settled or _comfyui_preload_waiting:
+        # Only a settled process is marked: the waiting set lives in memory, so a mark taken while
+        # a model still waits for RAM would stop the watcher from retrying it after a MyDGX restart.
+        if await preload_comfyui_defaults(reason):
             await mark_comfyui_process_preloaded()
 
     task = asyncio.create_task(preload())
@@ -14321,9 +14344,10 @@ async def comfyui_preload_watcher() -> None:
     """Preload the active image and video models for each ComfyUI process, retrying while memory is short.
 
     A manual free keeps memory empty until ComfyUI restarts, and profiles restored at boot load first.
-    When only a large preferred model is waiting for RAM, the process is still marked so finished
-    warm-ups are not repeated; the watcher retries only the waiting kinds.
+    While a large preferred model waits for RAM the process stays unmarked and is retried; warm-ups
+    that already finished are skipped by _comfyui_preloaded_choices and repeated status lines log once.
     """
+    global _comfyui_preload_identity
     while True:
         await asyncio.sleep(COMFYUI_PRELOAD_INTERVAL_SECONDS)
         try:
@@ -14331,25 +14355,16 @@ async def comfyui_preload_watcher() -> None:
             if not managed_comfyui_enabled() or _boot_restore["state"] == "restoring" or benchmark_work_running():
                 continue
             identity = comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes))
-            if not identity or not await comfyui_answers():
+            if not identity or preference_value(COMFYUI_PRELOAD_KEY) == identity or not await comfyui_answers():
                 continue
-            marked = preference_value(COMFYUI_PRELOAD_KEY) == identity
-            if marked and not _comfyui_preload_waiting:
-                continue
-            if marked:
-                settled = await preload_comfyui_defaults(
-                    "reintento memoria ComfyUI",
-                    kinds=sorted(_comfyui_preload_waiting),
-                )
-            else:
+            if identity != _comfyui_preload_identity:
                 # New ComfyUI process: allow the first status line for each kind again.
+                _comfyui_preload_identity = identity
                 _comfyui_preload_last_log.clear()
                 _comfyui_preload_waiting.clear()
-                settled = await preload_comfyui_defaults("arranque de ComfyUI")
-            if settled or _comfyui_preload_waiting:
+            reason = "reintento memoria ComfyUI" if _comfyui_preload_waiting else "arranque de ComfyUI"
+            if await preload_comfyui_defaults(reason):
                 save_preference(COMFYUI_PRELOAD_KEY, identity)
-            if settled:
-                _comfyui_preload_waiting.clear()
         except Exception as exc:
             with suppress(Exception):
                 db.log("error", "comfyui", "comfyui.preload_watcher_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
@@ -21566,7 +21581,15 @@ def ideogram_edit_instruction_caption(prompt: str) -> str:
         "instruction_caption": {
             "high_level_instruction": text,
             "content_change_instructions": [{"type": "edit", "desc": text}],
-            "content_that_stay_the_same": [],
+            "content_that_stay_the_same": [
+                {
+                    "type": "subject",
+                    "desc": (
+                        "Keep people, faces, clothing, pose, camera framing, and background unchanged "
+                        "unless the edit request requires otherwise."
+                    ),
+                }
+            ],
             "style_change_instructions": [],
             "style_that_stay_the_same": [],
         }
@@ -29492,7 +29515,7 @@ async def release_all_benchmark_memory() -> str:
     parked = await park_benchmark_engines()
     dropped = await drop_page_cache()
     await wait_for_memory_recovery()
-    memory = await safe_memory_breakdown()
+    memory = await safe_memory_breakdown(fresh=True)
     residual = [
         f"{item['name']} ({', '.join(item['models'])})" if item["models"] else item["name"]
         for item in memory.get("runtimes", [])
@@ -33041,14 +33064,18 @@ async def call_assistant_model(
             "stream": False,
             "options": {"temperature": 0.2, "num_predict": reply_limit},
         }
+        if disable_thinking:
+            ollama_request["think"] = False
         if tools_enabled:
             ollama_request["tools"] = assistant_tools_for_messages(messages)
-        result = await ollama_payload(
-            "/api/chat",
-            "POST",
-            ollama_request,
-            timeout=600,
-        )
+        try:
+            result = await ollama_payload("/api/chat", "POST", ollama_request, timeout=600)
+        except HTTPException:
+            # Some Ollama builds reject "think" for models without a thinking mode.
+            if "think" not in ollama_request:
+                raise
+            ollama_request.pop("think")
+            result = await ollama_payload("/api/chat", "POST", ollama_request, timeout=600)
         response_message = result.get("message") or {}
         return {
             "role": "assistant",

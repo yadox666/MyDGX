@@ -39,13 +39,24 @@ from backend.main import (
 PROMPTER_TARGETS = frozenset({"image", "video", "i2v", "audio", "edit"})
 PROMPTER_MAX_INPUT_CHARS = 8000
 PROMPTER_MAX_REPLY_TOKENS = 400
+# PromptEnhancer reasons before it rewrites; 400 tokens would cut the answer off.
+PROMPTER_PLAIN_REPLY_TOKENS = 1500
+PROMPTER_EDIT_WORDS = 120
+_CHAT_PROTOCOLS = frozenset({"", "openai"})
 _IDENTITY_HINT = re.compile(
     r"(?i)\b(?:person|people|face|faces|portrait|selfie|character|identity|"
     r"woman|man|girl|boy|child|kid|him|her|them|his|hers|their|"
-    r"same\s+person|who\s+is)\b",
+    r"family|mother|father|baby|"
+    r"same\s+person|who\s+is|"
+    r"persona|personas|gente|cara|caras|rostro|rostros|retrato|selfi|personaje|identidad|"
+    r"mujer|mujeres|hombre|hombres|chica|chicas|chico|chicos|niña|niñas|niño|niños|"
+    r"familia|madre|padre|hijo|hija|hijos|hijas|bebé|"
+    r"él|ella|ellas|ellos|quien|quién)\b",
 )
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _THINK_BLOCK = re.compile(r"<(?:think|redacted_thinking)>.*?</(?:think|redacted_thinking)>", re.DOTALL | re.IGNORECASE)
+_THINK_OPEN = re.compile(r"<(?:think|redacted_thinking)>", re.IGNORECASE)
+_THINK_CLOSE = re.compile(r"</(?:think|redacted_thinking)>", re.IGNORECASE)
 _VIDEO_HINTS = ("video", "wan", "ltx", "minimax", "hunyuanvideo")
 _ALIAS_KIND = (("comfyui-video", "video"), ("comfyui-image", "image"))
 
@@ -107,7 +118,7 @@ PROMPTER_WRITERS: tuple[PromptWriter, ...] = (
         id="promptenhancer-32b",
         patterns=("promptenhancer-32b",),
         output="plain",
-        ranks=(("image", 10), ("edit", 40)),
+        ranks=(("image", 10),),
         repo="PromptEnhancer/PromptEnhancer-32B",
         fit="Apache-2.0 image rewriter, about 20 GB at Q4. Use for stills when it is loaded. Too heavy to keep beside MiniMax.",
     ),
@@ -358,12 +369,28 @@ def downstream_hint(model: str, choice: dict[str, Any] | None) -> tuple[str, str
     return " ".join(part for part in parts if part), prefix
 
 
+def answers_chat(model: dict[str, Any]) -> bool:
+    """Chat models call_assistant_model can reach; app protocols (ragkit, voice-agent) cannot."""
+    if model.get("task", "chat") not in {"chat", "vision"}:
+        return False
+    if model.get("engine") == "ollama":
+        return True
+    return str(model.get("api_protocol") or "").strip().casefold() in _CHAT_PROTOCOLS
+
+
+def _model_evidence(model: dict[str, Any]) -> str:
+    return " ".join(
+        str(model.get(key) or "")
+        for key in ("name", "model_ref", "model_repo", "model_filename", "model_alias", "model_file")
+    )
+
+
 def strongest_loaded_chat_candidate() -> str | None:
     """Largest loaded chat/vision model by name size hint; None if nothing is loaded."""
     best: tuple[float, str] | None = None
     for profile in running_profiles():
         for model in running_profile_models(profile):
-            if model.get("task", "chat") not in {"chat", "vision"}:
+            if not answers_chat(model):
                 continue
             evidence = f"{model.get('name', '')} {model.get('model_ref', '')}"
             size = assistant_parameter_size_b(evidence) or 0.0
@@ -385,20 +412,30 @@ def loaded_writer_pairs() -> list[tuple[str, str]]:
         except Exception:
             continue
         for model in models:
-            if model.get("task", "chat") not in {"chat", "vision"}:
+            if not answers_chat(model):
                 continue
-            evidence = " ".join(
-                str(model.get(key) or "")
-                for key in ("name", "model_ref", "model_repo", "model_filename", "model_alias", "model_file")
-            )
-            pairs.append((f"profile:{profile['id']}:{model['id']}", evidence))
+            pairs.append((f"profile:{profile['id']}:{model['id']}", _model_evidence(model)))
     return pairs
+
+
+def candidate_evidence(candidate: str) -> str:
+    """Names a writer can be recognised by; a profile reference alone carries none."""
+    if candidate.startswith("profile:"):
+        model = assistant_profile_model(candidate)
+        if model:
+            return f"{candidate} {_model_evidence(model)}"
+    return candidate
+
+
+def assistant_fallback_candidate() -> str | None:
+    llama = str(settings.assistant_model or "").strip()
+    return llama if llama and llama.casefold() != "auto" else None
 
 
 async def resolve_prompter_candidate(requested: str | None = None, target: str = "image") -> tuple[str, PromptWriter]:
     explicit = str(requested or "").strip()
     if explicit:
-        return explicit, writer_for_evidence(explicit, target) or GENERAL_WRITER
+        return explicit, writer_for_evidence(candidate_evidence(explicit), target) or GENERAL_WRITER
     # Specialist only if it is actually loaded. An installed-but-idle writer stays unused.
     match = best_writer(loaded_writer_pairs(), target)
     if match:
@@ -407,8 +444,8 @@ async def resolve_prompter_candidate(requested: str | None = None, target: str =
     if loaded:
         return loaded, GENERAL_WRITER
     # Nothing is in memory: the managed assistant (llama) is the last resort.
-    llama = str(settings.assistant_model or "").strip()
-    if llama and llama.casefold() != "auto":
+    llama = assistant_fallback_candidate()
+    if llama:
         return llama, GENERAL_WRITER
     raise HTTPException(
         status_code=503,
@@ -443,8 +480,20 @@ def parse_prompter_json(raw: str) -> dict[str, Any]:
     return {"prompt": prompt, "negative_prompt": negative, "notes": notes}
 
 
+def strip_reasoning(raw: str) -> str:
+    """Drop reasoning; an unclosed block means the answer never arrived."""
+    text = _THINK_BLOCK.sub("", str(raw or ""))
+    # Some chat templates open the block in the prompt, so only the closing tag shows up.
+    closes = list(_THINK_CLOSE.finditer(text))
+    if closes:
+        text = text[closes[-1].end():]
+    if _THINK_OPEN.search(text):
+        raise HTTPException(status_code=502, detail="El modelo del prompter no terminó de razonar")
+    return text.strip()
+
+
 def parse_prompter_output(raw: str, *, output: str) -> dict[str, Any]:
-    text = _THINK_BLOCK.sub("", str(raw or "")).strip()
+    text = strip_reasoning(raw)
     if output == "json" or text.startswith("{") or "```" in text:
         try:
             return parse_prompter_json(text)
@@ -506,10 +555,16 @@ def build_prompter_messages(
     required_prefix: str = "",
 ) -> list[dict[str, Any]]:
     dialect = resolve_dialect(model, target)
-    prefix = required_prefix or dialect.prefix
+    # Style triggers (moss_xvstyle) belong to text-to-image recipes, not to edits or video.
+    prefix = (required_prefix or dialect.prefix) if target == "image" else ""
     identity = _identity_rule(target, preserve_identity)
     lang = "English" if str(language or "en").casefold().startswith("en") else str(language or "en")
-    limit = 70 if target == "i2v" else dialect.words
+    if target == "i2v":
+        limit = 70
+    elif target == "edit":
+        limit = max(dialect.words, PROMPTER_EDIT_WORDS)
+    else:
+        limit = dialect.words
     contract = _task_contract(target, dialect)
     if writer_output == "plain":
         system = (
@@ -571,36 +626,48 @@ async def enhance_prompt(
     hint, prefix = downstream_hint(model, choice)
     resolved_target = infer_prompter_target(hint, target, has_reference_image=bool(has_reference_image))
     dialect = resolve_dialect(hint, resolved_target)
-    # Identity lock only when the user mentioned a person; i2v still uses reference-frame rules.
-    keep_identity = (
-        bool(preserve_identity)
-        and resolved_target != "i2v"
-        and user_requests_identity_preservation(text)
-    )
-    candidate, writer = await resolve_prompter_candidate(llm, resolved_target)
-    messages = build_prompter_messages(
-        user_input=text,
-        target=resolved_target,
-        model=hint,
-        preserve_identity=keep_identity,
-        language=language,
-        has_reference_image=bool(has_reference_image),
-        writer_output=writer.output,
-        required_prefix=prefix,
-    )
-    try:
-        message, used = await call_assistant_model(
-            candidate,
-            messages,
-            tools_enabled=False,
-            max_tokens=PROMPTER_MAX_REPLY_TOKENS,
-            disable_thinking=True,
+    # An edit photo shows its people whether or not the request names them.
+    # A text-only image keeps identity only when the request mentions a person.
+    if resolved_target == "edit":
+        keep_identity = bool(preserve_identity)
+    else:
+        keep_identity = (
+            bool(preserve_identity)
+            and resolved_target != "i2v"
+            and user_requests_identity_preservation(text)
         )
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001 — surface provider failures as gateway errors
-        raise HTTPException(status_code=502, detail=f"El modelo del prompter falló: {type(exc).__name__}") from exc
-    parsed = parse_prompter_output(str(message.get("content") or ""), output=writer.output)
+    candidate, writer = await resolve_prompter_candidate(llm, resolved_target)
+    attempts = [(candidate, writer)]
+    llama = assistant_fallback_candidate()
+    if not llm and llama and llama != candidate:
+        attempts.append((llama, GENERAL_WRITER))
+    for index, (candidate, writer) in enumerate(attempts):
+        messages = build_prompter_messages(
+            user_input=text,
+            target=resolved_target,
+            model=hint,
+            preserve_identity=keep_identity,
+            language=language,
+            has_reference_image=bool(has_reference_image),
+            writer_output=writer.output,
+            required_prefix=prefix,
+        )
+        try:
+            message, used = await call_assistant_model(
+                candidate,
+                messages,
+                tools_enabled=False,
+                max_tokens=PROMPTER_PLAIN_REPLY_TOKENS if writer.output == "plain" else PROMPTER_MAX_REPLY_TOKENS,
+                disable_thinking=True,
+            )
+            parsed = parse_prompter_output(str(message.get("content") or ""), output=writer.output)
+            break
+        except HTTPException:
+            if index == len(attempts) - 1:
+                raise
+        except Exception as exc:  # noqa: BLE001 — surface provider failures as gateway errors
+            if index == len(attempts) - 1:
+                raise HTTPException(status_code=502, detail=f"El modelo del prompter falló: {type(exc).__name__}") from exc
     if not (dialect.uses_negative and resolved_target == "image"):
         parsed["negative_prompt"] = ""
     display = str(used or "").strip()

@@ -1,8 +1,8 @@
 """
 title: MyDGX Enhance prompt
 author: MyDGX
-version: 1.8.0
-description: Rewrites multimedia prompts via the MyDGX gateway /v1/prompter endpoint.
+version: 1.9.8
+description: Rewrites multimedia prompts automatically. MyDGX visual chats also accept --raw, --enhance, --prompter and --mejora for one turn.
 """
 
 from __future__ import annotations
@@ -18,6 +18,16 @@ _ATTACHED_FILES = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _FEEDBACK_PREFIX = re.compile(r"^.+ prompt: ", re.MULTILINE)
+# macOS and iOS autocorrect "--" into an en or em dash.
+_RAW_PREFIX = re.compile(r"^(?:--|\u2013|\u2014|\u2015)raw(?:\s+|$)", re.IGNORECASE)
+_FORCE_PREFIX = re.compile(r"^(?:--|[–—―])(?:enhance|prompter|mejora)(?=\s|$)", re.IGNORECASE)
+_TRANSLATION_PREFIX = re.compile(r"^(?:--|/|[–—―])(translate|traduce)(?=\s|$)", re.IGNORECASE)
+_USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
+_QWEN_OMNI = "comfyui-image:qwen-image-uncensored"
+_QWEN_RESULT = re.compile(
+    rf"^!\[{_QWEN_OMNI}\]\(data:image/(?:png|jpe?g|webp);base64,[A-Za-z0-9+/=]+\)$",
+    re.MULTILINE,
+)
 
 
 class Filter:
@@ -48,6 +58,14 @@ class Filter:
         # Toggleable: disconnecting it in the chat + menu must stop inlet/outlet.
         # Without self.toggle a global filter always runs and the UI switch is cosmetic.
         self.toggle = True
+
+    @staticmethod
+    def _user_enabled(user: Any) -> bool:
+        # Open WebUI passes a UserValves instance here, not a dict.
+        valves = user.get("valves") if isinstance(user, dict) else None
+        if isinstance(valves, dict):
+            return valves.get("enabled") is not False
+        return getattr(valves, "enabled", True) is not False
 
     @staticmethod
     def _is_multimedia(model: str) -> bool:
@@ -147,23 +165,13 @@ class Filter:
         # prompt string — that pollutes ComfyUI. Open WebUI keeps files on the message.
         content = message.get("content")
         if isinstance(content, list):
-            replaced = False
-            new_parts: list[Any] = []
-            for item in content:
-                if (
-                    not replaced
-                    and isinstance(item, dict)
-                    and item.get("type") in {None, "text"}
-                    and isinstance(item.get("text"), str)
-                ):
-                    # Keep any non-instruction markup out; write only the enhanced prompt.
-                    new_parts.append({**item, "text": text})
-                    replaced = True
-                else:
-                    new_parts.append(item)
-            if not replaced:
-                new_parts.insert(0, {"type": "text", "text": text})
-            message["content"] = new_parts
+            # Open WebUI puts <attached_files> in its own text part before the user's text, and the
+            # gateway joins every text part: leaving any of them sends the original prompt along.
+            media = [
+                item for item in content
+                if not (isinstance(item, str) or (isinstance(item, dict) and item.get("type") in {None, "text"}))
+            ]
+            message["content"] = [{"type": "text", "text": text}, *media]
             return
         message["content"] = text
 
@@ -233,13 +241,12 @@ class Filter:
         __event_emitter__: Any = None,
         __user__: Optional[dict] = None,
         __metadata__: Optional[dict] = None,
+        __model__: Optional[dict] = None,
     ) -> dict:
-        if not self.valves.enabled:
+        if isinstance(__metadata__, dict) and (
+            __metadata__.get("mydgx_translation") is True or __metadata__.get("mydgx_media_script") is True
+        ):
             return body
-        user_valves = (__user__ or {}).get("valves") if isinstance(__user__, dict) else None
-        if isinstance(user_valves, dict) and user_valves.get("enabled") is False:
-            return body
-
         model = str(body.get("model") or "")
         if self._is_speech_io(model) or not self._is_multimedia(model):
             return body
@@ -262,10 +269,42 @@ class Filter:
             return body
 
         instruction = self._instruction_text(raw_prompt)
-        if not instruction:
+        # A command must reach the gateway verbatim, even if this filter runs first.
+        explicit = instruction
+        if not (_RAW_PREFIX.match(instruction) or _FORCE_PREFIX.match(instruction)):
+            if match := _USER_QUERY.search(instruction):
+                explicit = match[1]
+        if not instruction or _TRANSLATION_PREFIX.match(instruction) or _FORCE_PREFIX.match(explicit):
+            return body
+
+        # The gateway consumes --raw for managed visual chats, including when this filter is disconnected.
+        if _RAW_PREFIX.match(explicit):
+            if model.casefold().partition(":")[0] in {"comfyui-image", "comfyui-video"}:
+                return body
+            verbatim = _RAW_PREFIX.sub("", explicit, count=1).strip()
+            if message_index >= 0 and isinstance(body.get("messages"), list):
+                message = body["messages"][message_index]
+                if isinstance(message, dict):
+                    self._set_message_text(message, verbatim)
+            if isinstance(body.get("prompt"), str):
+                body["prompt"] = verbatim
+            return body
+
+        if not self.valves.enabled or not self._user_enabled(__user__):
             return body
 
         has_image = bool(user_message and self._message_has_image(user_message, raw_prompt))
+        upstream = (__model__ or {}).get("openai")
+        caps = (upstream or {}).get("capabilities") if isinstance(upstream, dict) else None
+        is_qwen = model == _QWEN_OMNI or (
+            model == "comfyui-image" and isinstance(caps, dict) and caps.get("video_reference_frame") is True
+        )
+        if not has_image and is_qwen and message_index > 0:
+            has_image = any(
+                isinstance(item, dict) and item.get("role") == "assistant"
+                and _QWEN_RESULT.search(self._message_text(item.get("content")))
+                for item in messages[:message_index]
+            )
         # auto stays auto. The gateway decides edit versus image-to-video from the
         # loaded ComfyUI model. Forcing edit here rewrote video reference frames.
         target = self.valves.target or "auto"
@@ -290,6 +329,10 @@ class Filter:
             payload = response.json()
         except Exception:
             await self._emit(__event_emitter__, "Prompt enhance skipped", done=True)
+            return body
+
+        if payload.get("enhanced") is False:
+            await self._emit(__event_emitter__, "Prompt enhance disabled in MyDGX", done=True)
             return body
 
         enhanced = str(payload.get("prompt") or "").strip()

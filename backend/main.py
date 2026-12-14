@@ -69,8 +69,11 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend import recovery as backup_recovery
+from backend import comfyui_generation
 from backend import model_vault
 from backend import mydgx_release
+from backend import qwen_image_continuity
+from backend import scene_continuity
 from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
 from backend.i18n import (
@@ -82,6 +85,7 @@ from backend.i18n import (
     translate_text,
 )
 from backend.model_cards import benchmark_curated_card, curated_model_card
+from backend.openwebui_suggestions import model_suggestion_info, sync_model_suggestions, without_managed_model_suggestions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2512,6 +2516,8 @@ def gateway_runtime_config() -> dict[str, Any]:
         "request_timeout_seconds": settings.gateway_request_timeout_seconds,
         "max_request_mb": settings.gateway_max_request_mb,
         "web_search": True,
+        "prompter_enabled": settings.gateway_prompter_enabled,
+        "prompter_model": "auto",
     }
     raw = preference_value("gateway.config")
     if not raw:
@@ -2526,6 +2532,12 @@ def gateway_runtime_config() -> dict[str, Any]:
     # Solo un booleano explícito apaga la búsqueda; un valor viejo o raro sigue activo.
     web_search = stored.get("web_search", True)
     merged["web_search"] = web_search if isinstance(web_search, bool) else True
+    prompter_enabled = stored.get("prompter_enabled", defaults["prompter_enabled"])
+    merged["prompter_enabled"] = (
+        prompter_enabled if isinstance(prompter_enabled, bool) else defaults["prompter_enabled"]
+    )
+    prompter_model = str(stored.get("prompter_model") or "auto").strip()
+    merged["prompter_model"] = prompter_model[:300] or "auto"
     return merged
 
 
@@ -2710,6 +2722,31 @@ def apply_openwebui_language(language: str, root: Path | None = None) -> dict[st
 
 
 OPENWEBUI_MODEL_SHARE_INTERVAL_SECONDS = 30
+OPENWEBUI_PICKER_ORIGINAL_HIDDEN = "mydgx_picker_original_hidden"
+_openwebui_model_share_wakeup: asyncio.Event | None = None
+
+
+def refresh_openwebui_model_picker() -> None:
+    if _openwebui_model_share_wakeup is not None:
+        _openwebui_model_share_wakeup.set()
+
+
+def openwebui_picker_metadata(meta: dict[str, Any], hide: bool) -> dict[str, Any]:
+    """Overlay picker visibility without losing an administrator's original hidden setting."""
+    meta = dict(meta)
+    if hide:
+        if OPENWEBUI_PICKER_ORIGINAL_HIDDEN not in meta or meta.get("hidden") is not True:
+            meta[OPENWEBUI_PICKER_ORIGINAL_HIDDEN] = {"value": meta.get("hidden")}
+        meta["hidden"] = True
+    elif OPENWEBUI_PICKER_ORIGINAL_HIDDEN in meta:
+        original = meta.pop(OPENWEBUI_PICKER_ORIGINAL_HIDDEN)
+        before = original.get("value") if isinstance(original, dict) else None
+        if meta.get("hidden") is True:
+            if before is None:
+                meta.pop("hidden", None)
+            else:
+                meta["hidden"] = before
+    return meta
 
 
 def openwebui_entry_follows_gateway(name: str, params: Any, meta: Any) -> bool:
@@ -2720,13 +2757,17 @@ def openwebui_entry_follows_gateway(name: str, params: Any, meta: Any) -> bool:
     An entry an admin edited in Open WebUI no longer matches and keeps its name.
     """
     try:
-        meta_value = json.loads(meta or "{}")
+        meta_value = meta if isinstance(meta, dict) else json.loads(meta or "{}")
         params_value = json.loads(params or "{}")
     except (json.JSONDecodeError, TypeError):
         return False
     if not isinstance(meta_value, dict) or not isinstance(params_value, dict):
         return False
-    filled = {key: value for key, value in meta_value.items() if value not in (None, "", [], {})}
+    own_meta_removed = without_managed_model_suggestions(openwebui_picker_metadata(meta_value, hide=False))
+    if own_meta_removed.get("defaultFilterIds") == ["mydgx-prompter"]:
+        # The installer seeds this default even on untouched Open WebUI entries.
+        own_meta_removed.pop("defaultFilterIds")
+    filled = {key: value for key, value in own_meta_removed.items() if value not in (None, "", [], {})}
     if any(value not in (None, "", [], {}) for value in params_value.values()):
         return False
     if "mydgx_name" in filled:
@@ -2734,11 +2775,18 @@ def openwebui_entry_follows_gateway(name: str, params: Any, meta: Any) -> bool:
     return not filled
 
 
-def share_openwebui_models(models: dict[str, str], root: Path | None = None) -> list[str]:
+def share_openwebui_models(
+    models: dict[str, str],
+    root: Path | None = None,
+    *,
+    picker_visibility: dict[str, bool] | None = None,
+    model_suggestions: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
     """Open WebUI hides models without an entry from non-admin users; each new gateway model gets a public one.
 
-    Access on existing entries is left alone, so an admin can still make one private. Their name follows the
-    gateway (for example after another ComfyUI model is chosen) until an admin edits the entry.
+    Access and active state are left alone. Picker visibility only applies to base models, not presets.
+    Their name follows the gateway until an admin edits the entry.
+    Open WebUI replaces the gateway's info with the saved model, so keep managed starters there too.
     """
     database = (root or OPENWEBUI_ROOT) / "data" / "webui.db"
     if not models or not database.is_file() or database.is_symlink():
@@ -2750,27 +2798,55 @@ def share_openwebui_models(models: dict[str, str], root: Path | None = None) -> 
         owner = connection.execute("SELECT id FROM user WHERE role='admin' ORDER BY created_at LIMIT 1").fetchone()
         if owner is None:
             return []
+        # Another process can edit names, metadata and access grants in Open WebUI.
+        connection.execute("BEGIN IMMEDIATE")
         placeholders = ",".join("?" * len(models))
         known = {
             row[0]: row[1:]
-            for row in connection.execute(f"SELECT id, name, params, meta FROM model WHERE id IN ({placeholders})", list(models))
+            for row in connection.execute(
+                f"SELECT id, name, params, meta, base_model_id FROM model WHERE id IN ({placeholders})", list(models),
+            )
         }
+        visibility = picker_visibility or {}
+        suggestions = model_suggestions or {}
         now = int(time.time())
         shared = []
         for model_id, name in models.items():
+            defaults = suggestions.get(model_id)
             if model_id in known:
-                current, params, meta = known[model_id]
+                current, params, raw_meta, base = known[model_id]
+                if base:
+                    continue
+                try:
+                    meta = json.loads(raw_meta or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                next_meta = (
+                    openwebui_picker_metadata(meta, hide=not visibility[model_id])
+                    if model_id in visibility else dict(meta)
+                )
+                next_name = current
                 if current != name and openwebui_entry_follows_gateway(current, params, meta):
+                    next_name = name
+                    next_meta["mydgx_name"] = name
+                if defaults:
+                    next_meta = sync_model_suggestions(next_meta, defaults)
+                if current != next_name or meta != next_meta:
                     connection.execute(
                         "UPDATE model SET name=?, meta=?, updated_at=? WHERE id=?",
-                        (name, json.dumps({"mydgx_name": name}), now, model_id),
+                        (next_name, json.dumps(next_meta, ensure_ascii=False), now, model_id),
                     )
                     shared.append(model_id)
                 continue
+            meta = openwebui_picker_metadata({"mydgx_name": name}, hide=not visibility.get(model_id, True))
+            if defaults:
+                meta = sync_model_suggestions(meta, defaults)
             connection.execute(
                 "INSERT INTO model(id, user_id, base_model_id, name, params, meta, is_active, updated_at, created_at) "
                 "VALUES(?, ?, NULL, ?, '{}', ?, 1, ?, ?)",
-                (model_id, owner[0], name, json.dumps({"mydgx_name": name}), now, now),
+                (model_id, owner[0], name, json.dumps(meta, ensure_ascii=False), now, now),
             )
             connection.execute(
                 "INSERT OR IGNORE INTO access_grant"
@@ -2783,22 +2859,54 @@ def share_openwebui_models(models: dict[str, str], root: Path | None = None) -> 
     return shared
 
 
+def openwebui_model_picker_visibility(routes: dict[str, dict[str, Any]]) -> dict[str, bool]:
+    """Hide unselected ComfyUI models and duplicate generic aliases in the picker only."""
+    visibility = {}
+    for alias, model in routes.items():
+        if model.get("_profile_id") != "managed-comfyui":
+            continue
+        if alias in COMFYUI_MANAGED_MODELS:
+            named = routes.get(f"{alias}:{model['model_ref']}", {})
+            visibility[alias] = not (
+                named.get("_profile_id") == "managed-comfyui" and named.get("_comfyui_selected") is True
+            )
+        elif "_comfyui_selected" in model:
+            visibility[alias] = model["_comfyui_selected"]
+    return visibility
+
+
 async def openwebui_model_share_watcher() -> None:
     from backend import gateway as gateway_module
 
-    while True:
-        await asyncio.sleep(OPENWEBUI_MODEL_SHARE_INTERVAL_SECONDS)
-        try:
-            _, routes = await gateway_module.loaded_routes()
-        except HTTPException:
-            continue
-        try:
-            models = {alias: gateway_model_full_name(model) or alias for alias, model in routes.items()}
-            if shared := await asyncio.to_thread(share_openwebui_models, models):
-                db.audit("openwebui.models.share", ",".join(shared)[:500], True)
-        except Exception as exc:
-            with suppress(Exception):
-                db.log("error", "openwebui", "openwebui.models.share_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
+    global _openwebui_model_share_wakeup
+    wakeup = asyncio.Event()
+    _openwebui_model_share_wakeup = wakeup
+    try:
+        while True:
+            wakeup.clear()
+            try:
+                if (OPENWEBUI_ROOT / "data" / "webui.db").is_file():
+                    _, routes = await gateway_module.loaded_routes()
+                    models = {alias: gateway_model_list_name(model, alias) for alias, model in routes.items()}
+                    visibility = openwebui_model_picker_visibility(routes)
+                    suggestions = {
+                        alias: info["info"]["meta"]
+                        for alias, model in routes.items() if (info := model_suggestion_info(model))
+                    }
+                    if shared := await asyncio.to_thread(
+                        share_openwebui_models, models, picker_visibility=visibility, model_suggestions=suggestions,
+                    ):
+                        db.audit("openwebui.models.share", ",".join(shared)[:500], True)
+            except HTTPException:
+                pass
+            except Exception as exc:
+                with suppress(Exception):
+                    db.log("error", "openwebui", "openwebui.models.share_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wakeup.wait(), timeout=OPENWEBUI_MODEL_SHARE_INTERVAL_SECONDS)
+    finally:
+        if _openwebui_model_share_wakeup is wakeup:
+            _openwebui_model_share_wakeup = None
 
 
 DASHBOARD_SESSION_COOKIE = "mydgx_session"
@@ -9383,6 +9491,8 @@ class GatewayConfigPayload(BaseModel):
     request_timeout_seconds: int = Field(default=600, ge=10, le=7200)
     max_request_mb: int = Field(default=32, ge=1, le=256)
     web_search: bool = True
+    prompter_enabled: bool = True
+    prompter_model: str = Field(default="auto", max_length=300)
 
 
 GGUF_SHARD_SUFFIX = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
@@ -9398,6 +9508,14 @@ def gateway_model_full_name(model: dict[str, Any]) -> str:
     if reference:
         return reference.rsplit("/", 1)[-1]
     return str(model.get("model_alias") or "")
+
+
+def gateway_model_list_name(model: dict[str, Any], alias: str) -> str:
+    """Use the ComfyUI catalog label in model pickers, while routing by the stable alias."""
+    if model.get("_profile_id") == "managed-comfyui" or model.get("_scene_continuity"):
+        if label := str(model.get("name") or "").removeprefix("ComfyUI · ").strip():
+            return label
+    return gateway_model_full_name(model) or alias
 
 
 def gateway_published_model(model: dict[str, Any]) -> dict[str, Any]:
@@ -9430,6 +9548,8 @@ async def gateway_managed_published_models() -> list[dict[str, Any]]:
 
 @app.get("/api/gateway/config", dependencies=secure)
 async def gateway_config() -> dict[str, Any]:
+    from backend.prompter import loaded_prompter_models
+
     config = gateway_runtime_config()
     display_host = "127.0.0.1" if config["host"] in {"0.0.0.0", "::"} else config["host"]
     network_addresses = list(dict.fromkeys(
@@ -9448,6 +9568,10 @@ async def gateway_config() -> dict[str, Any]:
         if entry["alias"].casefold() not in {alias.casefold() for alias in published}:
             published[entry["alias"]] = entry
     aliases = list(published)
+    prompter_models = [
+        {key: value for key, value in item.items() if not key.startswith("_")}
+        for item in loaded_prompter_models()
+    ]
     return {
         **config,
         "api_key_configured": bool(settings.gateway_api_key),
@@ -9457,6 +9581,11 @@ async def gateway_config() -> dict[str, Any]:
         "active_profile": " + ".join(profile["name"] for profile in profiles) or None,
         "aliases": aliases,
         "models": list(published.values()),
+        "prompter_models": prompter_models,
+        "prompter_model_available": (
+            config["prompter_model"] == "auto"
+            or any(item["candidate"] == config["prompter_model"] for item in prompter_models)
+        ),
         "network_addresses": network_addresses,
         "running": await service_probe(f"http://127.0.0.1:{config['port']}", "/health"),
     }
@@ -9464,6 +9593,7 @@ async def gateway_config() -> dict[str, Any]:
 
 @app.put("/api/gateway/config", dependencies=secure)
 async def update_gateway_config(payload: GatewayConfigPayload) -> dict[str, Any]:
+    previous = gateway_runtime_config()
     if payload.host in {"0.0.0.0", "::"} and not settings.gateway_api_key:
         raise HTTPException(
             status_code=400,
@@ -9481,6 +9611,7 @@ async def update_gateway_config(payload: GatewayConfigPayload) -> dict[str, Any]
     if payload.port in used_ports:
         raise HTTPException(status_code=400, detail="El puerto está asignado a un modelo llama.cpp")
     value = payload.model_dump()
+    value["prompter_model"] = str(value["prompter_model"]).strip() or "auto"
     db.execute(
         """
         INSERT INTO preferences(key,value,updated_at) VALUES(?,?,?)
@@ -9490,7 +9621,10 @@ async def update_gateway_config(payload: GatewayConfigPayload) -> dict[str, Any]
     )
     sync_openwebui_gateway_port(payload.port)
     db.audit("gateway.configure", f"{payload.host}:{payload.port}", True)
-    return {"updated": True, "restart_required": True}
+    restart_required = any(
+        previous[key] != value[key] for key in ("enabled", "host", "port")
+    )
+    return {"updated": True, "restart_required": restart_required}
 
 
 class GroundingConfigPayload(BaseModel):
@@ -14043,12 +14177,23 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
     active = actives[0]
     active_ids = [choice["id"] for choice in actives]
     managed = comfyui_managed_alias(kind)
+    prefix = f"comfyui.generation.{kind}."
+    saved = {
+        row["key"]: row["value"] for row in
+        db.rows("SELECT key,value FROM preferences WHERE key LIKE ?", (prefix + "%",))
+    }
+
+    def generation(choice: dict[str, Any]) -> dict[str, Any] | None:
+        profile = comfyui_generation.output_profile(kind, choice)
+        key = comfyui_generation.preference_key(kind, choice["id"])
+        return comfyui_generation.output_report(profile, saved.get(key)) if profile else None
+
     models: list[dict[str, Any]] = []
+    optional_models: list[dict[str, Any]] = []
     for choice in catalog["models"]:
         installed = comfyui_model_choice_installed(kind, choice)
-        if not comfyui_model_visible_in_profile(choice, installed=installed, preferred_ids=preferred_ids):
-            continue
-        models.append({
+        visible = comfyui_model_visible_in_profile(choice, installed=installed, preferred_ids=preferred_ids)
+        (models if visible else optional_models).append({
             "id": choice["id"],
             "name": choice.get("name") or choice["id"],
             "license": choice.get("license") or "",
@@ -14071,7 +14216,25 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
             ),
             "in_use": choice["id"] in active_ids,
             "primary": choice["id"] == active["id"],
+            "generation": generation(choice),
         })
+    continuity = None
+    continuity_generation = None
+    if kind == "video" and (base := next(
+        (item for item in [*models, *optional_models] if item["id"] == scene_continuity.BASE_ID), None,
+    )):
+        encoder_installed = comfyui_scene_continuity_available()
+        continuity = {
+            "id": scene_continuity.MODEL_ID,
+            "name": scene_continuity.NAME,
+            "base_id": base["id"],
+            "alias": scene_continuity.ALIAS,
+            "encoder_size_bytes": scene_continuity.ENCODER_SIZE,
+            "encoder_installed": encoder_installed,
+            "in_use": bool(encoder_installed and base["in_use"]),
+        }
+        if base["installed"] and encoder_installed:
+            continuity_generation = generation({"id": scene_continuity.MODEL_ID})
     return {
         "enabled": managed_comfyui_enabled(),
         "default": catalog["default"],
@@ -14082,6 +14245,9 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
         "active_ids": active_ids,
         "alias": managed,
         "models": models,
+        "optional_models": optional_models,
+        "continuity": continuity,
+        "continuity_generation": continuity_generation,
         "bases": [
             {"id": choice["id"], "name": choice.get("name") or choice["id"], "steps": comfyui_base_steps(choice)}
             for choice in comfyui_base_choices(kind)
@@ -14097,6 +14263,32 @@ class ComfyUIImageModelPayload(BaseModel):
     id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
     # None = replace the whole set with this id (legacy clients). True/False = add or remove in multi-default mode.
     enabled: bool | None = None
+
+
+class ComfyUIGenerationPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    resolution: str | None = Field(default=None, max_length=24)
+    frames: int | None = Field(default=None, strict=True)
+
+
+@app.put("/api/comfyui/generation/{kind}/{choice_id}", dependencies=secure)
+async def set_comfyui_generation(
+    kind: Literal["image", "video"], choice_id: str, payload: ComfyUIGenerationPayload,
+) -> dict[str, Any]:
+    if kind == "video" and choice_id == scene_continuity.MODEL_ID:
+        choice = {"id": choice_id} if comfyui_scene_continuity_available() else None
+    else:
+        choice = comfyui_model_choice(kind, choice_id)
+    if not choice or not (profile := comfyui_generation.output_profile(kind, choice)):
+        raise HTTPException(404, "Este modelo no tiene configuración de generación")
+    try:
+        comfyui_generation.parse_override(profile, payload.resolution, payload.frames)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    raw = json.dumps(payload.model_dump(exclude_none=True))
+    save_preference(comfyui_generation.preference_key(kind, choice["id"]), raw)
+    return comfyui_generation.output_report(profile, raw)
 
 
 COMFYUI_KIND_NOT_FOUND = {
@@ -14133,6 +14325,7 @@ async def set_comfyui_model(kind: str, choice_id: str, enabled: bool | None = No
     save_preference(key, format_comfyui_selected_ids(new_ids))
     primary = selected_comfyui_model_choice(kind)["id"]
     if previous_ids != new_ids or previous_primary != primary:
+        refresh_openwebui_model_picker()
         # Residents from a deselected recipe would otherwise stay until ComfyUI needs the space.
         await release_comfyui_models()
         # Pending until the preload completes, so the watcher retries it if memory is short now.
@@ -14370,7 +14563,32 @@ async def comfyui_preload_watcher() -> None:
                 db.log("error", "comfyui", "comfyui.preload_watcher_failed", f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}")
 
 
-def start_comfyui_model_download(kind: str, choice_id: str, background: BackgroundTasks) -> dict[str, str]:
+def start_scene_continuity_download(background: BackgroundTasks) -> dict[str, str | None]:
+    if not managed_comfyui_enabled():
+        raise HTTPException(409, "ComfyUI no está instalado en MyDGX")
+    base = comfyui_model_choice("video", scene_continuity.BASE_ID)
+    if not base or not comfyui_model_choice_installed("video", base):
+        raise HTTPException(409, "Descarga primero MiniMax H3 · 10Eros-Max Ref2VA")
+    if comfyui_scene_continuity_available():
+        return {"job_id": None}
+    pending = db.rows(
+        "SELECT id FROM jobs WHERE kind=? AND target=? AND status IN ('queued','running','cancelling') LIMIT 1",
+        ("comfyui.download", scene_continuity.NAME),
+    )
+    if pending:
+        return {"job_id": pending[0]["id"]}
+    job_id = db.create_job("comfyui.download", scene_continuity.NAME)
+    background.add_task(download_recipe_files, job_id, {
+        "name": scene_continuity.NAME,
+        "comfyui": {"files": [scene_continuity.ENCODER]},
+        "_scene_continuity": True,
+    })
+    return {"job_id": job_id}
+
+
+def start_comfyui_model_download(kind: str, choice_id: str, background: BackgroundTasks) -> dict[str, str | None]:
+    if kind == "video" and choice_id == scene_continuity.MODEL_ID:
+        return start_scene_continuity_download(background)
     choice = comfyui_model_choice(kind, choice_id)
     if not choice or not choice.get("files"):
         raise HTTPException(status_code=404, detail=COMFYUI_KIND_NOT_FOUND[kind])
@@ -14393,7 +14611,7 @@ async def set_comfyui_image_model(payload: ComfyUIImageModelPayload) -> dict[str
 
 
 @app.post("/api/comfyui/image-models/{choice_id}/download", dependencies=secure)
-async def download_comfyui_image_model(choice_id: str, background: BackgroundTasks) -> dict[str, str]:
+async def download_comfyui_image_model(choice_id: str, background: BackgroundTasks) -> dict[str, str | None]:
     return start_comfyui_model_download("image", choice_id, background)
 
 
@@ -14408,7 +14626,7 @@ async def set_comfyui_video_model(payload: ComfyUIImageModelPayload) -> dict[str
 
 
 @app.post("/api/comfyui/video-models/{choice_id}/download", dependencies=secure)
-async def download_comfyui_video_model(choice_id: str, background: BackgroundTasks) -> dict[str, str]:
+async def download_comfyui_video_model(choice_id: str, background: BackgroundTasks) -> dict[str, str | None]:
     return start_comfyui_model_download("video", choice_id, background)
 
 
@@ -14605,6 +14823,7 @@ async def remove_comfyui_user_model(kind: str, choice_id: str) -> dict[str, Any]
     preferred = preferred_comfyui_model_ids(kind)
     if choice_id in preferred:
         save_preference(key, format_comfyui_selected_ids([item for item in preferred if item != choice_id]))
+    refresh_openwebui_model_picker()
     weights = comfyui_diffusion_file(choice) if choice else None
     still_used = weights and any(
         Path(str(item.get("filename") or "")).name == Path(str(weights["filename"])).name
@@ -20255,6 +20474,8 @@ async def download_recipe_files(job_id: str, model: dict[str, Any]) -> None:
         db.update_job(job_id, "failed", 0, str(exc))
         return
     db.update_job(job_id, "completed", 100, f"{count} elemento(s) de {model['name']} preparados")
+    if model.get("_scene_continuity"):
+        refresh_openwebui_model_picker()
 
 
 @app.post("/api/profiles/{profile_id}/download", dependencies=secure)
@@ -20820,9 +21041,21 @@ def comfyui_file_target(item: dict[str, Any]) -> Path:
     return managed_comfyui_source() / "models" / folder / Path(str(item.get("filename") or "")).name
 
 
+def comfyui_recipe_file_ready(item: dict[str, Any]) -> bool:
+    target = comfyui_file_target(item)
+    try:
+        return target.is_file() and (not item.get("size_bytes") or target.stat().st_size == item["size_bytes"])
+    except OSError:
+        return False
+
+
 def comfyui_missing_files(model: dict[str, Any]) -> list[dict[str, Any]]:
     spec = model.get("comfyui") or {}
-    return [item for item in spec.get("files") or [] if not comfyui_file_target(item).is_file()]
+    return [item for item in spec.get("files") or [] if not comfyui_recipe_file_ready(item)]
+
+
+def comfyui_scene_continuity_available() -> bool:
+    return comfyui_recipe_file_ready(scene_continuity.ENCODER)
 
 
 PRIVACY_FILTER_REPO = "openai/privacy-filter"
@@ -21101,7 +21334,10 @@ def comfyui_diffusion_file(choice: dict[str, Any]) -> dict[str, Any] | None:
 def comfyui_base_choices(kind: str) -> list[dict[str, Any]]:
     return [
         choice for choice in comfyui_model_catalog(kind)["models"]
-        if choice.get("workflow") and not choice.get("user") and comfyui_diffusion_file(choice)
+        if choice.get("workflow")
+        and not choice.get("user")
+        and choice.get("allow_user_base", True)
+        and comfyui_diffusion_file(choice)
     ]
 
 
@@ -21183,12 +21419,64 @@ def comfyui_user_workflow(filename: str) -> dict[str, Any] | None:
     return None
 
 
+COMFYUI_DERIVED_WORKFLOWS = {
+    "minimax-h3-extreme-realism-t2v-api.json": "minimax-h3-10eros-t2v-api.json",
+    "minimax-h3-extreme-realism-i2v-api.json": "minimax-h3-10eros-i2v-api.json",
+}
+MINIMAX_H3_EXTREME_REALISM_BASE = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+MINIMAX_H3_EXTREME_REALISM_LORA = "HMNSFW-Extreme-Realism.safetensors"
+
+
+def comfyui_derived_workflow(filename: str) -> dict[str, Any] | None:
+    """Build the H3 LoRA workflows from the tested H3 graph without duplicating large JSON files."""
+    source = COMFYUI_DERIVED_WORKFLOWS.get(filename)
+    if not source:
+        return None
+    workflow = json.loads((COMFYUI_WORKFLOW_DIR / source).read_text(encoding="utf-8"))
+    loader_id = next(
+        (
+            node_id for node_id, node in workflow.items()
+            if isinstance(node, dict) and node.get("class_type") == "UNETLoader"
+        ),
+        "",
+    )
+    if not loader_id:
+        raise ValueError(f"El workflow base {source} no carga un diffusion model")
+    loader = workflow[loader_id]
+    loader["inputs"]["unet_name"] = MINIMAX_H3_EXTREME_REALISM_BASE
+    lora_id = str(max((int(node_id) for node_id in workflow if str(node_id).isdigit()), default=0) + 1)
+    workflow[lora_id] = {
+        "inputs": {
+            "model": [loader_id, 0],
+            "lora_name": MINIMAX_H3_EXTREME_REALISM_LORA,
+            "strength_model": 1.0,
+        },
+        "class_type": "LoraLoaderModelOnly",
+        "_meta": {"title": "HMNSFW Extreme Realism LoRA"},
+    }
+    rewired = 0
+    for node_id, node in workflow.items():
+        if node_id in {loader_id, lora_id} or not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs") or {}
+        if inputs.get("model") == [loader_id, 0]:
+            inputs["model"] = [lora_id, 0]
+            rewired += 1
+        if node.get("class_type") in COMFYUI_STEP_NODES and "steps" in inputs:
+            inputs["steps"] = 18
+    if not rewired:
+        raise ValueError(f"El workflow base {source} no conecta el diffusion model")
+    return workflow
+
+
 def comfyui_workflow_bytes(filename: str) -> bytes:
     """A shipped workflow from config/comfyui, or the one derived for a user model from its base."""
     if filename.startswith(COMFYUI_USER_MODEL_PREFIX):
         workflow = comfyui_user_workflow(filename)
         if workflow is None:
             raise FileNotFoundError(filename)
+        return json.dumps(workflow, indent=2, sort_keys=True).encode()
+    if workflow := comfyui_derived_workflow(filename):
         return json.dumps(workflow, indent=2, sort_keys=True).encode()
     return (COMFYUI_WORKFLOW_DIR / filename).read_bytes()
 
@@ -21205,12 +21493,12 @@ def comfyui_repo_tasks() -> dict[str, str]:
 
 
 def comfyui_uncensored_repos() -> set[str]:
-    """Repositories of the diffusion models flagged uncensored in the ComfyUI catalogs; shared encoders and VAEs do not count."""
+    """Repositories of uncensored diffusion weights/LoRAs; shared encoders and VAEs do not count."""
     return {
         repo
         for kind in COMFYUI_PRELOAD_KIND_NAMES
         for choice in comfyui_model_catalog(kind)["models"] if choice.get("uncensored")
-        for item in choice.get("files") or [] if item.get("folder") == "diffusion_models"
+        for item in choice.get("files") or [] if item.get("folder") in {"diffusion_models", "loras"}
         if (repo := str(item.get("repo") or "").casefold())
     }
 
@@ -21335,6 +21623,7 @@ def managed_comfyui_choice_model(kind: str, choice: dict[str, Any], *, alias: st
         "name": f"ComfyUI · {choice.get('name') or choice['id']}",
         "model_ref": str(choice.get("id") or managed),
         "model_alias": alias,
+        "_comfyui_generation_base": str((choice.get("base") if choice.get("user") else choice.get("id")) or ""),
     })
     if choice.get("workflow"):
         model["comfyui"] = {
@@ -21348,6 +21637,19 @@ def managed_comfyui_choice_model(kind: str, choice: dict[str, Any], *, alias: st
         if image_workflow:
             model["input_modalities"] = ["text", "image"]
     return model
+
+
+def comfyui_generation_override(model: dict[str, Any]) -> comfyui_generation.OutputOverride | None:
+    base = model.get("_comfyui_generation_base")
+    if not base:
+        return None
+    kind = "image" if model["task"] == "image-generation" else "video"
+    if profile := comfyui_generation.output_profile(kind, {"id": base}):
+        key = comfyui_generation.preference_key(kind, model["model_ref"])
+        override = comfyui_generation.stored_override(profile, preference_value(key))
+        if override.size or override.frames is not None:
+            return override
+    return None
 
 
 def managed_comfyui_catalog_model(alias: str) -> dict[str, Any] | None:
@@ -21375,13 +21677,15 @@ def managed_comfyui_models() -> dict[str, dict[str, Any]]:
     routes: dict[str, dict[str, Any]] = {}
     for kind in COMFYUI_MODEL_KINDS:
         managed = comfyui_managed_alias(kind)
-        selected = selected_comfyui_model_choice(kind)
-        routes[managed] = managed_comfyui_choice_model(kind, selected, alias=managed)
+        selected = selected_comfyui_model_choices(kind)
+        selected_ids = {choice["id"] for choice in selected}
+        routes[managed] = managed_comfyui_choice_model(kind, selected[0], alias=managed)
         for choice in comfyui_model_catalog(kind)["models"]:
             if not comfyui_model_choice_installed(kind, choice):
                 continue
             tool = comfyui_choice_tool_alias(kind, str(choice["id"]))
             routes[tool] = managed_comfyui_choice_model(kind, choice, alias=tool)
+            routes[tool]["_comfyui_selected"] = choice["id"] in selected_ids
     return routes
 
 
@@ -21962,6 +22266,38 @@ async def forget_comfyui_prompt(client: httpx.AsyncClient, base_url: str, prompt
         await client.post(f"{base_url.rstrip('/')}/history", json={"delete": [prompt_id]})
 
 
+def apply_generation_auxiliary_sizes(
+    workflow: dict[str, Any], *, width: int | None, height: int | None,
+    frames: int | None, portrait: bool,
+) -> None:
+    """Keep auxiliary inputs in sync with the selected output geometry."""
+    if portrait and width is not None and height is not None and width > height:
+        width, height = height, width
+    classes = {node.get("class_type") for node in workflow.values()}
+    for node in workflow.values():
+        kind = node.get("class_type")
+        inputs = node["inputs"]
+        if kind == "EmptyLTXVLatentVideo":
+            # The shipped graph does a spatial x2 pass after this latent.
+            if width is not None and height is not None:
+                inputs.update(width=width // 2, height=height // 2)
+            if frames is not None:
+                inputs["length"] = frames
+        elif kind == "LTXVEmptyLatentAudio" and frames is not None:
+            inputs["frames_number"] = frames
+        elif kind in {"MiniMaxH3ImageToVideo", "MiniMaxH3TextToVideo"} and frames is not None:
+            inputs["length"] = frames
+        elif width is not None and height is not None:
+            if kind == "ImageScale" and (node.get("_meta") or {}).get("title") == "Fit Image":
+                inputs.update(width=width, height=height)
+            elif kind == "ResizeImageMaskNode" and "Ideogram4Scheduler" in classes:
+                # The editor derives its output and schedule from this resize node's image.
+                node.update(class_type="ImageScale", inputs={
+                    "image": inputs["input"], "width": width, "height": height,
+                    "upscale_method": "lanczos", "crop": "disabled",
+                })
+
+
 async def execute_managed_comfyui(
     task: str,
     prompt: str,
@@ -21980,7 +22316,25 @@ async def execute_managed_comfyui(
     allow_nudity: bool = False,
     image: tuple[str, bytes] | None = None,
     scene: tuple[str, bytes] | None = None,
+    extra_images: tuple[tuple[str, bytes], ...] = (),
+    scene_inputs: scene_continuity.SceneInputs | None = None,
+    generation: comfyui_generation.OutputOverride | None = None,
 ) -> dict[str, Any]:
+    if extra_images:
+        if (
+            task != "image-generation" or not image or scene is not None
+            or (spec or {}).get("image_workflow") != qwen_image_continuity.EDIT_WORKFLOW
+        ):
+            raise HTTPException(400, "Este workflow no admite varias fotos de referencia")
+        if len(extra_images) >= qwen_image_continuity.MAX_REFERENCES:
+            raise HTTPException(400, "Adjunta como máximo tres fotos de referencia")
+        if any(mime not in COMFYUI_INPUT_SUFFIXES or not content for mime, content in extra_images):
+            raise HTTPException(415, "Usa imágenes PNG, JPEG o WebP")
+    if generation:
+        if generation.size:
+            width, height = generation.size
+        if generation.frames is not None:
+            frames = generation.frames
     portrait = False
     if image:
         if task not in {"image-generation", "video-generation"}:
@@ -21997,12 +22351,13 @@ async def execute_managed_comfyui(
         size = image_dimensions(image[1], image[0])
         portrait = bool(size and size[1] > size[0] * 1.1)
         # Qwen Omni edits break when the sampler canvas is not the reference aspect (fixed 1024²).
-        if task == "image-generation" and size and width is None and height is None:
-            width, height = comfyui_edit_canvas(*size)
+        if task == "image-generation" and size and (generation or (width is None and height is None)):
+            budget = width * height if generation and width is not None and height is not None else 1024 * 1024
+            width, height = comfyui_edit_canvas(*size, budget=budget)
             portrait = False
 
     def build(image_name: str = "", scene_name: str = "") -> dict[str, Any]:
-        return comfyui_workflow(
+        graph = comfyui_workflow(
             task,
             prompt,
             seed=seed,
@@ -22018,6 +22373,9 @@ async def execute_managed_comfyui(
             scene_name=scene_name,
             image_portrait=portrait,
         )
+        if generation:
+            apply_generation_auxiliary_sizes(graph, width=width, height=height, frames=frames, portrait=portrait)
+        return graph
 
     workflow = None if image else build()
     uploaded: list[dict[str, Any]] = []
@@ -22036,6 +22394,27 @@ async def execute_managed_comfyui(
                     scene_name, scene_record = await upload_comfyui_input(client, base_url, scene[1], scene[0], "mydgx-scene")
                     uploaded.append(scene_record)
                 workflow = build(image_name, scene_name)
+                if extra_images:
+                    references = []
+                    for mime, content in extra_images:
+                        name, record = await upload_comfyui_input(client, base_url, content, mime, upload_stem)
+                        references.append(name)
+                        uploaded.append(record)
+                    qwen_image_continuity.add_references(workflow, references)
+            if scene_inputs is not None:
+                names: list[str] = []
+                for mime, data in scene_inputs.references:
+                    name, record = await upload_comfyui_input(client, base_url, data, mime, "mydgx-identity")
+                    names.append(name)
+                    uploaded.append(record)
+                tail = ""
+                if scene_inputs.overlap:
+                    tail, record = await upload_comfyui_input(
+                        client, base_url, scene_inputs.overlap, "video/mp4", "mydgx-overlap", suffix=".mp4",
+                    )
+                    uploaded.append(record)
+                assert workflow is not None
+                workflow = scene_continuity.wire_workflow(workflow, names, tail)
             queued = await client.post(
                 f"{base_url}/prompt",
                 json={"prompt": workflow, "client_id": client_id},
@@ -22058,10 +22437,17 @@ async def execute_managed_comfyui(
                 await asyncio.sleep(1)
             if not history:
                 raise httpx.TimeoutException("ComfyUI agotó el tiempo")
+            outputs = history.get("outputs") or {}
+            if scene_inputs is not None:
+                # LoadVideo returns a preview of the uploaded 22-frame guide; return only the render.
+                outputs = {
+                    node_id: output for node_id, output in outputs.items()
+                    if (workflow or {}).get(node_id, {}).get("class_type") == "SaveVideo"
+                }
             output_file = next(
                 (
                     item
-                    for output in (history.get("outputs") or {}).values()
+                    for output in outputs.values()
                     if isinstance(output, dict)
                     for key in ("images", "gifs", "videos", "audio")
                     for item in (output.get(key) or [])
@@ -22178,11 +22564,12 @@ COMFYUI_INPUT_SUFFIXES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp
 
 async def upload_comfyui_input(
     client: httpx.AsyncClient, base_url: str, content: bytes, mime: str, stem: str,
+    *, suffix: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Upload a user image to ComfyUI's input folder; returns the name for LoadImage and the record to delete it."""
+    """Upload a media input and return the loader path and the record used to remove it."""
     response = await client.post(
         f"{base_url.rstrip('/')}/upload/image",
-        files={"image": (f"{stem}-{uuid.uuid4().hex}{COMFYUI_INPUT_SUFFIXES[mime]}", content, mime)},
+        files={"image": (f"{stem}-{uuid.uuid4().hex}{suffix or COMFYUI_INPUT_SUFFIXES[mime]}", content, mime)},
         data={"type": "input", "overwrite": "false"},
     )
     response.raise_for_status()
@@ -22420,6 +22807,7 @@ async def multimodal_capabilities() -> dict[str, Any]:
 
 async def execute_multimodal_request(
     payload: MultimodalRunRequest, *, persist_output: bool = True, keep_comfyui_output: bool = False,
+    extra_reference_urls: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     model = active_model_by_alias(payload.model)
     task = str(model.get("task") or "chat")
@@ -22428,6 +22816,13 @@ async def execute_multimodal_request(
     protocol = str(model.get("api_protocol") or "openai")
     if protocol not in {"openai", "tts-lab", "comfyui"}:
         raise HTTPException(status_code=409, detail="Este motor necesita un adaptador de protocolo específico")
+    if extra_reference_urls and (
+        protocol != "comfyui" or not qwen_image_continuity.is_model(model)
+        or not payload.data_url or payload.scene_data_url
+    ):
+        raise HTTPException(400, "Este modelo no admite varias fotos de referencia")
+    if len(extra_reference_urls) >= qwen_image_continuity.MAX_REFERENCES:
+        raise HTTPException(400, "Adjunta como máximo tres fotos de referencia")
     if protocol == "comfyui":
         if task not in {"image-generation", "video-generation"}:
             raise HTTPException(status_code=409, detail="El adaptador ComfyUI solo admite imagen y vídeo")
@@ -22440,6 +22835,16 @@ async def execute_multimodal_request(
         if payload.scene_data_url:
             mime, content = decode_media_data_url(payload.scene_data_url, maximum)
             scene = (mime, content)
+        extra_images = []
+        if extra_reference_urls and image:
+            remaining = maximum - len(image[1])
+            for url in extra_reference_urls:
+                if len(url) > ((remaining + 2) // 3) * 4 + 128:
+                    raise HTTPException(413, "Las fotos de referencia superan el límite permitido")
+                extra = decode_media_data_url(url, remaining)
+                extra_images.append(extra)
+                remaining -= len(extra[1])
+        generation = comfyui_generation_override(model)
         return await execute_managed_comfyui(
             task,
             payload.prompt,
@@ -22450,6 +22855,8 @@ async def execute_multimodal_request(
             keep_comfyui_output=keep_comfyui_output,
             image=image,
             scene=scene,
+            **({"extra_images": tuple(extra_images)} if extra_images else {}),
+            **({"generation": generation} if generation else {}),
         )
     if protocol == "tts-lab" and task != "tts":
         raise HTTPException(status_code=409, detail="El adaptador tts-lab solo admite síntesis de voz")
@@ -32989,13 +33396,20 @@ def assistant_profile_model(reference: str) -> dict[str, Any] | None:
     model = next((item for item in profile_models(rows[0]) if item["id"] == model_id), None)
     if model:
         model["_profile_id"] = profile_id
+        _, mappings, routes, _ = runtime_state()
+        if route := routes.get(mappings.get(profile_id, {}).get(model_id, "")):
+            model["_runtime_port"] = route.get("port")
+            model["_runtime_model_alias"] = route.get("model_alias")
     return model
 
 
 def assistant_provider_messages(messages: list[dict[str, Any]], provider: str) -> list[dict[str, Any]]:
     converted = []
     for message in messages:
-        item = {key: value for key, value in message.items() if value is not None and key != "truncated"}
+        item = {
+            key: value for key, value in message.items()
+            if value is not None and key not in {"truncated", "refused", "blocked"}
+        }
         if item.get("role") == "assistant" and item.get("tool_calls"):
             calls = []
             for call in item["tool_calls"]:
@@ -33082,11 +33496,13 @@ async def call_assistant_model(
             "content": str(response_message.get("content") or ""),
             "tool_calls": normalize_assistant_tool_calls(response_message.get("tool_calls")),
             "truncated": result.get("done_reason") == "length",
+            "refused": bool(response_message.get("refusal")),
+            "blocked": result.get("done_reason") == "content_filter",
         }, model_name
     if str(model.get("api_protocol") or "openai") != "openai":
         raise HTTPException(status_code=409, detail="El modelo no ofrece un protocolo compatible con herramientas")
     request_payload = {
-        "model": model.get("model_alias") or model["model_ref"],
+        "model": model.get("_runtime_model_alias") or model.get("model_alias") or model["model_ref"],
         "messages": assistant_provider_messages(messages, "openai"),
         "temperature": 0.2,
         "max_tokens": reply_limit,
@@ -33100,6 +33516,14 @@ async def call_assistant_model(
     try:
         async with httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or 600)) as client:
             response = await client.post(f"{model_endpoint(model)}/v1/chat/completions", json=request_payload)
+            if response.status_code in {400, 403}:
+                try:
+                    error_body = response.json()
+                except ValueError:
+                    error_body = None
+                provider_error = error_body.get("error") if isinstance(error_body, dict) else None
+                if isinstance(provider_error, dict) and provider_error.get("code") == "content_filter":
+                    return {"role": "assistant", "content": "", "blocked": True}, candidate
             response.raise_for_status()
             result = response.json()
     except (httpx.HTTPError, ValueError) as exc:
@@ -33111,6 +33535,8 @@ async def call_assistant_model(
         "content": str(response_message.get("content") or ""),
         "tool_calls": normalize_assistant_tool_calls(response_message.get("tool_calls")),
         "truncated": choice.get("finish_reason") == "length",
+        "refused": bool(response_message.get("refusal")),
+        "blocked": choice.get("finish_reason") == "content_filter",
     }, candidate
 
 

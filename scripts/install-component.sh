@@ -74,11 +74,24 @@ progress 5 "Preparando $COMPONENT" "Preparing $COMPONENT"
 case "$COMPONENT" in
   openwebui)
     progress 15 "Instalando Open WebUI $MYDGX_PIN_OPENWEBUI_VERSION" "Installing Open WebUI $MYDGX_PIN_OPENWEBUI_VERSION"
+    fresh_webui=0
+    [[ -f "$DATA/open-webui/data/webui.db" ]] || fresh_webui=1
     configure_openwebui "$ROOT" "$MYDGX_PIN_OPENWEBUI_VERSION"
     if systemd_active; then
       progress 80 "Creando el servicio de Open WebUI" "Creating the Open WebUI service"
       root_helper units
       sudo -n systemctl restart open-webui
+      # On first install the Functions table is created by Open WebUI, not by the wiring script.
+      if [[ "$fresh_webui" == "1" ]]; then
+        for _ in {1..120}; do
+          curl -fsS --max-time 2 http://127.0.0.1:3000/health >/dev/null 2>&1 && break
+          sleep 1
+        done
+        curl -fsS --max-time 2 http://127.0.0.1:3000/health >/dev/null 2>&1 ||
+          fail "Open WebUI no terminó de arrancar." "Open WebUI did not finish starting."
+        MYDGX_FORCE_INSTALL=0 configure_openwebui "$ROOT" "$MYDGX_PIN_OPENWEBUI_VERSION"
+        sudo -n systemctl restart open-webui
+      fi
     fi
     ;;
   searxng)

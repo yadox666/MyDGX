@@ -336,6 +336,10 @@ type GatewayConfig = {
   request_timeout_seconds: number;
   max_request_mb: number;
   web_search?: boolean;
+  prompter_enabled: boolean;
+  prompter_model: string;
+  prompter_model_available: boolean;
+  prompter_models: GatewayPrompterModel[];
   api_key_configured: boolean;
   endpoint: string;
   anthropic_endpoint: string;
@@ -354,6 +358,15 @@ type GatewayPublishedModel = {
   engine: string;
   task: string;
   context_length?: number | null;
+};
+
+type GatewayPrompterModel = {
+  candidate: string;
+  label: string;
+  model: string;
+  profile: string;
+  uncensored: boolean;
+  parameter_size_b?: number | null;
 };
 
 function GatewayModelList({ gateway, empty }: { gateway: GatewayConfig | null; empty: string }) {
@@ -8805,6 +8818,16 @@ function EnginesView({ notify }: { notify: (message: string, error?: boolean) =>
   </div>;
 }
 
+type ComfyUIGeneration = {
+  resolution: string | null;
+  frames: number | null;
+  default_size: [number, number];
+  default_frames: number | null;
+  sizes: [number, number][];
+  frame_options: number[];
+  fps: number | null;
+};
+
 type ComfyUIModel = {
   id: string;
   name: string;
@@ -8824,6 +8847,7 @@ type ComfyUIModel = {
   alias?: string;
   image_to_video?: boolean;
   reference?: boolean;
+  generation?: ComfyUIGeneration | null;
 };
 
 type ComfyUIBase = { id: string; name: string; steps: number | null };
@@ -8839,6 +8863,17 @@ type ComfyUIModels = {
   preloading?: boolean;
   releasable?: boolean;
   models: ComfyUIModel[];
+  optional_models?: ComfyUIModel[];
+  continuity?: {
+    id: string;
+    name: string;
+    base_id: string;
+    alias: string;
+    encoder_size_bytes: number;
+    encoder_installed: boolean;
+    in_use: boolean;
+  } | null;
+  continuity_generation?: ComfyUIGeneration | null;
   bases: ComfyUIBase[];
 };
 
@@ -9018,6 +9053,53 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
 }
 
 /** Image or video profile: fixed, not editable, and its chosen model is kept across reboots and power cuts. */
+function ComfyUIGenerationEditor({ settings, busy, onSave }: {
+  settings: ComfyUIGeneration;
+  busy: boolean;
+  onSave: (resolution: string | null, frames: number | null) => Promise<void>;
+}) {
+  const [resolution, setResolution] = useState(settings.resolution ?? "");
+  const [frames, setFrames] = useState(settings.frames ?? 0);
+  const sizeLabel = ([width, height]: [number, number]) => `${width} × ${height}`;
+  const sizeKey = (size: [number, number]) => size.join("x");
+  const duration = (value: number) => `${(value / (settings.fps ?? 24)).toLocaleString(locale, { maximumFractionDigits: 2 })} s`;
+  const selected = settings.sizes.find((size) => sizeKey(size) === resolution);
+  const conflict = selected && settings.default_frames && frames > settings.default_frames
+    && selected[0] * selected[1] > settings.default_size[0] * settings.default_size[1];
+  const dirty = (resolution || null) !== settings.resolution || (frames || null) !== settings.frames;
+  return <form className="profile-generation-editor" onSubmit={(event) => {
+    event.preventDefault();
+    if (!busy && !conflict && dirty) void onSave(resolution || null, frames || null);
+  }}>
+    <div className="profile-generation-fields">
+      <label>{t("Resolución")}
+        <select value={resolution} onChange={(event) => setResolution(event.target.value)} disabled={busy}>
+          <option value="">{t("Original · {value}", { value: sizeLabel(settings.default_size) })}</option>
+          {settings.sizes.map((size) => <option key={sizeKey(size)} value={sizeKey(size)}>{sizeLabel(size)}</option>)}
+        </select>
+      </label>
+      {settings.default_frames !== null && <label>{t("Duración")}
+        <select value={frames} onChange={(event) => setFrames(Number(event.target.value))} disabled={busy}>
+          <option value={0}>{t("Original · {value}", { value: duration(settings.default_frames) })}</option>
+          {settings.frame_options.map((option) => <option key={option} value={option}>{duration(option)}</option>)}
+        </select>
+      </label>}
+    </div>
+    <small>{conflict
+      ? t("Para aumentar la duración, usa la resolución original o una menor")
+      : t("Se aplica a las próximas generaciones en Open WebUI. Un tamaño mayor puede tardar más.")}</small>
+    <div className="profile-generation-actions">
+      <button type="submit" className="profile-model-download" disabled={busy || Boolean(conflict) || !dirty}>{t("Guardar")}</button>
+      <button type="button" disabled={busy || (!settings.resolution && settings.frames === null && !dirty)}
+        onClick={() => {
+          setResolution("");
+          setFrames(0);
+          if (settings.resolution || settings.frames !== null) void onSave(null, null);
+        }}>{t("Restaurar valores originales")}</button>
+    </div>
+  </form>;
+}
+
 function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
   kind: ComfyUIKind;
   jobs: Job[];
@@ -9028,6 +9110,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
 }) {
   const [data, setData] = useState<ComfyUIModels | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [generationId, setGenerationId] = useState<string | null>(null);
   const copy = comfyUIModelsCopy(kind);
   const load = useCallback(async () => {
     try {
@@ -9042,13 +9125,14 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
     const timer = window.setTimeout(() => { void load(); }, 0);
     return () => window.clearTimeout(timer);
   }, [load, refreshKey, downloadSignature]);
-  const downloadOf = (model: ComfyUIModel) => downloadJobs.find((job) => job.target === model.name && activeJobStatuses.has(job.status));
+  const downloadOf = (model: Pick<ComfyUIModel, "name">) => downloadJobs.find((job) => job.target === model.name && activeJobStatuses.has(job.status));
 
-  async function download(model: ComfyUIModel) {
+  async function download(model: Pick<ComfyUIModel, "id" | "name">) {
     setBusy(model.id);
     try {
-      await api<{ job_id: string }>(`/api/comfyui/${kind}-models/${encodeURIComponent(model.id)}/download`, { method: "POST" });
-      notify(t("Descarga de {name} añadida a la cola", { name: model.name }));
+      const { job_id } = await api<{ job_id: string | null }>(`/api/comfyui/${kind}-models/${encodeURIComponent(model.id)}/download`, { method: "POST" });
+      if (job_id) notify(t("Descarga de {name} añadida a la cola", { name: t(model.name) }));
+      else await load();
     } catch (error) {
       notify((error as Error).message, true);
     } finally {
@@ -9064,6 +9148,24 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
         body: JSON.stringify({ id: model.id, enabled }),
       }));
       notify(enabled ? copy.chosen(model.name) : copy.removed(model.name));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveGeneration(id: string, resolution: string | null, frames: number | null) {
+    setBusy(id);
+    try {
+      const generation = await api<ComfyUIGeneration>(`/api/comfyui/generation/${kind}/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ resolution, frames }),
+      });
+      setData((current) => !current ? current : id === "minimax-h3-continue"
+        ? { ...current, continuity_generation: generation }
+        : { ...current, models: current.models.map((model) => model.id === id ? { ...model, generation } : model) });
+      notify(t("Configuración de generación guardada"));
     } catch (error) {
       notify((error as Error).message, true);
     } finally {
@@ -9107,8 +9209,16 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
 
   if (!data?.enabled) return null;
   const query = search.trim().toLocaleLowerCase();
-  if (query && ![copy.title, copy.alias, copy.task, "comfyui", ...data.models.flatMap((model) => [model.name, model.repo ?? ""])]
-    .some((value) => value.toLocaleLowerCase().includes(query))) return null;
+  const optionalModels = data.optional_models ?? [];
+  const continuity = data.continuity;
+  const continuityName = continuity ? t(continuity.name) : "";
+  const matchesModel = (model: ComfyUIModel) => [model.name, model.repo ?? ""]
+    .some((value) => value.toLocaleLowerCase().includes(query));
+  const openOptionalModels = Boolean(query && (optionalModels.some(matchesModel) ||
+    (continuityName.toLocaleLowerCase().includes(query) && optionalModels.some((model) => model.id === continuity?.base_id))));
+  if (query && ![copy.title, copy.alias, copy.task, "comfyui", continuityName]
+    .some((value) => value.toLocaleLowerCase().includes(query)) && ![...data.models, ...optionalModels].some(matchesModel))
+    return null;
   const anyLoaded = data.models.some((model) => model.loaded);
   const canRelease = Boolean(data.releasable || anyLoaded);
   const activeIds = data.active_ids?.length ? data.active_ids : [data.active];
@@ -9122,6 +9232,92 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
   const memoryGb = activeModels.reduce((total, model) => total + (model.size_gb || 0), 0);
   const baseName = (id?: string) => data.bases.find((item) => item.id === id)?.name ?? data.models.find((item) => item.id === id)?.name ?? id ?? "";
   const activeLabel = activeModels.map((model) => model.name).join(" · ") || "—";
+  const generationButton = (id: string, name: string) => <button
+    type="button" title={t("Configuración de generación")} aria-label={t("Configurar generación de {name}", { name })}
+    aria-expanded={generationId === id} disabled={busy !== null}
+    onClick={() => setGenerationId((current) => current === id ? null : id)}><Settings size={14} /></button>;
+  const generationEditor = (id: string, generation: ComfyUIGeneration) => generationId === id && <ComfyUIGenerationEditor
+    key={`${id}:${generation.resolution}:${generation.frames}`} settings={generation} busy={busy !== null}
+    onSave={(resolution, frames) => saveGeneration(id, resolution, frames)} />;
+  const continuityAddon = (base: ComfyUIModel) => {
+    if (!continuity || base.id !== continuity.base_id) return null;
+    const job = downloadOf(continuity);
+    const size = `${(continuity.encoder_size_bytes / 1e9).toLocaleString(locale, { maximumFractionDigits: 1 })} GB`;
+    const status = continuity.in_use
+      ? t("Disponible en Open WebUI como {alias}", { alias: continuity.alias })
+      : !base.installed
+        ? t("Descarga primero Ref2VA. El codificador adicional es opcional: {size}.", { size })
+        : continuity.encoder_installed
+          ? t("Codificador instalado. Pulsa Usar en Ref2VA para mostrar este modo en Open WebUI.")
+          : t("Requiere un codificador oficial adicional de {size}. No sustituye a Ref2VA.", { size });
+    return <div className="profile-continuity-addon">
+      <div className="profile-continuity-content">
+        <strong>{continuityName}</strong>
+        <small>{job ? translateServerText(job.message) : status}</small>
+        {base.installed && data.continuity_generation && generationEditor(continuity.id, data.continuity_generation)}
+      </div>
+      <span className="static-profile-model-actions">
+        {data.continuity_generation && generationButton(continuity.id, continuityName)}
+        {base.installed && !continuity.encoder_installed && <button className="profile-model-download"
+          disabled={busy !== null || Boolean(job)} onClick={() => void download(continuity)}>
+          {job ? <RefreshCw className="spin" size={13} /> : <Download size={13} />}{" "}
+          {job ? t("Descargando…") : t("Instalar · {size}", { size })}
+        </button>}
+      </span>
+    </div>;
+  };
+  const renderModel = (model: ComfyUIModel) => {
+    const inUse = activeIds.includes(model.id);
+    const isPrimary = model.id === (primary?.id ?? data.active);
+    const canRemove = inUse && activeIds.length > 1;
+    const job = downloadOf(model);
+    const specs: { label: string; value: string; title?: string }[] = [];
+    if (model.size_gb) specs.push({ label: t("Tamaño"), value: `${model.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB` });
+    if (model.seconds) specs.push({ label: t("Tiempo"), value: copy.seconds(model.seconds) });
+    if (model.license) specs.push({ label: t("Licencia"), value: model.license.length > 28 ? `${model.license.slice(0, 26)}…` : model.license, title: model.license });
+    if (model.user && model.base) specs.push({ label: t("Base"), value: baseName(model.base) });
+    if (model.steps) specs.push({ label: t("Pasos"), value: String(model.steps) });
+    if (model.gated) specs.push({ label: t("Acceso"), value: t("requiere HF_TOKEN") });
+    const description = model.description[language] || model.description.en || model.description.es || "";
+    return <div key={model.id} className="profile-model-row">
+      <span className={`status-dot ${model.loaded ? "ok" : model.installed ? "online" : "warn"}`} />
+      <div className="profile-model-body">
+        <div className="profile-model-name">
+          <strong title={model.repo || model.name}>{model.name}</strong>
+          <UncensoredBadge name={model.name} flagged={model.uncensored} />
+          {model.id === data.default && <span className="badge live">{t("Recomendado")}</span>}
+          {isPrimary && <span className="badge running" title={t("Responde al alias genérico {alias}", { alias: copy.alias })}>{t("Principal")}</span>}
+          {inUse && !isPrimary && <span className="badge running">{t("En uso")}</span>}
+          {model.loaded && <span className="badge live" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("En memoria")}</span>}
+          {model.user && <span className="badge" title={model.repo}>{t("Añadido")}</span>}
+          {model.reference && <span className="badge live" title={kind === "image" ? t("Adjunta una imagen de referencia para editarla o transformarla") : t("Adjunta la foto del personaje y, si quieres, una del lugar")}>{t("Referencia")}</span>}
+          {!model.reference && model.image_to_video && <span className="badge" title={t("Adjunta una imagen para animarla")}>{t("Imagen→vídeo")}</span>}
+        </div>
+        {description && <small className="profile-model-alias" title={description}>{description}</small>}
+        {model.alias && <small className="profile-model-alias" title={t("Alias publicado en el gateway y en Open WebUI")}>{model.alias}</small>}
+        {specs.length > 0 && <div className="profile-model-specs">
+          {specs.map((spec) => <span className="profile-model-spec" key={spec.label} title={spec.title}><span>{spec.label}</span><b>{spec.value}</b></span>)}
+        </div>}
+        {job && <small><RefreshCw className="spin" size={11} />{" "}{translateServerText(job.message)}</small>}
+        {model.installed && model.generation && generationEditor(model.id, model.generation)}
+        {continuityAddon(model)}
+      </div>
+      <span className="static-profile-model-actions">
+        {model.installed && model.generation && generationButton(model.id, model.name)}
+        {model.installed
+          ? inUse
+            ? <button
+                className={canRemove ? "profile-model-download" : undefined}
+                disabled={!canRemove || busy !== null}
+                onClick={() => void choose(model, false)}
+                title={canRemove ? t("Quitar de los predeterminados") : t("Debe quedar al menos un modelo en uso")}
+              >{canRemove ? t("Quitar") : t("En uso")}</button>
+            : <button className="profile-model-download" disabled={busy !== null} onClick={() => void choose(model, true)}>{t("Usar")}</button>
+          : model.downloadable && <button className="profile-model-download" disabled={busy !== null || Boolean(job)} onClick={() => void download(model)}>{job ? <><RefreshCw className="spin" size={13} />{" "}{t("Descargando…")}</> : <><Download size={13} />{" "}{t("Descargar")}</>}</button>}
+        {model.user && !inUse && <button className="danger" disabled={busy !== null} onClick={() => void remove(model)} title={t("Quitar del perfil")} aria-label={t("Quitar {name}", { name: model.name })}><Trash2 size={13} /></button>}
+      </span>
+    </div>;
+  };
   return <Card className={`profile-card static-profile${primary?.loaded || canRelease ? " running" : ""}`}>
     <div className="profile-card-head">
       <div className="model-icon">{kind === "image" ? <ImageIcon /> : <Film />}</div>
@@ -9142,55 +9338,11 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
     <small className="static-profile-help">{copy.help}</small>
     {incomplete && <div className="profile-warning"><TriangleAlert size={14} />{t("Algún predeterminado no está completo; mientras tanto se usan: {name}.", { name: activeLabel })}</div>}
     <div className="profile-model-roster">
-      {data.models.map((model) => {
-        const inUse = activeIds.includes(model.id);
-        const isPrimary = model.id === (primary?.id ?? data.active);
-        const canRemove = inUse && activeIds.length > 1;
-        const job = downloadOf(model);
-        const specs: { label: string; value: string; title?: string }[] = [];
-        if (model.size_gb) specs.push({ label: t("Tamaño"), value: `${model.size_gb.toLocaleString(locale, { maximumFractionDigits: 1 })} GB` });
-        if (model.seconds) specs.push({ label: t("Tiempo"), value: copy.seconds(model.seconds) });
-        if (model.license) specs.push({ label: t("Licencia"), value: model.license.length > 28 ? `${model.license.slice(0, 26)}…` : model.license, title: model.license });
-        if (model.user && model.base) specs.push({ label: t("Base"), value: baseName(model.base) });
-        if (model.steps) specs.push({ label: t("Pasos"), value: String(model.steps) });
-        if (model.gated) specs.push({ label: t("Acceso"), value: t("requiere HF_TOKEN") });
-        const description = model.description[language] || model.description.en || model.description.es || "";
-        return <div key={model.id} className="profile-model-row">
-          <span className={`status-dot ${model.loaded ? "ok" : model.installed ? "online" : "warn"}`} />
-          <div className="profile-model-body">
-            <div className="profile-model-name">
-              <strong title={model.repo || model.name}>{model.name}</strong>
-              <UncensoredBadge name={model.name} flagged={model.uncensored} />
-              {model.id === data.default && <span className="badge live">{t("Recomendado")}</span>}
-              {isPrimary && <span className="badge running" title={t("Responde al alias genérico {alias}", { alias: copy.alias })}>{t("Principal")}</span>}
-              {inUse && !isPrimary && <span className="badge running">{t("En uso")}</span>}
-              {model.loaded && <span className="badge live" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("En memoria")}</span>}
-              {model.user && <span className="badge" title={model.repo}>{t("Añadido")}</span>}
-              {model.reference && <span className="badge live" title={kind === "image" ? t("Adjunta una imagen de referencia para editarla o transformarla") : t("Adjunta la foto del personaje y, si quieres, una del lugar")}>{t("Referencia")}</span>}
-              {!model.reference && model.image_to_video && <span className="badge" title={t("Adjunta una imagen para animarla")}>{t("Imagen→vídeo")}</span>}
-            </div>
-            {description && <small className="profile-model-alias" title={description}>{description}</small>}
-            {model.alias && <small className="profile-model-alias" title={t("Alias publicado en el gateway y en Open WebUI")}>{model.alias}</small>}
-            {specs.length > 0 && <div className="profile-model-specs">
-              {specs.map((spec) => <span className="profile-model-spec" key={spec.label} title={spec.title}><span>{spec.label}</span><b>{spec.value}</b></span>)}
-            </div>}
-            {job && <small><RefreshCw className="spin" size={11} />{" "}{translateServerText(job.message)}</small>}
-          </div>
-          <span className="static-profile-model-actions">
-            {model.installed
-              ? inUse
-                ? <button
-                    className={canRemove ? "profile-model-download" : undefined}
-                    disabled={!canRemove || busy !== null}
-                    onClick={() => void choose(model, false)}
-                    title={canRemove ? t("Quitar de los predeterminados") : t("Debe quedar al menos un modelo en uso")}
-                  >{canRemove ? t("Quitar") : t("En uso")}</button>
-                : <button className="profile-model-download" disabled={busy !== null} onClick={() => void choose(model, true)}>{t("Usar")}</button>
-              : model.downloadable && <button className="profile-model-download" disabled={busy !== null || Boolean(job)} onClick={() => void download(model)}>{job ? <><RefreshCw className="spin" size={13} />{" "}{t("Descargando…")}</> : <><Download size={13} />{" "}{t("Descargar")}</>}</button>}
-            {model.user && !inUse && <button className="danger" disabled={busy !== null} onClick={() => void remove(model)} title={t("Quitar del perfil")} aria-label={t("Quitar {name}", { name: model.name })}><Trash2 size={13} /></button>}
-          </span>
-        </div>;
-      })}
+      {data.models.map(renderModel)}
+      {optionalModels.length > 0 && <details className="profile-optional-models" open={openOptionalModels || undefined}>
+        <summary>{t("Modelos opcionales")} <small>{optionalModels.length}</small></summary>
+        {optionalModels.map(renderModel)}
+      </details>}
     </div>
     <div className="profile-actions">
       <button onClick={() => onAdd(kind)} title={t("Añadir un modelo de Hugging Face de una familia compatible")}><Plus size={14} />{" "}{t("Añadir modelo")}</button>
@@ -15425,9 +15577,11 @@ function SettingsView({
           request_timeout_seconds: gateway.request_timeout_seconds,
           max_request_mb: gateway.max_request_mb,
           web_search: gateway.web_search !== false,
+          prompter_enabled: gateway.prompter_enabled,
+          prompter_model: gateway.prompter_model,
         }),
       });
-      notify(t("Gateway actualizado. La búsqueda web se aplica al momento y OpenCode la toma al volver a abrirse. Host, puerto o activación requieren ./start.sh restart."));
+      notify(t("Gateway actualizado. La búsqueda web y Enhance prompt se aplican al momento. Host, puerto o activación requieren ./start.sh restart."));
       setGateway(await api<GatewayConfig>("/api/gateway/config"));
     } catch (error) {
       notify((error as Error).message, true);
@@ -15466,6 +15620,14 @@ function SettingsView({
         {gateway && <form onSubmit={saveGateway}>
           <label className="checkbox"><input type="checkbox" checked={gateway.enabled} onChange={(event) => setGateway({ ...gateway, enabled: event.target.checked })} /><span>{t("Activar gateway al arrancar MyDGX")}</span></label>
           <label className="checkbox"><input type="checkbox" checked={gateway.web_search !== false} onChange={(event) => setGateway({ ...gateway, web_search: event.target.checked })} /><span>{t("Búsqueda web para OpenCode, con SearXNG local. Activada por defecto; no requiere reiniciar.")}</span></label>
+          <label className="checkbox"><input type="checkbox" checked={gateway.prompter_enabled} onChange={(event) => setGateway({ ...gateway, prompter_enabled: event.target.checked })} /><span>{t("Enhance prompt para imagen y vídeo. Si se desactiva, Open WebUI envía el prompt original sin generar errores.")}</span></label>
+          <label>{t("Motor de Enhance prompt")}
+            <select disabled={!gateway.prompter_enabled} value={gateway.prompter_model} onChange={(event) => setGateway({ ...gateway, prompter_model: event.target.value })}>
+              <option value="auto">{t("Automático · prioriza uncensored cargados")}</option>
+              {!gateway.prompter_model_available && gateway.prompter_model !== "auto" && <option value={gateway.prompter_model} disabled>{t("No disponible · se usará Automático")}</option>}
+              {gateway.prompter_models.map((model) => <option key={model.candidate} value={model.candidate}>{model.label}{model.uncensored ? ` · ${t("uncensored")}` : ""}</option>)}
+            </select>
+          </label>
           <label>{t("Escucha")}<select value={gateway.host} onChange={(event) => setGateway({ ...gateway, host: event.target.value as GatewayConfig["host"] })}><option value="127.0.0.1">{t("Solo localhost (recomendado)")}</option><option value="::1">{t("Solo localhost IPv6")}</option><option value="0.0.0.0">{t("Toda la red IPv4")}</option><option value="::">{t("Toda la red IPv6")}</option></select></label>
           <label>{t("Puerto")}<input type="number" min={1024} max={65535} value={gateway.port} onChange={(event) => setGateway({ ...gateway, port: Number(event.target.value) })} /></label>
           <label>{t("Timeout de inferencia (s)")}<input type="number" min={10} max={7200} value={gateway.request_timeout_seconds} onChange={(event) => setGateway({ ...gateway, request_timeout_seconds: Number(event.target.value) })} /></label>
@@ -15475,6 +15637,7 @@ function SettingsView({
             <span><small>{t("Autenticación")}</small><strong>{gateway.api_key_configured ? t("Bearer configurado en .env") : t("Sin clave · solo localhost")}</strong></span>
             <span><small>{t("Adaptador de protocolos")}</small><strong>{gateway.protocol_adapter ? `LiteLLM ${gateway.protocol_adapter}` : t("No disponible")}</strong></span>
             <span><small>{t("Búsqueda web")}</small><strong>{gateway.web_search !== false ? t("Activada · SearXNG") : t("Desactivada")}</strong></span>
+            <span><small>{t("Enhance prompt")}</small><strong>{gateway.prompter_enabled ? gateway.prompter_model === "auto" ? t("Automático · prioridad uncensored") : gateway.prompter_models.find((item) => item.candidate === gateway.prompter_model)?.model ?? t("Automático · modelo configurado no disponible") : t("Desactivado · pass-through")}</strong></span>
             <span className="gateway-aliases"><small>{t("Modelos publicados · nombre completo y alias para el campo model")}</small><GatewayModelList gateway={gateway} empty={t("Ninguno configurado")} /></span>
           </div>
           <div className="gateway-actions"><small>{t("OpenAI:")}{" "}{gateway.endpoint}{" "}{t("· Anthropic:")}{" "}{gateway.anthropic_endpoint}</small></div>

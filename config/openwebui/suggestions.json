@@ -1,0 +1,208 @@
+{
+  "global": [
+    {
+      "es": ["Traducir · --translate", "Detecta español o inglés; no genera imágenes", "--translate The train arrives at eight."],
+      "en": ["Translate · --translate", "Detects English or Spanish; no image is generated", "--translate El tren llega a las ocho."]
+    },
+    {
+      "es": ["Elegir un modelo visual", "Z-Image para probar; Qwen Omni para editar", "Quiero crear un personaje y mantener su identidad. Ayúdame a preparar un frontal, un tres cuartos y un cuerpo entero con fondo neutro."],
+      "en": ["Choose an image model", "Z-Image for drafts; Qwen Omni for editing", "Help me plan a consistent character reference set: front, three-quarter, and full-body views on a neutral background."]
+    },
+    {
+      "es": ["Animar o continuar", "LTX para una foto; H3 Continuar escena para un clip", "Ayúdame a escribir una acción de cinco segundos, con un solo movimiento de cámara y sin cortes."],
+      "en": ["Animate or continue", "LTX for a still; H3 Continue Scene for a clip", "Help me write a five-second action with one camera move and no cuts."]
+    }
+  ],
+  "commands": [
+    {
+      "es": ["Traducir · --traduce", "Español ↔ inglés, sin renderizar", "--traduce She turns toward the camera."],
+      "en": ["Translate · --translate", "English ↔ Spanish, without rendering", "--translate Ella gira hacia la cámara."]
+    }
+  ],
+  "image-generation": [
+    {
+      "es": ["Mejorar un esbozo · --mejora", "Fuerza la mejora solo para ese mensaje", "--mejora Retrato frontal, luz de estudio suave, fondo gris neutro."],
+      "en": ["Improve a rough prompt · --enhance", "Forces enhancement for this turn only", "--enhance Front-facing portrait, soft studio light, neutral gray background."]
+    },
+    {
+      "es": ["Usar texto exacto · --raw", "Útil al comparar modelos con el mismo prompt", "--raw Bodegón de tres limones sobre fondo gris, luz lateral, encuadre fijo."],
+      "en": ["Use exact wording · --raw", "Useful when comparing the same prompt across models", "--raw Still life of three lemons against gray, side lighting, fixed framing."]
+    }
+  ],
+  "video-generation": [
+    {
+      "es": ["Mejorar una acción · --mejora", "Una acción que quepa en un clip corto", "--mejora Una bicicleta cruza el encuadre lentamente; cámara fija, sin cortes."],
+      "en": ["Improve an action · --enhance", "One action that fits a short clip", "--enhance A bicycle slowly crosses the frame; locked camera, no cuts."]
+    },
+    {
+      "es": ["Usar texto exacto · --raw", "No deja que el enhancer añada cambios", "--raw A leaf drifts downstream. Locked camera, one continuous shot."],
+      "en": ["Use exact wording · --raw", "Stops the enhancer adding changes", "--raw A leaf drifts downstream. Locked camera, one continuous shot."]
+    }
+  ],
+  "qwen-image-uncensored": [
+    {
+      "es": ["Ficha de personaje", "Adjunta el mismo frontal para cada vista", "--raw Gira la cabeza de la persona de la foto unos 45 grados. Conserva rostro, pelo, ropa, luz y fondo. Solo cambia el ángulo."],
+      "en": ["Character reference", "Attach the same front portrait for each view", "--raw Turn the person's head about 45 degrees. Preserve their face, hair, clothes, lighting and background. Change only the angle."]
+    },
+    {
+      "es": ["Usar varias fotos", "Adjunta de 1 a 3; pon la imagen principal primero", "--raw Usa la primera foto como base de la composición. Usa las demás para conservar el rostro, el pelo y el vestuario. Crea un retrato con luz suave."],
+      "en": ["Use multiple photos", "Attach 1–3 photos, with the main image first", "--raw Use the first photo as the basis for the composition. Use the other references to preserve the face, hair and outfit. Create a softly lit portrait."]
+    },
+    {
+      "es": ["Retocar la última imagen", "Envía el cambio en la misma rama, sin adjuntar nada", "--raw Cambia solo el color de la chaqueta a azul oscuro. Mantén la cara, la luz, el fondo y el encuadre."],
+      "en": ["Refine the last image", "Send the edit in the same branch without attachments", "--raw Change only the jacket color to navy. Keep the face, lighting, background and framing."]
+    },
+    {
+      "es": ["Referencia desde un vídeo", "Adjunta MP4/WebM: solo usa el primer fotograma", "--raw Crea un retrato frontal de referencia de la persona. Conserva el rostro y el pelo. Usa fondo neutro."],
+      "en": ["Reference from a video", "Attach MP4/WebM; only the opening frame is used", "--raw Make a front-facing reference portrait of the person. Preserve their face and hair. Use a neutral background."]
+    },
+    {
+      "es": ["Crear el frontal maestro", "Sin adjunto; guarda la toma aprobada", "--mejora Retrato frontal de una persona adulta, expresión neutra, luz uniforme, fondo gris y ningún texto."],
+      "en": ["Create the master portrait", "No attachment; keep the approved image", "--enhance Front-facing portrait of an adult, neutral expression, even lighting, gray background and no text."]
+    }
+  ],
+  "ideogram-4.6": [
+    {
+      "es": ["Cartel con texto exacto", "Escribe el titular entre comillas y revisa las letras", "--raw Cartel minimalista para una exposición. Titular exacto: «LUZ Y FORMA». Solo ese texto, centrado, blanco sobre negro."],
+      "en": ["Poster with exact lettering", "Quote the headline and check the rendered letters", "--raw Minimal exhibition poster. Exact headline: “LIGHT AND FORM”. Only that text, centered, white on black."]
+    },
+    {
+      "es": ["Editar una composición", "Adjunta una imagen e indica qué debe conservarse", "--mejora Cambia solo el color del fondo a azul oscuro. Mantén el texto, su tamaño y la posición de cada elemento."],
+      "en": ["Edit a layout", "Attach one image and specify what must stay", "--enhance Change only the background color to navy. Preserve the text, its size and the position of each element."]
+    }
+  ],
+  "z-image-turbo": [
+    {
+      "es": ["Probar una cara rápidamente", "Texto a imagen; no adjuntes referencias", "--mejora Retrato frontal fotográfico, pelo corto, luz suave y fondo gris neutro."],
+      "en": ["Draft a face quickly", "Text to image; do not attach references", "--enhance Front-facing photographic portrait, short hair, soft light and neutral gray background."]
+    },
+    {
+      "es": ["Comparar composiciones", "Usa --raw y cambia un detalle cada vez", "--raw Tres limones sobre una mesa de madera, plano cenital, luz suave a la izquierda."],
+      "en": ["Compare compositions", "Use --raw and change one detail at a time", "--raw Three lemons on a wooden table, overhead framing, soft light from the left."]
+    }
+  ],
+  "qwen-image-turbo": [
+    {
+      "es": ["Escena nueva con detalle", "Describe capas, materiales y luz desde texto", "--mejora Mercado cubierto al amanecer. En primer plano, frutas húmedas; al fondo, puestos iluminados por una luz cálida."],
+      "en": ["Build a detailed scene", "Describe layers, materials and light from text", "--enhance A covered market at sunrise. Wet fruit in the foreground; warmly lit stalls in the background."]
+    },
+    {
+      "es": ["Probar encuadre", "Para editar una foto, cambia a Qwen Omni", "--raw Primer plano de una taza de cerámica azul, fondo neutro, cámara a ras de mesa y luz lateral."],
+      "en": ["Test the framing", "For reference-photo edits, switch to Qwen Omni", "--raw Close-up of a blue ceramic mug, neutral background, camera at table height, side lighting."]
+    }
+  ],
+  "flux3-klein": [
+    {
+      "es": ["Explorar dirección artística", "Elige un material, una paleta y una luz", "--mejora Un faro entre niebla en azul tinta y marfil, con textura de grabado antiguo."],
+      "en": ["Explore art direction", "Pick a material, palette and lighting setup", "--enhance A lighthouse in mist, ink blue and ivory, with an antique print texture."]
+    },
+    {
+      "es": ["Comparar iluminación", "Desde texto; cambia solo la luz entre pruebas", "--raw Una silla de madera ante una pared lisa, ventana a la izquierda, sombras largas, plano fijo."],
+      "en": ["Compare lighting", "Text only; change just the light between trials", "--raw A wooden chair against a plain wall, window on the left, long shadows, fixed framing."]
+    }
+  ],
+  "moss-image": [
+    {
+      "es": ["Infografía legible", "Divide el texto en bloques y comprueba la ortografía", "--raw Infografía vertical con título «CICLO DEL AGUA» y tres bloques: «EVAPORACIÓN», «CONDENSACIÓN» y «PRECIPITACIÓN». Sin texto extra."],
+      "en": ["Build a readable infographic", "Split copy into blocks and check spelling", "--raw Vertical infographic with the title “WATER CYCLE” and three blocks: “EVAPORATION”, “CONDENSATION” and “PRECIPITATION”. No extra text."]
+    },
+    {
+      "es": ["Diseñar una maqueta", "Define el orden de lectura, sin adjuntos", "--mejora Maqueta de una ficha de producto con una foto central, un título grande y tres bloques cortos debajo."],
+      "en": ["Lay out a mockup", "Define the reading order, no attachments", "--enhance Product-sheet mockup with a central image, one large headline and three short blocks below."]
+    }
+  ],
+  "moss-image-uncensored": [
+    {
+      "es": ["Retrato fotográfico adulto", "Genera una base desde texto; no edita referencias", "--mejora Retrato editorial de una persona adulta con chaqueta oscura, piel natural, luz de ventana y fondo sobrio."],
+      "en": ["Adult editorial portrait", "Generate a base from text; no reference editing", "--enhance Editorial portrait of an adult in a dark jacket, natural skin texture, window light and a plain background."]
+    },
+    {
+      "es": ["Preparar la foto maestra", "Guarda el frontal; crea las demás vistas con Qwen Omni", "--raw Retrato frontal de una persona adulta, cara visible, fondo gris neutro y luz uniforme."],
+      "en": ["Prepare a master photo", "Keep the front view; make alternate views with Qwen Omni", "--raw Front portrait of an adult, face visible, neutral gray background and even light."]
+    }
+  ],
+  "flux1-schnell": [
+    {
+      "es": ["Bocetar un encuadre", "Desde texto; para tipografía precisa, usa Ideogram", "--mejora Boceto editorial de una bicicleta roja en una calle vacía, con mucho espacio negativo a la derecha."],
+      "en": ["Sketch a composition", "Text only; use Ideogram for exact lettering", "--enhance Editorial sketch of a red bicycle on an empty street, with generous negative space on the right."]
+    },
+    {
+      "es": ["Probar la silueta", "Simplifica el fondo y cambia un elemento cada vez", "--raw Silueta de una torre sobre una colina, fondo naranja uniforme, composición vertical."],
+      "en": ["Test a silhouette", "Simplify the background and change one element at a time", "--raw Silhouette of a tower on a hill, plain orange background, vertical composition."]
+    }
+  ],
+  "ltx-2.5": [
+    {
+      "es": ["Animar una foto", "Adjunta el fotograma inicial; pide una sola acción", "--mejora La persona parpadea y gira un poco la cabeza. Encuadre fijo, sin cortes, sonido ambiente suave."],
+      "en": ["Animate a still", "Attach the opening frame and ask for one action", "--enhance The person blinks and turns their head slightly. Locked framing, no cuts, soft room tone."]
+    },
+    {
+      "es": ["Probar gesto y sonido", "Clip corto; para prolongarlo, usa H3 Continuar escena", "--raw La lluvia golpea suavemente un cristal. Gotas visibles, cámara fija y sonido de lluvia."],
+      "en": ["Test motion and sound", "Short clip; use H3 Continue Scene to extend it", "--raw Rain taps gently against a window. Visible droplets, locked camera, audible rain."]
+    }
+  ],
+  "minimax-h3-10eros": [
+    {
+      "es": ["Animar el primer fotograma", "Adjunta una imagen, no una ficha ni un vídeo", "--mejora La persona gira hacia cámara y sonríe ligeramente. La cámara no cambia de ángulo. Un plano, sin cortes."],
+      "en": ["Animate the first frame", "Attach one still, not a reference sheet or a video", "--enhance The person turns toward camera and smiles slightly. Camera angle stays fixed. One shot, no cuts."]
+    },
+    {
+      "es": ["Crear un plano H3 desde texto", "Define acción, cámara y sonido", "--raw A bicycle rolls slowly past the camera. Locked wide shot, quiet street ambience, no cuts."],
+      "en": ["Create an H3 shot from text", "Specify action, camera and sound", "--raw A bicycle rolls slowly past the camera. Locked wide shot, quiet street ambience, no cuts."]
+    }
+  ],
+  "minimax-h3-10eros-ref2va": [
+    {
+      "es": ["Persona y lugar", "Adjunta primero el personaje, luego el lugar", "--raw <Picture 1> walks slowly through the location in <Picture 2>. Keep the first reference's wardrobe. Wide tracking shot, no cuts."],
+      "en": ["Person and location", "Attach the person first, then the location", "--raw <Picture 1> walks slowly through the location in <Picture 2>. Keep the first reference's wardrobe. Wide tracking shot, no cuts."]
+    },
+    {
+      "es": ["Cambiar de escenario", "Las fotos orientan el plano; para un MP4, usa Continuar escena", "--raw The character in <Picture 1> pauses by the entrance in <Picture 2>. Camera stays still; soft ambience."],
+      "en": ["Change the setting", "Stills guide the shot; for an MP4, use Continue Scene", "--raw The character in <Picture 1> pauses by the entrance in <Picture 2>. Camera stays still; soft ambience."]
+    }
+  ],
+  "minimax-h3-extreme-realism": [
+    {
+      "es": ["Render final realista", "Perfil más lento; decide antes el plano", "--mejora Una persona cruza una calle mojada. Piel y tela naturales, reflejos discretos y movimiento de cámara lento."],
+      "en": ["Render a realistic final shot", "Slower profile; settle the framing first", "--enhance A person crosses a wet street. Natural skin and fabric texture, subtle reflections and a slow camera move."]
+    },
+    {
+      "es": ["Animar una imagen aprobada", "Adjunta un fotograma inicial, no un vídeo", "--raw The person looks up slightly. Keep the wardrobe, framing and lighting unchanged. One natural motion."],
+      "en": ["Animate an approved still", "Attach the opening frame, not a video", "--raw The person looks up slightly. Keep the wardrobe, framing and lighting unchanged. One natural motion."]
+    }
+  ],
+  "minimax-h3-continue": [
+    {
+      "es": ["Continuar el mismo plano", "Misma rama o adjunta MP4/WebM; describe solo lo que sigue", "--raw Continue the same shot. The person slows down and looks back. Keep the same wardrobe, lighting, camera movement and ambience. No cuts."],
+      "en": ["Continue the same shot", "Same chat branch or attach MP4/WebM; describe what happens next", "--raw Continue the same shot. The person slows down and looks back. Keep the same wardrobe, lighting, camera movement and ambience. No cuts."]
+    },
+    {
+      "es": ["Empezar desde una ficha", "Adjunta hasta 3 fotos maestras; no fijan el primer fotograma", "--mejora La persona de las referencias camina despacio. Mantén identidad y ropa. Plano medio continuo, sin cortes."],
+      "en": ["Start from character references", "Attach up to 3 master photos; they don't pin the first frame", "--enhance The person in the references walks slowly. Preserve identity and clothes. One continuous medium shot, no cuts."]
+    },
+    {
+      "es": ["Cambiar de plano o lugar", "Chat nuevo, mismas fotos, sin el vídeo anterior", "--raw A new wide shot in a sunny courtyard. Preserve the identity and wardrobe from the reference photos. Slow camera push in."],
+      "en": ["Change the shot or location", "New chat, same photos, no previous video", "--raw A new wide shot in a sunny courtyard. Preserve the identity and wardrobe from the reference photos. Slow camera push in."]
+    }
+  ],
+  "wan2.1-1.3b": [
+    {
+      "es": ["Bocetar movimiento", "Texto a vídeo, sin adjuntos ni audio", "--mejora Una hoja flota corriente abajo. Cámara fija y movimiento sencillo."],
+      "en": ["Sketch motion", "Text to video; no attachments or audio", "--enhance A leaf floats downstream. Locked camera and one simple motion."]
+    },
+    {
+      "es": ["Comparar dirección", "Usa el mismo encuadre y cambia solo el movimiento", "--raw A red ball rolls slowly from left to right across a static wide shot."],
+      "en": ["Compare direction", "Keep the camera fixed and vary only the motion", "--raw A red ball rolls slowly from left to right across a static wide shot."]
+    }
+  ],
+  "wan2.2-t2v-a14b": [
+    {
+      "es": ["Escena desde texto", "Perfil más pesado; sin referencias ni audio", "--mejora Un tranvía cruza un puente al atardecer. Luz cálida, plano amplio y cámara fija."],
+      "en": ["Build a scene from text", "Heavier profile; no references or audio", "--enhance A tram crosses a bridge at sunset. Warm light, wide framing and a locked camera."]
+    },
+    {
+      "es": ["Revisar el movimiento", "Una acción clara; añade el sonido en montaje", "--raw A kite rises slowly above the trees. One continuous wide shot, no cuts."],
+      "en": ["Review motion", "One clear action; add sound in post", "--raw A kite rises slowly above the trees. One continuous wide shot, no cuts."]
+    }
+  ]
+}

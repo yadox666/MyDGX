@@ -185,6 +185,7 @@ runs at boot and then roughly every hour.
 | Variable | Default | Description |
 |---|---|---|
 | `GATEWAY_ENABLED` | `true` | Starts the gateway with MyDGX. |
+| `GATEWAY_PROMPTER_ENABLED` | `true` | Default for automatic prompt enhancement. `--enhance`, `--prompter`, and `--mejora` still work when it is off. |
 | `GATEWAY_HOST` | `127.0.0.1` | Gateway address. Recommended: localhost only plus SSH tunnel. |
 | `GATEWAY_PORT` | `4000` | Gateway port. |
 | `GATEWAY_API_KEY` | empty | **Secret.** Required if the gateway listens on the network. |
@@ -197,12 +198,81 @@ The gateway's web search has no environment variable. It is enabled by
 default and is changed in **Settings → Gateway**. OpenCode picks it up on its
 next start.
 
+**Enhance prompt** is also enabled or disabled under **Settings → Gateway**,
+where one of the loaded chat models can be selected. Automatic mode prioritizes
+uncensored text models and falls back to automatic selection if the chosen model
+is no longer available. If the first writer declines, the gateway tries the next
+already loaded local writer in priority order. It does not start a new model,
+change the image or video model, or retry after an explicit provider block.
+With automatic enhancement, the Open WebUI filter may pass through the original
+prompt if enhancement fails; `--prompter` shows the error and does not render.
+
+In a MyDGX image or video chat, `--raw <prompt>` skips enhancement.
+`--enhance <prompt>`, `--prompter <prompt>`, and `--mejora <prompt>` force it
+for one turn, even if the Open WebUI function is disabled or automatic
+enhancement is off in the gateway. **Suggested** has editable examples
+for the selected model, with tips on when to attach references before sending.
+See the [character reference and continuity guide](continuidad-visual-openwebui.md)
+for model recommendations and example prompts.
+
 Host, port, timeout and size can also be changed from *Settings*. What is
 saved in the interface takes precedence over `.env`.
 
 Gateway error messages (`error.message`) are in English unless the
 client asks for Spanish with `X-MyDGX-Language: es` or `Accept-Language: es`. Model
-output is never translated.
+output is not automatically translated.
+
+### Translate a message in Open WebUI
+
+With any MyDGX gateway model selected, start a message with `--translate` or
+`--traduce`. Both commands detect the source language and translate to the other:
+
+- `--translate She says hello` → `Ella dice hola` (Spanish).
+- `--translate Ella dice hola` → `She says hello` (English).
+
+`/traduce` and `/translate` are aliases. Paste the text after the command;
+earlier messages and attachments are not translated. The command uses the
+prompter model set in **Settings → Gateway**, or its usual automatic fallback.
+It works even when **Enhance prompt** is off. The translation appears in the
+same chat without a generation request to the selected model or a model switch.
+
+### Continue a scene in Open WebUI
+
+1. Select **MiniMax H3 · Continue Scene** (`comfyui-video:minimax-h3-continue`)
+   in a chat. It appears once Ref2VA is in use and its optional encoder is
+   installed. Installing the encoder does not change the default video model.
+2. Describe the opening shot. Attach up to three character photos if you have
+   them. They guide identity and wardrobe rather than setting the first frame.
+3. In the same conversation, describe only what happens next. The model reuses
+   the latest reference photos and the ending of the latest video in that chat
+   branch. New photos replace the previous set.
+
+To start from an existing video, choose the same model, attach one **MP4 or
+WebM** with Open WebUI's upload button (up to 64 MB and about one second or
+longer), and describe what should happen next. A new upload takes precedence
+over the last generated clip. The reply contains only the new segment. Follow
+up in the same chat without reattaching the video. This works even when
+**Enhance prompt** is off.
+
+Each reply plays a new segment of about five seconds. MyDGX uses the last 22
+frames and their soundtrack, if present, as a guide without repeating the
+overlap in the reply. Audio is generated per segment; speech, music, and voice
+continuity are not guaranteed.
+Start a new chat for a shot that should not inherit the previous clip. If Open
+WebUI has compacted away the reference photos, attach them again. If it has
+dropped the last clip, the next turn starts a new shot. Everything runs locally,
+without a separate scene library or external media uploads.
+
+On a new DGX, enable managed **ComfyUI** if needed, then open
+**Profiles → Video profile → Optional models**. Download **MiniMax H3 ·
+10Eros-Max Ref2VA**, click **Install · 27.1 GB** next to **Continue Scene**,
+and click **Use** on Ref2VA if it is not already in use. Refresh the Open WebUI
+model list after the download. The additional encoder is opt-in; Ref2VA and
+other workflows keep their existing encoders.
+
+For **Qwen-Image 2.1 Uncensored Omni**, use **Profiles → Image profile →
+Optional models → Download**, then click **Use**. Its recipe already includes
+the Turbo LoRA, encoder, and VAE; there is no separate continuity download.
 
 ## Language
 

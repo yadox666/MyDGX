@@ -9478,10 +9478,17 @@ class ProfileApiTests(unittest.TestCase):
                 connection.commit()
 
             main_module.share_openwebui_models({"comfyui-image": "z-image-turbo"}, root)
+            omni = main_module.comfyui_model_choice("image", "qwen-image-uncensored")
+            alias = "comfyui-image:qwen-image-uncensored"
+            route = main_module.managed_comfyui_choice_model("image", omni, alias=alias)
+            display_name = main_module.gateway_model_list_name({**route, "_profile_id": "managed-comfyui"}, alias)
+            self.assertEqual(display_name, "Qwen-Image 2.1 Uncensored Omni")
+            main_module.share_openwebui_models({alias: "qwen-image-uncensored"}, root)
             renamed = main_module.share_openwebui_models(
-                {"comfyui-image": "qwen-image-uncensored", "comfyui-video": "minimax-h3-10eros"}, root,
+                {"comfyui-image": display_name, alias: display_name, "comfyui-video": "minimax-h3-10eros"}, root,
+                picker_visibility={"comfyui-image": False, alias: True},
             )
-            self.assertEqual(sorted(renamed), ["comfyui-image", "comfyui-video"])
+            self.assertEqual(sorted(renamed), ["comfyui-image", alias, "comfyui-video"])
             with closing(sqlite3.connect(database)) as connection:
                 connection.execute(
                     "UPDATE model SET name='Vídeo', meta='{\"description\": \"elegido por el admin\"}' WHERE id='comfyui-video'"
@@ -9491,8 +9498,62 @@ class ProfileApiTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as connection:
                 names = dict(connection.execute("SELECT id, name FROM model").fetchall())
                 grants = connection.execute("SELECT resource_id FROM access_grant").fetchall()
-            self.assertEqual(names, {"comfyui-image": "qwen-image-uncensored", "comfyui-video": "Vídeo"})
-            self.assertEqual(grants, [("comfyui-image",)])
+            self.assertEqual(names, {"comfyui-image": display_name, alias: display_name, "comfyui-video": "Vídeo"})
+            self.assertCountEqual(grants, [("comfyui-image",), (alias,)])
+
+    def test_open_webui_picker_hides_models_without_disabling_them_or_rewriting_custom_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.openwebui_fixture(root)
+            database = root / "data" / "webui.db"
+            with closing(sqlite3.connect(database)) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE user (id TEXT PRIMARY KEY, role TEXT, created_at BIGINT);
+                    CREATE TABLE model (
+                        id TEXT PRIMARY KEY, user_id TEXT, base_model_id TEXT, name TEXT, params JSON, meta JSON,
+                        is_active BOOLEAN, updated_at BIGINT, created_at BIGINT
+                    );
+                    CREATE TABLE access_grant (
+                        id TEXT PRIMARY KEY, resource_type TEXT, resource_id TEXT,
+                        principal_type TEXT, principal_id TEXT, permission TEXT, created_at BIGINT
+                    );
+                    INSERT INTO user VALUES ('admin', 'admin', 1);
+                    INSERT INTO model VALUES
+                        ('alias', 'admin', NULL, 'Old', '{}',
+                         '{"mydgx_name": "Old", "defaultFilterIds": ["mydgx-prompter"]}', 1, 0, 0),
+                        ('private', 'admin', NULL, 'Personal', '{"temperature": 0.3}',
+                         '{"description": "Custom", "hidden": true}', 0, 0, 0),
+                        ('preset', 'admin', 'alias', 'Preset', '{}', '{}', 1, 0, 0);
+                    """
+                )
+            routes = {"alias": "Primary", "private": "Another", "preset": "Other", "installed": "Installed"}
+            visibility = dict.fromkeys(routes, False)
+            share = main_module.share_openwebui_models
+            self.assertEqual(share(routes, root, picker_visibility=visibility), ["alias", "private", "installed"])
+            self.assertEqual(share(routes, root, picker_visibility=visibility), [])
+            routes["alias"] = "New primary"
+            self.assertEqual(share(routes, root, picker_visibility=visibility), ["alias"])
+            with closing(sqlite3.connect(database)) as connection:
+                rows = {key: (name, json.loads(meta), enabled) for key, name, meta, enabled in connection.execute(
+                    "SELECT id, name, meta, is_active FROM model"
+                )}
+            self.assertEqual({key for key, (_, meta, _) in rows.items() if meta.get("hidden")},
+                             {"alias", "private", "installed"})
+            self.assertEqual(rows["alias"][0], "New primary")
+            self.assertEqual(rows["private"][0], "Personal")
+            self.assertEqual({key: enabled for key, (_, _, enabled) in rows.items()},
+                             {"alias": 1, "private": 0, "preset": 1, "installed": 1})
+            self.assertEqual(share(routes, root, picker_visibility=dict.fromkeys(routes, True)),
+                             ["alias", "private", "installed"])
+            with closing(sqlite3.connect(database)) as connection:
+                metas = {key: json.loads(meta) for key, meta in connection.execute("SELECT id, meta FROM model")}
+                grants = connection.execute("SELECT resource_id, principal_id, permission FROM access_grant").fetchall()
+            self.assertEqual(metas["alias"], {"mydgx_name": "New primary", "defaultFilterIds": ["mydgx-prompter"]})
+            self.assertEqual(metas["private"], {"description": "Custom", "hidden": True})
+            self.assertEqual(metas["preset"], {})
+            self.assertEqual(metas["installed"], {"mydgx_name": "Installed"})
+            self.assertEqual(grants, [("installed", "*", "read")])
 
     def test_spark_language_keeps_what_an_open_webui_admin_chose(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -12174,6 +12235,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
         repos = main_module.comfyui_uncensored_repos()
         self.assertIn("tenstrip/10eros-max", repos)
         self.assertIn("chatrlabs/qwen-image-2.1-uncensored-omni-quantized", repos)
+        self.assertIn("sentinel7/h3", repos)
         self.assertNotIn("lightricks/ltx-2.5", repos)
         self.assertNotIn("comfy-org/z-image-turbo", repos)
         self.assertNotIn("comfy-org/qwen-image-2.1", repos)
@@ -12709,18 +12771,26 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(catalog["default"], "ltx-2.5")
         self.assertEqual(
             {choice["id"] for choice in catalog["models"]},
-            {"ltx-2.5", "minimax-h3-10eros", "minimax-h3-10eros-ref2va", "wan2.2-t2v-a14b", "wan2.1-1.3b"},
+            {
+                "ltx-2.5", "minimax-h3-10eros", "minimax-h3-10eros-ref2va",
+                "minimax-h3-extreme-realism", "wan2.2-t2v-a14b", "wan2.1-1.3b",
+            },
         )
         report = main_module.comfyui_models_report("video")
-        # Catalog uncensored entries stay hidden for new users until installed or added.
+        # Optional entries stay out of the default roster but can be installed from the catalog.
         self.assertEqual({model["id"] for model in report["models"] if model["uncensored"]}, set())
+        self.assertIn("minimax-h3-10eros-ref2va", {model["id"] for model in report["optional_models"]})
         self.assertEqual(
             {choice["id"] for choice in main_module.comfyui_model_catalog("video")["models"] if choice.get("uncensored")},
-            {"minimax-h3-10eros", "minimax-h3-10eros-ref2va"},
+            {"minimax-h3-10eros", "minimax-h3-10eros-ref2va", "minimax-h3-extreme-realism"},
         )
         self.assertTrue({"minimax-h3-10eros", "minimax-h3-10eros-ref2va"} <= {item["id"] for item in report["bases"]})
+        self.assertNotIn("minimax-h3-extreme-realism", {item["id"] for item in report["bases"]})
         report = main_module.comfyui_models_report("image")
         self.assertEqual({model["id"] for model in report["models"] if model["uncensored"]}, set())
+        optional = {model["id"]: model for model in report["optional_models"]}
+        self.assertTrue(optional["qwen-image-uncensored"]["downloadable"])
+        self.assertTrue(optional["qwen-image-uncensored"]["reference"])
         self.assertEqual(
             {choice["id"] for choice in main_module.comfyui_model_catalog("image")["models"] if choice.get("uncensored")},
             {"qwen-image-uncensored", "moss-image-uncensored"},
@@ -12729,6 +12799,7 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.install("qwen-image-uncensored")
         installed_report = main_module.comfyui_models_report("image")
         self.assertIn("qwen-image-uncensored", {model["id"] for model in installed_report["models"]})
+        self.assertNotIn("qwen-image-uncensored", {model["id"] for model in installed_report["optional_models"]})
         self.assertTrue(next(model for model in installed_report["models"] if model["id"] == "qwen-image-uncensored")["uncensored"])
         workflow = main_module.comfyui_workflow(
             "image-generation", "a poster", seed=3, width=768, height=512,
@@ -12775,6 +12846,24 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(h3["8"]["inputs"]["noise_seed"], 9)
         self.assertEqual([h3["7"]["inputs"][key] for key in ("width", "height", "length")], [256, 256, 9])
         self.assertEqual(h3["10"]["inputs"]["steps"], 8)
+        realism = main_module.comfyui_workflow(
+            "video-generation", "a cinematic close-up", seed=10,
+            spec={
+                "workflow": "minimax-h3-extreme-realism-t2v-api.json",
+                "image_workflow": "minimax-h3-extreme-realism-i2v-api.json",
+            },
+        )
+        self.assertEqual(realism["1"]["inputs"]["unet_name"], main_module.MINIMAX_H3_EXTREME_REALISM_BASE)
+        lora = next(node for node in realism.values() if node["class_type"] == "LoraLoaderModelOnly")
+        self.assertEqual(
+            (lora["inputs"]["lora_name"], lora["inputs"]["strength_model"]),
+            (main_module.MINIMAX_H3_EXTREME_REALISM_LORA, 1.0),
+        )
+        self.assertEqual(realism["5"]["inputs"]["model"], [next(
+            node_id for node_id, node in realism.items() if node is lora
+        ), 0])
+        self.assertEqual((realism["9"]["inputs"]["sampler_name"], realism["10"]["inputs"]["scheduler"]), ("euler", "simple"))
+        self.assertEqual((realism["10"]["inputs"]["steps"], realism["5"]["inputs"]["shift_video"]), (18, 12.0))
         ref = main_module.comfyui_workflow(
             "video-generation", "the same woman walks in", seed=4, width=544, height=960, frames=124,
             spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
@@ -12834,6 +12923,58 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(len(download.await_args.args[1]["comfyui"]["files"]), 6)
         self.assertEqual(client.post("/api/comfyui/video-models/wan2.1-1.3b/download").status_code, 404)
 
+    def test_continuity_encoder_is_opt_in_repairs_incomplete_download_and_reuses_ref2va(self) -> None:
+        scene = main_module.scene_continuity
+        url = f"/api/comfyui/video-models/{scene.MODEL_ID}/download"
+        initial = main_module.comfyui_models_report("video")
+        self.assertEqual(initial["continuity"]["encoder_size_bytes"], scene.ENCODER_SIZE)
+        self.assertIsNone(initial["continuity_generation"])
+        client = TestClient(main_module.app)
+        self.assertEqual(client.post(url).status_code, 409)
+        self.assertFalse(db.rows("SELECT id FROM jobs WHERE target=?", (scene.NAME,)))
+
+        self.install_video(scene.BASE_ID)
+        self.install_video("ltx-2.5")
+        (self.root / "enabled").touch()
+        encoder = {**scene.ENCODER, "size_bytes": 6}
+        target = main_module.comfyui_file_target(encoder)
+        target.write_bytes(b"partial download")
+
+        def finish(item):
+            target.write_bytes(b"pinned")
+            return target
+
+        with (
+            patch.object(scene, "ENCODER", encoder),
+            patch.object(main_module, "managed_comfyui_root", return_value=self.root),
+            patch.object(main_module, "install_comfyui_file", side_effect=finish) as install,
+            patch.object(main_module, "refresh_openwebui_model_picker") as refresh,
+            patch.object(gateway_module, "managed_comfyui_enabled", return_value=True),
+        ):
+            self.assertFalse(main_module.comfyui_models_report("video")["continuity"]["encoder_installed"])
+            self.assertNotIn(scene.ALIAS, gateway_module.active_routes()[1])
+            queue = main_module.BackgroundTasks()
+            first = main_module.start_scene_continuity_download(queue)
+            self.assertEqual(client.post(url).json(), first)
+            install.assert_not_called()
+            asyncio.run(queue())
+            install.assert_called_once_with(encoder)
+            refresh.assert_called_once()
+            self.assertEqual(client.post(url).json(), {"job_id": None})
+
+            installed = main_module.comfyui_models_report("video")
+            self.assertEqual(installed["active"], "ltx-2.5")
+            self.assertTrue(installed["continuity"]["encoder_installed"])
+            self.assertFalse(installed["continuity"]["in_use"])
+            self.assertIsNotNone(installed["continuity_generation"])
+            self.assertFalse(main_module.openwebui_model_picker_visibility(gateway_module.active_routes()[1])[scene.ALIAS])
+
+            main_module.save_preference(main_module.COMFYUI_VIDEO_MODEL_KEY, f"ltx-2.5,{scene.BASE_ID}")
+            self.assertTrue(main_module.comfyui_models_report("video")["continuity"]["in_use"])
+            routes = gateway_module.active_routes()[1]
+            self.assertTrue(main_module.openwebui_model_picker_visibility(routes)[scene.ALIAS])
+            self.assertEqual(routes[scene.ALIAS]["comfyui"], routes[scene.BASE_ALIAS]["comfyui"])
+
     def test_gateway_card_lists_the_managed_routes_the_gateway_publishes(self) -> None:
         from backend import gateway as gateway_module
 
@@ -12886,6 +13027,46 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertFalse(by_id["minimax-h3-10eros"]["reference"])
         self.assertTrue(by_id["ltx-2.5"]["image_to_video"])
         self.assertFalse(by_id["ltx-2.5"]["reference"])
+
+    def test_webui_picker_tracks_selected_workflows_without_filtering_gateway_routes(self) -> None:
+        from backend import gateway as gateway_module, scene_continuity
+
+        self.install_video("minimax-h3-10eros-ref2va")
+        self.install_video("minimax-h3-10eros")
+        self.install_video("ltx-2.5")
+        primary = "comfyui-video:ltx-2.5"
+        ref2va = scene_continuity.BASE_ALIAS
+        continuation = scene_continuity.ALIAS
+        with (
+            patch.object(gateway_module, "running_profiles", return_value=[]),
+            patch.object(gateway_module, "active_profile", return_value=None),
+            patch.object(gateway_module, "managed_comfyui_enabled", return_value=True),
+            patch.object(gateway_module, "comfyui_scene_continuity_available", return_value=True),
+        ):
+            main_module.save_preference(main_module.COMFYUI_VIDEO_MODEL_KEY, "ltx-2.5,minimax-h3-10eros-ref2va")
+            _, routes = gateway_module.active_routes()
+            visibility = main_module.openwebui_model_picker_visibility(routes)
+            self.assertTrue(visibility[primary])
+            self.assertTrue(visibility[ref2va])
+            self.assertTrue(visibility[continuation])
+            self.assertFalse(visibility["comfyui-video"])
+            self.assertFalse(visibility["comfyui-video:minimax-h3-10eros"])
+
+            main_module.save_preference(main_module.COMFYUI_VIDEO_MODEL_KEY, "ltx-2.5")
+            _, updated = gateway_module.active_routes()
+            self.assertEqual(set(updated), set(routes))
+            self.assertIsNotNone(gateway_module.find_route(updated, continuation))
+            visibility = main_module.openwebui_model_picker_visibility(updated)
+            self.assertFalse(visibility[ref2va])
+            self.assertFalse(visibility[continuation])
+            self.assertTrue(visibility[primary])
+            self.assertNotIn("chat", main_module.openwebui_model_picker_visibility({
+                "chat": {"_profile_id": "chat-profile"}, **updated,
+            }))
+            self.assertTrue(main_module.openwebui_model_picker_visibility({
+                "comfyui-video": updated["comfyui-video"],
+                primary: {"_profile_id": "another-profile", "_comfyui_selected": True},
+            })["comfyui-video"])
 
 
 class ComfyUIRecipeTests(unittest.TestCase):
@@ -14002,12 +14183,8 @@ class GatewayTests(unittest.TestCase):
         try:
             with (
                 patch(
-                    "backend.prompter.loaded_writer_pairs",
-                    return_value=[],
-                ),
-                patch(
-                    "backend.prompter.strongest_loaded_chat_candidate",
-                    return_value="profile:main:primary",
+                    "backend.prompter.loaded_prompter_models",
+                    return_value=[{"candidate": "profile:main:primary"}],
                 ),
                 patch(
                     "backend.prompter.call_assistant_model",
@@ -14045,6 +14222,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(body["dialect"], "image")
             self.assertEqual(body["source_model"], "qwen-72b")
             self.assertEqual(body["source_candidate"], "profile:main:primary")
+            self.assertTrue(body["enhanced"])
             call_mock.assert_awaited_once()
             kwargs = call_mock.await_args.kwargs
             self.assertFalse(kwargs["tools_enabled"])
@@ -14054,16 +14232,70 @@ class GatewayTests(unittest.TestCase):
             settings.gateway_prompter_enabled = original
 
     def test_gateway_prompter_can_be_disabled(self) -> None:
-        original = settings.gateway_prompter_enabled
-        settings.gateway_prompter_enabled = False
+        original_path = db.path
         try:
-            with TestClient(gateway_app) as gateway:
-                self.assertFalse(gateway.get("/health").json()["prompter"])
-                denied = gateway.post("/v1/prompter", json={"input": "hola"})
-            self.assertEqual(denied.status_code, 403)
-            self.assertEqual(denied.json()["error"]["code"], "prompter_disabled")
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "prompter-config.db"
+                with patch("backend.main.sync_openwebui_gateway_port"), TestClient(app) as client:
+                    saved = client.put("/api/gateway/config", json={
+                        "enabled": True,
+                        "host": "127.0.0.1",
+                        "port": 4000,
+                        "request_timeout_seconds": 600,
+                        "max_request_mb": 32,
+                        "web_search": True,
+                        "prompter_enabled": False,
+                        "prompter_model": "auto",
+                    })
+                self.assertEqual(saved.status_code, 200)
+                with patch("backend.gateway.enhance_prompt", new=AsyncMock()) as enhance, TestClient(gateway_app) as gateway:
+                    self.assertFalse(gateway.get("/health").json()["prompter"])
+                    response = gateway.post("/v1/prompter", json={"input": "hola"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["prompt"], "hola")
+                self.assertFalse(response.json()["enhanced"])
+                enhance.assert_not_awaited()
         finally:
-            settings.gateway_prompter_enabled = original
+            db.path = original_path
+
+    def test_gateway_prompter_uses_configured_model_only_while_loaded(self) -> None:
+        result = {
+            "enhanced": True,
+            "prompt": "rewritten",
+            "negative_prompt": "",
+            "notes": "",
+        }
+        config = {
+            "enabled": True,
+            "host": "127.0.0.1",
+            "port": 4000,
+            "request_timeout_seconds": 600,
+            "max_request_mb": 32,
+            "web_search": True,
+            "prompter_enabled": True,
+            "prompter_model": "profile:main:writer",
+        }
+        with (
+            patch("backend.gateway.gateway_runtime_config", return_value=config),
+            patch("backend.gateway.loaded_prompter_models", return_value=[
+                {"candidate": "profile:main:writer"},
+            ]),
+            patch("backend.gateway.enhance_prompt", new=AsyncMock(return_value=result)) as enhance,
+            TestClient(gateway_app) as gateway,
+        ):
+            response = gateway.post("/v1/prompter", json={"input": "hola"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(enhance.await_args.kwargs["llm"], "profile:main:writer")
+
+        with (
+            patch("backend.gateway.gateway_runtime_config", return_value=config),
+            patch("backend.gateway.loaded_prompter_models", return_value=[]),
+            patch("backend.gateway.enhance_prompt", new=AsyncMock(return_value=result)) as enhance,
+            TestClient(gateway_app) as gateway,
+        ):
+            response = gateway.post("/v1/prompter", json={"input": "hola"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(enhance.await_args.kwargs["llm"])
 
     def test_prompter_helpers_infer_target_and_parse_fenced_json(self) -> None:
         from backend import prompter as prompter_module
@@ -14201,6 +14433,14 @@ class GatewayTests(unittest.TestCase):
             )
         self.assertEqual((candidate, writer.id), ("profile:main:pe", "promptenhancer-32b"))
 
+        with patch("backend.prompter.loaded_prompter_models", return_value=[
+            {"candidate": "profile:main:large", "uncensored": False, "parameter_size_b": 70},
+            {"candidate": "profile:main:vision", "uncensored": True, "_task": "vision", "model": "Qwen3.6-27B"},
+            {"candidate": "profile:main:free", "uncensored": True, "parameter_size_b": 8},
+        ]):
+            candidate, _ = asyncio.run(prompter_module.resolve_prompter_candidate())
+            self.assertEqual(candidate, "profile:main:free")
+
         edit = prompter_module.build_prompter_messages(
             user_input="change the background to a beach",
             target="edit",
@@ -14233,8 +14473,7 @@ class GatewayTests(unittest.TestCase):
         try:
             with (
                 patch("backend.prompter.active_comfy_choice", return_value=None),
-                patch("backend.prompter.loaded_writer_pairs", return_value=[]),
-                patch("backend.prompter.strongest_loaded_chat_candidate", return_value="profile:main:big"),
+                patch("backend.prompter.loaded_prompter_models", return_value=[{"candidate": "profile:main:big"}]),
                 patch("backend.prompter.assistant_profile_model", return_value=None),
                 patch("backend.prompter.call_assistant_model", new=call),
             ):
@@ -14257,23 +14496,22 @@ class GatewayTests(unittest.TestCase):
         settings.assistant_model = "llama3.2:3b"
         try:
             with (
-                patch("backend.prompter.loaded_writer_pairs", return_value=[
-                    ("profile:main:writer", "unsloth/Qwen3.5-9B-GGUF"),
+                patch("backend.prompter.loaded_prompter_models", return_value=[
+                    {"candidate": "profile:main:big", "parameter_size_b": 70},
+                    {"candidate": "profile:main:writer", "model": "unsloth/Qwen3.5-9B-GGUF"},
                 ]),
-                patch("backend.prompter.strongest_loaded_chat_candidate", return_value="profile:main:big"),
             ):
                 candidate, writer = asyncio.run(prompter_module.resolve_prompter_candidate(None, "video"))
             self.assertEqual((candidate, writer.id), ("profile:main:writer", "qwen3.5-9b"))
             with (
-                patch("backend.prompter.loaded_writer_pairs", return_value=[]),
-                patch("backend.prompter.strongest_loaded_chat_candidate", return_value="profile:main:big"),
+                patch("backend.prompter.loaded_prompter_models", return_value=[
+                    {"candidate": "profile:main:small", "parameter_size_b": 7},
+                    {"candidate": "profile:main:big", "parameter_size_b": 70},
+                ]),
             ):
                 candidate, writer = asyncio.run(prompter_module.resolve_prompter_candidate(None, "image"))
             self.assertEqual((candidate, writer.id), ("profile:main:big", "general"))
-            with (
-                patch("backend.prompter.loaded_writer_pairs", return_value=[]),
-                patch("backend.prompter.strongest_loaded_chat_candidate", return_value=None),
-            ):
+            with patch("backend.prompter.loaded_prompter_models", return_value=[]):
                 candidate, writer = asyncio.run(prompter_module.resolve_prompter_candidate(None, "image"))
             self.assertEqual((candidate, writer.id), ("llama3.2:3b", "general"))
         finally:
@@ -14296,7 +14534,8 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("PROMPTER_FILTER_ID = \"mydgx-prompter\"", script)
         self.assertIn("apply_prompter_filter", script)
         self.assertIn("MYDGX_PROMPTER_FILTER", script)
-        self.assertIn("PROMPTER_FILTER_VERSION = \"9\"", script)
+        self.assertIn("PROMPTER_FILTER_VERSION = \"16\"", script)
+        self.assertIn('payload.get("enhanced") is False', filter_src)
         self.assertIn("self.toggle = True", filter_src)
         self.assertIn("with_prompter_default_filter", script)
         self.assertIn("defaultFilterIds", script)
@@ -14315,6 +14554,85 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("def apply_prompter_filter(database: pathlib.Path, gateway_url: str, source: str) -> bool:", script)
         self.assertIn("GATEWAY_PROMPTER_ENABLED", (main_module.ROOT / "scripts" / "deploy-from-tray.sh").read_text(encoding="utf-8"))
         self.assertIn("GATEWAY_PROMPTER_ENABLED", main_module.EDITABLE_ENV_SETTINGS)
+
+    def test_prompter_filter_honours_the_personal_off_switch(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "mydgx_prompter_filter_under_test",
+            main_module.ROOT / "config" / "openwebui" / "mydgx-prompter-filter.py",
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        flt = module.Filter()
+        body = {"model": "comfyui-image:moss-image", "messages": [{"role": "user", "content": "a cat"}]}
+        for valves in (flt.UserValves(enabled=False), {"enabled": False}):
+            with patch.object(module.requests, "post") as post:
+                result = asyncio.run(flt.inlet(dict(body), __user__={"id": "u", "valves": valves}))
+            post.assert_not_called()
+            self.assertEqual(result["messages"][0]["content"], "a cat")
+        response = MagicMock()
+        response.json.return_value = {"prompt": "a fluffy cat", "source_model": "writer"}
+        with patch.object(module.requests, "post", return_value=response) as post:
+            result = asyncio.run(
+                flt.inlet(dict(body), __user__={"id": "u", "valves": flt.UserValves(enabled=True)})
+            )
+        post.assert_called_once()
+        self.assertEqual(result["messages"][0]["content"], "a fluffy cat")
+        disabled = MagicMock()
+        disabled.json.return_value = {"enhanced": False, "prompt": "a cat", "source_model": ""}
+        unchanged = {"model": "comfyui-image:moss-image", "messages": [{"role": "user", "content": "a cat"}]}
+        with patch.object(module.requests, "post", return_value=disabled) as post:
+            result = asyncio.run(
+                flt.inlet(unchanged, __user__={"id": "u", "valves": flt.UserValves(enabled=True)})
+            )
+        post.assert_called_once()
+        self.assertEqual(result["messages"][0]["content"], "a cat")
+        for valves, marker in (
+            (flt.UserValves(enabled=True), "--RAW "),
+            (flt.UserValves(enabled=False), "--raw"),
+            (flt.UserValves(enabled=True), "\u2014raw"),
+            (flt.UserValves(enabled=True), "\u2013Raw"),
+        ):
+            raw = {"model": "comfyui-image:moss-image", "messages": [{"role": "user", "content": f"{marker} a cat, 35mm"}]}
+            with patch.object(module.requests, "post") as post:
+                result = asyncio.run(flt.inlet(raw, __user__={"id": "u", "valves": valves}))
+            post.assert_not_called()
+            self.assertEqual(result["messages"][0]["content"], f"{marker} a cat, 35mm")
+        chat = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "--raw keep me"}]}
+        self.assertEqual(asyncio.run(flt.inlet(chat))["messages"][0]["content"], "--raw keep me")
+        def attached(text: str) -> dict:
+            return {"model": "comfyui-image:ideogram-4.6", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": '<attached_files>\n<file type="file" id="f1" name="image.png"/>\n</attached_files>\n\n'},
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]}]}
+
+        for marker, filter_reply, expected in (
+            ("", {"prompt": "Turn them into a superhero poster", "source_model": "writer"}, "Turn them into a superhero poster"),
+            ("\u2014raw ", None, "\u2014raw haz un cartel de superheroes"),
+            ("--mejora ", None, "--mejora haz un cartel de superheroes"),
+            ("--enhance ", None, "--enhance haz un cartel de superheroes"),
+            ("--prompter ", None, "--prompter haz un cartel de superheroes"),
+        ):
+            reply = MagicMock()
+            reply.json.return_value = filter_reply
+            with patch.object(module.requests, "post", return_value=reply) as post:
+                result = asyncio.run(flt.inlet(
+                    attached(f"{marker}haz un cartel de superheroes"),
+                    __user__={"id": "u", "valves": flt.UserValves(enabled=True)},
+                ))
+            self.assertEqual(post.call_count, 0 if marker else 1)
+            if not marker:
+                self.assertTrue(post.call_args.kwargs["json"]["has_reference_image"])
+            payload = {"messages": result["messages"]}
+            self.assertEqual(gateway_module.chat_image_prompt(payload), (expected, False))
+            self.assertEqual(gateway_module.chat_image_attachments(payload), ["data:image/png;base64,AAAA"])
+        rawish = {"model": "comfyui-image:moss-image", "messages": [{"role": "user", "content": "--rawhide horse"}]}
+        with patch.object(module.requests, "post", return_value=response) as post:
+            asyncio.run(flt.inlet(rawish, __user__={"id": "u", "valves": flt.UserValves(enabled=True)}))
+        post.assert_called_once()
 
     def test_gateway_errors_default_to_english_and_follow_the_requested_language(self) -> None:
         with (

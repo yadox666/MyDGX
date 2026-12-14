@@ -1233,9 +1233,15 @@ input { height: 36px; padding: 0 11px; }
 .profile-model-roster .profile-app-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .profile-app-actions { display: inline-flex; gap: 5px; }
 .profile-readonly-hint { align-self: center; color: var(--text-muted); }
-.profile-model-roster > div.profile-model-row { padding: 9px 0; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: start; gap: 9px; }
+:is(.profile-model-roster, .profile-optional-models) > div.profile-model-row { min-height: 34px; padding: 9px 0; display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: start; gap: 9px; border-bottom: 1px solid var(--border); }
 .profile-model-row > .status-dot { margin-top: 7px; }
 .profile-model-row .profile-model-body { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.profile-optional-models > summary { padding: 7px 0; color: var(--text-secondary); font-size: calc(13px * var(--font-scale)); font-weight: 650; cursor: pointer; }
+.profile-optional-models > summary > small { font-weight: 400; }
+.profile-continuity-addon { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-soft); }
+.profile-continuity-content { flex: 1 1 12rem; min-width: 0; display: grid; gap: 3px; }
+.profile-model-roster .profile-continuity-content strong { white-space: normal; overflow-wrap: anywhere; }
+.profile-model-roster .profile-continuity-content small { font-size: calc(12px * var(--font-scale)); overflow-wrap: anywhere; }
 .profile-model-roster .profile-model-row .profile-model-name { flex-wrap: wrap; row-gap: 4px; }
 .profile-model-roster .profile-model-row .profile-model-name strong { overflow: visible; white-space: normal; overflow-wrap: anywhere; font-size: calc(14px * var(--font-scale)); }
 .profile-model-roster .profile-model-row .profile-model-alias { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: calc(12px * var(--font-scale)); }
@@ -1259,12 +1265,27 @@ input { height: 36px; padding: 0 11px; }
 .engine-actions small { color: var(--text-muted); font-size: calc(13px * var(--font-scale)); }
 .static-profiles { margin-bottom: 26px; }
 .static-profiles .profiles-list { margin-top: 10px; }
-.static-profile .profile-specs .static-profile-active { max-width: 100%; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.static-profile { container-type: inline-size; }
+.static-profile .profile-specs { grid-template-columns: minmax(0, 2.25fr) repeat(3, minmax(0, 1fr)); padding: 8px 0; align-items: start; }
+.static-profile .profile-specs > span { min-width: 0; padding: 0 5px; gap: 2px; align-items: stretch; text-align: center; line-height: 1.15; overflow-wrap: anywhere; }
+.static-profile .profile-specs .static-profile-active { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+@container (max-width: 27rem) {
+  .static-profile .profile-specs { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 6px; }
+  .static-profile .profile-specs > span:first-child { grid-column: 1 / -1; }
+  .static-profile .profile-specs > span:nth-child(2) { border-left: 0; }
+}
 .static-profile-help { margin: -4px 0 12px; color: var(--text-muted); font-size: calc(12.5px * var(--font-scale)); line-height: 1.4; }
 .static-profile .profile-warning { margin-bottom: 12px; }
 .static-profile-model-actions { display: inline-flex; align-items: center; gap: 5px; }
 .profile-model-roster .static-profile-model-actions button.danger { color: var(--red); }
 .profile-model-roster .static-profile-model-actions button:disabled { opacity: .55; cursor: default; }
+.profile-model-roster .static-profile-model-actions button[aria-expanded="true"] { color: var(--accent-strong); background: var(--accent-soft); }
+.profile-generation-editor { display: grid; gap: 7px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-soft); }
+.profile-generation-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: 6px; }
+.profile-generation-fields label { display: grid; gap: 4px; min-width: 0; color: var(--text-secondary); font-size: calc(12px * var(--font-scale)); }
+.profile-generation-fields select { width: 100%; min-width: 0; padding: 4px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 5px; }
+.profile-generation-editor small { white-space: normal; color: var(--text-muted); }
+.profile-generation-actions { display: flex; flex-wrap: wrap; gap: 5px; }
 .comfyui-add-repo { margin: 10px 0; display: flex; gap: 8px; }
 .comfyui-add-repo input { flex: 1; min-width: 0; }
 .comfyui-add-fields { margin-top: 12px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }

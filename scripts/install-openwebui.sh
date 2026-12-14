@@ -101,8 +101,17 @@ fi
 PROMPTER_FILTER_FILE="$ROOT/config/openwebui/mydgx-prompter-filter.py"
 [[ -f "$PROMPTER_FILTER_FILE" && ! -L "$PROMPTER_FILTER_FILE" ]] ||
   fail "No se encontró el Filter Enhance prompt de Open WebUI." "The Open WebUI Enhance prompt Filter was not found."
+SCENE_UPLOAD_FILTER_FILE="$ROOT/config/openwebui/mydgx-scene-upload-filter.py"
+[[ -f "$SCENE_UPLOAD_FILTER_FILE" && ! -L "$SCENE_UPLOAD_FILTER_FILE" ]] ||
+  fail "No se encontró el Filter de vídeo de origen de Open WebUI." "The Open WebUI source-video Filter was not found."
+TRANSLATE_FILTER_FILE="$ROOT/config/openwebui/mydgx-translate-filter.py"
+[[ -f "$TRANSLATE_FILTER_FILE" && ! -L "$TRANSLATE_FILTER_FILE" ]] ||
+  fail "No se encontró el Filter de traducción de Open WebUI." "The Open WebUI translation Filter was not found."
+MEDIA_SCRIPT_FILTER_FILE="$ROOT/config/openwebui/mydgx-media-script-filter.py"
+[[ -f "$MEDIA_SCRIPT_FILTER_FILE" && ! -L "$MEDIA_SCRIPT_FILTER_FILE" ]] ||
+  fail "No se encontró el Filter de guiones multimedia de Open WebUI." "The Open WebUI media script Filter was not found."
 
-MYDGX_APP_ENV="$ROOT/.env" "$ROOT/.venv/bin/python" - \
+MYDGX_APP_ENV="$ROOT/.env" PYTHONPATH="$ROOT" "$ROOT/.venv/bin/python" - \
   "$ENV_FILE" \
   "$DATA_DIR" \
   "$GATEWAY_PORT" \
@@ -115,7 +124,10 @@ MYDGX_APP_ENV="$ROOT/.env" "$ROOT/.venv/bin/python" - \
   "$DOCLING_KEY_FILE" \
   "$SPEECH_TO_TEXT" \
   "$TEXT_TO_SPEECH" \
-  "$PROMPTER_FILTER_FILE" <<'PY'
+  "$PROMPTER_FILTER_FILE" \
+  "$SCENE_UPLOAD_FILTER_FILE" \
+  "$TRANSLATE_FILTER_FILE" \
+  "$MEDIA_SCRIPT_FILTER_FILE" <<'PY'
 import json
 import os
 import pathlib
@@ -125,8 +137,12 @@ import sqlite3
 import sys
 from contextlib import closing
 
+from backend.media_scripts import SIGNING_FILE
+from backend.openwebui_suggestions import suggestions_for
+
 # Bump when the chat defaults below change, so existing installs receive them once.
 CHAT_DEFAULTS_VERSION = "1"
+SUGGESTIONS_VERSION = "1"
 # Bump when the image defaults below change.
 IMAGE_DEFAULTS_VERSION = "1"
 # Bump when the native video defaults below change.
@@ -136,7 +152,7 @@ DOCUMENT_DEFAULTS_VERSION = "1"
 # Bump when the audio defaults below change.
 AUDIO_DEFAULTS_VERSION = "1"
 # Bump when the managed Enhance prompt Filter changes.
-PROMPTER_FILTER_VERSION = "9"
+PROMPTER_FILTER_VERSION = "16"
 PROMPTER_FILTER_ID = "mydgx-prompter"
 # Fixed gateway aliases for the resident Whisper and TTS services (AUDIO_STT_ALIAS / AUDIO_TTS_ALIAS in backend/gateway.py).
 STT_MODEL = "mydgx-stt"
@@ -201,26 +217,131 @@ def with_prompter_default_filter(metadata: dict) -> dict:
     return {**metadata, "defaultFilterIds": defaults}
 
 
+def with_editable_suggestions(settings: dict) -> dict:
+    # Open WebUI would otherwise submit a starter immediately, before the user can attach a photo.
+    return {"insertSuggestionPrompt": True, **settings}
+
+
+def localized_prompt_suggestions(starters: dict) -> dict:
+    return {"es": {"suggestion_prompts": starters["es"]}}
+
+
+def seed_first_run_suggestions(database: pathlib.Path, starters: dict) -> None:
+    # Open WebUI imports this on first startup, before seeding its defaults. The localized
+    # suggestions have no environment variable; do not overwrite a pending config import.
+    try:
+        with database.with_name("config.json").open("x", encoding="utf-8") as file:
+            json.dump({"ui.prompt_suggestions_i18n": localized_prompt_suggestions(starters)}, file, ensure_ascii=False)
+    except FileExistsError:
+        pass
+
+
+def apply_prompt_suggestions(database: pathlib.Path, starters: dict) -> bool:
+    with closing(sqlite3.connect(database, timeout=30)) as connection, connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(config)")}
+        if not {"key", "value"} <= columns:
+            return False
+        defaults = connection.execute(
+            "SELECT value FROM config WHERE key='ui.default_interface_settings'"
+        ).fetchone()
+        for key, value in {
+            "ui.prompt_suggestions": starters["en"],
+            "ui.prompt_suggestions_i18n": localized_prompt_suggestions(starters),
+            "ui.default_interface_settings": with_editable_suggestions(json_object(defaults[0] if defaults else None)),
+        }.items():
+            connection.execute(
+                "INSERT INTO config(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(value, ensure_ascii=False)),
+            )
+    return True
+
+
+def upsert_managed_filter(connection, tables, filter_id, name, source, meta, valves, *, preserve_settings=False) -> bool:
+    if "function" not in tables:
+        return False
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(function)")}
+    required = {"id", "user_id", "name", "type", "content", "meta", "valves", "is_active", "is_global", "updated_at", "created_at"}
+    if not required <= columns:
+        return False
+    if preserve_settings:
+        row = connection.execute("SELECT valves FROM function WHERE id=?", (filter_id,)).fetchone()
+        if row:
+            valves = {**valves, **json_object(row[0]), "gateway_url": valves["gateway_url"]}
+    owner = ""
+    if "user" in tables:
+        row = connection.execute("SELECT id FROM user WHERE role='admin' ORDER BY created_at ASC LIMIT 1").fetchone()
+        if row:
+            owner = str(row[0])
+    now = int(__import__("time").time())
+    connection.execute(
+        """
+        INSERT INTO function(
+            id, user_id, name, type, content, meta, valves, is_active, is_global, updated_at, created_at
+        ) VALUES (?, ?, ?, 'filter', ?, ?, ?, 1, 1, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name,
+            type=excluded.type, content=excluded.content, meta=excluded.meta, valves=excluded.valves,
+            is_active=CASE WHEN ? THEN function.is_active ELSE 1 END,
+            is_global=CASE WHEN ? THEN function.is_global ELSE 1 END, updated_at=excluded.updated_at
+        """,
+        (filter_id, owner, name, source, json.dumps(meta, ensure_ascii=False),
+         json.dumps(valves, ensure_ascii=False), now, now, preserve_settings, preserve_settings),
+    )
+    return True
+
+
+def apply_scene_upload_filter(database: pathlib.Path, gateway_url: str, source: str) -> bool:
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        installed = upsert_managed_filter(
+            connection, tables, "mydgx-scene-upload", "MyDGX Scene video upload", source,
+            {"description": "Use the last saved Omni image for edits, or a chat video as an H3 guide or Omni reference frame.",
+             "manifest": {"mydgx": True, "version": "1.2"}},
+            {"gateway_url": gateway_url.rstrip("/")},
+        )
+        connection.commit()
+        return installed
+
+
+def apply_translate_filter(database: pathlib.Path, gateway_url: str, source: str) -> bool:
+    with closing(sqlite3.connect(database, timeout=30)) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        installed = upsert_managed_filter(
+            connection, tables, "mydgx-translate", "MyDGX Translate", source,
+            {"description": "Handle --translate and --traduce in MyDGX gateway chats.",
+             "manifest": {"mydgx": True, "version": "1.0"}},
+            {"gateway_url": gateway_url.rstrip("/")},
+        )
+        connection.commit()
+        return installed
+
+
+def apply_media_script_filter(database: pathlib.Path, gateway_url: str, source: str) -> None:
+    with closing(sqlite3.connect(database, timeout=30)) as connection, connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if upsert_managed_filter(
+            connection, tables, "mydgx-media-script", "MyDGX Media Scripts", source,
+            {"description": "Run numbered image and video prompts in a MyDGX gateway chat.",
+             "manifest": {"mydgx": True, "version": "1.0"}},
+            {"gateway_url": gateway_url.rstrip("/")},
+        ):
+            key = pathlib.Path.home() / SIGNING_FILE
+            key.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                if key.is_symlink() or not key.is_file() or key.stat().st_mode & 0o077 or key.stat().st_size != 32:
+                    raise ValueError("Invalid local signing file for MyDGX Media Scripts")
+            else:
+                with os.fdopen(fd, "wb") as file:
+                    file.write(secrets.token_bytes(32))
+
+
 def apply_prompter_filter(database: pathlib.Path, gateway_url: str, source: str) -> bool:
     """Install or refresh the managed Filter that rewrites multimedia prompts via /v1/prompter."""
     with closing(sqlite3.connect(database, timeout=30)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "function" not in tables:
-            return False
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(function)")}
-        required = {"id", "user_id", "name", "type", "content", "meta", "valves", "is_active", "is_global", "updated_at", "created_at"}
-        if not required <= columns:
-            return False
-        user_id = ""
-        if "user" in tables:
-            row = connection.execute(
-                "SELECT id FROM user WHERE role='admin' ORDER BY created_at ASC LIMIT 1"
-            ).fetchone()
-            if row:
-                user_id = str(row[0])
-        now = int(__import__("time").time())
         meta = {
-            "description": "Enhance multimedia prompts through the MyDGX gateway /v1/prompter endpoint.",
+            "description": "Enhance multimedia prompts automatically. MyDGX visual chat commands work even when this filter is off: --raw skips it; --enhance, --prompter and --mejora force it for one turn.",
             "manifest": {"mydgx": True, "version": PROMPTER_FILTER_VERSION},
         }
         valves = {
@@ -230,44 +351,11 @@ def apply_prompter_filter(database: pathlib.Path, gateway_url: str, source: str)
             "show_thinking": True,
             "gateway_url": gateway_url.rstrip("/"),
         }
-        existing = connection.execute("SELECT id FROM function WHERE id=?", (PROMPTER_FILTER_ID,)).fetchone()
-        if existing:
-            connection.execute(
-                """
-                UPDATE function
-                SET user_id=?, name=?, type=?, content=?, meta=?, valves=?, is_active=1, is_global=1, updated_at=?
-                WHERE id=?
-                """,
-                (
-                    user_id,
-                    "MyDGX Enhance prompt",
-                    "filter",
-                    source,
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(valves, ensure_ascii=False),
-                    now,
-                    PROMPTER_FILTER_ID,
-                ),
-            )
-        else:
-            connection.execute(
-                """
-                INSERT INTO function(
-                    id, user_id, name, type, content, meta, valves, is_active, is_global, updated_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
-                """,
-                (
-                    PROMPTER_FILTER_ID,
-                    user_id,
-                    "MyDGX Enhance prompt",
-                    "filter",
-                    source,
-                    json.dumps(meta, ensure_ascii=False),
-                    json.dumps(valves, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
+        if not upsert_managed_filter(
+            connection, tables, PROMPTER_FILTER_ID, "MyDGX Enhance prompt", source, meta, valves,
+            preserve_settings=True,
+        ):
+            return False
         # Seed "start enabled in new chats" so toggleable Enhance prompt still defaults ON.
         if "config" in tables and {"key", "value"} <= {
             row[1] for row in connection.execute("PRAGMA table_info(config)")
@@ -597,8 +685,15 @@ docling_key = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8").strip() if 
 speech_to_text = sys.argv[11] == "1"
 text_to_speech = sys.argv[12] == "1"
 prompter_filter_file = pathlib.Path(sys.argv[13])
+scene_upload_filter_file = pathlib.Path(sys.argv[14])
+translate_filter_file = pathlib.Path(sys.argv[15])
+media_script_filter_file = pathlib.Path(sys.argv[16])
 existing = env_values(env_path)
 prompter_filter_source = prompter_filter_file.read_text(encoding="utf-8")
+scene_upload_filter_source = scene_upload_filter_file.read_text(encoding="utf-8")
+translate_filter_source = translate_filter_file.read_text(encoding="utf-8")
+media_script_filter_source = media_script_filter_file.read_text(encoding="utf-8")
+starters = suggestions_for("global")
 secret = existing.get("WEBUI_SECRET_KEY", "").strip()
 if not secret:
     secret = secrets.token_urlsafe(48)
@@ -615,6 +710,8 @@ values = {**existing, **{
     "DO_NOT_TRACK": "True",
     "SCARF_NO_ANALYTICS": "True",
     "WEBUI_SECRET_KEY": secret,
+    "DEFAULT_PROMPT_SUGGESTIONS": json.dumps(starters["en"], ensure_ascii=False),
+    "DEFAULT_INTERFACE_SETTINGS": json.dumps(with_editable_suggestions(json_object(existing.get("DEFAULT_INTERFACE_SETTINGS")))),
 }}
 if existing.get("DEFAULT_LOCALE", "") in OUR_LOCALES:
     values["DEFAULT_LOCALE"] = OPENWEBUI_LOCALE
@@ -755,7 +852,16 @@ else:
 if existing.get("MYDGX_CHAT_DEFAULTS") != CHAT_DEFAULTS_VERSION and database.is_file():
     apply_chat_defaults(database, bool(searxng_query_url))
 values["MYDGX_CHAT_DEFAULTS"] = CHAT_DEFAULTS_VERSION
+if existing.get("MYDGX_OPENWEBUI_SUGGESTIONS") != SUGGESTIONS_VERSION and starters["en"] and starters["es"]:
+    if not database.exists():
+        seed_first_run_suggestions(database, starters)
+    elif apply_prompt_suggestions(database, starters):
+        values["MYDGX_OPENWEBUI_SUGGESTIONS"] = SUGGESTIONS_VERSION
 gateway_url = f"http://127.0.0.1:{gateway_port}/v1"
+if database.is_file():
+    apply_scene_upload_filter(database, gateway_url, scene_upload_filter_source)
+    apply_translate_filter(database, gateway_url, translate_filter_source)
+    apply_media_script_filter(database, gateway_url, media_script_filter_source)
 if database.is_file() and apply_prompter_filter(database, gateway_url, prompter_filter_source):
     # Marker only when the Filter actually landed in webui.db (schema ready).
     values["MYDGX_PROMPTER_FILTER"] = PROMPTER_FILTER_VERSION

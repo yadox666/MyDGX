@@ -83,8 +83,8 @@
       "size_gb": 18.0,
       "seconds": 12,
       "description": {
-        "es": "Qwen-Image 2.1 sin censura de chatrlabs con LoRA Turbo de 8 pasos. Sin imagen adjunta genera; con una foto de referencia edita o transforma esa imagen. Solo para adultos, investigación y uso no comercial.",
-        "en": "chatrlabs' uncensored Qwen-Image 2.1 with an 8-step Turbo LoRA. Without an attached image it generates; with a reference photo it edits or transforms that image. Adults only, research and non-commercial use."
+        "es": "Qwen-Image 2.1 sin censura de chatrlabs con LoRA Turbo de 8 pasos. En Open WebUI admite hasta tres fotos o retoca su última imagen en la misma rama. En un chat nuevo también genera desde texto. Solo para adultos, investigación y uso no comercial.",
+        "en": "chatrlabs' uncensored Qwen-Image 2.1 with an 8-step Turbo LoRA. In Open WebUI, use up to three photos or refine its latest image in the same branch. It also generates from text in a new chat. Adults only, research and non-commercial use."
       },
       "files": [
         {

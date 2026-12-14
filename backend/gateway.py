@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import hmac
 import importlib.util
 import ipaddress
@@ -16,10 +17,10 @@ import time
 import uuid
 import weakref
 from urllib.parse import quote, urlparse
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -28,6 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 
+from backend import media_scripts, qwen_image_continuity, scene_continuity
 from backend.gateway_observability import (
     NO_TOKEN_ACCOUNTING,
     UsageSniffer,
@@ -38,6 +40,7 @@ from backend.gateway_observability import (
 )
 from backend.i18n import DEFAULT_LANGUAGE, request_language, translate_text
 from backend.main import (
+    COMFYUI_INPUT_SUFFIXES,
     MultimodalRunRequest,
     ROOT,
     active_profile,
@@ -45,15 +48,19 @@ from backend.main import (
     browser_request_rejection,
     db,
     decode_media_data_url,
+    execute_managed_comfyui,
     execute_managed_comfyui_edit,
     execute_multimodal_request,
-    gateway_model_full_name,
+    gateway_model_list_name,
     comfyui_image_workflow_accepts_scene,
+    comfyui_generation_override,
+    comfyui_scene_continuity_available,
     execute_video_job,
     gateway_runtime_config,
     grounding_config,
     grounding_prompt_active,
     grounding_prompt_text,
+    image_dimensions,
     managed_comfyui_enabled,
     managed_comfyui_models,
     managed_tts_payload,
@@ -69,7 +76,14 @@ from backend.main import (
     tts_voices,
     use_published_runtime,
 )
-from backend.prompter import enhance_prompt
+from backend.openwebui_suggestions import model_suggestion_info
+from backend.prompter import (
+    PROMPTER_MAX_INPUT_CHARS,
+    TRANSLATION_PREFIX,
+    enhance_prompt,
+    loaded_prompter_models,
+    translate_with_prompter,
+)
 
 
 def openai_error(message: str, status: int, code: str, **extra: Any) -> JSONResponse:
@@ -285,7 +299,19 @@ def active_routes() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         route_keys.add(assistant_model.casefold())
         managed_assistant = True
     if managed_comfyui_enabled():
-        for alias, source in managed_comfyui_models().items():
+        comfy_models = managed_comfyui_models()
+        source = comfy_models.get(scene_continuity.BASE_ALIAS)
+        if source and comfyui_scene_continuity_available():
+            comfy_models[scene_continuity.ALIAS] = {
+                **source,
+                "id": f"comfyui-video-{scene_continuity.MODEL_ID}",
+                "name": scene_continuity.NAME,
+                "model_ref": scene_continuity.MODEL_ID,
+                "model_alias": scene_continuity.ALIAS,
+                "_comfyui_generation_base": scene_continuity.MODEL_ID,
+                "_scene_continuity": True,
+            }
+        for alias, source in comfy_models.items():
             if not shadowed(alias, "managed-comfyui"):
                 routes[alias] = {**source, "_profile_id": "managed-comfyui"}
                 route_keys.add(alias.casefold())
@@ -1317,6 +1343,8 @@ def supports_gateway_protocol(model: dict[str, Any], endpoint: str) -> bool:
     if protocol in {"openai", "ollama"}:
         return True
     if protocol == "comfyui":
+        if model.get("_scene_continuity"):
+            return chat_films_video(model, endpoint)
         return chat_draws_image(model, endpoint) or chat_films_video(model, endpoint) or endpoint in {
             "/v1/images/generations",
             "/v1/images/edits",
@@ -1433,21 +1461,29 @@ _ATTACHED_FILES_MARKUP = re.compile(
     r"<attached_files\b[^>]*>.*?</attached_files>",
     re.IGNORECASE | re.DOTALL,
 )
+_MEDIA_PROMPT_OVERRIDE = re.compile(r"^(?:--|[–—―])(raw|enhance|prompter|mejora)(?=\s|$)", re.IGNORECASE)
 
 
-def chat_image_prompt(payload: dict[str, Any]) -> tuple[str, bool]:
+def chat_image_prompt(payload: dict[str, Any], *, preserve_layout: bool = False) -> tuple[str, bool]:
     """Text of the last user message to draw, and whether it is a client's background task instead."""
     for message in reversed(payload.get("messages") or []):
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
         content = message.get("content")
         if isinstance(content, list):
-            content = " ".join(
+            content = ("\n" if preserve_layout else " ").join(
                 str(part.get("text") or "") for part in content
                 if isinstance(part, dict) and part.get("type") == "text"
             )
-        text = _ATTACHED_FILES_MARKUP.sub("", str(content or "")).strip()
-        text = "\n".join(line for line in text.splitlines() if line.strip()).strip()
+        text = str(content or "").strip()
+        if preserve_layout:
+            while attachment := _ATTACHED_FILES_MARKUP.match(text):
+                text = text[attachment.end():].lstrip()
+            if _MEDIA_PROMPT_OVERRIDE.match(text):
+                return text, False
+        else:
+            text = _ATTACHED_FILES_MARKUP.sub("", text)
+            text = "\n".join(line for line in text.splitlines() if line.strip()).strip()
         if match := CHAT_USER_QUERY.search(text):
             return match.group(1).strip(), False
         return text, text.startswith(CHAT_TASK_PREFIX)
@@ -1472,6 +1508,34 @@ def chat_image_attachment(payload: dict[str, Any]) -> str:
     """Data URL of the last image attached to the last user message, as Open WebUI sends uploads."""
     images = chat_image_attachments(payload)
     return images[-1] if images else ""
+
+
+async def chat_media_prompt_override(
+    payload: dict[str, Any], config: dict[str, Any], alias: str, *, has_reference_image: bool,
+) -> str | Response | None:
+    # Explicit commands belong to the gateway. The optional Open WebUI filter only handles automatic enhancement.
+    prompt, background = chat_image_prompt(payload, preserve_layout=True)
+    if background or not (match := _MEDIA_PROMPT_OVERRIDE.match(prompt)):
+        return None
+    text = prompt[match.end():].strip()
+    if not text:
+        return chat_completion_response(payload, alias, "Add a prompt after `--raw`, `--enhance`, `--prompter` or `--mejora`.")
+    if match[1].casefold() != "raw":
+        try:
+            result = await enhance_prompt(
+                user_input=text,
+                model=alias,
+                llm=configured_prompter_candidate(config),
+                has_reference_image=has_reference_image,
+            )
+        except HTTPException as exc:
+            return openai_error(str(exc.detail), exc.status_code, "prompter_error")
+        text = str(result.get("prompt") or "").strip()
+        if not text:
+            return openai_error("El modelo del prompter no devolvió texto", 502, "prompter_error")
+    # Pass the resolved instruction directly to the renderer. Do not interpret its contents
+    # as a new command or an Open WebUI wrapper, or modify the original media and history.
+    return text
 
 
 def chat_completion_response(payload: dict[str, Any], model_alias: str, content: str) -> Response:
@@ -1500,12 +1564,240 @@ def chat_completion_response(payload: dict[str, Any], model_alias: str, content:
     })
 
 
+def media_script_store() -> media_scripts.Store:
+    directory = Path(settings.database_path).expanduser().resolve().parent / "media-scripts"
+    return media_scripts.Store(db, directory)
+
+
+def media_script_instruction(payload: dict[str, Any]) -> str:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return ""
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") in {"system", "developer"}:
+            continue
+        if message.get("role") != "user":
+            return ""
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                                and part.get("type") == "text" and isinstance(part.get("text"), str))
+        return content.strip() if isinstance(content, str) else ""
+    return ""
+
+
+def media_script_routes(
+    steps: list[dict[str, Any]], *, allowed: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    if not steps:
+        return {}
+    if allowed is not None and any(media_scripts.ALIASES[step["kind"]] not in allowed for step in steps):
+        raise media_scripts.ScriptError("A required model is not available to your Open WebUI account.")
+    try:
+        _, routes = active_routes()
+    except HTTPException as exc:
+        raise media_scripts.ScriptError("No managed visual models are available.") from exc
+    result = {}
+    for step in steps:
+        kind = step["kind"]
+        alias = media_scripts.ALIASES[kind]
+        model = routes.get(alias)
+        if not model or model.get("_profile_id") != "managed-comfyui" or (
+            kind == "image" and not qwen_image_continuity.is_model(model)
+        ) or (kind == "animate" and not (model.get("comfyui") or {}).get("image_workflow")) or (
+            kind in {"video", "continue"} and not model.get("_scene_continuity")
+        ):
+            raise media_scripts.ScriptError(f"Step {step['number']} needs `{alias}`. Install its managed profile and try again.")
+        result[kind] = model
+    return result
+
+
+async def media_script_reply(request: Request, payload: dict[str, Any], token: str) -> Response:
+    if not request.client or request.client.host not in {"127.0.0.1", "::1", "localhost"}:
+        return openai_error("Media scripts require the local Open WebUI connection.", 403, "invalid_script_context")
+    try:
+        key = (Path.home() / media_scripts.SIGNING_FILE).read_bytes()
+        urls = chat_image_attachments(payload)
+        identity = media_scripts.read_signed(token, urls, key)
+        command = media_scripts.parse(identity["text"])
+        maximum = settings.multimodal_max_upload_mb * 1024 * 1024
+        references = []
+        for url in urls:
+            if len(url) > ((maximum + 2) // 3) * 4 + 128:
+                raise media_scripts.ScriptError("The reference photos exceed the combined upload limit.")
+            mime, data = decode_media_data_url(url, maximum)
+            if mime not in media_scripts.IMAGE_MIMES or not image_dimensions(data, mime):
+                raise media_scripts.ScriptError("Attach PNG, JPEG or WebP reference photos.")
+            references.append((mime, data))
+            maximum -= len(data)
+        store = media_script_store()
+        script, error = await asyncio.to_thread(
+            store.apply, identity["owner"], identity["chat"], identity["turn"], command,
+            tuple(references), lambda steps: media_script_routes(steps, allowed=identity["models"]),
+        )
+        if command.action == "show":
+            filename = (script or {}).get("outputs", {}).get(str(command.number))
+            if not filename:
+                raise media_scripts.ScriptError("That step has no saved result yet.")
+            mime, data = await asyncio.to_thread(store.read, script["id"], filename)
+            # Use a non-model label: previewing a script must not change Qwen/H3 chat continuity.
+            encoded = base64.b64encode(data).decode("ascii")
+            label = f"{media_scripts.PREVIEW_LABEL} {command.number}"
+            content = (f"![{label}](data:{mime};base64,{encoded})" if mime.startswith("image/")
+                       else f"{label}\n{chat_video_content({'content_type': mime, 'data_base64': encoded})}")
+        else:
+            content = media_scripts.status_text(script, error)
+    except media_scripts.ScriptError as exc:
+        content = str(exc)
+    except HTTPException:
+        content = "The reference photos could not be read. Use PNG, JPEG or WebP within the upload limit."
+    except OSError:
+        content = "Media script storage is unavailable on the DGX."
+    return chat_completion_response(payload, payload["model"], content)
+
+
+async def render_media_script_step(store: media_scripts.Store, script: dict[str, Any], step: dict[str, Any]) -> str:
+    kind, number = step["kind"], step["number"]
+    model = media_script_routes([step])[kind]
+    generation = comfyui_generation_override(model)
+    previous = script["outputs"].get(str(number - 1))
+    inputs: dict[str, Any] = {}
+
+    async def read(filename: str) -> tuple[str, bytes]:
+        return await asyncio.to_thread(store.read, script["id"], filename)
+
+    if kind in {"video", "continue"}:
+        refs = tuple([await read(filename) for filename in script["references"]])
+        overlap = b""
+        if kind == "continue":
+            if not previous:
+                raise media_scripts.ScriptError("The previous video is unavailable.")
+            mime, data = await read(previous)
+            size = (generation.size,) if generation and generation.size else ()
+            overlap = await asyncio.to_thread(scene_continuity.prepare_overlap, mime, data, *size)
+        inputs["scene_inputs"] = scene_continuity.SceneInputs(refs, overlap)
+    elif kind == "animate":
+        if not previous:
+            raise media_scripts.ScriptError("The previous image is unavailable.")
+        inputs["image"] = await read(previous)
+    elif previous and previous.endswith((".png", ".jpg", ".webp")):
+        inputs["image"] = await read(previous)
+    elif script["references"]:
+        first, *extra = [await read(name) for name in script["references"]]
+        inputs.update(image=first, extra_images=tuple(extra))
+    result = await execute_managed_comfyui(
+        "image-generation" if kind == "image" else "video-generation", step["prompt"],
+        float(model.get("timeout_seconds") or (600 if kind == "image" else 1800)),
+        settings.comfyui_url, spec=model.get("comfyui"), persist_output=False, generation=generation, **inputs,
+    )
+    mime = str(result.get("content_type") or "")
+    if mime not in media_scripts.MIME_SUFFIX or (mime.startswith("image/") != (kind == "image")):
+        raise media_scripts.ScriptError("The model did not return the expected media format.")
+    data = base64.b64decode(result["data_base64"], validate=True)
+    if not data:
+        raise media_scripts.ScriptError("The model returned an empty result.")
+    return await asyncio.to_thread(store.asset, script["id"], mime, data)
+
+
+async def media_script_worker(store: media_scripts.Store) -> None:
+    key_path = Path.home() / media_scripts.SIGNING_FILE
+    while True:
+        script = await asyncio.to_thread(store.claim) if key_path.is_file() and not benchmark_gate_active() else None
+        if not script:
+            await asyncio.sleep(2)
+            continue
+        script_id = script["id"]
+        job_id = None
+        number = 0
+        try:
+            job_id = db.create_job("multimodal.script", "Open WebUI media script")
+            for step in script["steps"]:
+                number = step["number"]
+                if str(number) in script["outputs"]:
+                    continue
+                if number > script["limit"] or script["stop"] or db.job_cancel_requested(job_id):
+                    script = store.pause(script_id)
+                    break
+                while benchmark_gate_active():
+                    await asyncio.sleep(2)
+                    script = store.get(script_id)
+                    if script["stop"] or db.job_cancel_requested(job_id):
+                        break
+                script = store.get(script_id)
+                if script["stop"] or db.job_cancel_requested(job_id):
+                    script = store.pause(script_id)
+                    break
+                mark_gateway_inference()
+                db.update_job(job_id, "running", 100 * len(script["outputs"]) / len(script["steps"]),
+                              f"Rendering media script step {number}")
+                filename = await render_media_script_step(store, script, step)
+                script = store.finish_step(script_id, number, filename)
+                if script["status"] != "running":
+                    break
+            db.update_job(job_id, "completed" if script["status"] == "complete" else "cancelled",
+                          100 * len(script["outputs"]) / len(script["steps"]), "Media script stopped at a saved step")
+        except asyncio.CancelledError:
+            if script["status"] == "running":
+                store.fail(script_id, "The gateway stopped. Use `--script retry` to resume.")
+            if job_id:
+                db.update_job(job_id, "failed", 0, "Media script interrupted by gateway shutdown")
+            raise
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, media_scripts.ScriptError) else "The render could not be completed."
+            stage = f"Step {number}" if number else "Queue"
+            if script["status"] == "running":
+                store.fail(script_id, f"{stage}: {message} Use `--script retry` to resume.")
+            if job_id:
+                db.update_job(job_id, "failed", 0, f"Media script {stage.lower()} failed")
+
+
+def chat_translation_command(payload: dict[str, Any]) -> str | None:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") in ("system", "developer"):
+            continue
+        if message.get("role") != "user":
+            return None
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(
+                part["text"] for part in content if isinstance(part, dict)
+                and part.get("type") == "text" and isinstance(part.get("text"), str)
+            )
+        if not isinstance(content, str):
+            return None
+        text = content.strip()
+        if match := TRANSLATION_PREFIX.match(text):
+            return text[match.end():].strip()
+        return None
+    return None
+
+
+async def chat_translation_response(
+    payload: dict[str, Any], config: dict[str, Any], text: str,
+) -> Response:
+    if not text:
+        message = "Add English or Spanish text after `--translate` or `--traduce`."
+        return chat_completion_response(payload, payload["model"], message)
+    if len(text) > PROMPTER_MAX_INPUT_CHARS:
+        return openai_error("Translation text is too long. Split it into shorter messages.", 400, "translation_too_long")
+    try:
+        translated = await translate_with_prompter(text, configured_prompter_candidate(config))
+    except HTTPException as exc:
+        return openai_error(str(exc.detail), exc.status_code, "translation_unavailable")
+    return chat_completion_response(payload, payload["model"], translated)
+
+
 CHAT_EDIT_PROMPT = "Improve and refine the reference image while keeping the subject and composition."
 
 
-async def managed_comfyui_chat_response(model: dict[str, Any], payload: dict[str, Any]) -> Response:
+async def managed_comfyui_chat_response(
+    model: dict[str, Any], payload: dict[str, Any], *, previous_image: str = "", prompt_override: str | None = None,
+) -> Response:
     alias = str(model.get("model_alias") or model["model_ref"])
-    prompt, background_task = chat_image_prompt(payload)
+    prompt, background_task = chat_image_prompt(payload) if prompt_override is None else (prompt_override, False)
     if background_task:
         return chat_completion_response(payload, alias, "{}")
     images = [item for item in chat_image_attachments(payload) if item]
@@ -1518,11 +1810,20 @@ async def managed_comfyui_chat_response(model: dict[str, Any], payload: dict[str
             400,
             "capability_not_supported",
         )
-    if images and workflow and comfyui_image_workflow_accepts_scene(workflow):
+    qwen = qwen_image_continuity.is_model(model)
+    if qwen and len(images) > qwen_image_continuity.MAX_REFERENCES:
+        return openai_error("Adjunta como máximo tres fotos de referencia", 400, "too_many_references")
+    extra: tuple[str, ...] = ()
+    if qwen:
+        # Explicit uploads replace the source. Otherwise edit the actual last output, not the
+        # original photos, which could undo details already approved in the current branch.
+        image, scene = (images[0] if images else previous_image), ""
+        extra = tuple(images[1:])
+    elif images and workflow and comfyui_image_workflow_accepts_scene(workflow):
         image, scene = images[0], images[1] if len(images) > 1 else ""
     else:
         image, scene = (images[-1] if images else ""), ""
-    if not prompt and not image:
+    if not prompt and not images:
         return openai_error("Describe en el mensaje la imagen que quieres", 400, "prompt_required")
     # Same ephemeral contract as video chat: return base64 in the reply and delete ComfyUI's copy.
     result = await execute_multimodal_request(
@@ -1536,12 +1837,16 @@ async def managed_comfyui_chat_response(model: dict[str, Any], payload: dict[str
         ),
         persist_output=False,
         keep_comfyui_output=False,
+        **({"extra_reference_urls": extra} if extra else {}),
     )
     encoded = str(result.get("data_base64") or "")
     if not encoded:
         return openai_error("ComfyUI no devolvió una imagen", 502, "invalid_upstream_response")
     content_type = str(result.get("content_type") or "image/png")
-    return chat_completion_response(payload, alias, f"![{alias}](data:{content_type};base64,{encoded})")
+    # Keep provenance even when the user chose the generic alias, whose backing model can change.
+    label = qwen_image_continuity.ALIAS if qwen else alias
+    content = f"![{label}](data:{content_type};base64,{encoded})"
+    return chat_completion_response(payload, alias, content)
 
 
 CHAT_VIDEO_KEEPALIVE_SECONDS = 15
@@ -1558,7 +1863,9 @@ def chat_video_content(result: dict[str, Any]) -> str | None:
     return f"\n<video>\ndata:{content_type};base64,{encoded}\n</video>\n"
 
 
-async def managed_comfyui_video_chat_stream(model: dict[str, Any], request: MultimodalRunRequest) -> AsyncIterator[bytes]:
+async def managed_comfyui_video_chat_stream(
+    model: dict[str, Any], generate: Callable[[], Awaitable[dict[str, Any]]], action: str,
+) -> AsyncIterator[bytes]:
     alias = str(model.get("model_alias") or model["model_ref"])
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -1570,10 +1877,9 @@ async def managed_comfyui_video_chat_stream(model: dict[str, Any], request: Mult
         }) + "\n\n").encode()
 
     name = str(model.get("name") or alias)
-    action = "Animando la imagen" if request.data_url else "Generando el vídeo"
     yield chunk({"role": "assistant", "content": f"{action} con {name}…\n\n"})
     # Ephemeral: return the clip in the chat reply and delete ComfyUI's copy so nothing remains on disk.
-    generation = asyncio.create_task(execute_multimodal_request(request, persist_output=False, keep_comfyui_output=False))
+    generation = asyncio.create_task(generate())
     try:
         # A clip takes minutes; comment lines keep the connection and any proxy in between open.
         while not (await asyncio.wait({generation}, timeout=CHAT_VIDEO_KEEPALIVE_SECONDS))[0]:
@@ -1592,9 +1898,11 @@ async def managed_comfyui_video_chat_stream(model: dict[str, Any], request: Mult
             generation.cancel()
 
 
-async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: dict[str, Any]) -> Response:
+async def managed_comfyui_video_chat_response(
+    model: dict[str, Any], payload: dict[str, Any], *, prompt_override: str | None = None,
+) -> Response:
     alias = str(model.get("model_alias") or model["model_ref"])
-    prompt, background_task = chat_image_prompt(payload)
+    prompt, background_task = chat_image_prompt(payload) if prompt_override is None else (prompt_override, False)
     if background_task:
         return chat_completion_response(payload, alias, "{}")
     images = [item for item in chat_image_attachments(payload) if item]
@@ -1613,11 +1921,73 @@ async def managed_comfyui_video_chat_response(model: dict[str, Any], payload: di
     )
     if payload.get("stream"):
         return StreamingResponse(
-            managed_comfyui_video_chat_stream(model, request), media_type="text/event-stream", headers=NO_BUFFERING,
+            managed_comfyui_video_chat_stream(
+                model,
+                lambda: execute_multimodal_request(request, persist_output=False, keep_comfyui_output=False),
+                "Animando la imagen" if request.data_url else "Generando el vídeo",
+            ), media_type="text/event-stream", headers=NO_BUFFERING,
         )
     content = chat_video_content(
         await execute_multimodal_request(request, persist_output=False, keep_comfyui_output=False)
     )
+    if content is None:
+        return openai_error("ComfyUI no devolvió un vídeo", 502, "invalid_upstream_response")
+    return chat_completion_response(payload, alias, content)
+
+
+async def scene_continuity_chat_response(
+    model: dict[str, Any], payload: dict[str, Any], media: tuple[tuple[str, ...], str],
+    *, prompt_override: str | None = None,
+) -> Response:
+    alias = scene_continuity.ALIAS
+    prompt, background = chat_image_prompt(payload) if prompt_override is None else (prompt_override, False)
+    if background:
+        return chat_completion_response(payload, alias, "{}")
+    if not prompt:
+        return openai_error("Describe qué ocurre en el siguiente clip", 400, "prompt_required")
+    if len(prompt) > 32_000:
+        return openai_error("El prompt es demasiado largo", 400, "invalid_prompt")
+    images, clip = media
+    if len(images) > scene_continuity.MAX_REFERENCES:
+        return openai_error("Adjunta como máximo tres fotos de referencia", 400, "too_many_references")
+    if any(not image.startswith("data:image/") for image in images):
+        return openai_error("Adjunta las imágenes al chat; no se descargan imágenes por URL", 400, "image_url_unsupported")
+    generation = comfyui_generation_override(model)
+
+    async def generate() -> dict[str, Any]:
+        maximum = settings.multimodal_max_upload_mb * 1024 * 1024
+        references: list[tuple[str, bytes]] = []
+        remaining = maximum
+        for image in images:
+            if len(image) > (remaining + 2) // 3 * 4 + 128:
+                raise HTTPException(413, "Las fotos de referencia superan el límite permitido")
+            mime, data = decode_media_data_url(image, remaining)
+            if mime not in COMFYUI_INPUT_SUFFIXES:
+                raise HTTPException(415, "Usa imágenes PNG, JPEG o WebP")
+            references.append((mime, data))
+            remaining -= len(data)
+        overlap = b""
+        if clip:
+            if len(clip) > (maximum + 2) // 3 * 4 + 128:
+                raise HTTPException(413, "El clip anterior supera el límite permitido")
+            mime, data = decode_media_data_url(clip, maximum)
+            overlap = await asyncio.to_thread(
+                scene_continuity.prepare_overlap, mime, data,
+                *((generation.size,) if generation and generation.size else ()),
+            )
+        return await execute_managed_comfyui(
+            "video-generation", prompt, float(model.get("timeout_seconds") or 1800),
+            settings.comfyui_url, spec=model["comfyui"], persist_output=False,
+            scene_inputs=scene_continuity.SceneInputs(tuple(references), overlap),
+            **({"generation": generation} if generation else {}),
+        )
+
+    if payload.get("stream"):
+        return StreamingResponse(
+            managed_comfyui_video_chat_stream(model, generate, "Continuando la escena" if clip else "Generando el primer clip"),
+            media_type="text/event-stream", headers=NO_BUFFERING,
+        )
+    content = chat_video_content(await generate())
     if content is None:
         return openai_error("ComfyUI no devolvió un vídeo", 502, "invalid_upstream_response")
     return chat_completion_response(payload, alias, content)
@@ -1721,10 +2091,6 @@ async def managed_comfyui_response(
     endpoint: str,
     payload: dict[str, Any],
 ) -> Response:
-    if chat_draws_image(model, endpoint):
-        return await managed_comfyui_chat_response(model, payload)
-    if chat_films_video(model, endpoint):
-        return await managed_comfyui_video_chat_response(model, payload)
     prompt = payload.get("prompt")
     image = payload.get("image") if endpoint in {"/v1/videos/generations", "/v1/images/generations"} else None
     if image is not None and not (isinstance(image, str) and image.startswith("data:image/")):
@@ -2068,14 +2434,48 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
         return openai_error("El cuerpo debe ser JSON válido", 400, "invalid_json")
     if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
         return openai_error("El campo model es obligatorio", 400, "model_required")
+    if endpoint == "/v1/chat/completions":
+        instruction = media_script_instruction(payload)
+        if instruction.startswith(media_scripts.SIGNED_PREFIX):
+            token = instruction.removeprefix(media_scripts.SIGNED_PREFIX)
+            return await media_script_reply(request, payload, token)
+        if media_scripts.looks_like_command(instruction):
+            return chat_completion_response(payload, payload["model"], "Use media script commands in a saved Open WebUI chat connected to MyDGX.")
+    if endpoint == "/v1/chat/completions" and (translation := chat_translation_command(payload)) is not None:
+        return await chat_translation_response(payload, config, translation)
     oversized = len(body) > configured
-    if oversized and endpoint == "/v1/chat/completions":
-        compact_chat_media(payload)
     route = await resolve_route(payload["model"], endpoint)
     if isinstance(route, JSONResponse):
         return route
     requested, model = route
     note_model(request, requested, model)
+    image_chat = chat_draws_image(model, endpoint)
+    video_chat = chat_films_video(model, endpoint)
+    continuity = video_chat and model.get("_scene_continuity")
+    qwen_chat = image_chat and qwen_image_continuity.is_model(model)
+    previous_image = (
+        qwen_image_continuity.previous_image(payload.get("messages"))
+        if qwen_chat and not any(chat_image_attachments(payload)) else ""
+    )
+    if previous_image and not qwen_image_continuity.is_inline_image(previous_image):
+        if chat_image_prompt(payload)[1]:
+            return chat_completion_response(payload, requested, "{}")
+        return openai_error(
+            "The previous Omni image could not be loaded from this chat. No new image was generated. "
+            "Attach the last approved image to resume editing.",
+            409, "reference_image_unavailable",
+        )
+    media: tuple[tuple[str, ...], str] = ((), "")
+    if continuity:
+        messages = payload.get("messages")
+        try:
+            source = scene_continuity.uploaded_source(messages)
+        except HTTPException as exc:
+            return openai_error(str(exc.detail), exc.status_code, "invalid_source_video")
+        references, prior = scene_continuity.chat_media(messages)
+        media = references, source or prior
+    if oversized and endpoint == "/v1/chat/completions":
+        compact_chat_media(payload)
     if oversized:
         protocol = str(model.get("api_protocol") or "")
         encoded = json.dumps(payload, ensure_ascii=False).encode()
@@ -2089,6 +2489,20 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
     protocol = str(model.get("api_protocol") or "openai")
     if protocol == "comfyui":
         try:
+            if image_chat or video_chat:
+                overridden = await chat_media_prompt_override(
+                    payload, config, requested,
+                    has_reference_image=bool(media[0] or previous_image or chat_image_attachments(payload)),
+                )
+                if isinstance(overridden, Response):
+                    return overridden
+                if continuity:
+                    return await scene_continuity_chat_response(model, payload, media, prompt_override=overridden)
+                if image_chat:
+                    return await managed_comfyui_chat_response(
+                        model, payload, previous_image=previous_image, prompt_override=overridden,
+                    )
+                return await managed_comfyui_video_chat_response(model, payload, prompt_override=overridden)
             return await managed_comfyui_response(model, endpoint, payload)
         except HTTPException as exc:
             return openai_error(str(exc.detail), exc.status_code, "upstream_unavailable")
@@ -2774,6 +3188,7 @@ async def proxy_video_job_request(
         for model in routes.values()
         if str(model.get("task")) == "video-generation"
         and str(model.get("api_protocol") or "openai") in {"openai", "comfyui"}
+        and supports_gateway_protocol(model, "/v1/videos")
     ]
     if len(candidates) != 1:
         return openai_error(
@@ -2871,9 +3286,18 @@ async def lifespan(_: FastAPI):
     use_published_runtime()
     _health_cache.clear()
     access_log.open(Path(settings.database_path).resolve().parent.parent / "logs" / "gateway-access.log")
+    store = media_script_store()
+    store.initialize()
+    store.recover()
+    for row in db.rows("SELECT id FROM jobs WHERE kind='multimodal.script' AND status IN ('queued','running','cancelling')"):
+        db.update_job(row["id"], "failed", 0, "Media script interrupted by gateway restart")
+    script_worker = asyncio.create_task(media_script_worker(store))
     try:
         yield
     finally:
+        script_worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await script_worker
         use_published_runtime(False)
         _health_cache.clear()
         access_log.close()
@@ -3110,7 +3534,7 @@ async def health() -> dict[str, Any]:
         "gateway": "MyDGX",
         "protocol_adapter": "ready" if adapter_binary.is_file() else "unavailable",
         "web_search": bool(config.get("web_search", True)),
-        "prompter": bool(settings.gateway_prompter_enabled),
+        "prompter": bool(config["prompter_enabled"]),
     }
 
 
@@ -3243,31 +3667,54 @@ async def upstream_passthrough(alias: str, path: str, request: Request) -> Respo
     )
 
 
+def configured_prompter_candidate(config: dict[str, Any]) -> str | None:
+    configured = str(config.get("prompter_model") or "auto").strip()
+    if configured.casefold() != "auto" and any(
+        configured == item["candidate"] for item in loaded_prompter_models()
+    ):
+        return configured
+    return None
+
+
 @app.post("/v1/prompter", dependencies=gateway_auth)
 async def prompter(request: Request) -> Response:
     """Enhance a user prompt for image, video, image-to-video, audio, or edit models.
 
     SECURITY NOTES:
-    - Uses a prompt-writer model only when that model is already loaded. Otherwise the largest loaded chat model, and the assistant llama only when nothing is loaded.
+    - Prefers loaded text writers. Refusal fallback is limited to loaded local models and never follows a provider block.
     - Does not persist the user input or log it. Callers should treat prompts as sensitive.
     """
-    if not settings.gateway_prompter_enabled:
-        return openai_error("El prompter del gateway está desactivado", 403, "prompter_disabled")
     try:
         body = await request.json()
     except Exception:
         return openai_error("JSON inválido", 400, "invalid_json")
     if not isinstance(body, dict):
         return openai_error("JSON inválido", 400, "invalid_json")
+    input_text = str(body.get("input") or body.get("prompt") or "")
+    config = gateway_runtime_config()
+    # Older Open WebUI filters may try to rewrite the command before forwarding it to chat.
+    command = input_text.lstrip()
+    if TRANSLATION_PREFIX.match(command) or _MEDIA_PROMPT_OVERRIDE.match(command) or not config["prompter_enabled"]:
+        return JSONResponse({
+            "enhanced": False,
+            "prompt": input_text,
+            "negative_prompt": "",
+            "notes": "",
+            "source_model": "",
+            "source_candidate": "",
+        })
+    pinned_llm = str(body.get("llm") or "").strip()
+    requested_llm = pinned_llm or configured_prompter_candidate(config)
     try:
         result = await enhance_prompt(
-            user_input=str(body.get("input") or body.get("prompt") or ""),
+            user_input=input_text,
             target=str(body.get("target") or "auto"),
             model=str(body.get("model") or ""),
             preserve_identity=bool(body.get("preserve_identity", True)),
             language=str(body.get("language") or "en"),
-            llm=str(body.get("llm") or "").strip() or None,
+            llm=requested_llm or None,
             has_reference_image=bool(body.get("has_reference_image")),
+            allow_refusal_fallback=not pinned_llm,
         )
     except HTTPException as exc:
         return openai_error(str(exc.detail), int(exc.status_code), "prompter_error")
@@ -3324,13 +3771,16 @@ def model_capabilities(model: dict[str, Any]) -> dict[str, bool]:
     conversational = str(model.get("task") or "chat") in {"chat", "vision"}
     llama_cpp = model.get("engine") == "llama.cpp"
     reasoning = model_reasoning_capability(model)
-    return {
+    capabilities = {
         # llama.cpp solo emite tool calls con la plantilla Jinja del modelo.
         "tools": conversational and (not llama_cpp or bool(model.get("jinja", True))),
         "reasoning": reasoning,
         "reasoning_default": reasoning and not bool(model.get("reasoning_off", True)),
         "vision": "image" in (model.get("input_modalities") or []),
     }
+    if model.get("_profile_id") == "managed-comfyui" and model.get("model_ref") == "qwen-image-uncensored":
+        capabilities["video_reference_frame"] = True
+    return capabilities
 
 
 @app.get("/v1/models", dependencies=gateway_auth)
@@ -3348,7 +3798,7 @@ async def models() -> dict[str, Any]:
                 "object": "model",
                 "created": created,
                 "owned_by": f"mydgx:{model.get('_profile_id') or profile['id']}",
-                "name": gateway_model_full_name(model) or alias,
+                "name": gateway_model_list_name(model, alias),
                 "display_name": str(model.get("name") or ""),
                 "task": model.get("task", "chat"),
                 "input_modalities": model.get("input_modalities", ["text"]),
@@ -3357,6 +3807,7 @@ async def models() -> dict[str, Any]:
                     model.get("_runtime_context_size") or model.get("context_size") or 8192
                 ),
                 "capabilities": model_capabilities(model),
+                **model_suggestion_info(model),
             }
             for alias, model in sorted(routes.items())
         ],
@@ -3387,6 +3838,7 @@ async def model(model_id: str) -> Any:
             or 8192
         ),
         "capabilities": model_capabilities(route),
+        **model_suggestion_info(route),
     }
 
 

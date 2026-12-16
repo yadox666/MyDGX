@@ -165,6 +165,33 @@ export class MyDGXClient {
             model_id: model.model_ref,
         });
     }
+
+    /** Frees inference memory; the chat model, the Default profile and the services keep running. */
+    stopAllModels() {
+        return this._request('POST', '/api/models/stop-all', {});
+    }
+
+    releaseComfyUI() {
+        return this._request('POST', '/api/models/comfyui/release', {});
+    }
+
+    comfyUIModels(kind) {
+        return this._request('GET', `/api/comfyui/${checkComfyUIKind(kind)}-models`);
+    }
+
+    setComfyUIModel(kind, id, enabled) {
+        if (!CHOICE.test(id ?? ''))
+            throw new ApiError(_('El identificador del perfil no es válido.'));
+        return this._request('PUT', `/api/comfyui/${checkComfyUIKind(kind)}-model`, {id, enabled: Boolean(enabled)});
+    }
+}
+
+const CHOICE = /^[A-Za-z0-9._-]{1,80}$/;
+
+function checkComfyUIKind(kind) {
+    if (kind !== 'image' && kind !== 'video')
+        throw new ApiError(_('El identificador del perfil no es válido.'));
+    return kind;
 }
 
 const probeSessions = new Map();

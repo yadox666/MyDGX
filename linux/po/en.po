@@ -108,38 +108,11 @@ msgstr "MyDGX update started; check progress under Deployment."
 msgid "No se pudo actualizar MyDGX"
 msgstr "Couldn’t update MyDGX"
 
-msgid "Perfiles cargados: %d/2"
-msgstr "Loaded profiles: %d/2"
+msgid "Perfiles y memoria… · arrancando %s"
+msgstr "Profiles and memory… · starting %s"
 
-msgid "%d modelo(s)"
-msgstr "%d model(s)"
-
-msgid "%s · encendido desde Modelos"
-msgstr "%s · started from Models"
-
-msgid "Apagar %s"
-msgstr "Stop %s"
-
-msgid "predeterminado"
-msgstr "default"
-
-msgid "Detener %s"
-msgstr "Stop %s"
-
-msgid "Preparando perfil…"
-msgstr "Preparing profile…"
-
-msgid "Ningún perfil cargado"
-msgstr "No profile loaded"
-
-msgid "Arrancar otro perfil"
-msgstr "Start another profile"
-
-msgid "%s · cargado · %s"
-msgstr "%s · loaded · %s"
-
-msgid "%s · predeterminado · %s"
-msgstr "%s · default · %s"
+msgid "Perfiles y memoria…"
+msgstr "Profiles and memory…"
 
 msgid "Abrir Dashboard"
 msgstr "Open Dashboard"
@@ -165,24 +138,6 @@ msgstr "Coding agents · no suitable model"
 msgid "Agentes de código"
 msgstr "Coding agents"
 
-msgid "¿Detener %s?"
-msgstr "Stop %s?"
-
-msgid "Se descargarán sus modelos y se parará su app si tiene una. No volverá a arrancar en el próximo inicio."
-msgstr "Its models will be unloaded and its app stopped, if it has one. It won't start again on next boot."
-
-msgid "Detener perfil"
-msgstr "Stop profile"
-
-msgid "¿Apagar %s?"
-msgstr "Shut down %s?"
-
-msgid "Se quitará del perfil Quick y liberará su memoria."
-msgstr "It will be removed from the Quick profile and its memory freed."
-
-msgid "Apagar modelo"
-msgstr "Stop model"
-
 msgid "Huella guardada:\n%s\n\nHuella nueva:\n%s\n\nPara comprobarla, ejecuta en el propio Spark (pantalla o consola):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
 msgstr "Saved fingerprint:\n%s\n\nNew fingerprint:\n%s\n\nTo check it, run this on the Spark itself (screen or console):\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
 
@@ -195,6 +150,9 @@ msgstr "Password for %s on %s:"
 msgid "Autorizar"
 msgstr "Authorize"
 
+msgid "¿Apagar %s?"
+msgstr "Shut down %s?"
+
 msgid "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?"
 msgstr "The device's models and services will be stopped. The app will then check that the shutdown has completed. Are you sure you want to continue?"
 
@@ -206,27 +164,6 @@ msgstr "The device's models and services will be stopped and it will restart. If
 
 msgid "Reiniciar equipo"
 msgstr "Restart device"
-
-msgid "No hay perfiles cargados."
-msgstr "No profiles are loaded."
-
-msgid "Los %d perfil(es) cargados seguirán funcionando."
-msgstr "The %d loaded profile(s) will keep running."
-
-msgid "Este perfil será el predeterminado para el próximo arranque. "
-msgstr "This profile will be the default on next boot. "
-
-msgid "%s\n\nMemoria adicional: %s\nMemoria total prevista: %s de %s\nReserva del sistema: %s\nModelos compartidos: %d\n\n%sLa aplicación mostrará y supervisará la descarga y la carga, que pueden tardar más de 15 minutos. ¿Está seguro de que desea continuar?"
-msgstr "%s\n\nAdditional memory: %s\nExpected total memory: %s of %s\nSystem reserve: %s\nShared models: %d\n\n%sThe app will show and monitor the download and loading, which may take more than 15 minutes. Are you sure you want to continue?"
-
-msgid "¿Arrancar %s?"
-msgstr "Start %s?"
-
-msgid "Arrancar perfil"
-msgstr "Start profile"
-
-msgid "No se puede arrancar el perfil"
-msgstr "Can't start the profile"
 
 msgid "AxForge cambió la clave SSH de esta instancia. Reinicia MyDGXTray para fijar la clave de la sesión actual y vuelve a desplegar."
 msgstr "AxForge changed the SSH key for this instance. Restart MyDGXTray to pin the current session’s key, then deploy again."
@@ -585,8 +522,8 @@ msgstr "The CA certificate must be a PEM certificate."
 msgid "Ese archivo es una clave privada SSH, no un certificado. Elígelo en SSH › Clave privada y deja vacío el certificado CA."
 msgstr "That file is an SSH private key, not a certificate. Choose it under SSH › Private key and leave the CA certificate empty."
 
-msgid "límite de 2 perfiles o Quick"
-msgstr "limit of 2 profiles or Quick"
+msgid "límite de %d perfiles o Quick"
+msgstr "limit of %d profiles or Quick models"
 
 msgid "alias y puerto en uso"
 msgstr "alias and port in use"
@@ -606,8 +543,8 @@ msgstr "needs %s + %s reserve"
 msgid "no disponible"
 msgstr "unavailable"
 
-msgid "Ya hay dos perfiles o modelos Quick cargados."
-msgstr "Two profiles or Quick models are already loaded."
+msgid "Ya hay %d perfiles o modelos Quick cargados; detén uno antes."
+msgstr "%d profiles or Quick models are already loaded; stop one first."
 
 msgid "Alias incompatibles: %s; puertos ocupados: %s."
 msgstr "Incompatible aliases: %s; ports in use: %s."
@@ -1046,6 +983,57 @@ msgstr "%s is running out of memory; stop a model or cancel the ComfyUI job."
 
 msgid "%s responde por SSH, pero la API de MyDGX no contesta a tiempo."
 msgstr "%s answers over SSH, but the MyDGX API is not replying in time."
+
+msgid "Todos"
+msgstr "All"
+
+msgid "Chat"
+msgstr "Chat"
+
+msgid "Visión"
+msgstr "Vision"
+
+msgid "Imagen"
+msgstr "Image"
+
+msgid "Voz"
+msgstr "Voice"
+
+msgid "Búsqueda y privacidad"
+msgstr "Search and privacy"
+
+msgid "No disponible ahora"
+msgstr "Not available right now"
+
+msgid "Otro perfil en marcha usa su mismo puerto (%s). Detén ese perfil primero."
+msgstr "Another running profile uses the same port (%s). Stop that profile first."
+
+msgid "Otro perfil en marcha ya publica un modelo con el mismo nombre. Detén ese perfil primero."
+msgstr "Another running profile already publishes a model with the same name. Stop that profile first."
+
+msgid "Es demasiado grande para la memoria de este equipo."
+msgstr "It's too large for this machine's memory."
+
+msgid "No cabe con lo que está en marcha: faltan ≈ %s. Detén algún perfil o pulsa «Parar todos los modelos»."
+msgstr "It doesn't fit with what's running: ≈ %s short. Stop a profile or press “Stop all models”."
+
+msgid "Otros modelos"
+msgstr "Other models"
+
+msgid "Imagen y vídeo (ComfyUI)"
+msgstr "Image and video (ComfyUI)"
+
+msgid "Servicios de MyDGX"
+msgstr "MyDGX services"
+
+msgid "Sistema"
+msgstr "System"
+
+msgid "Caché (se libera sola)"
+msgstr "Cache (frees itself)"
+
+msgid "Libre"
+msgstr "Free"
 
 msgid "No se pudo contactar con el Spark por SSH. Comprueba que está encendido, que el puerto es correcto y que la dirección (local o remota) es alcanzable desde este equipo."
 msgstr "Couldn’t reach the Spark over SSH. Check that it’s on, that the port is correct, and that the address (local or remote) is reachable from this computer."
@@ -1563,6 +1551,243 @@ msgstr "About"
 msgid "Versión %s · extensión de GNOME Shell"
 msgstr "Version %s · GNOME Shell extension"
 
+msgid "Memoria aproximada que usa este perfil."
+msgstr "Approximate memory this profile uses."
+
+msgid "Perfiles y memoria"
+msgstr "Profiles and memory"
+
+msgid "Actualizar"
+msgstr "Refresh"
+
+msgid "Dashboard"
+msgstr "Dashboard"
+
+msgid "Ocultar"
+msgstr "Hide"
+
+msgid "En marcha"
+msgstr "Running"
+
+msgid "Perfiles y modelos rápidos que pueden estar cargados a la vez."
+msgstr "Profiles and quick models that can be loaded at the same time."
+
+msgid "Sin conexión con el equipo"
+msgstr "No connection to the machine"
+
+msgid "Cuando MyDGX vuelva a responder verás aquí los perfiles y la memoria."
+msgstr "When MyDGX responds again you'll see profiles and memory here."
+
+msgid "Reintentar"
+msgstr "Retry"
+
+msgid "Puedes cerrar esta ventana: el arranque sigue y te avisaremos al terminar."
+msgstr "You can close this window: the start continues and you'll be notified when it's done."
+
+msgid "Memoria"
+msgstr "Memory"
+
+msgid "«Disponible» incluye la caché: el sistema la devuelve sola cuando un modelo necesita sitio."
+msgstr "“Available” includes the cache: the system gives it back on its own when a model needs room."
+
+msgid "Parar todos los modelos…"
+msgstr "Stop all models…"
+
+msgid "Libera memoria sin tocar el modelo del chat ni el perfil Default."
+msgstr "Frees memory without touching the chat model or the Default profile."
+
+msgid "Vaciar imagen y vídeo…"
+msgstr "Empty image and video…"
+
+msgid "Descarga de la memoria los modelos de imagen y vídeo hasta la próxima generación."
+msgstr "Unloads the image and video models from memory until the next generation."
+
+msgid "Disponibles"
+msgstr "Available"
+
+msgid "Buscar por nombre o modelo"
+msgstr "Search by name or model"
+
+msgid "Imagen y vídeo"
+msgstr "Image and video"
+
+msgid "Modelos que el chat (Open WebUI) usa para crear imágenes y vídeos. Se cargan en memoria al generar y puedes vaciarlos cuando necesites sitio."
+msgstr "Models the chat (Open WebUI) uses to create images and videos. They load into memory when generating, and you can empty them when you need room."
+
+msgid "Cambiar la selección vacía la memoria de imagen y vídeo; el modelo nuevo se carga solo."
+msgstr "Changing the selection empties image and video memory; the new model loads on its own."
+
+msgid "No hay ningún equipo configurado."
+msgstr "No machine is configured."
+
+msgid "Arrancando %s"
+msgstr "Starting %s"
+
+msgid "Preparando perfil…"
+msgstr "Preparing profile…"
+
+msgid "%s disponibles"
+msgstr "%s available"
+
+msgid "de %s"
+msgstr "of %s"
+
+msgid "%d%% en uso"
+msgstr "%d%% in use"
+
+msgid "%d de %d huecos"
+msgstr "%d of %d slots"
+
+msgid "No hay ningún perfil en marcha. Arranca uno de la lista «Disponibles»."
+msgstr "No profile is running. Start one from the “Available” list."
+
+msgid "Funcionando"
+msgstr "Running"
+
+msgid "Arranca con el equipo"
+msgstr "Starts with the machine"
+
+msgid "Del sistema"
+msgstr "System"
+
+msgid "Detener"
+msgstr "Stop"
+
+msgid "Modelo rápido, encendido desde la página Modelos"
+msgstr "Quick model, turned on from the Models page"
+
+msgid "Apagar"
+msgstr "Turn off"
+
+msgid "Todos tus perfiles están en marcha."
+msgstr "All your profiles are running."
+
+msgid "Ningún perfil coincide con la búsqueda."
+msgstr "No profile matches the search."
+
+msgid "Se descargará al arrancar (puede tardar)"
+msgstr "Will download when started (may take a while)"
+
+msgid "Listo para arrancar"
+msgstr "Ready to start"
+
+msgid "Ya hay %d de %d en marcha: detén uno primero"
+msgstr "%d of %d already running: stop one first"
+
+msgid "Falta memoria: cabe si detienes %s (≈ %s)"
+msgstr "Not enough memory: it fits if you stop %s (≈ %s)"
+
+msgid "Arrancar"
+msgstr "Start"
+
+msgid "Hacer sitio y arrancar…"
+msgstr "Make room and start…"
+
+msgid "No disponible"
+msgstr "Not available"
+
+msgid "Cargando…"
+msgstr "Loading…"
+
+msgid "ComfyUI no está instalado. Puedes instalarlo desde el Dashboard."
+msgstr "ComfyUI isn't installed. You can install it from the Dashboard."
+
+msgid "Todavía no hay modelos descargados. Descárgalos desde el Dashboard."
+msgstr "No models downloaded yet. Download them from the Dashboard."
+
+msgid "En memoria"
+msgstr "In memory"
+
+msgid "Debe quedar al menos un modelo en el chat."
+msgstr "At least one model must stay in chat."
+
+msgid "Muestra u oculta este modelo en el selector de Open WebUI."
+msgstr "Shows or hides this model in the Open WebUI model picker."
+
+msgid "Mostrar solo los que están en el chat"
+msgstr "Show only the ones in chat"
+
+msgid "Mostrar los %d modelos descargados"
+msgstr "Show all %d downloaded models"
+
+msgid "%d modelo(s) más para descargar en el Dashboard"
+msgstr "%d more model(s) to download in the Dashboard"
+
+msgid "Usará unos %s más de memoria. Lo que ya está en marcha seguirá funcionando."
+msgstr "It will use about %s more memory. What's already running keeps working."
+
+msgid "Lo que ya está en marcha seguirá funcionando."
+msgstr "What's already running keeps working."
+
+msgid "Antes hay que descargar sus modelos; puede tardar bastante según tu conexión."
+msgstr "Its models need to be downloaded first; this can take a while depending on your connection."
+
+msgid "También arrancará solo la próxima vez que se encienda el equipo."
+msgstr "It will also start on its own the next time the machine is turned on."
+
+msgid "¿Arrancar %s?"
+msgstr "Start %s?"
+
+msgid "¿Detener %s para arrancar %s?"
+msgstr "Stop %s to start %s?"
+
+msgid "%s dejará de estar disponible y se liberarán unos %s. Después arrancará %s."
+msgstr "%s will no longer be available and about %s will be freed. Then %s will start."
+
+msgid "Detener y arrancar"
+msgstr "Stop and start"
+
+msgid "Haciendo sitio: deteniendo %s…"
+msgstr "Making room: stopping %s…"
+
+msgid "No se puede liberar %s desde aquí."
+msgstr "%s can't be released from here."
+
+msgid "La carga del perfil superó el tiempo de espera."
+msgstr "Loading the profile timed out."
+
+msgid "¿Detener %s?"
+msgstr "Stop %s?"
+
+msgid "Dejará de estar disponible en el chat y liberará su memoria. Podrás volver a arrancarlo cuando quieras."
+msgstr "It will no longer be available in chat and its memory will be freed. You can start it again whenever you like."
+
+msgid "Se quitará del perfil Quick y liberará su memoria."
+msgstr "It will be removed from the Quick profile and its memory freed."
+
+msgid "¿Parar todos los modelos?"
+msgstr "Stop all models?"
+
+msgid "Se detendrán los perfiles y modelos en marcha para liberar memoria. El modelo del chat y el perfil Default se mantienen, y los servicios (Open WebUI, ComfyUI…) siguen funcionando."
+msgstr "Running profiles and models will be stopped to free memory. The chat model and the Default profile stay, and the services (Open WebUI, ComfyUI…) keep working."
+
+msgid "Parar modelos"
+msgstr "Stop models"
+
+msgid "Memoria liberada: %d modelo(s) parados"
+msgstr "Memory freed: %d model(s) stopped"
+
+msgid "No había modelos que parar"
+msgstr "There were no models to stop"
+
+msgid "¿Vaciar la memoria de imagen y vídeo?"
+msgstr "Empty image and video memory?"
+
+msgid "ComfyUI sacará sus modelos de la memoria. La próxima imagen o vídeo tardará un poco más en empezar."
+msgstr "ComfyUI will unload its models from memory. The next image or video will take a little longer to start."
+
+msgid "Vaciar"
+msgstr "Empty"
+
+msgid "Memoria de imagen y vídeo liberada"
+msgstr "Image and video memory freed"
+
+msgid "%s disponible en el chat"
+msgstr "%s available in chat"
+
+msgid "%s retirado del chat"
+msgstr "%s removed from chat"
+
 msgid "Asistente de instalación Spark"
 msgstr "Spark Setup Assistant"
 
@@ -1784,9 +2009,6 @@ msgstr "The API key protects the dashboard API; leave it empty to generate a str
 
 msgid "Instalación completada"
 msgstr "Installation completed"
-
-msgid "Reintentar"
-msgstr "Retry"
 
 msgid "MyDGX está listo en %s"
 msgstr "MyDGX is ready on %s"

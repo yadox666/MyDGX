@@ -1,5 +1,6 @@
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
+import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import St from 'gi://St';
 
@@ -15,10 +16,10 @@ import * as Dialogs from './lib/dialogs.js';
 import * as Doctor from './lib/doctor.js';
 import * as Jobs from './lib/jobs.js';
 import * as Updater from './lib/updater.js';
-import {_, fmt, formatBytes, formatGB, setGettext, setLanguage} from './lib/i18n.js';
+import {findProgram, spawnDetached} from './lib/process.js';
+import {_, fmt, formatBytes, setGettext, setLanguage} from './lib/i18n.js';
 import {
-    CODING_AGENTS, TrayModel, isProfileReadOnly, profileAvailabilitySuffix, profilePlanFailure,
-    profileSize, quickModelLabel,
+    CODING_AGENTS, TrayModel,
 } from './lib/model.js';
 
 const SHELL_MAJOR = Number.parseInt(ShellConfig.PACKAGE_VERSION, 10);
@@ -388,57 +389,19 @@ class MyDGXIndicator extends PanelMenu.Button {
     }
 
     _buildProfiles() {
-        const model = this._model;
-        this._info(this.menu, `${fmt(_('Perfiles cargados: %d/2'), model.runningUserProfileCount)} · ${fmt(_('%d modelo(s)'), model.runtime?.running_models ?? 0)}`);
+        const pending = this._model.pendingProfileName;
+        this._action(this.menu, pending ? fmt(_('Perfiles y memoria… · arrancando %s'), pending) : _('Perfiles y memoria…'),
+            'view-grid-symbolic', () => this._openProfilesWindow(), this._model.canUseAPI);
+    }
 
-        for (const profile of model.runningProfiles.filter(p => p.id === 'mydgx-quick')) {
-            for (const quick of profile.models ?? []) {
-                const label = quickModelLabel(quick);
-                this._info(this.menu, fmt(_('%s · encendido desde Modelos'), label));
-                this._action(this.menu, fmt(_('Apagar %s'), label), 'system-shutdown-symbolic',
-                    () => this._confirmStopQuickModel(quick), model.canManageProfiles);
-            }
-        }
-
-        for (const profile of model.runningProfiles.filter(p => p.id !== 'mydgx-quick')) {
-            const isDefault = profile.active === 1 ? ` · ${_('predeterminado')}` : '';
-            this._info(this.menu, `${profile.name}${isDefault} · ${profileSize(profile)}`, 'mydgx-strong');
-            if (isProfileReadOnly(profile) && profile.model_labels?.length)
-                this._info(this.menu, `   ${profile.model_labels.join(' · ')}`, 'mydgx-dim');
-            this._action(this.menu, fmt(_('Detener %s'), profile.name), 'media-playback-stop-symbolic',
-                () => this._confirmStopProfile(profile), model.canManageProfiles);
-        }
-
-        if (model.pendingProfileName) {
-            this._info(this.menu, `${model.pendingProfileName} · ${model.machineActivity ?? _('Preparando perfil…')}`, 'mydgx-busy');
-        } else if (model.machineActivity && model.machineActivityIsError) {
-            this._info(this.menu, model.machineActivity, 'mydgx-error');
-        } else if (model.runningProfiles.length === 0) {
-            this._info(this.menu, model.machineActivity ?? _('Ningún perfil cargado'), 'mydgx-dim');
-        }
-
-        const startable = model.profiles.filter(p => p.id !== 'mydgx-quick');
-        const start = this._submenu(_('Arrancar otro perfil'), 'view-list-symbolic',
-            startable.length > 0 && model.canManageProfiles);
-        for (const profile of startable) {
-            const running = model.isProfileRunning(profile);
-            const suffix = profileAvailabilitySuffix(profile);
-            let text;
-            let icon;
-            if (running) {
-                text = fmt(_('%s · cargado · %s'), profile.name, profileSize(profile)) + suffix;
-                icon = profile.active === 1 ? 'emblem-ok-symbolic' : 'media-record-symbolic';
-            } else if (profile.active === 1) {
-                text = fmt(_('%s · predeterminado · %s'), profile.name, profileSize(profile)) + suffix;
-                icon = 'object-select-symbolic';
-            } else {
-                text = `${profile.name} · ${profileSize(profile)}${suffix}`;
-                icon = 'media-playback-start-symbolic';
-            }
-            const sensitive = model.canManageProfiles && !running &&
-                !(!isProfileReadOnly(profile) && model.runningUserProfileCount >= 2) &&
-                profile.runtime_plan?.fits !== false;
-            this._action(start.menu, text, icon, () => this._preflightAndConfirmProfile(profile), sensitive);
+    /** profiles.js is a separate GTK process: GNOME Shell can't host regular windows. */
+    _openProfilesWindow() {
+        const gjs = findProgram('gjs', '/usr/bin/gjs');
+        try {
+            spawnDetached([gjs, '-m', GLib.build_filenamev([this._extension.path, 'profiles.js'])]);
+        } catch (error) {
+            this._model.lastError = error.message;
+            this._sync();
         }
     }
 
@@ -481,25 +444,6 @@ class MyDGXIndicator extends PanelMenu.Button {
         const choice = await Dialogs.pickCodingSession({agent, skills});
         if (choice)
             await this._model.openCodingAgent(agent, choice);
-    }
-
-    async _confirmStopProfile(profile) {
-        if (await Dialogs.confirm({
-            title: fmt(_('¿Detener %s?'), profile.name),
-            body: _('Se descargarán sus modelos y se parará su app si tiene una. No volverá a arrancar en el próximo inicio.'),
-            confirmLabel: _('Detener perfil'),
-        }))
-            await this._model.stopProfile(profile);
-    }
-
-    async _confirmStopQuickModel(quick) {
-        const label = quickModelLabel(quick);
-        if (await Dialogs.confirm({
-            title: fmt(_('¿Apagar %s?'), label),
-            body: _('Se quitará del perfil Quick y liberará su memoria.'),
-            confirmLabel: _('Apagar modelo'),
-        }))
-            await this._model.stopQuickModel(quick);
     }
 
     async _resolveIssue(issue) {
@@ -556,42 +500,6 @@ class MyDGXIndicator extends PanelMenu.Button {
             await this._model.reboot();
     }
 
-    async _preflightAndConfirmProfile(profile) {
-        const model = this._model;
-        let plan;
-        try {
-            plan = await model.profileRuntimePlan(profile);
-        } catch (error) {
-            await this._showProfileError(error.message);
-            return;
-        }
-        if (!plan.fits) {
-            await this._showProfileError(profilePlanFailure(plan));
-            return;
-        }
-        const current = model.runningProfiles.length;
-        const currentMessage = current === 0
-            ? _('No hay perfiles cargados.')
-            : fmt(_('Los %d perfil(es) cargados seguirán funcionando.'), current);
-        const defaultMessage = isProfileReadOnly(profile)
-            ? ''
-            : _('Este perfil será el predeterminado para el próximo arranque. ');
-        const body = fmt(_('%s\n\nMemoria adicional: %s\nMemoria total prevista: %s de %s\nReserva del sistema: %s\nModelos compartidos: %d\n\n%sLa aplicación mostrará y supervisará la descarga y la carga, que pueden tardar más de 15 minutos. ¿Está seguro de que desea continuar?'),
-            currentMessage, formatGB(plan.incremental_mb), formatGB(plan.required_mb), formatGB(plan.capacity_mb),
-            formatGB(plan.reserve_mb), plan.shared_models ?? 0, defaultMessage);
-        if (await Dialogs.confirm({
-            title: fmt(_('¿Arrancar %s?'), profile.name),
-            body,
-            confirmLabel: _('Arrancar perfil'),
-        }))
-            await model.activateAndStart(profile);
-    }
-
-    async _showProfileError(message) {
-        this._model.lastError = message;
-        this._sync();
-        await Dialogs.alert({title: _('No se puede arrancar el perfil'), body: message});
-    }
 });
 
 export default class MyDGXExtension extends Extension {

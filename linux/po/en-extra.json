@@ -189,5 +189,19 @@
   "El paquete descargado no es un proyecto MyDGX válido.": "The downloaded package is not a valid MyDGX project.",
   "No se pudo preparar ~/.MyDGX/source.": "Couldn’t prepare ~/.MyDGX/source.",
   "Actualizar MyDGX en el Spark": "Update MyDGX on the Spark",
-  "Descarga la última release de GitHub, verifica SHA-256 y despliega sin Terminal": "Downloads the latest GitHub release, verifies SHA-256 and deploys without Terminal"
+  "Descarga la última release de GitHub, verifica SHA-256 y despliega sin Terminal": "Downloads the latest GitHub release, verifies SHA-256 and deploys without Terminal",
+  "Actualización del tray: %s…": "Tray update: %s…",
+  "Consultando GitHub…": "Checking GitHub…",
+  "No hay una release tray-v* verificable en GitHub.": "No verifiable tray-v* release on GitHub.",
+  "MyDGX ya está en %s.": "MyDGX is already on %s.",
+  "Descargando y verificando MyDGX %s…": "Downloading and verifying MyDGX %s…",
+  "No hay ningún equipo configurado.": "No machine is configured.",
+  "La carga del perfil superó el tiempo de espera.": "Loading the profile timed out.",
+  "límite de %d perfiles o Quick": "limit of %d profiles or Quick models",
+  "alias y puerto en uso": "alias and port in use",
+  "alias en uso": "alias in use",
+  "puerto %s ocupado": "port %s in use",
+  "total %s > %s": "total %s > %s",
+  "necesita %s + %s reserva": "needs %s + %s reserve",
+  "no disponible": "unavailable"
 }

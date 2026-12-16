@@ -167,91 +167,16 @@ struct MenuContentView: View {
 
         Divider()
 
-        Text(
-            String(localized: "Perfiles cargados: \(model.runningUserProfileCount)/2")
-                + " · "
-                + String(localized: "\(model.runtime?.runningModels ?? 0) modelo(s)")
-        )
-
-        ForEach(model.runningProfiles.filter { $0.id == "mydgx-quick" }) { profile in
-            ForEach(profile.models ?? []) { quickModel in
-                Text("\(quickModel.label) · encendido desde Modelos")
-                Button {
-                    confirmStopQuickModel(quickModel)
-                } label: {
-                    Label("Apagar \(quickModel.label)", systemImage: "power")
-                }
-                .disabled(!model.canManageProfiles)
-            }
-        }
-
-        ForEach(model.runningProfiles.filter { $0.id != "mydgx-quick" }) { profile in
-            Text(
-                "\(profile.name)"
-                    + (profile.active == 1 ? " · " + String(localized: "predeterminado") : "")
-                    + " · \(profileSize(profile))"
-            )
-            if profile.isReadOnly, let labels = profile.modelLabels, !labels.isEmpty {
-                Text("   " + labels.joined(separator: " · "))
-                    .font(.caption)
-            }
-            Button {
-                confirmStopProfile(profile)
-            } label: {
-                Label("Detener \(profile.name)", systemImage: "stop.circle")
-            }
-            .disabled(!model.canManageProfiles)
-        }
-
-        if let pending = model.pendingProfileName {
-            Text(
-                "\(pending) · "
-                    + (model.machineActivity ?? String(localized: "Preparando perfil…"))
-            )
-        } else if let activity = model.machineActivity,
-                  model.machineActivityIsError {
-            Text(activity)
-        } else if model.runningProfiles.isEmpty {
-            Text(model.machineActivity ?? String(localized: "Ningún perfil cargado"))
-        }
-
-        Menu {
-            ForEach(model.profiles.filter { $0.id != "mydgx-quick" }) { profile in
-                Button {
-                    Task { await preflightAndConfirmProfile(profile) }
-                } label: {
-                    if model.isProfileRunning(profile) {
-                        Label(
-                            String(localized: "\(profile.name) · cargado · \(profileSize(profile))")
-                                + profileAvailabilitySuffix(profile),
-                            systemImage: profile.active == 1
-                                ? "checkmark.circle.fill"
-                                : "circle.fill"
-                        )
-                    } else if profile.active == 1 {
-                        Label(
-                            String(localized: "\(profile.name) · predeterminado · \(profileSize(profile))")
-                                + profileAvailabilitySuffix(profile),
-                            systemImage: "checkmark"
-                        )
-                    } else {
-                        Text(
-                            "\(profile.name) · \(profileSize(profile))"
-                                + profileAvailabilitySuffix(profile)
-                        )
-                    }
-                }
-                .disabled(
-                    !model.canManageProfiles
-                        || model.isProfileRunning(profile)
-                        || (!profile.isReadOnly && model.runningUserProfileCount >= 2)
-                        || profile.runtimePlan?.fits == false
-                )
-            }
+        Button {
+            model.openProfilesManager()
         } label: {
-            Label("Arrancar otro perfil", systemImage: "slider.horizontal.3")
+            if let pending = model.pendingProfileName {
+                Label(String(localized: "Perfiles y memoria… · arrancando \(pending)"), systemImage: "rectangle.stack")
+            } else {
+                Label("Perfiles y memoria…", systemImage: "rectangle.stack")
+            }
         }
-        .disabled(model.profiles.isEmpty || !model.canManageProfiles)
+        .disabled(!model.canUseAPI)
 
         Divider()
 
@@ -379,32 +304,6 @@ struct MenuContentView: View {
         model.updateSpark(id: profile.id)
     }
 
-    // The menu is rebuilt on every poll, so an item can move under the pointer while profiles reload.
-    private func confirmStopProfile(_ profile: InferenceProfile) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = String(localized: "¿Detener \(profile.name)?")
-        alert.informativeText = String(localized: """
-        Se descargarán sus modelos y se parará su app si tiene una. \
-        No volverá a arrancar en el próximo inicio.
-        """)
-        alert.addButton(withTitle: String(localized: "Detener perfil"))
-        alert.addButton(withTitle: String(localized: "Cancelar"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        Task { await model.stopProfile(profile) }
-    }
-
-    private func confirmStopQuickModel(_ quickModel: ProfileModelSummary) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = String(localized: "¿Apagar \(quickModel.label)?")
-        alert.informativeText = String(localized: "Se quitará del perfil Quick y liberará su memoria.")
-        alert.addButton(withTitle: String(localized: "Apagar modelo"))
-        alert.addButton(withTitle: String(localized: "Cancelar"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        Task { await model.stopQuickModel(quickModel) }
-    }
-
     private func confirmShutdown() {
         let alert = NSAlert()
         alert.alertStyle = .critical
@@ -441,90 +340,6 @@ struct MenuContentView: View {
                 model.requestRefresh()
             }
         }
-    }
-
-    private func preflightAndConfirmProfile(_ profile: InferenceProfile) async {
-        let plan: ProfileRuntimePlan
-        do {
-            plan = try await model.profileRuntimePlan(profile)
-        } catch {
-            showProfileError(error.localizedDescription)
-            return
-        }
-        guard plan.fits else {
-            showProfileError(model.profilePlanFailure(plan))
-            return
-        }
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = String(localized: "¿Arrancar \(profile.name)?")
-        let current = model.runningProfiles.count
-        let currentMessage = current == 0
-            ? String(localized: "No hay perfiles cargados.")
-            : String(localized: "Los \(current) perfil(es) cargados seguirán funcionando.")
-        let defaultMessage = profile.isReadOnly
-            ? ""
-            : String(localized: "Este perfil será el predeterminado para el próximo arranque. ")
-        alert.informativeText = String(localized: """
-        \(currentMessage)
-
-        Memoria adicional: \(formatGB(plan.incrementalMB))
-        Memoria total prevista: \(formatGB(plan.requiredMB)) de \(formatGB(plan.capacityMB))
-        Reserva del sistema: \(formatGB(plan.reserveMB))
-        Modelos compartidos: \(plan.sharedModels)
-
-        \(defaultMessage)La aplicación \
-        mostrará y supervisará la descarga y la carga, que pueden tardar más de 15 minutos. \
-        ¿Está seguro de que desea continuar?
-        """)
-        alert.addButton(withTitle: String(localized: "Arrancar perfil"))
-        alert.addButton(withTitle: String(localized: "Cancelar"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        await model.activateAndStart(profile)
-    }
-
-    private func showProfileError(_ message: String) {
-        model.lastError = message
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = String(localized: "No se puede arrancar el perfil")
-        alert.informativeText = message
-        alert.addButton(withTitle: String(localized: "Aceptar"))
-        alert.runModal()
-    }
-
-    private func formatGB(_ megabytes: Int) -> String {
-        String(format: "%.1f GB", Double(megabytes) / 1024)
-    }
-
-    private func profileSize(_ profile: InferenceProfile) -> String {
-        guard let megabytes = profile.memoryPlan?.requiredMB else { return "—" }
-        return formatGB(megabytes)
-    }
-
-    private func profileAvailabilitySuffix(_ profile: InferenceProfile) -> String {
-        guard let plan = profile.runtimePlan, !plan.fits else { return "" }
-        if plan.exceedsLLMLimit {
-            return " · " + String(localized: "límite de 2 perfiles o Quick")
-        }
-        if !plan.aliasConflicts.isEmpty, !plan.portConflicts.isEmpty {
-            return " · " + String(localized: "alias y puerto en uso")
-        }
-        if !plan.aliasConflicts.isEmpty {
-            return " · " + String(localized: "alias en uso")
-        }
-        if let port = plan.portConflicts.first {
-            return " · " + String(localized: "puerto \(String(port)) ocupado")
-        }
-        if plan.requiredMB > plan.capacityMB {
-            return " · " + String(localized: "total \(formatGB(plan.requiredMB)) > \(formatGB(plan.capacityMB))")
-        }
-        if plan.incrementalMB + plan.reserveMB > plan.availableMB {
-            return " · "
-                + String(localized: "necesita \(formatGB(plan.incrementalMB)) + \(formatGB(plan.reserveMB)) reserva")
-        }
-        return " · " + String(localized: "no disponible")
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

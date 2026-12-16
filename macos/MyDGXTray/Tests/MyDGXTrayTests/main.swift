@@ -85,5 +85,53 @@ expect(SparkSetupWizard.isValidAPIKey(String(repeating: "aZ0_-", count: 8)), "AP
 expect(!SparkSetupWizard.isValidAPIKey(String(repeating: "a", count: 31)), "API key needs 32 characters")
 expect(!SparkSetupWizard.isValidAPIKey(String(repeating: "ñ", count: 40)), "API key rejects non-ASCII letters")
 
+func decodeProfile(_ json: String) -> InferenceProfile {
+    try! JSONDecoder().decode(InferenceProfile.self, from: Data(json.utf8))
+}
+
+let plan = #""runtime_plan":{"profile_ids":[],"unique_models":1,"shared_models":0,"required_mb":1,"incremental_mb":20000,"reserve_mb":4000,"available_mb":10000,"capacity_mb":110000,"alias_conflicts":[],"port_conflicts":[],"llm_slots":%d,"max_llm_slots":4,"fits":%@%@}"#
+func profileJSON(models: String, slots: Int = 2, fits: Bool = true, hint: String = "", downloaded: Bool = true) -> String {
+    let runtime = String(format: plan, slots, fits ? "true" : "false", hint.isEmpty ? "" : ",\"unload_hint\":\(hint)")
+    return #"{"id":"p","name":"P","engine":"llama.cpp","active":0,"model_ref":"","downloaded":\#(downloaded),"models":\#(models),\#(runtime)}"#
+}
+let chatAndImage = decodeProfile(profileJSON(models: #"[{"name":"a","task":"chat"},{"name":"b","task":"image-generation"}]"#))
+expect(ProfileCategory.primary(of: chatAndImage) == .image, "image generation wins the icon over chat")
+expect(ProfileCategory.chat.matches(chatAndImage) && ProfileCategory.image.matches(chatAndImage), "profile listed under every task it serves")
+let disabledVideo = decodeProfile(profileJSON(models: #"[{"name":"a","task":"asr"},{"name":"v","task":"video-generation","enabled":false}]"#))
+expect(ProfileCategory.primary(of: disabledVideo) == .voice && !ProfileCategory.video.matches(disabledVideo), "disabled models don't categorise")
+expect(ProfileAvailability.of(decodeProfile(profileJSON(models: "[]", downloaded: false)), runtime: nil) == .ready(needsDownload: true), "not downloaded still startable")
+expect(ProfileAvailability.of(decodeProfile(profileJSON(models: "[]", slots: 5, fits: false)), runtime: nil) == .slotsFull(used: 4, limit: 4), "slot limit reported")
+let profileHint = #"{"kind":"profile","id":"x","name":"X","freed_mb":30000}"#
+if case .needsRoom(let hint, let oneClick) = ProfileAvailability.of(decodeProfile(profileJSON(models: "[]", fits: false, hint: profileHint)), runtime: nil) {
+    expect(hint.id == "x" && oneClick, "stopping a profile makes room in one click")
+} else {
+    expect(false, "stopping a profile makes room in one click")
+}
+let ollamaHint = #"{"kind":"runtime","id":"ollama","name":"Ollama","freed_mb":30000}"#
+expect(ProfileAvailability.of(decodeProfile(profileJSON(models: "[]", fits: false, hint: ollamaHint)), runtime: nil)
+    == .needsRoom(UnloadHint(kind: "runtime", id: "ollama", name: "Ollama", freedMB: 30000), oneClick: false), "only profiles and ComfyUI are freed from the window")
+expect(ProfileAvailability.of(decodeProfile(profileJSON(models: "[]", fits: false)), runtime: nil) == .blocked, "no hint means blocked")
+
+let gib: Int64 = 1_073_741_824
+let memory = MemoryBreakdown(
+    total: 100 * gib, free: 10 * gib, available: 30 * gib,
+    runtimes: (1...8).map { MemoryRuntime(kind: "llama-server", name: "m\($0)", bytes: Int64($0) * gib) }
+        + [MemoryRuntime(kind: "comfyui", name: "comfyui", bytes: 5 * gib),
+           MemoryRuntime(kind: "open-webui", name: "open-webui", bytes: gib),
+           MemoryRuntime(kind: "gateway", name: "gateway", bytes: gib - 1_048_576),
+           MemoryRuntime(kind: "ollama", name: "Ollama", bytes: 1_048_576)],
+    cacheBytes: 10 * gib, systemBytes: 4 * gib, driverBytes: gib
+)
+let segments = MemoryMap.segments(memory)
+expect(segments.filter { if case .model = $0.kind { return true } else { return false } }.count == MemoryMap.maxModelSegments, "small models folded into one slice")
+expect(segments.first?.label == "m8", "largest model first")
+expect(segments.first { $0.kind == .services }?.bytes == 2 * gib, "services grouped, idle engines included")
+expect(!segments.contains { $0.label == "Ollama" }, "an idle engine gets no model slice")
+let portBlocked = decodeProfile(profileJSON(models: "[]", fits: false).replacingOccurrences(of: #""port_conflicts":[]"#, with: #""port_conflicts":[18080]"#))
+expect(ProfileAvailability.blockedReason(portBlocked).contains("18080"), "port conflict explained with the port")
+expect(ProfileAvailability.ready(needsDownload: false).sortRank < ProfileAvailability.blocked.sortRank, "startable profiles listed first")
+expect(segments.first { $0.kind == .system }?.bytes == 5 * gib, "system includes the driver")
+expect(segments.reduce(Int64(0)) { $0 + $1.bytes } == memory.total, "slices add up to the total")
+
 print(failures == 0 ? "\nall passed" : "\n\(failures) failed")
 exit(failures == 0 ? 0 : 1)

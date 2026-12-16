@@ -82,6 +82,26 @@ final class MyDGXClient {
         )
     }
 
+    /// Frees inference memory; the chat model, the Default profile and the services keep running.
+    func stopAllModels() async throws -> StopAllModelsResponse {
+        try await request(path: "/api/models/stop-all", method: "POST", timeoutInterval: 120)
+    }
+
+    func releaseComfyUI() async throws {
+        let _: EmptyResponse = try await request(path: "/api/models/comfyui/release", method: "POST", timeoutInterval: 60)
+    }
+
+    func comfyUIModels(kind: ComfyUIKind) async throws -> ComfyUIModelsReport {
+        try await request(path: "/api/comfyui/\(kind.rawValue)-models", timeoutInterval: 30)
+    }
+
+    func setComfyUIModel(kind: ComfyUIKind, id: String, enabled: Bool) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["id": try safeChoiceID(id), "enabled": enabled])
+        let _: EmptyResponse = try await request(
+            path: "/api/comfyui/\(kind.rawValue)-model", method: "PUT", body: body, timeoutInterval: 60
+        )
+    }
+
     func stopQuickModel(_ model: ProfileModelSummary) async throws {
         let body = try JSONSerialization.data(withJSONObject: [
             "source": model.quickSource,
@@ -130,6 +150,21 @@ final class MyDGXClient {
         }
         return value
     }
+
+    private func safeChoiceID(_ value: String) throws -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        guard !value.isEmpty, value.count <= 80, value.unicodeScalars.allSatisfy(allowed.contains) else {
+            throw ClientError.invalidIdentifier
+        }
+        return value
+    }
+}
+
+enum ComfyUIKind: String, CaseIterable, Identifiable {
+    case image
+    case video
+
+    var id: String { rawValue }
 }
 
 struct CodingSkillCatalog: Decodable {

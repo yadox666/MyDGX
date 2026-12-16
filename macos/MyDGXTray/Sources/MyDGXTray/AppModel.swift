@@ -155,6 +155,7 @@ final class AppModel: ObservableObject {
     private var setupWindowController: NSWindowController?
     private var setupWindowDelegate: SetupWindowDelegate?
     private var sessionWindowController: NSWindowController?
+    private var profilesWindowController: NSWindowController?
     let launchedWithoutConfiguration = !FileManager.default.fileExists(
         atPath: ConfigurationStore.fileURL.path
     )
@@ -328,6 +329,15 @@ final class AppModel: ObservableObject {
 
     var runningUserProfileCount: Int {
         userProfileCount(runningProfiles.map(\.id))
+    }
+
+    /// Profiles and Quick models that may run at once (backends without slots allowed two).
+    var llmSlotLimit: Int {
+        runtime?.maxLLMSlots ?? 2
+    }
+
+    var llmSlotsUsed: Int {
+        runtime?.llmSlots ?? runningUserProfileCount
     }
 
     var benchmarkSuite: BenchmarkSuiteStatus? {
@@ -2133,14 +2143,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func profileRuntimePlan(_ profile: InferenceProfile) async throws -> ProfileRuntimePlan {
-        let client = try MyDGXClient(configuration: configuration)
-        return try await client.runtimePlan(profileID: profile.id)
-    }
-
     func profilePlanFailure(_ plan: ProfileRuntimePlan) -> String {
         if plan.exceedsLLMLimit {
-            return String(localized: "Ya hay dos perfiles o modelos Quick cargados.")
+            return String(localized: "Ya hay \(plan.maxLLMSlots ?? llmSlotLimit) perfiles o modelos Quick cargados; detén uno antes.")
         }
         if !plan.aliasConflicts.isEmpty, !plan.portConflicts.isEmpty {
             return String(localized: "Alias incompatibles: \(plan.aliasConflicts.joined(separator: ", ")); puertos ocupados: \(plan.portConflicts.map(String.init).joined(separator: ", ")).")
@@ -2191,6 +2196,107 @@ final class AppModel: ObservableObject {
                 body: String(localized: "\(profile.name) se detuvo en \(self.configuration.activeConnection.alias).")
             )
         }
+    }
+
+    /// Stops what the backend named in the hint (a profile or ComfyUI), then starts the profile.
+    func makeRoomAndStart(_ profile: InferenceProfile, freeing hint: UnloadHint) async {
+        guard !operationInProgress else { return }
+        operationInProgress = true
+        pendingProfileName = profile.name
+        machineActivity = String(localized: "Haciendo sitio: deteniendo \(hint.name)…")
+        do {
+            let client = try MyDGXClient(configuration: configuration)
+            if hint.kind == "profile" {
+                try await client.stopProfile(profileID: hint.id)
+            } else if hint.id == "comfyui" {
+                try await client.releaseComfyUI()
+            } else {
+                throw RemoteActionError.profilePreflightFailed(
+                    String(localized: "No se puede liberar \(hint.name) desde aquí.")
+                )
+            }
+            // The kernel reports the freed pages a moment after the process exits.
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        } catch {
+            operationInProgress = false
+            pendingProfileName = nil
+            machineActivity = String(localized: "Error al cargar \(profile.name)")
+            machineActivityIsError = true
+            lastError = error.localizedDescription
+            return
+        }
+        operationInProgress = false
+        await refresh()
+        await activateAndStart(profile)
+    }
+
+    func stopAllModels() async {
+        guard !operationInProgress else { return }
+        operationInProgress = true
+        defer { operationInProgress = false }
+        await perform {
+            let result = try await MyDGXClient(configuration: self.configuration).stopAllModels()
+            let stopped = result.stoppedProfiles.count + result.releasedOllama.count
+            self.machineActivity = stopped == 0
+                ? String(localized: "No había modelos que parar")
+                : String(localized: "Memoria liberada: \(stopped) modelo(s) parados")
+        }
+    }
+
+    func releaseComfyUI() async {
+        guard !operationInProgress else { return }
+        operationInProgress = true
+        defer { operationInProgress = false }
+        await perform {
+            try await MyDGXClient(configuration: self.configuration).releaseComfyUI()
+            self.machineActivity = String(localized: "Memoria de imagen y vídeo liberada")
+        }
+    }
+
+    func comfyUIReport(_ kind: ComfyUIKind) async -> ComfyUIModelsReport? {
+        guard canUseAPI else { return nil }
+        return try? await MyDGXClient(configuration: configuration).comfyUIModels(kind: kind)
+    }
+
+    func setComfyUIModel(_ kind: ComfyUIKind, choice: ComfyUIModelChoice, enabled: Bool) async {
+        guard !operationInProgress else { return }
+        operationInProgress = true
+        defer { operationInProgress = false }
+        await perform {
+            try await MyDGXClient(configuration: self.configuration).setComfyUIModel(
+                kind: kind, id: choice.id, enabled: enabled
+            )
+            self.machineActivity = enabled
+                ? String(localized: "\(choice.name) disponible en el chat")
+                : String(localized: "\(choice.name) retirado del chat")
+        }
+    }
+
+    func clearLastError() {
+        lastError = nil
+    }
+
+    func openProfilesManager() {
+        if let window = profilesWindowController?.window {
+            presentSettingsWindow(window)
+            return
+        }
+        let controller = NSHostingController(rootView: ProfilesManagerView(model: self))
+        let window = SettingsWindow(contentViewController: controller)
+        window.title = String(localized: "Perfiles y memoria")
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.hidesOnDeactivate = false
+        window.setContentSize(NSSize(width: 780, height: 720))
+        window.contentMinSize = NSSize(width: 640, height: 520)
+        if !window.setFrameUsingName("MyDGXProfilesManager") {
+            window.center()
+        }
+        window.setFrameAutosaveName("MyDGXProfilesManager")
+        profilesWindowController = NSWindowController(window: window)
+        presentSettingsWindow(window)
     }
 
     func shutdown() async {

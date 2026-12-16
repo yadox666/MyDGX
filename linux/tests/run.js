@@ -13,6 +13,7 @@ import * as Api from '../mydgx-tray@yadox666.github.io/lib/api.js';
 import * as LocalCopies from '../mydgx-tray@yadox666.github.io/lib/localcopies.js';
 import * as Model from '../mydgx-tray@yadox666.github.io/lib/model.js';
 import * as Proc from '../mydgx-tray@yadox666.github.io/lib/process.js';
+import * as Profiles from '../mydgx-tray@yadox666.github.io/lib/profiles.js';
 import * as Ssh from '../mydgx-tray@yadox666.github.io/lib/ssh.js';
 import * as I18n from '../mydgx-tray@yadox666.github.io/lib/i18n.js';
 import * as Jobs from '../mydgx-tray@yadox666.github.io/lib/jobs.js';
@@ -451,6 +452,39 @@ function testLanguage() {
     I18n.setLanguage('es');
 }
 
+function testProfilesLogic() {
+    const plan = (extra = {}) => ({profile_ids: [], required_mb: 1, incremental_mb: 20000, reserve_mb: 4000,
+        available_mb: 10000, capacity_mb: 110000, alias_conflicts: [], port_conflicts: [], llm_slots: 2,
+        max_llm_slots: 4, fits: false, ...extra});
+    const mixed = {models: [{task: 'chat'}, {task: 'image-generation'}]};
+    check('image wins the icon over chat', Profiles.primaryCategory(mixed) === 'image');
+    check('listed under every task', Profiles.matchesCategory(mixed, 'chat') && Profiles.matchesCategory(mixed, 'image'));
+    const voice = {models: [{task: 'asr'}, {task: 'video-generation', enabled: false}]};
+    check('disabled models do not categorise', Profiles.primaryCategory(voice) === 'voice' && !Profiles.matchesCategory(voice, 'video'));
+    check('not downloaded still startable', Profiles.availability({downloaded: false}, null).needsDownload === true);
+    const full = Profiles.availability({runtime_plan: plan({llm_slots: 5})}, {llm_slots: 4, max_llm_slots: 4});
+    check('slot limit reported', full.kind === 'slotsFull' && full.used === 4 && full.limit === 4);
+    const room = Profiles.availability({runtime_plan: plan({unload_hint: {kind: 'profile', id: 'x', name: 'X', freed_mb: 30000}})}, null);
+    check('stopping a profile makes room in one click', room.kind === 'needsRoom' && room.oneClick);
+    const ollama = Profiles.availability({runtime_plan: plan({unload_hint: {kind: 'runtime', id: 'ollama', name: 'Ollama', freed_mb: 1}})}, null);
+    check('only profiles and ComfyUI are freed from the window', ollama.kind === 'needsRoom' && !ollama.oneClick);
+    check('no hint means blocked', Profiles.availability({runtime_plan: plan()}, null).kind === 'blocked');
+    check('port conflict explained', Profiles.blockedReason({runtime_plan: plan({port_conflicts: [18080]})}).includes('18080'));
+    check('shortfall explained', Profiles.blockedReason({runtime_plan: plan()}).includes('13.7 GB'));
+    check('startable first', Profiles.sortRank({kind: 'ready', needsDownload: false}) < Profiles.sortRank({kind: 'blocked'}));
+
+    const gib = 1073741824;
+    const runtimes = Array.from({length: 8}, (_unused, i) => ({kind: 'llama-server', name: `m${i + 1}`, bytes: (i + 1) * gib}));
+    runtimes.push({kind: 'comfyui', name: 'ComfyUI', bytes: 5 * gib}, {kind: 'open-webui', name: 'Open WebUI', bytes: gib - 1048576},
+        {kind: 'ollama', name: 'Ollama', bytes: 1048576});
+    const memory = {total: 100 * gib, runtimes, cache_bytes: 10 * gib, system_bytes: 4 * gib, driver_bytes: gib};
+    const segments = Profiles.memorySegments(memory);
+    check('small models folded', segments.filter(s => s.kind === 'model').length === Profiles.MAX_MODEL_SEGMENTS);
+    check('largest model first', segments[0].label === 'm8');
+    check('idle engine counted as service', segments.find(s => s.kind === 'services')?.bytes === gib && !segments.some(s => s.label === 'Ollama'));
+    check('slices add up to the total', segments.reduce((sum, s) => sum + s.bytes, 0) === memory.total);
+}
+
 function testKinds() {
     const axforge = Config.normalizeConnection({...Config.defaultConnection(), kind: 'axforge'});
     check('axforge kind kept', axforge.kind === 'axforge');
@@ -742,7 +776,7 @@ const loop = new GLib.MainLoop(null, false);
 (async () => {
     for (const [name, test] of [['config', testConfig], ['disabled devices', testDisabledDevices], ['helpers', testHelpers], ['process', testProcess],
         ['credentials', testCredentials], ['client', testClient], ['localcopies', testLocalCopies],
-        ['model', testModel], ['language', testLanguage], ['kinds', testKinds], ['setup', testSetup],
+        ['model', testModel], ['profiles', testProfilesLogic], ['language', testLanguage], ['kinds', testKinds], ['setup', testSetup],
         ['updater', testUpdater], ['jobs', testJobs], ['doctor', testDoctor]]) {
         printerr(`# ${name}`);
         await test();

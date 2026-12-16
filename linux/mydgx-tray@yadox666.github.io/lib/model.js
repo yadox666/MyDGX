@@ -76,7 +76,7 @@ export function profileAvailabilitySuffix(profile) {
     const aliases = plan.alias_conflicts ?? [];
     const ports = plan.port_conflicts ?? [];
     if (exceedsLLMLimit(plan))
-        return ` · ${_('límite de 2 perfiles o Quick')}`;
+        return ` · ${fmt(_('límite de %d perfiles o Quick'), plan.max_llm_slots ?? 2)}`;
     if (aliases.length && ports.length)
         return ` · ${_('alias y puerto en uso')}`;
     if (aliases.length)
@@ -94,7 +94,7 @@ export function profilePlanFailure(plan) {
     const aliases = plan.alias_conflicts ?? [];
     const ports = plan.port_conflicts ?? [];
     if (exceedsLLMLimit(plan))
-        return _('Ya hay dos perfiles o modelos Quick cargados.');
+        return fmt(_('Ya hay %d perfiles o modelos Quick cargados; detén uno antes.'), plan.max_llm_slots ?? 2);
     if (aliases.length && ports.length)
         return fmt(_('Alias incompatibles: %s; puertos ocupados: %s.'), aliases.join(', '), ports.join(', '));
     if (aliases.length)
@@ -436,6 +436,15 @@ export class TrayModel {
 
     get runningUserProfileCount() {
         return userProfileCount(this.runningProfiles.map(profile => profile.id));
+    }
+
+    /** Profiles and Quick models that may run at once (backends without slots allowed two). */
+    get llmSlotLimit() {
+        return this.runtime?.max_llm_slots ?? 2;
+    }
+
+    get llmSlotsUsed() {
+        return this.runtime?.llm_slots ?? this.runningUserProfileCount;
     }
 
     get benchmarkSuite() {

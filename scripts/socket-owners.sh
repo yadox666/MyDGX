@@ -15,4 +15,7 @@ ss_bin="$(command -v ss || true)"
   exit 1
 }
 
-exec "$ss_bin" -H -l -n -t -u -p
+"$ss_bin" -H -l -n -t -u -p
+# Only sshd-owned connections: they link each SSH client to the ports it tunnels.
+echo "# mydgx-ssh-established"
+"$ss_bin" -H -n -t -p state established | grep -E 'users:\(\("sshd' || true

@@ -5,8 +5,8 @@
       "en": ["Translate · --translate", "Detects English or Spanish; no image is generated", "--translate El tren llega a las ocho."]
     },
     {
-      "es": ["Elegir un modelo visual", "Z-Image para probar; Qwen Omni para editar", "Quiero crear un personaje y mantener su identidad. Ayúdame a preparar un frontal, un tres cuartos y un cuerpo entero con fondo neutro."],
-      "en": ["Choose an image model", "Z-Image for drafts; Qwen Omni for editing", "Help me plan a consistent character reference set: front, three-quarter, and full-body views on a neutral background."]
+      "es": ["Ayuda de MyDGX · -ayuda", "Comandos, referencias y continuidad de cada modelo", "-ayuda"],
+      "en": ["MyDGX help · --help", "Commands, references and continuity by model", "--help"]
     },
     {
       "es": ["Animar o continuar", "LTX para una foto; H3 Continuar escena para un clip", "Ayúdame a escribir una acción de cinco segundos, con un solo movimiento de cámara y sin cortes."],
@@ -14,6 +14,10 @@
     }
   ],
   "commands": [
+    {
+      "es": ["Ayuda · -ayuda", "Consulta los comandos y qué adjuntar a cada modelo", "-ayuda"],
+      "en": ["Help · --help", "See the commands and what to attach to each model", "--help"]
+    },
     {
       "es": ["Traducir · --traduce", "Español ↔ inglés, sin renderizar", "--traduce She turns toward the camera."],
       "en": ["Translate · --translate", "English ↔ Spanish, without rendering", "--translate Ella gira hacia la cámara."]
@@ -41,8 +45,8 @@
   ],
   "qwen-image-uncensored": [
     {
-      "es": ["Ficha de personaje", "Adjunta el mismo frontal para cada vista", "--raw Gira la cabeza de la persona de la foto unos 45 grados. Conserva rostro, pelo, ropa, luz y fondo. Solo cambia el ángulo."],
-      "en": ["Character reference", "Attach the same front portrait for each view", "--raw Turn the person's head about 45 degrees. Preserve their face, hair, clothes, lighting and background. Change only the angle."]
+      "es": ["Ficha de personaje · --ficha-personaje", "Adjunta de 1 a 3 fotos de la misma persona; la principal, primero", "--ficha-personaje"],
+      "en": ["Character sheet · --character-sheet", "Attach 1–3 photos of the same person, main photo first", "--character-sheet"]
     },
     {
       "es": ["Usar varias fotos", "Adjunta de 1 a 3; pon la imagen principal primero", "--raw Usa la primera foto como base de la composición. Usa las demás para conservar el rostro, el pelo y el vestuario. Crea un retrato con luz suave."],
@@ -69,6 +73,20 @@
     {
       "es": ["Editar una composición", "Adjunta una imagen e indica qué debe conservarse", "--mejora Cambia solo el color del fondo a azul oscuro. Mantén el texto, su tamaño y la posición de cada elemento."],
       "en": ["Edit a layout", "Attach one image and specify what must stay", "--enhance Change only the background color to navy. Preserve the text, its size and the position of each element."]
+    },
+    {
+      "es": ["Ficha de personaje · --ficha-personaje", "Adjunta una foto de la persona", "--ficha-personaje"],
+      "en": ["Character sheet · --character-sheet", "Attach one photo of the person", "--character-sheet"]
+    }
+  ],
+  "ideogram-4.6-skin-texture": [
+    {
+      "es": ["Primer plano con piel natural", "Solo texto; el perfil añade skntxtr", "--raw Photographic close-up of an adult at a window, natural freckles, gentle sideways daylight, quiet expression and plain gray background."],
+      "en": ["Close-up with natural skin", "Text only; the profile adds skntxtr", "--raw Photographic close-up of an adult at a window, natural freckles, gentle sideways daylight, quiet expression and plain gray background."]
+    },
+    {
+      "es": ["Retrato a tres cuartos", "Describe distancia y luz; evita piel pulida o retocada", "--raw Three-quarter documentary portrait of an older ceramicist at work, subtle wrinkles, relaxed hands, soft daylight from a tall window."],
+      "en": ["Three-quarter portrait", "Describe distance and lighting; avoid airbrushed skin", "--raw Three-quarter documentary portrait of an older ceramicist at work, subtle wrinkles, relaxed hands, soft daylight from a tall window."]
     }
   ],
   "z-image-turbo": [
@@ -169,6 +187,16 @@
     {
       "es": ["Animar una imagen aprobada", "Adjunta un fotograma inicial, no un vídeo", "--raw The person looks up slightly. Keep the wardrobe, framing and lighting unchanged. One natural motion."],
       "en": ["Animate an approved still", "Attach the opening frame, not a video", "--raw The person looks up slightly. Keep the wardrobe, framing and lighting unchanged. One natural motion."]
+    }
+  ],
+  "minimax-h3-natural-facial-motion": [
+    {
+      "es": ["Animar una mirada", "Adjunta una imagen inicial para probar un primer plano", "--raw Primer plano fijo. La persona parpadea de forma natural, mira un instante hacia la izquierda y vuelve a mirar a cámara. Conserva el encuadre y la luz."],
+      "en": ["Animate a glance", "Attach one opening still for a close-up", "--raw Locked close-up. The person blinks naturally, glances briefly to the left, then looks back at the camera. Keep the framing and lighting unchanged."]
+    },
+    {
+      "es": ["Crear un plano de diálogo", "Desde texto o una imagen; sin palabra de activación", "--mejora Primer plano de una persona hablando con calma. Levanta un poco las cejas y parpadea entre frases. Cámara fija, sin cortes."],
+      "en": ["Create a dialogue shot", "Use text or one still; no trigger word needed", "--enhance Close-up of a person speaking calmly. They raise their eyebrows slightly and blink between sentences. Locked camera, no cuts."]
     }
   ],
   "minimax-h3-continue": [

@@ -234,6 +234,13 @@ status, memory plan and, if it has one, the associated app.
   - The **port** is *Automatic* by default: on save, MyDGX picks a free one
     between 18080 and 19999 not used by any other profile, web app, or service, and
     keeps it while it stays free. With *Manual* the given number is used.
+  - Some Qwen4 fine-tunes ship without the engram table
+    (`per_layer_token_embd`) to save about 22 GB, and llama.cpp won't start
+    without it. Put the file in **Engram table (--ple)** and, if it lives in
+    another repository, that repository. The second part (`-00002-of-00002.gguf`)
+    of an Unsloth build of the same base model works. It downloads with the
+    profile, is passed with `--ple`, and doesn't count as resident memory,
+    because llama.cpp reads it from disk with mmap.
   - You can add up to 12 additional models: embeddings, reranking, vision,
     audio, image...
   - *Automatically reduce context after OOM* reduces the context if it does not fit in memory,
@@ -247,6 +254,14 @@ status, memory plan and, if it has one, the associated app.
   stopped, but not edited, activated, or deleted; they are managed from
   *Models*. Default does not count toward the limit of four loaded; each chat
   or vision model started in Quick takes one of those four slots.
+- **From the tray** (macOS and GNOME), *Profiles and memory…* opens a window
+  with the same controls in plain language: the memory map, what is running
+  with its *Stop* button, and the available profiles, sorted by whether they can
+  start now. You can search them and filter by chat, vision, image, video,
+  voice, or search. If a profile doesn't fit and MyDGX knows what to free,
+  *Make room and start* stops that profile (or empties ComfyUI) and then starts
+  it. From the same window you can *Stop all models*, *Empty image and video*,
+  and choose which image and video models show up in chat.
 
 ### Image and video profiles
 

@@ -152,7 +152,7 @@ DOCUMENT_DEFAULTS_VERSION = "1"
 # Bump when the audio defaults below change.
 AUDIO_DEFAULTS_VERSION = "1"
 # Bump when the managed Enhance prompt Filter changes.
-PROMPTER_FILTER_VERSION = "16"
+PROMPTER_FILTER_VERSION = "21"
 PROMPTER_FILTER_ID = "mydgx-prompter"
 # Fixed gateway aliases for the resident Whisper and TTS services (AUDIO_STT_ALIAS / AUDIO_TTS_ALIAS in backend/gateway.py).
 STT_MODEL = "mydgx-stt"
@@ -295,7 +295,7 @@ def apply_scene_upload_filter(database: pathlib.Path, gateway_url: str, source: 
         installed = upsert_managed_filter(
             connection, tables, "mydgx-scene-upload", "MyDGX Scene video upload", source,
             {"description": "Use the last saved Omni image for edits, or a chat video as an H3 guide or Omni reference frame.",
-             "manifest": {"mydgx": True, "version": "1.2"}},
+             "manifest": {"mydgx": True, "version": "1.2.3"}},
             {"gateway_url": gateway_url.rstrip("/")},
         )
         connection.commit()

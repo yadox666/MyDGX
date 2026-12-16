@@ -27,13 +27,14 @@ IMAGE_PROFILE = OutputProfile((1024, 1024), (
 ))
 H3_PROFILE = OutputProfile((960, 544), ((960, 544), (1280, 736)), 124, (124, 175), 24)
 IMAGE_MODELS = frozenset({
-    "z-image-turbo", "qwen-image-turbo", "qwen-image-uncensored", "ideogram-4.6",
+    "z-image-turbo", "qwen-image-turbo", "qwen-image-uncensored", "ideogram-4.6", "ideogram-4.6-skin-texture",
     "flux3-klein", "flux1-schnell", "moss-image", "moss-image-uncensored",
 })
 VIDEO_PROFILES = {
     "minimax-h3-10eros": H3_PROFILE,
     "minimax-h3-10eros-ref2va": H3_PROFILE,
     "minimax-h3-extreme-realism": H3_PROFILE,
+    "minimax-h3-natural-facial-motion": H3_PROFILE,
     "minimax-h3-continue": H3_PROFILE,
     "ltx-2.5": OutputProfile((1280, 704), ((1024, 576), (1280, 704), (1536, 832)), 121, (97, 121, 145), 24),
     "wan2.1-1.3b": OutputProfile((832, 480), ((768, 448), (832, 480), (960, 544)), 33, (33, 49, 81), 24),

@@ -2,28 +2,43 @@
 
 The rewriter is chosen only from models already in memory. A specialist wins
 when it is loaded. Otherwise the largest loaded chat model is used. The
-assistant llama is last, and only when nothing else is loaded.
+assistant llama is last: it writes when nothing else is loaded, or when the
+loaded writers refuse and its Ollama is local.
 
 - Image: PromptEnhancer-32B, then PromptEnhancer-7B, then Qwen3.6-27B, then Qwen3.5-9B.
 - Image edit: PromptEnhancer-Img2img, then Qwen3.5-9B.
 - Video and image-to-video: Qwen3.5-9B, then Qwen3.6-27B.
   PromptEnhancer is an image rewriter and is not used for motion prompts.
+- Qwen-Image targets: the official Qwen-Image 2.1 PE (T2I for stills, I2I for
+  edits) wins when it is loaded. It runs its own system prompt with thinking on
+  and is never used for any other model or modality.
 - Qwen3.5-9B (Apache-2.0, about 6 GB at Q4) is the resident writer. It fits
-  beside LTX or MiniMax on a 128 GB DGX Spark. PromptEnhancer-32B (Apache-2.0,
-  about 20 GB at Q4) is used for stills only when that model is actually loaded.
+  beside LTX or MiniMax on a 128 GB DGX Spark. PromptEnhancer-32B (Tencent
+  Hunyuan Community License, about 20 GB at Q4) is used for stills only when
+  that model is actually loaded.
+
+Writers loaded as vision profiles receive the reference images; the others are
+told that an image exists but that they cannot see it.
 
 PromptEnhancer checkpoints emit a plain rewrite. Qwen writers emit JSON.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import binascii
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import HTTPException
+from huggingface_hub import hf_hub_download
 
 from backend import scene_continuity
 from backend.main import (
@@ -47,6 +62,15 @@ PROMPTER_MAX_REPLY_TOKENS = 400
 PROMPTER_PLAIN_REPLY_TOKENS = 1500
 PROMPTER_RECOVERY_REPLY_TOKENS = 800
 PROMPTER_EDIT_WORDS = 120
+PROMPTER_MAX_IMAGES = 4
+PROMPTER_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+# The Qwen-Image PE reasons for 800-5400 tokens before its JSON answer.
+QWEN_PE_REPLY_TOKENS = 8192
+# Official system prompts (Qwen Research License), fetched at first use, pinned.
+QWEN_PE_PROMPTS = {
+    "t2i": ("Qwen/Qwen-Image-2.1-PE-T2I", "f3ed7985c788ad75b3ab7223e0c4c51e2a43545b"),
+    "i2i": ("Qwen/Qwen-Image-2.1-PE-I2I", "72927bc08afc99b7888ceb7d7d51a12db3700bbd"),
+}
 TRANSLATION_REPLY_TOKENS = 4096
 # Keep the standalone Open WebUI command filter's prefix in sync with this one.
 TRANSLATION_PREFIX = re.compile(r"^(?:--|/|[–—―])(translate|traduce)(?=\s|$)", re.IGNORECASE)
@@ -72,6 +96,13 @@ _DECLINED_PROMPT = re.compile(
     r"|lo siento[,.:]?\s+(?:pero\s+)?no puedo\b)",
     re.IGNORECASE,
 )
+_IMAGE_DATA_URL = re.compile(r"data:image/(png|jpe?g|webp);base64,([A-Za-z0-9+/=\s]+)", re.IGNORECASE)
+_IMAGE_SIGNATURES = {
+    "png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+    "jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+    "jpg": lambda data: data.startswith(b"\xff\xd8\xff"),
+    "webp": lambda data: data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+}
 _VIDEO_HINTS = ("video", "wan", "ltx", "minimax", "hunyuanvideo")
 _ALIAS_KIND = (("comfyui-video", "video"), ("comfyui-image", "image"))
 
@@ -121,21 +152,52 @@ class PromptWriter:
     ranks: tuple[tuple[str, int], ...]
     repo: str
     fit: str
+    # A writer bound to dialects never writes for anything else, not even as a general model.
+    dialects: tuple[str, ...] = ()
+    # Targets it covers only while no writer ranked natively for that target is loaded.
+    fallback_ranks: tuple[tuple[str, int], ...] = ()
 
     def rank_for(self, target: str) -> int | None:
-        return dict(self.ranks).get(target)
+        native = dict(self.ranks).get(target)
+        return native if native is not None else dict(self.fallback_ranks).get(target)
+
+    def native_for(self, target: str) -> bool:
+        return target in dict(self.ranks)
 
 
 # Order is not priority. best_writer() uses rank_for(); a lower rank wins.
 # Patterns are matched after casefold and after "_" and ":" become "-".
 PROMPTER_WRITERS: tuple[PromptWriter, ...] = (
     PromptWriter(
+        id="qwen-image-pe-t2i",
+        patterns=("qwen-image-2.1-pe-t2i",),
+        output="qwen-pe-t2i",
+        ranks=(("image", 5),),
+        repo="mozophe/Qwen-Image-2.1-PE-MTP-GGUF",
+        fit="Official Qwen-Image 2.1 text-to-image prompt enhancer (Qwen Research License, non-commercial), "
+            "about 6 GB at Q4_K_M. Qwen-Image stills only; it also writes Omni edits while the i2i PE is "
+            "not loaded. The heretic build refuses less.",
+        dialects=("qwen-image",),
+        fallback_ranks=(("edit", 6),),
+    ),
+    PromptWriter(
+        id="qwen-image-pe-i2i",
+        patterns=("qwen-image-2.1-pe-i2i",),
+        output="qwen-pe-i2i",
+        ranks=(("edit", 5),),
+        repo="mozophe/Qwen-Image-2.1-PE-MTP-GGUF",
+        fit="Official Qwen-Image 2.1 edit prompt enhancer (Qwen Research License, non-commercial), "
+            "about 6 GB at Q4_K_M plus its mmproj. Qwen-Image edits only. The heretic build refuses less.",
+        dialects=("qwen-image",),
+    ),
+    PromptWriter(
         id="promptenhancer-32b",
         patterns=("promptenhancer-32b",),
         output="plain",
         ranks=(("image", 10),),
         repo="PromptEnhancer/PromptEnhancer-32B",
-        fit="Apache-2.0 image rewriter, about 20 GB at Q4. Use for stills when it is loaded. Too heavy to keep beside MiniMax.",
+        fit="Tencent Hunyuan Community License (excludes the EU, UK and South Korea) image rewriter, "
+            "about 20 GB at Q4. Use for stills when it is loaded. Too heavy to keep beside MiniMax.",
     ),
     PromptWriter(
         id="promptenhancer-7b",
@@ -221,6 +283,13 @@ _DIALECTS: tuple[Dialect, ...] = (
         "Describe the scene, the action, one camera move, and the sound.",
         audio=True,
         words=110,
+    ),
+    Dialect(
+        "ideogram-skin-texture",
+        ("ideogram-4.6-skin-texture",),
+        "Write a concise photographic prompt that goes straight into Ideogram's text encoder. "
+        "Preserve the requested subject, shot distance, and lighting. Do not invent beauty retouching or studio props.",
+        words=80,
     ),
     Dialect(
         "ideogram",
@@ -327,21 +396,33 @@ def resolve_dialect(model: str, target: str = "image") -> Dialect:
     return _GENERIC_DIALECT.get(target, _GENERIC_DIALECT["image"])
 
 
-def writer_for_evidence(evidence: str, target: str) -> PromptWriter | None:
+def _matching_writers(evidence: str) -> list[PromptWriter]:
     text = _normalize_name(evidence)
+    matches = [writer for writer in PROMPTER_WRITERS if any(pattern in text for pattern in writer.patterns)]
+    # The Qwen-Image PE files also name their Qwen3.5-9B base; the specialist match wins.
+    return [writer for writer in matches if writer.dialects] or matches
+
+
+def dialect_bound(evidence: str) -> bool:
+    """True for writers that only serve their own dialects and never act as a general model."""
+    return any(writer.dialects for writer in _matching_writers(evidence))
+
+
+def writer_for_evidence(evidence: str, target: str, dialect: str = "", *, fallback: bool = True) -> PromptWriter | None:
     matches = [
-        writer for writer in PROMPTER_WRITERS
-        if writer.rank_for(target) is not None and any(pattern in text for pattern in writer.patterns)
+        writer for writer in _matching_writers(evidence)
+        if (writer.native_for(target) or (fallback and writer.rank_for(target) is not None))
+        and (not writer.dialects or dialect in writer.dialects)
     ]
     if not matches:
         return None
     return min(matches, key=lambda writer: writer.rank_for(target) or 0)
 
 
-def best_writer(pairs: list[tuple[str, str]], target: str) -> tuple[str, PromptWriter] | None:
+def best_writer(pairs: list[tuple[str, str]], target: str, dialect: str = "") -> tuple[str, PromptWriter] | None:
     ranked: list[tuple[int, str, PromptWriter]] = []
     for candidate, evidence in pairs:
-        writer = writer_for_evidence(evidence, target)
+        writer = writer_for_evidence(evidence, target, dialect)
         if writer is None:
             continue
         ranked.append((writer.rank_for(target) or 0, candidate, writer))
@@ -458,11 +539,18 @@ def loaded_prompter_models() -> list[dict[str, Any]]:
     return items
 
 
-def ranked_loaded_writers(target: str, models: list[dict[str, Any]]) -> list[tuple[dict[str, Any], PromptWriter]]:
-    entries = [
-        (model, writer_for_evidence(str(model.get("_evidence") or model.get("model") or ""), target) or GENERAL_WRITER)
-        for model in models
-    ]
+def ranked_loaded_writers(
+    target: str, models: list[dict[str, Any]], dialect: str = "", *, fallback: bool = True,
+) -> list[tuple[dict[str, Any], PromptWriter]]:
+    entries = []
+    for model in models:
+        evidence = str(model.get("_evidence") or model.get("model") or "")
+        writer = writer_for_evidence(evidence, target, dialect, fallback=fallback)
+        if writer is None and dialect_bound(evidence):
+            continue
+        entries.append((model, writer or GENERAL_WRITER))
+    if any(writer.dialects and writer.native_for(target) for _, writer in entries):
+        entries = [entry for entry in entries if not entry[1].dialects or entry[1].native_for(target)]
 
     def priority(entry: tuple[dict[str, Any], PromptWriter]) -> tuple[bool, bool, float, float]:
         model, writer = entry
@@ -478,12 +566,14 @@ def ranked_loaded_writers(target: str, models: list[dict[str, Any]]) -> list[tup
     return sorted(entries, key=priority)
 
 
-def _next_local_writers(target: str, attempted: set[str]) -> list[tuple[str, PromptWriter]]:
+def _next_local_writers(
+    target: str, attempted: set[str], dialect: str = "", *, fallback: bool = True,
+) -> list[tuple[str, PromptWriter]]:
     models = loaded_prompter_models()
     seen = {model["_runtime"] for model in models if model["candidate"] in attempted and model.get("_runtime")}
     scheduled = set(attempted)
     next_writers = []
-    for model, writer in ranked_loaded_writers(target, models):
+    for model, writer in ranked_loaded_writers(target, models, dialect, fallback=fallback):
         candidate, runtime = model["candidate"], model.get("_runtime")
         if not model.get("_local") or candidate in scheduled or (runtime and runtime in seen):
             continue
@@ -508,12 +598,30 @@ def assistant_fallback_candidate() -> str | None:
     return llama if llama and llama.casefold() != "auto" else None
 
 
-async def resolve_prompter_candidate(requested: str | None = None, target: str = "image") -> tuple[str, PromptWriter]:
+def local_assistant_fallback() -> str | None:
+    """The assistant llama, only when its Ollama runs on this machine."""
+    llama = assistant_fallback_candidate()
+    if not llama or llama.startswith("profile:"):
+        return None
+    try:
+        host = (urlsplit(settings.ollama_url).hostname or "").casefold()
+    except ValueError:
+        return None
+    return llama if host in {"127.0.0.1", "::1", "localhost"} else None
+
+
+async def resolve_prompter_candidate(
+    requested: str | None = None, target: str = "image", dialect: str = "", *, fallback: bool = True,
+) -> tuple[str, PromptWriter]:
     explicit = str(requested or "").strip()
     if explicit:
-        return explicit, writer_for_evidence(candidate_evidence(explicit), target) or GENERAL_WRITER
+        evidence = candidate_evidence(explicit)
+        writer = writer_for_evidence(evidence, target, dialect, fallback=fallback)
+        # A pinned Qwen-Image PE does not write video or translations; pick the usual writer instead.
+        if writer is not None or not dialect_bound(evidence):
+            return explicit, writer or GENERAL_WRITER
     # An installed-but-idle writer stays unused.
-    ranked = ranked_loaded_writers(target, loaded_prompter_models())
+    ranked = ranked_loaded_writers(target, loaded_prompter_models(), dialect, fallback=fallback)
     if ranked:
         model, writer = ranked[0]
         return model["candidate"], writer
@@ -690,6 +798,41 @@ def _identity_rule(target: str, preserve_identity: bool) -> str:
     return "Identity preservation is not required unless the user asked for it."
 
 
+def reference_images(values: Iterable[Any]) -> list[str]:
+    """Inline PNG, JPEG or WebP data URLs a writer may see. Anything else, including URLs, is dropped."""
+    images: list[str] = []
+    for value in values or ():
+        if len(images) >= PROMPTER_MAX_IMAGES:
+            break
+        match = _IMAGE_DATA_URL.fullmatch(value.strip()) if isinstance(value, str) else None
+        if not match or len(match[2]) > PROMPTER_MAX_IMAGE_BYTES * 4 // 3 + 16:
+            continue
+        try:
+            data = base64.b64decode(re.sub(r"\s+", "", match[2]), validate=True)
+        except (binascii.Error, ValueError):
+            continue
+        kind = match[1].casefold()
+        if len(data) > PROMPTER_MAX_IMAGE_BYTES or not _IMAGE_SIGNATURES[kind](data):
+            continue
+        mime = "image/jpeg" if kind in {"jpg", "jpeg"} else f"image/{kind}"
+        images.append(f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}")
+    return images
+
+
+def candidate_sees_images(candidate: str) -> bool:
+    """Only profiles loaded as vision models (with their projector) can read the images."""
+    if not candidate.startswith("profile:"):
+        return False
+    model = assistant_profile_model(candidate)
+    return bool(model) and model.get("task") == "vision"
+
+
+def _with_images(text: str, images: list[str]) -> str | list[dict[str, Any]]:
+    if not images:
+        return text
+    return [*({"type": "image_url", "image_url": {"url": url}} for url in images), {"type": "text", "text": text}]
+
+
 def build_prompter_messages(
     *,
     user_input: str,
@@ -700,7 +843,9 @@ def build_prompter_messages(
     has_reference_image: bool = False,
     writer_output: str = "json",
     required_prefix: str = "",
+    images: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    shown = list(images or [])
     dialect = resolve_dialect(model, target)
     # Style triggers (moss_xvstyle) belong to text-to-image recipes, not to edits or video.
     prefix = (required_prefix or dialect.prefix) if target == "image" else ""
@@ -735,16 +880,17 @@ def build_prompter_messages(
         system += f" The prompt must start with exactly: {prefix}."
     system += " If you decline the request, reply with NO_PROMPT instead of a rewritten prompt."
     reference = ""
+    unseen = "" if shown else " You cannot see it; rely on the user's words."
     if dialect.id == "h3-continuity":
-        if has_reference_image:
-            reference = "The attached photos are identity references only.\n"
-    elif target == "edit" or (has_reference_image and target != "i2v"):
+        if has_reference_image or shown:
+            reference = f"The attached photos are identity references only.{unseen}\n"
+    elif target == "edit" or ((has_reference_image or shown) and target != "i2v"):
         reference = (
-            "A reference image is attached. Write an EDIT prompt whose changed region is obvious in the result. "
+            f"A reference image is attached.{unseen} Write an EDIT prompt whose changed region is obvious in the result. "
             "Do not restate the current look of the edited attributes as something to keep.\n"
         )
     elif target == "i2v":
-        reference = "A reference image is the first frame. Do not redescribe it.\n"
+        reference = f"A reference image is the first frame.{unseen} Do not redescribe it.\n"
     user = (
         f"Target modality: {target}\n"
         f"Downstream model hint: {model or 'unspecified'}\n"
@@ -754,14 +900,130 @@ def build_prompter_messages(
     )
     return [
         {"role": "system", "content": system},
-        {"role": "user", "content": user},
+        {"role": "user", "content": _with_images(user, shown)},
     ]
 
 
-async def _write_prompt(candidate: str, output: str, **context: Any) -> tuple[dict[str, Any], str]:
+async def qwen_pe_system_prompt(task: str) -> str:
+    repo, revision = QWEN_PE_PROMPTS[task]
+    try:
+        path = await asyncio.to_thread(hf_hub_download, repo, "system_prompt.txt", revision=revision)
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except Exception as exc:  # noqa: BLE001 — network, cache and decoding errors all mean "not available"
+        raise HTTPException(status_code=503, detail="No se pudo obtener el system prompt oficial del PE de Qwen-Image") from exc
+    if not text:
+        raise HTTPException(status_code=503, detail="El system prompt oficial del PE de Qwen-Image está vacío")
+    return text
+
+
+def _balanced_objects(text: str) -> list[str]:
+    spans, depth, start, in_string, escaped = [], 0, -1, False, False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                spans.append(text[start:index + 1])
+    return spans
+
+
+def parse_qwen_pe_answer(answer: str) -> tuple[str, str] | None:
+    """The last JSON object with a rewritten prompt, as the official prompt_rewrite parser reads it."""
+    for candidate in reversed(_balanced_objects(str(answer or ""))):
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        # Some official training runs spell the key "rewrited_prompt".
+        rewritten = payload.get("rewritten_prompt") or payload.get("rewrited_prompt")
+        if isinstance(rewritten, str) and rewritten.strip():
+            return rewritten.strip(), str(payload.get("wh_ratio") or "").strip()
+    return None
+
+
+async def _write_with_qwen_pe(
+    candidate: str, writer: PromptWriter, text: str, images: list[str], target: str = "",
+) -> tuple[dict[str, Any], str]:
+    task = "i2i" if writer.output == "qwen-pe-i2i" else "t2i"
+    model = assistant_profile_model(candidate) if candidate.startswith("profile:") else None
+    if not model or model.get("engine") == "ollama" or str(model.get("api_protocol") or "openai") != "openai":
+        raise HTTPException(status_code=409, detail="El PE de Qwen-Image necesita un perfil llama.cpp con API OpenAI")
+    system = await qwen_pe_system_prompt(task)
+    shown = images if model.get("task") == "vision" else []
+    if task == "t2i" and target == "edit":
+        # The t2i PE describes whole pictures, so ask for the edited result. Omni keeps the reference itself.
+        source = "the attached image" if shown else "the reference image"
+        text = (
+            f"Describe the final picture: {source} after the change below. Keep the people, their faces and "
+            f"identity, and everything the change does not mention as they are.\nChange: {text}"
+        )
+    request_payload = {
+        "model": model.get("_runtime_model_alias") or model.get("model_alias") or model["model_ref"],
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": _with_images(text, shown)}],
+        # Official sampling. The PE was trained with thinking on and degrades without it.
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "presence_penalty": 1.5 if task == "t2i" else 0.0,
+        "max_tokens": QWEN_PE_REPLY_TOKENS,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=float(model.get("timeout_seconds") or 600)) as client:
+            response = await client.post(f"{model_endpoint(model)}/v1/chat/completions", json=request_payload)
+            response.raise_for_status()
+            result = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="El PE de Qwen-Image no está disponible") from exc
+    choice = (result.get("choices") or [{}])[0] if isinstance(result, dict) else {}
+    message = choice.get("message") or {}
+    if choice.get("finish_reason") == "content_filter":
+        raise _PromptBlocked()
+    if message.get("refusal"):
+        raise _PromptDeclined()
+    if choice.get("finish_reason") == "length":
+        raise HTTPException(status_code=502, detail="El PE de Qwen-Image no terminó su respuesta. Sube el contexto del perfil.")
+    answer = str(message.get("content") or "")
+    closes = list(_THINK_CLOSE.finditer(answer))
+    if closes:
+        answer = answer[closes[-1].end():]
+    parsed = parse_qwen_pe_answer(answer)
+    if parsed is None:
+        if _DECLINED_PROMPT.match(answer.strip()):
+            raise _PromptDeclined()
+        raise HTTPException(status_code=502, detail="El PE de Qwen-Image no devolvió un prompt utilizable")
+    prompt, ratio = parsed
+    if _DECLINED_PROMPT.match(prompt):
+        raise _PromptDeclined()
+    return {"prompt": prompt, "negative_prompt": "", "notes": "", "wh_ratio": ratio}, candidate
+
+
+async def _write_prompt(
+    candidate: str, writer: PromptWriter, images: list[str], **context: Any,
+) -> tuple[dict[str, Any], str]:
+    if writer.output.startswith("qwen-pe"):
+        return await _write_with_qwen_pe(candidate, writer, context["user_input"], images, str(context.get("target") or ""))
+    output = writer.output
+    shown = images if images and candidate_sees_images(candidate) else []
+
     async def complete(mode: str, token_limit: int) -> tuple[dict[str, Any], str]:
         return await call_assistant_model(
-            candidate, build_prompter_messages(**context, writer_output=mode),
+            candidate, build_prompter_messages(**context, writer_output=mode, images=shown),
             tools_enabled=False, max_tokens=token_limit, disable_thinking=True,
         )
 
@@ -791,12 +1053,15 @@ async def enhance_prompt(
     llm: str | None = None,
     has_reference_image: bool = False,
     allow_refusal_fallback: bool = True,
+    images: Iterable[Any] = (),
 ) -> dict[str, Any]:
     text = str(user_input or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="input es obligatorio")
     if len(text) > PROMPTER_MAX_INPUT_CHARS:
         raise HTTPException(status_code=400, detail="input demasiado largo")
+    shown = reference_images(images)
+    has_reference_image = bool(has_reference_image or shown)
     choice = active_comfy_choice(model)
     hint, prefix = downstream_hint(model, choice)
     resolved_target = infer_prompter_target(hint, target, has_reference_image=bool(has_reference_image))
@@ -811,7 +1076,9 @@ async def enhance_prompt(
             and resolved_target != "i2v"
             and user_requests_identity_preservation(text)
         )
-    candidate, writer = await resolve_prompter_candidate(llm, resolved_target)
+    # A whole-picture writer that cannot see the photo invents one, so it only covers edits it can see.
+    fallback = resolved_target != "edit" or bool(shown)
+    candidate, writer = await resolve_prompter_candidate(llm, resolved_target, dialect.id, fallback=fallback)
     attempts = [(candidate, writer)]
     llama = assistant_fallback_candidate()
     if not llm and llama and llama != candidate:
@@ -823,7 +1090,7 @@ async def enhance_prompt(
         attempted.add(candidate)
         try:
             parsed, used = await _write_prompt(
-                candidate, writer.output,
+                candidate, writer, shown,
                 user_input=text, target=resolved_target, model=hint,
                 preserve_identity=keep_identity, language=language,
                 has_reference_image=bool(has_reference_image), required_prefix=prefix,
@@ -836,8 +1103,11 @@ async def enhance_prompt(
                 raise
             if declined is None:
                 declined = exc
-                # Only resident local writers inherit the original request after a refusal.
-                attempts = _next_local_writers(resolved_target, attempted)
+                # Only local writers inherit the original request after a refusal.
+                attempts = _next_local_writers(resolved_target, attempted, dialect.id, fallback=fallback)
+                local_llama = None if llm else local_assistant_fallback()
+                if local_llama and local_llama not in attempted:
+                    attempts.append((local_llama, GENERAL_WRITER))
         except HTTPException:
             if not attempts and declined is None:
                 raise
@@ -865,4 +1135,5 @@ async def enhance_prompt(
         "source_model": display or used,
         "source_candidate": candidate,
         "input": text,
+        "wh_ratio": str(parsed.get("wh_ratio") or ""),
     }

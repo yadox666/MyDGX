@@ -11,6 +11,7 @@ import hmac
 import html
 import importlib.metadata
 import io
+import ipaddress
 import itertools
 import json
 import lzma
@@ -74,6 +75,7 @@ from backend import model_vault
 from backend import mydgx_release
 from backend import qwen_image_continuity
 from backend import scene_continuity
+from backend import visual_chat_commands
 from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
 from backend.i18n import (
@@ -151,6 +153,8 @@ class Settings(BaseSettings):
     gateway_litellm_port: int = 4001
     gateway_cors_origins: str = ""
     gateway_prompter_enabled: bool = True
+    # Looks up public SSH client IPs on ipwho.is to show their country; LAN and Tailscale IPs never leave the box.
+    ssh_geoip_enabled: bool = True
     spark_cluster_size: int = 1
     spark_memory_bandwidth_gbps: int = 273
     vllm_url: str = "http://127.0.0.1:8000"
@@ -1989,6 +1993,8 @@ class Database:
                 "mmproj_file": "TEXT NOT NULL DEFAULT ''",
                 "mmproj_repo": "TEXT NOT NULL DEFAULT ''",
                 "mmproj_filename": "TEXT NOT NULL DEFAULT ''",
+                "ple_repo": "TEXT NOT NULL DEFAULT ''",
+                "ple_filename": "TEXT NOT NULL DEFAULT ''",
                 "model_alias": "TEXT NOT NULL DEFAULT ''",
                 "threads": "INTEGER NOT NULL DEFAULT 1",
                 "parallel": "INTEGER NOT NULL DEFAULT 1",
@@ -6274,12 +6280,28 @@ def resolve_mmproj_file(model: dict[str, Any]) -> Path | None:
     return None
 
 
+def profile_ple_source(model: dict[str, Any]) -> tuple[str, str] | None:
+    filename = str(model.get("ple_filename") or "")
+    return (str(model.get("ple_repo") or model.get("model_repo") or ""), filename) if filename else None
+
+
+def resolve_ple_file(model: dict[str, Any]) -> Path | None:
+    """The engram table (`per_layer_token_embd`) a GGUF published without it loads through `--ple`."""
+    if not (source := profile_ple_source(model)):
+        return None
+    try:
+        return Path(hf_snapshot_path(cached_hf_file(*source)))
+    except Exception as exc:
+        raise RuntimeError("La tabla engram (--ple) no está descargada; usa Descargar en el perfil") from exc
+
+
 def profile_model_is_downloaded(model: dict[str, Any]) -> bool:
     if model["engine"] == "ollama":
         return True
     if model["engine"] != "llama.cpp":
         return bool(model.get("endpoint_url")) and not recipe_missing_files(model)
     try:
+        resolve_ple_file(model)
         model_ready = resolve_profile_model_file(model).is_file()
         if model.get("task") == "vision":
             return model_ready and resolve_mmproj_file(model) is not None
@@ -6340,6 +6362,8 @@ def build_llama_args(binary: str, model_file: Path, profile: dict[str, Any]) -> 
     mmproj = resolve_mmproj_file(profile)
     if mmproj:
         args.extend(["--mmproj", str(mmproj)])
+    if ple := resolve_ple_file(profile):
+        args.extend(["--ple", str(ple)])
     args.extend(speculative_args(binary, profile))
     return args
 
@@ -6467,7 +6491,7 @@ def planned_model_signature(model: dict[str, Any]) -> str:
     except RuntimeError:
         keys = (
             "engine", "model_ref", "model_file", "model_repo", "model_filename",
-            "mmproj_file", "mmproj_repo", "mmproj_filename",
+            "mmproj_file", "mmproj_repo", "mmproj_filename", "ple_repo", "ple_filename",
             "context_size", "gpu_layers", "threads", "parallel", "batch_size",
             "ubatch_size", "temperature", "top_p", "top_k", "min_p",
             "repeat_penalty", "presence_penalty", "flash_attention", "cache_type_k",
@@ -7826,6 +7850,14 @@ async def health_center_watchdog() -> None:
             with suppress(Exception):
                 db.log(
                     "error", "privacy", "openwebui.orphan_uploads.error",
+                    f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}",
+                )
+        try:
+            await asyncio.to_thread(cleanup_managed_comfyui_leftovers)
+        except Exception as exc:
+            with suppress(Exception):
+                db.log(
+                    "error", "privacy", "comfyui.leftovers.error",
                     f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}",
                 )
 
@@ -11782,7 +11814,7 @@ async def comfyui_loaded_model_files(processes: list[dict[str, Any]] | None = No
             inputs = node.get("inputs", {})
             if not isinstance(inputs, dict):
                 continue
-            for key in ("ckpt_name", "unet_name", "clip_name", "vae_name"):
+            for key in ("ckpt_name", "unet_name", "clip_name", "vae_name", "lora_name"):
                 value = inputs.get(key)
                 if isinstance(value, str) and value:
                     filenames.add(Path(value).name.casefold())
@@ -14158,11 +14190,8 @@ def comfyui_model_visible_in_profile(
     installed: bool,
     preferred_ids: set[str],
 ) -> bool:
-    """Catalog uncensored choices stay off new-user rosters until installed, preferred, or user-added.
-
-    Add model still exposes them as bases; users can also add any Hugging Face uncensored weights.
-    """
-    if not choice.get("uncensored"):
+    """Keep optional and uncensored choices in the optional roster until installed or selected."""
+    if not (choice.get("optional") or choice.get("uncensored")):
         return True
     if choice.get("user") or installed or str(choice.get("id") or "") in preferred_ids:
         return True
@@ -14193,11 +14222,19 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
     for choice in catalog["models"]:
         installed = comfyui_model_choice_installed(kind, choice)
         visible = comfyui_model_visible_in_profile(choice, installed=installed, preferred_ids=preferred_ids)
+        gated_repo = str(choice.get("gated_repo") or "")
         (models if visible else optional_models).append({
             "id": choice["id"],
             "name": choice.get("name") or choice["id"],
             "license": choice.get("license") or "",
             "gated": bool(choice.get("gated")),
+            "gated_repo": gated_repo,
+            "requires_gated_access": bool(choice.get("gated")) and (
+                not gated_repo or (not installed and any(
+                    item.get("repo") == gated_repo and not comfyui_recipe_file_ready(item)
+                    for item in choice.get("files") or []
+                ))
+            ),
             "uncensored": bool(choice.get("uncensored")),
             "size_gb": float(choice.get("size_gb") or 0),
             "seconds": int(choice.get("seconds") or 0),
@@ -14318,6 +14355,16 @@ async def set_comfyui_model(kind: str, choice_id: str, enabled: bool | None = No
         if not installed_remaining:
             raise HTTPException(status_code=409, detail="Debe quedar al menos un modelo en uso")
         new_ids = remaining
+    elif enabled is True and choice.get("optional") and choice_id not in previous_ids:
+        # Publish an add-on alongside the current default, including an installed fallback.
+        new_ids = previous_ids.copy()
+        if previous_primary != choice_id and previous_primary not in new_ids:
+            fallback = comfyui_model_choice(kind, previous_primary)
+            if fallback and comfyui_model_choice_installed(kind, fallback):
+                new_ids.insert(0, previous_primary)
+        new_ids.append(choice_id)
+    elif enabled is True and choice.get("optional"):
+        new_ids = previous_ids
     elif enabled is True:
         new_ids = [choice_id, *[item for item in previous_ids if item != choice_id]]
     else:
@@ -14380,7 +14427,7 @@ def comfyui_choice_already_preloaded(identity: str, kind: str, choice_id: str) -
 
 
 def comfyui_choice_weight_files(kind: str, choice: dict[str, Any] | None) -> set[str]:
-    """Diffusion weights that identify a choice in ComfyUI's history; encoders and VAEs are shared."""
+    """Diffusion weights and adapters that identify a choice; encoders and VAEs are shared."""
     if not choice:
         return set()
     if not choice.get("workflow"):
@@ -14388,7 +14435,7 @@ def comfyui_choice_weight_files(kind: str, choice: dict[str, Any] | None) -> set
     return {
         Path(str(item.get("filename") or "")).name.casefold()
         for item in choice.get("files") or []
-        if item.get("folder") == "diffusion_models" and item.get("filename")
+        if item.get("folder") in {"diffusion_models", "loras"} and item.get("filename")
     }
 
 
@@ -18748,7 +18795,9 @@ async def delete_hf_model(repo_id: str, confirm: str = Query()) -> dict[str, boo
         profile["name"]
         for profile in running_profiles()
         for model in running_profile_models(profile)
-        if repo_key in {str(model.get("model_repo") or "").casefold(), str(model.get("mmproj_repo") or "").casefold()}
+        if repo_key in {
+            str(model.get(field) or "").casefold() for field in ("model_repo", "mmproj_repo", "ple_repo")
+        }
     ]
     if users:
         raise HTTPException(
@@ -18810,6 +18859,8 @@ class ModelPayload(BaseModel):
     mmproj_file: str = Field(default="", max_length=1000)
     mmproj_repo: str = Field(default="", max_length=300)
     mmproj_filename: str = Field(default="", max_length=1000)
+    ple_repo: str = Field(default="", max_length=300)
+    ple_filename: str = Field(default="", max_length=1000)
     model_alias: str = Field(default="", max_length=200)
     port: int = Field(default=0, ge=0, le=65535)
     port_auto: bool = True
@@ -18913,6 +18964,15 @@ def validate_model(payload: ModelPayload) -> None:
             raise HTTPException(status_code=400, detail="Drafter inválido: debe ser un GGUF del mismo repositorio")
         if payload.spec_type and payload.spec_type != "draft-mtp" and not payload.draft_filename:
             raise HTTPException(status_code=400, detail=f"{payload.spec_type} necesita un archivo drafter")
+        if payload.ple_repo and not payload.ple_filename:
+            raise HTTPException(status_code=400, detail="Indica el archivo de la tabla engram (--ple) de ese repositorio")
+        if payload.ple_filename and (
+            not payload.ple_filename.lower().endswith(".gguf")
+            or payload.ple_filename.startswith("/")
+            or ".." in Path(payload.ple_filename).parts
+            or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", payload.ple_repo or payload.model_repo)
+        ):
+            raise HTTPException(status_code=400, detail="Tabla engram (--ple) inválida: debe ser un GGUF de un repositorio Hugging Face")
         if payload.task == "vision":
             has_mmproj_local = payload.mmproj_file.lower().endswith(".gguf")
             has_mmproj_hf = bool(
@@ -19100,7 +19160,7 @@ def profile_values(profile_id: str, payload: ProfilePayload, now: str) -> tuple[
         payload.spec_type, payload.draft_filename, payload.spec_draft_n_max,
         serialize_comfyui_spec(payload.comfyui),
         payload.grounding_prompt, payload.model_grounding_prompt, payload.cpu_affinity,
-        payload.vllm_recipe,
+        payload.vllm_recipe, payload.ple_repo, payload.ple_filename,
         0, now, now,
     )
 
@@ -19116,8 +19176,9 @@ PROFILE_INSERT_SQL = """
         output_modalities_json,runtime_backend,endpoint_url,api_protocol,
         estimated_memory_mb,max_input_mb,timeout_seconds,additional_models_json,
         memory_reserve_mb,auto_fit_context,minimum_context_size,spec_type,draft_filename,spec_draft_n_max,
-        comfyui_json,grounding_prompt,model_grounding_prompt,cpu_affinity,vllm_recipe,active,created_at,updated_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        comfyui_json,grounding_prompt,model_grounding_prompt,cpu_affinity,vllm_recipe,ple_repo,ple_filename,
+        active,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
 PROFILE_INSERT_COLUMNS = [
     column.strip() for column in PROFILE_INSERT_SQL.split("(", 1)[1].split(")", 1)[0].split(",")
@@ -19700,7 +19761,7 @@ async def update_profile(profile_id: str, payload: ProfilePayload) -> dict[str, 
                 api_protocol=?,estimated_memory_mb=?,max_input_mb=?,timeout_seconds=?,
                 additional_models_json=?,comfyui_json=?,
                 memory_reserve_mb=?,auto_fit_context=?,minimum_context_size=?,app=?,
-                vllm_recipe=?,updated_at=?
+                vllm_recipe=?,ple_repo=?,ple_filename=?,updated_at=?
             WHERE id=?
             """,
             (
@@ -19723,6 +19784,7 @@ async def update_profile(profile_id: str, payload: ProfilePayload) -> dict[str, 
                 serialize_comfyui_spec(payload.comfyui),
                 payload.memory_reserve_mb, int(payload.auto_fit_context),
                 payload.minimum_context_size, payload.app, payload.vllm_recipe,
+                payload.ple_repo, payload.ple_filename,
                 utc_now(), profile_id,
             ),
         )
@@ -19879,6 +19941,8 @@ async def ensure_hf_profile_model(
     work = [(repo, filename) for filename in files]
     if mmproj_filename:
         work.append((str(model.get("mmproj_repo") or repo), mmproj_filename))
+    if ple := profile_ple_source(model):
+        work.append(ple)
     files_by_repo: dict[str, list[str]] = {}
     for item_repo, filename in work:
         files_by_repo.setdefault(item_repo, []).append(filename)
@@ -19920,7 +19984,7 @@ async def ensure_hf_profile_model(
     model_paths = downloaded[:len(files)]
     if len(model_paths) != len(files) or any(not Path(path).is_file() for path in model_paths):
         raise RuntimeError(f"{model['name']}: descarga GGUF incompleta")
-    mmproj_path = downloaded[-1] if mmproj_filename else ""
+    mmproj_path = downloaded[len(files)] if mmproj_filename else ""
     persist_profile_model_paths(profile_id, model, model_paths[0], mmproj_path)
     return True
 
@@ -20177,13 +20241,16 @@ async def download_profile_models(job_id: str, profile: dict[str, Any]) -> None:
     work = [(repo, filename) for filename in files]
     if mmproj_filename:
         work.append((mmproj_repo, mmproj_filename))
+    ple = profile_ple_source(profile)
+    if ple:
+        work.append(ple)
     try:
         revisions, total_bytes = await validate_pinned_hf_files(work)
     except ModelDownloadValidationError as exc:
         db.update_job(job_id, "failed", 0, exc.detail)
         db.audit("profile.download.rejected", repo, False, exc.detail)
         return
-    touched_repos = [repo, mmproj_repo]
+    touched_repos = [repo, mmproj_repo, *([ple[0]] if ple else [])]
     before = {item: await asyncio.to_thread(hf_snapshot_entries, item) for item in dict.fromkeys(touched_repos)}
     file_label = {"text": "Descargando"}
     stop = asyncio.Event()
@@ -20217,6 +20284,16 @@ async def download_profile_models(job_id: str, profile: dict[str, Any]) -> None:
                 repo_id=mmproj_repo,
                 filename=mmproj_filename,
                 revision=revisions[(mmproj_repo, mmproj_filename)],
+                cache_dir=str(huggingface_cache_dir()),
+                token=huggingface_token(),
+            )
+        if ple:
+            file_label["text"] = f"Descargando la tabla engram: {ple[1]}"
+            await asyncio.to_thread(
+                hf_hub_download,
+                repo_id=ple[0],
+                filename=ple[1],
+                revision=revisions[ple],
                 cache_dir=str(huggingface_cache_dir()),
                 token=huggingface_token(),
             )
@@ -21419,20 +21496,23 @@ def comfyui_user_workflow(filename: str) -> dict[str, Any] | None:
     return None
 
 
-COMFYUI_DERIVED_WORKFLOWS = {
-    "minimax-h3-extreme-realism-t2v-api.json": "minimax-h3-10eros-t2v-api.json",
-    "minimax-h3-extreme-realism-i2v-api.json": "minimax-h3-10eros-i2v-api.json",
-}
 MINIMAX_H3_EXTREME_REALISM_BASE = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
 MINIMAX_H3_EXTREME_REALISM_LORA = "HMNSFW-Extreme-Realism.safetensors"
+COMFYUI_DERIVED_WORKFLOWS = {
+    f"minimax-h3-{recipe}-{mode}-api.json": (f"minimax-h3-10eros-{mode}-api.json", lora, strength, title)
+    for recipe, lora, strength, title in (
+        ("extreme-realism", MINIMAX_H3_EXTREME_REALISM_LORA, 1.0, "HMNSFW Extreme Realism LoRA"),
+        ("natural-facial-motion", "Natural_Facial_Motion_H3_v1.safetensors", 0.8, "Natural Facial Motion LoRA"),
+    )
+    for mode in ("t2v", "i2v")
+}
 
 
-def comfyui_derived_workflow(filename: str) -> dict[str, Any] | None:
-    """Build the H3 LoRA workflows from the tested H3 graph without duplicating large JSON files."""
-    source = COMFYUI_DERIVED_WORKFLOWS.get(filename)
-    if not source:
-        return None
-    workflow = json.loads((COMFYUI_WORKFLOW_DIR / source).read_text(encoding="utf-8"))
+def comfyui_add_model_lora(
+    workflow: dict[str, Any], source: str, lora: str, strength: float, title: str,
+    *, unet_name: str | None = None,
+) -> None:
+    """Insert a model-only adapter between the UNET loader and its model consumers."""
     loader_id = next(
         (
             node_id for node_id, node in workflow.items()
@@ -21442,17 +21522,17 @@ def comfyui_derived_workflow(filename: str) -> dict[str, Any] | None:
     )
     if not loader_id:
         raise ValueError(f"El workflow base {source} no carga un diffusion model")
-    loader = workflow[loader_id]
-    loader["inputs"]["unet_name"] = MINIMAX_H3_EXTREME_REALISM_BASE
+    if unet_name:
+        workflow[loader_id]["inputs"]["unet_name"] = unet_name
     lora_id = str(max((int(node_id) for node_id in workflow if str(node_id).isdigit()), default=0) + 1)
     workflow[lora_id] = {
         "inputs": {
             "model": [loader_id, 0],
-            "lora_name": MINIMAX_H3_EXTREME_REALISM_LORA,
-            "strength_model": 1.0,
+            "lora_name": lora,
+            "strength_model": strength,
         },
         "class_type": "LoraLoaderModelOnly",
-        "_meta": {"title": "HMNSFW Extreme Realism LoRA"},
+        "_meta": {"title": title},
     }
     rewired = 0
     for node_id, node in workflow.items():
@@ -21462,10 +21542,40 @@ def comfyui_derived_workflow(filename: str) -> dict[str, Any] | None:
         if inputs.get("model") == [loader_id, 0]:
             inputs["model"] = [lora_id, 0]
             rewired += 1
-        if node.get("class_type") in COMFYUI_STEP_NODES and "steps" in inputs:
-            inputs["steps"] = 18
     if not rewired:
         raise ValueError(f"El workflow base {source} no conecta el diffusion model")
+
+
+def comfyui_derived_workflow(filename: str) -> dict[str, Any] | None:
+    """Derive optional LoRA recipes without modifying their source workflows."""
+    if filename == "ideogram-4.6-skin-texture-edit-api.json":
+        source = "ideogram-4.6-edit-api.json"
+        workflow = json.loads((COMFYUI_WORKFLOW_DIR / source).read_text(encoding="utf-8"))
+        workflow["18"]["inputs"]["filename_prefix"] = "MyDGX-Ideogram46-SkinTexture-Edit"
+        # Trained for text-to-image: a lighter adapter keeps the reference identity.
+        comfyui_add_model_lora(workflow, source, "ID46dev_NB3_000001400.safetensors", 0.5, "Skin Texture LoRA")
+        return workflow
+    if filename == "ideogram-4.6-skin-texture-api.json":
+        source = "ideogram-4.6-api.json"
+        workflow = json.loads((COMFYUI_WORKFLOW_DIR / source).read_text(encoding="utf-8"))
+        # Use the direct CLIP path from the author's recipe: neither Magic Prompt nor
+        # its text-encoder adapter should run just to encode a portrait prompt.
+        magic = workflow.pop("5")
+        workflow.pop("4")
+        workflow["6"]["inputs"]["text"] = magic["inputs"]["prompt"]
+        workflow["6"]["_meta"] = {"title": "MyDGX Prompt"}
+        workflow["14"]["inputs"]["filename_prefix"] = "MyDGX-Ideogram46-SkinTexture"
+        comfyui_add_model_lora(workflow, source, "ID46dev_NB3_000001400.safetensors", 0.65, "Skin Texture LoRA")
+        return workflow
+    recipe = COMFYUI_DERIVED_WORKFLOWS.get(filename)
+    if not recipe:
+        return None
+    source, lora, strength, title = recipe
+    workflow = json.loads((COMFYUI_WORKFLOW_DIR / source).read_text(encoding="utf-8"))
+    comfyui_add_model_lora(workflow, source, lora, strength, title, unet_name=MINIMAX_H3_EXTREME_REALISM_BASE)
+    for node in workflow.values():
+        if node.get("class_type") in COMFYUI_STEP_NODES and "steps" in node["inputs"]:
+            node["inputs"]["steps"] = 18
     return workflow
 
 
@@ -21873,7 +21983,7 @@ def apply_comfyui_prompt_prefix(prompt: str, prefix: Any) -> str:
         return text
     if not text:
         return trigger
-    if text.casefold().startswith(trigger.casefold()):
+    if re.search(rf"(?<!\w){re.escape(trigger)}(?!\w)", text, re.I):
         return text
     return f"{trigger} {text}"
 
@@ -22071,6 +22181,31 @@ def apply_comfyui_scene_reference(workflow: dict[str, Any], scene_name: str) -> 
         node["inputs"]["prompt"] = text.rstrip() + note
 
 
+COMFYUI_H3_INT8_VISION_ENCODERS = frozenset({
+    "qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257.safetensors",
+})
+
+
+def use_comfyui_reference_vision_encoder(workflow: dict[str, Any]) -> None:
+    """Ref2VA images go through the text encoder's vision tower, which must not be INT8-quantized."""
+    for node in workflow.values():
+        inputs = node.get("inputs") or {}
+        if node.get("class_type") != "MiniMaxH3ReferenceToVideo" or not any(
+            key.startswith("ref_images.") and isinstance(value, list) for key, value in inputs.items()
+        ):
+            continue
+        loader = workflow.get(str((inputs.get("clip") or [""])[0])) or {}
+        loader_inputs = loader.get("inputs") or {}
+        if loader_inputs.get("clip_name") not in COMFYUI_H3_INT8_VISION_ENCODERS:
+            continue
+        if not comfyui_scene_continuity_available():
+            raise HTTPException(
+                status_code=409,
+                detail="Ref2VA con imágenes necesita el codificador oficial de MiniMax H3; instálalo desde la ficha de Ref2VA",
+            )
+        loader_inputs["clip_name"] = Path(scene_continuity.ENCODER["filename"]).name
+
+
 def comfyui_image_workflow_accepts_scene(filename: str) -> bool:
     try:
         workflow = json.loads(comfyui_workflow_bytes(filename))
@@ -22121,6 +22256,7 @@ def comfyui_workflow(
         if image_name:
             comfyui_titled_nodes(workflow, "image")[0]["inputs"]["image"] = image_name
             apply_comfyui_scene_reference(workflow, scene_name)
+            use_comfyui_reference_vision_encoder(workflow)
             if image_portrait:
                 portrait_comfyui_canvas(workflow)
         if allow_nudity:
@@ -22298,6 +22434,30 @@ def apply_generation_auxiliary_sizes(
                 })
 
 
+def fit_ideogram_sheet_reference(
+    workflow: dict[str, Any], source_size: tuple[int, int], canvas: tuple[int, int],
+) -> None:
+    """Ideogram derives its canvas from the reference: pad it rather than stretching the subject."""
+    resize_id, resize = next(
+        (node_id, node) for node_id, node in workflow.items() if node["class_type"] == "ResizeImageMaskNode"
+    )
+    width, height = canvas
+    src_width, src_height = source_size
+    scale = min(width / src_width, height / src_height)
+    fitted_width = max(1, min(width, round(src_width * scale)))
+    fitted_height = max(1, min(height, round(src_height * scale)))
+    fit_id = str(max(int(node_id) for node_id in workflow) + 1)
+    workflow[fit_id] = {"class_type": "ImageScale", "inputs": {
+        "image": resize["inputs"]["input"], "width": fitted_width, "height": fitted_height,
+        "upscale_method": "lanczos", "crop": "disabled",
+    }}
+    horizontal, vertical = width - fitted_width, height - fitted_height
+    workflow[resize_id] = {"class_type": "ImagePadForOutpaint", "inputs": {
+        "image": [fit_id, 0], "left": horizontal // 2, "right": horizontal - horizontal // 2,
+        "top": vertical // 2, "bottom": vertical - vertical // 2, "feathering": 0,
+    }}
+
+
 async def execute_managed_comfyui(
     task: str,
     prompt: str,
@@ -22319,7 +22479,11 @@ async def execute_managed_comfyui(
     extra_images: tuple[tuple[str, bytes], ...] = (),
     scene_inputs: scene_continuity.SceneInputs | None = None,
     generation: comfyui_generation.OutputOverride | None = None,
+    character_sheet: bool | str = False,
 ) -> dict[str, Any]:
+    sheet_workflow = (spec or {}).get("image_workflow") if character_sheet else None
+    if character_sheet and (task != "image-generation" or not image or sheet_workflow not in visual_chat_commands.SHEET_WORKFLOWS):
+        raise HTTPException(400, "La ficha de personaje requiere un editor de imagen compatible y una foto")
     if extra_images:
         if (
             task != "image-generation" or not image or scene is not None
@@ -22330,12 +22494,15 @@ async def execute_managed_comfyui(
             raise HTTPException(400, "Adjunta como máximo tres fotos de referencia")
         if any(mime not in COMFYUI_INPUT_SUFFIXES or not content for mime, content in extra_images):
             raise HTTPException(415, "Usa imágenes PNG, JPEG o WebP")
-    if generation:
+    if character_sheet:
+        width, height = visual_chat_commands.sheet_size(character_sheet)
+    elif generation:
         if generation.size:
             width, height = generation.size
         if generation.frames is not None:
             frames = generation.frames
     portrait = False
+    size = None
     if image:
         if task not in {"image-generation", "video-generation"}:
             raise HTTPException(status_code=400, detail="Solo los modelos de imagen y vídeo aceptan una imagen adjunta")
@@ -22349,9 +22516,11 @@ async def execute_managed_comfyui(
             )
             raise HTTPException(status_code=400, detail=detail)
         size = image_dimensions(image[1], image[0])
-        portrait = bool(size and size[1] > size[0] * 1.1)
+        portrait = bool(not character_sheet and size and size[1] > size[0] * 1.1)
+        if sheet_workflow in visual_chat_commands.IDEOGRAM_EDITS and (not size or not all(size)):
+            raise HTTPException(415, "No se pudo leer el tamaño de la foto de referencia")
         # Qwen Omni edits break when the sampler canvas is not the reference aspect (fixed 1024²).
-        if task == "image-generation" and size and (generation or (width is None and height is None)):
+        if not character_sheet and task == "image-generation" and size and (generation or (width is None and height is None)):
             budget = width * height if generation and width is not None and height is not None else 1024 * 1024
             width, height = comfyui_edit_canvas(*size, budget=budget)
             portrait = False
@@ -22373,7 +22542,9 @@ async def execute_managed_comfyui(
             scene_name=scene_name,
             image_portrait=portrait,
         )
-        if generation:
+        if sheet_workflow in visual_chat_commands.IDEOGRAM_EDITS and size:
+            fit_ideogram_sheet_reference(graph, size, visual_chat_commands.sheet_size(character_sheet))
+        elif generation and not character_sheet:
             apply_generation_auxiliary_sizes(graph, width=width, height=height, frames=frames, portrait=portrait)
         return graph
 
@@ -22807,7 +22978,7 @@ async def multimodal_capabilities() -> dict[str, Any]:
 
 async def execute_multimodal_request(
     payload: MultimodalRunRequest, *, persist_output: bool = True, keep_comfyui_output: bool = False,
-    extra_reference_urls: tuple[str, ...] = (),
+    extra_reference_urls: tuple[str, ...] = (), character_sheet: bool | str = False,
 ) -> dict[str, Any]:
     model = active_model_by_alias(payload.model)
     task = str(model.get("task") or "chat")
@@ -22816,6 +22987,8 @@ async def execute_multimodal_request(
     protocol = str(model.get("api_protocol") or "openai")
     if protocol not in {"openai", "tts-lab", "comfyui"}:
         raise HTTPException(status_code=409, detail="Este motor necesita un adaptador de protocolo específico")
+    if character_sheet and (protocol != "comfyui" or not visual_chat_commands.sheet_reference_limit(model)):
+        raise HTTPException(400, "La ficha de personaje necesita un editor de imagen compatible")
     if extra_reference_urls and (
         protocol != "comfyui" or not qwen_image_continuity.is_model(model)
         or not payload.data_url or payload.scene_data_url
@@ -22844,7 +23017,7 @@ async def execute_multimodal_request(
                 extra = decode_media_data_url(url, remaining)
                 extra_images.append(extra)
                 remaining -= len(extra[1])
-        generation = comfyui_generation_override(model)
+        generation = None if character_sheet else comfyui_generation_override(model)
         return await execute_managed_comfyui(
             task,
             payload.prompt,
@@ -22857,6 +23030,7 @@ async def execute_multimodal_request(
             scene=scene,
             **({"extra_images": tuple(extra_images)} if extra_images else {}),
             **({"generation": generation} if generation else {}),
+            **({"character_sheet": character_sheet} if character_sheet else {}),
         )
     if protocol == "tts-lab" and task != "tts":
         raise HTTPException(status_code=409, detail="El adaptador tts-lab solo admite síntesis de voz")
@@ -33432,6 +33606,20 @@ def assistant_provider_messages(messages: list[dict[str, Any]], provider: str) -
                 item.pop("tool_call_id", None)
             else:
                 item.pop("tool_name", None)
+        if provider == "ollama" and isinstance(item.get("content"), list):
+            # Ollama takes text plus raw base64 images instead of OpenAI content parts.
+            parts = item["content"]
+            item["content"] = "\n".join(
+                str(part.get("text") or "") for part in parts
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+            images = [
+                url.partition(";base64,")[2] for part in parts
+                if isinstance(part, dict) and part.get("type") == "image_url"
+                and isinstance(url := (part.get("image_url") or {}).get("url"), str) and ";base64," in url
+            ]
+            if images:
+                item["images"] = images
         converted.append(item)
     return converted
 
@@ -35223,6 +35411,7 @@ SOCKET_OWNERS_SCRIPT = Path("/usr/local/libexec/mydgx-socket-owners")
 SS_SOCKET_OWNER = re.compile(r'\("([^"]+)",pid=(\d+)')
 SOCKET_OWNERS_RETRY_SECONDS = 600
 _socket_owners_failed_at: float | None = None
+SSH_ESTABLISHED_MARKER = "# mydgx-ssh-established"
 
 
 SOCKET_ACTIVATED_SERVICES = {"ssh": "SSH", "sshd": "SSH", "cups": "CUPS", "avahi-daemon": "mDNS", "rpcbind": "rpcbind"}
@@ -35257,6 +35446,8 @@ def systemd_socket_units() -> dict[int, tuple[str, str | None]]:
 def parse_socket_owners(output: str) -> dict[tuple[str, int], list[tuple[int, str]]]:
     owners: dict[tuple[str, int], list[tuple[int, str]]] = {}
     for line in output.splitlines():
+        if line.strip() == SSH_ESTABLISHED_MARKER:
+            break
         fields = line.split()
         if len(fields) < 5 or fields[0] not in {"tcp", "udp"}:
             continue
@@ -35270,7 +35461,7 @@ def parse_socket_owners(output: str) -> dict[tuple[str, int], list[tuple[int, st
     return owners
 
 
-def privileged_socket_owners() -> dict[tuple[str, int], list[tuple[int, str]]] | None:
+def privileged_socket_dump() -> str | None:
     global _socket_owners_failed_at
     if not SOCKET_OWNERS_SCRIPT.is_file() or not shutil.which("sudo"):
         return None
@@ -35281,7 +35472,12 @@ def privileged_socket_owners() -> dict[tuple[str, int], list[tuple[int, str]]] |
         _socket_owners_failed_at = time.monotonic()
         return None
     _socket_owners_failed_at = None
-    return parse_socket_owners(result.stdout)
+    return result.stdout
+
+
+def privileged_socket_owners() -> dict[tuple[str, int], list[tuple[int, str]]] | None:
+    output = privileged_socket_dump()
+    return None if output is None else parse_socket_owners(output)
 
 
 def docker_published_ports() -> dict[tuple[str, int], str]:
@@ -35395,6 +35591,316 @@ def listening_ports() -> dict[str, Any]:
 @app.get("/api/system/ports", dependencies=secure)
 async def system_ports() -> dict[str, Any]:
     return await asyncio.to_thread(listening_ports)
+
+
+SSH_PORT_LINE = re.compile(r"^\s*Port\s+(\d+)\s*$", re.IGNORECASE | re.MULTILINE)
+SSH_SESSION_PROCESS = re.compile(r"^sshd(?:-session)?:\s+(?P<user>[^\s@\[]+)(?:@(?P<tty>\S+))?")
+SSH_SESSIONS_TTL_SECONDS = 4.0
+SSH_TUNNELS_PER_SESSION = 12
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+GEOIP_URL = "https://ipwho.is/{ip}?fields=success,country,country_code,region,city,connection"
+GEOIP_TTL_SECONDS = 24 * 3600
+GEOIP_FAILURE_TTL_SECONDS = 600
+_geoip_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+SSH_HOSTNAME_TTL_SECONDS = 600
+SSH_HOSTNAME_FAILURE_TTL_SECONDS = 120
+SSH_HOSTNAME_TIMEOUT_SECONDS = 2.5
+SSH_HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62})(?:\.[A-Za-z0-9_-]{1,63})*")
+_ssh_hostname_cache: dict[str, tuple[float, str | None]] = {}
+_ssh_hostname_pending: set[str] = set()
+_ssh_hostname_tasks: set[asyncio.Task[None]] = set()
+# Idle tunnels have no open sockets, so remember the ports each live session forwarded.
+_ssh_session_tunnels: dict[str, dict[str, dict[str, Any]]] = {}
+_ssh_sessions_cache: dict[str, Any] = {"at": 0.0, "value": None, "task": None}
+
+
+def split_socket_address(value: str) -> tuple[str, int] | None:
+    host, _, port = value.rpartition(":")
+    if not host or not (port.isdigit() or port == "*"):
+        return None
+    host = host.strip("[]").split("%", 1)[0]
+    if host.startswith("::ffff:"):
+        host = host.removeprefix("::ffff:")
+    return host, int(port) if port != "*" else 0
+
+
+def parse_ss_connections(output: str) -> list[dict[str, Any]]:
+    """Read `ss -tnp` lines whether or not the State and Netid columns are present."""
+    connections: list[dict[str, Any]] = []
+    for line in output.splitlines():
+        addresses = [
+            parsed for token in line.split()
+            if not token.startswith("users:") and (parsed := split_socket_address(token))
+        ]
+        if len(addresses) < 2:
+            continue
+        connections.append({
+            "local": addresses[0],
+            "peer": addresses[1],
+            "owners": [(int(pid), name) for name, pid in SS_SOCKET_OWNER.findall(line)],
+        })
+    return connections
+
+
+def configured_ssh_ports() -> set[int]:
+    ports: set[int] = set()
+    for path in [Path("/etc/ssh/sshd_config"), *sorted(Path("/etc/ssh/sshd_config.d").glob("*.conf"))]:
+        with suppress(OSError):
+            ports.update(int(value) for value in SSH_PORT_LINE.findall(path.read_text(encoding="utf-8", errors="ignore")))
+    return ports or {22}
+
+
+def ssh_ip_scope(ip: str) -> str:
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return "unknown"
+    if address.is_loopback:
+        return "loopback"
+    if address.version == 4 and address in TAILSCALE_NETWORK:
+        return "tailscale"
+    if address.is_private or address.is_link_local:
+        return "lan"
+    return "public" if address.is_global else "unknown"
+
+
+def ssh_process_details(pids: set[int]) -> dict[str, Any]:
+    details: dict[str, Any] = {"user": None, "tty": None, "started_at": None}
+    started: list[float] = []
+    for pid in pids:
+        try:
+            process = psutil.Process(pid)
+            started.append(process.create_time())
+            match = SSH_SESSION_PROCESS.match(" ".join(process.cmdline()) or process.name())
+        except (psutil.Error, OSError):
+            continue
+        if match and "[priv]" not in match.group(0):
+            details["user"] = match.group("user")
+            details["tty"] = match.group("tty")
+        elif match and not details["user"]:
+            details["user"] = match.group("user")
+    if started:
+        details["started_at"] = datetime.fromtimestamp(min(started), timezone.utc).isoformat()
+    return details
+
+
+def ssh_tunnel_label(port: int, host: str, labels: dict[int, str]) -> str | None:
+    if address_is_loopback(host) or host in {"0.0.0.0", "::"}:
+        return labels.get(port)
+    return None
+
+
+def deduplicate_ssh_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One card per client IP/user, merging tunnels from reconnects with new source ports."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    tunnels: dict[tuple[str, str], dict[tuple[str, str, int], dict[str, Any]]] = {}
+    for session in sessions:
+        key = (str(session["ip"]), str(session.get("user") or ""))
+        current = grouped.get(key)
+        if current is None:
+            current = {**session, "id": ":".join(key), "tunnels": []}
+            grouped[key] = current
+            tunnels[key] = {}
+        else:
+            started = [value for value in (current.get("started_at"), session.get("started_at")) if value]
+            current["started_at"] = min(started) if started else None
+            if session.get("tty") and session.get("tty") != "notty":
+                current["tty"] = session["tty"]
+        for tunnel in session.get("tunnels") or []:
+            tunnel_key = (str(tunnel["kind"]), str(tunnel["host"]), int(tunnel["port"]))
+            existing = tunnels[key].get(tunnel_key)
+            if existing is None:
+                tunnels[key][tunnel_key] = dict(tunnel)
+            else:
+                existing["active"] = bool(existing.get("active") or tunnel.get("active"))
+                existing["connections"] = int(existing.get("connections") or 0) + int(tunnel.get("connections") or 0)
+                existing["label"] = existing.get("label") or tunnel.get("label")
+    for key, session in grouped.items():
+        session["tunnels"] = sorted(
+            tunnels[key].values(),
+            key=lambda item: (not item["active"], item["kind"], item["port"]),
+        )[:SSH_TUNNELS_PER_SESSION]
+    return list(grouped.values())
+
+
+def collect_ssh_sessions() -> dict[str, Any]:
+    dump = privileged_socket_dump()
+    detailed = dump is not None and SSH_ESTABLISHED_MARKER in dump
+    listening_text, _, established_text = (dump or "").partition(SSH_ESTABLISHED_MARKER)
+    listeners = parse_ss_connections(listening_text) if detailed else []
+    ssh_ports = configured_ssh_ports()
+    main_listener_pids = {
+        pid for item in listeners if item["local"][1] in ssh_ports for pid, _ in item["owners"]
+    }
+    # -R forwards: listeners owned by a session process, not by the sshd daemon itself.
+    remote_listeners: dict[int, set[int]] = {}
+    for item in listeners:
+        port = item["local"][1]
+        for pid, name in item["owners"]:
+            if name.startswith("sshd") and pid not in main_listener_pids and port not in ssh_ports:
+                remote_listeners.setdefault(pid, set()).add(port)
+
+    sessions: dict[str, dict[str, Any]] = {}
+    if detailed:
+        connections = parse_ss_connections(established_text)
+        for item in connections:
+            (_, local_port), (ip, client_port) = item["local"], item["peer"]
+            if local_port in ssh_ports:
+                key = f"{ip}:{client_port}"
+                sessions[key] = {"id": key, "ip": ip, "client_port": client_port,
+                                 "pids": {pid for pid, _ in item["owners"]}, "open": {}}
+        labels = {port: label for port, label in reserved_app_ports().items() if port not in TRAY_TUNNEL_DEFAULT_PORTS}
+        for item in connections:
+            if item["local"][1] in ssh_ports:
+                continue
+            pids = {pid for pid, _ in item["owners"]}
+            session = next((value for value in sessions.values() if value["pids"] & pids), None)
+            if session is None:
+                continue
+            forwarded = set().union(*(remote_listeners.get(pid, set()) for pid in session["pids"]))
+            if item["local"][1] in forwarded:
+                kind, host, port = "remote", item["local"][0], item["local"][1]
+            else:
+                kind, (host, port) = "local", item["peer"]
+            tunnel_key = f"{kind}:{host}:{port}"
+            entry = session["open"].setdefault(tunnel_key, {
+                "kind": kind, "host": host, "port": port,
+                "label": ssh_tunnel_label(port, host, labels), "connections": 0,
+            })
+            entry["connections"] += 1
+        for session in sessions.values():
+            for pid in session["pids"]:
+                for port in remote_listeners.get(pid, set()):
+                    session["open"].setdefault(f"remote:127.0.0.1:{port}", {
+                        "kind": "remote", "host": "127.0.0.1", "port": port,
+                        "label": None, "connections": 0,
+                    })
+    else:
+        with suppress(psutil.Error, PermissionError, OSError):
+            for connection in psutil.net_connections(kind="tcp"):
+                if connection.status != psutil.CONN_ESTABLISHED or not connection.raddr:
+                    continue
+                if connection.laddr.port not in ssh_ports:
+                    continue
+                ip = connection.raddr.ip.removeprefix("::ffff:")
+                key = f"{ip}:{connection.raddr.port}"
+                sessions[key] = {"id": key, "ip": ip, "client_port": connection.raddr.port, "pids": set(), "open": {}}
+
+    for stale in set(_ssh_session_tunnels) - set(sessions):
+        _ssh_session_tunnels.pop(stale, None)
+    result: list[dict[str, Any]] = []
+    for key, session in sessions.items():
+        remembered = _ssh_session_tunnels.setdefault(key, {})
+        for tunnel_key, entry in session["open"].items():
+            remembered[tunnel_key] = {**entry, "connections": 0}
+        tunnels = [
+            {**entry, "active": tunnel_key in session["open"],
+             "connections": session["open"].get(tunnel_key, {}).get("connections", 0)}
+            for tunnel_key, entry in remembered.items()
+        ]
+        tunnels.sort(key=lambda item: (not item["active"], item["kind"], item["port"]))
+        result.append({
+            "id": key,
+            "ip": session["ip"],
+            "client_port": session["client_port"],
+            "scope": ssh_ip_scope(session["ip"]),
+            **ssh_process_details(session["pids"]),
+            "tunnels": tunnels[:SSH_TUNNELS_PER_SESSION],
+        })
+    result = deduplicate_ssh_sessions(result)
+    result.sort(key=lambda item: (item["started_at"] or "", item["id"]))
+    return {"sessions": result, "ssh_ports": sorted(ssh_ports), "tunnels_visible": detailed, "checked_at": utc_now()}
+
+
+async def ssh_geoip(client: httpx.AsyncClient, ip: str) -> dict[str, Any] | None:
+    now = time.monotonic()
+    cached = _geoip_cache.get(ip)
+    if cached and cached[0] > now:
+        return cached[1]
+    location: dict[str, Any] | None = None
+    try:
+        response = await client.get(GEOIP_URL.format(ip=ip))
+        data = response.json() if response.status_code == 200 else {}
+        code = str(data.get("country_code") or "").upper()
+        if data.get("success") and re.fullmatch(r"[A-Z]{2}", code):
+            location = {
+                "country": str(data.get("country") or "")[:60],
+                "country_code": code,
+                "region": str(data.get("region") or "")[:60],
+                "city": str(data.get("city") or "")[:60],
+                "isp": str((data.get("connection") or {}).get("isp") or "")[:80],
+            }
+    except (httpx.HTTPError, ValueError, AttributeError):
+        location = None
+    _geoip_cache[ip] = (now + (GEOIP_TTL_SECONDS if location else GEOIP_FAILURE_TTL_SECONDS), location)
+    return location
+
+
+def lookup_ssh_hostname(ip: str) -> str | None:
+    """Reverse DNS (router, Tailscale MagicDNS), then an mDNS PTR query for Macs and Linux boxes on the LAN."""
+    names: list[str] = []
+    with suppress(OSError, UnicodeError):
+        names.append(socket.gethostbyaddr(ip)[0])
+    avahi = shutil.which("avahi-resolve-address")
+    if avahi and not names:
+        with suppress(OSError, subprocess.SubprocessError):
+            reply = subprocess.run(
+                [avahi, ip], capture_output=True, text=True, timeout=SSH_HOSTNAME_TIMEOUT_SECONDS,
+            ).stdout.strip()
+            address, _, name = reply.partition("\t")
+            if address == ip:
+                names.append(name)
+    for name in names:
+        name = name.strip().rstrip(".")
+        if name and name != ip and SSH_HOSTNAME.fullmatch(name):
+            return name[:80]
+    return None
+
+
+async def _refresh_ssh_hostname(ip: str) -> None:
+    try:
+        name = await asyncio.wait_for(asyncio.to_thread(lookup_ssh_hostname, ip), SSH_HOSTNAME_TIMEOUT_SECONDS * 2)
+    except asyncio.TimeoutError:
+        name = None
+    finally:
+        _ssh_hostname_pending.discard(ip)
+    ttl = SSH_HOSTNAME_TTL_SECONDS if name else SSH_HOSTNAME_FAILURE_TTL_SECONDS
+    _ssh_hostname_cache[ip] = (time.monotonic() + ttl, name)
+
+
+def ssh_hostname(ip: str) -> str | None:
+    """Cached name; a silent host must not stall the sidebar, so lookups run in the background."""
+    cached = _ssh_hostname_cache.get(ip)
+    if (not cached or cached[0] <= time.monotonic()) and ip not in _ssh_hostname_pending:
+        _ssh_hostname_pending.add(ip)
+        task = asyncio.get_running_loop().create_task(_refresh_ssh_hostname(ip))
+        _ssh_hostname_tasks.add(task)
+        task.add_done_callback(_ssh_hostname_tasks.discard)
+    return cached[1] if cached else None
+
+
+async def _build_ssh_sessions() -> dict[str, Any]:
+    snapshot = await asyncio.to_thread(collect_ssh_sessions)
+    public = sorted({item["ip"] for item in snapshot["sessions"] if item["scope"] == "public"})
+    # Public reverse DNS only names the ISP line, and the location already covers it.
+    private = sorted({item["ip"] for item in snapshot["sessions"] if item["scope"] in {"lan", "tailscale"}})
+    locations: dict[str, dict[str, Any] | None] = {}
+    if public and settings.ssh_geoip_enabled:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "MyDGX"}) as client:
+            found = await asyncio.gather(*(ssh_geoip(client, ip) for ip in public))
+        locations = dict(zip(public, found))
+    hostnames = {ip: ssh_hostname(ip) for ip in private}
+    for item in snapshot["sessions"]:
+        item["location"] = locations.get(item["ip"])
+        item["hostname"] = hostnames.get(item["ip"])
+    snapshot["geoip"] = settings.ssh_geoip_enabled
+    return snapshot
+
+
+@app.get("/api/ssh/sessions", dependencies=secure)
+async def ssh_sessions() -> dict[str, Any]:
+    """Active SSH clients with the ports each one tunnels. Public IPs get a country from ipwho.is."""
+    return await _cached_async_snapshot(_ssh_sessions_cache, SSH_SESSIONS_TTL_SECONDS, _build_ssh_sessions)
 
 
 @app.get("/api/system/health-center", dependencies=secure)
@@ -35665,6 +36171,7 @@ def _vault_dependencies(recipes: dict[str, Any], profiles: list[dict[str, Any]])
     for profile in profiles:
         parent = str(profile.get("model_repo") or "")
         add(parent, str(profile.get("mmproj_repo") or ""))
+        add(parent, str(profile.get("ple_repo") or ""))
         try:
             extra_models = json.loads(profile.get("additional_models_json") or "[]")
         except (TypeError, json.JSONDecodeError):
@@ -35675,6 +36182,7 @@ def _vault_dependencies(recipes: dict[str, Any], profiles: list[dict[str, Any]])
                     continue
                 add(parent, str(model.get("model_repo") or ""))
                 add(parent, str(model.get("mmproj_repo") or ""))
+                add(parent, str(model.get("ple_repo") or ""))
     return deps
 
 
@@ -36217,18 +36725,25 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
     """
     database = OPENWEBUI_ROOT / "data" / "webui.db"
     uploads = openwebui_uploads_dir()
-    removed = freed = dangling_chat_files = 0
+    removed = freed = dangling_chat_files = orphan_chat_rows = 0
+    empty = {"files": 0, "bytes": 0, "dangling_chat_files": 0, "orphan_chat_rows": 0}
     if not database.is_file() or database.is_symlink() or not uploads.is_dir() or uploads.is_symlink():
-        return {"files": 0, "bytes": 0, "dangling_chat_files": 0}
+        return empty
     cutoff = int(time.time()) - max(0, int(grace_seconds))
     with closing(sqlite3.connect(database, timeout=30)) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"file", "chat_file"} <= tables:
-            return {"files": 0, "bytes": 0, "dangling_chat_files": 0}
+            return empty
         if "chat" in tables:
             dangling_chat_files = connection.execute(
                 "DELETE FROM chat_file WHERE chat_id NOT IN (SELECT id FROM chat) OR chat_id IS NULL"
             ).rowcount
+            # SQLite ignores ON DELETE CASCADE without PRAGMA foreign_keys, so prompts outlive their chat.
+            for table in ("chat_message", "chat_view_state", "chatidtag"):
+                if table in tables and "chat_id" in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+                    orphan_chat_rows += connection.execute(
+                        f"DELETE FROM {table} WHERE chat_id NOT IN (SELECT id FROM chat) OR chat_id IS NULL"
+                    ).rowcount
         knowledge = (
             "AND file.id NOT IN (SELECT file_id FROM knowledge_file WHERE file_id IS NOT NULL)"
             if "knowledge_file" in tables
@@ -36267,7 +36782,7 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             for file_id, path, filename, stamp in orphans
             if int(stamp or 0) <= cutoff
         ]
-        if stale or dangling_chat_files:
+        if stale or dangling_chat_files or orphan_chat_rows:
             if stale:
                 connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _, _ in stale])
             connection.commit()
@@ -36299,15 +36814,46 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             freed += path.stat().st_size
             path.unlink()
             removed += 1
-    if removed or dangling_chat_files:
+    if removed or dangling_chat_files or orphan_chat_rows:
         with suppress(Exception):
             db.audit(
                 "openwebui.orphan_uploads",
                 "cleanup",
                 True,
-                f"{removed} file(s), {dangling_chat_files} dangling chat_file",
+                f"{removed} file(s), {dangling_chat_files} dangling chat_file, {orphan_chat_rows} orphan chat row(s)",
             )
-    return {"files": removed, "bytes": freed, "dangling_chat_files": dangling_chat_files}
+    return {
+        "files": removed,
+        "bytes": freed,
+        "dangling_chat_files": dangling_chat_files,
+        "orphan_chat_rows": orphan_chat_rows,
+    }
+
+
+# A render whose request died (restart, timeout) never reaches the delete in its finally block.
+COMFYUI_LEFTOVER_GRACE_SECONDS = 3 * 3600
+
+
+def cleanup_managed_comfyui_leftovers(*, grace_seconds: int = COMFYUI_LEFTOVER_GRACE_SECONDS) -> dict[str, int]:
+    """Delete MyDGX renders and reference uploads that ComfyUI kept after their request ended."""
+    root = managed_comfyui_source()
+    cutoff = time.time() - max(0, int(grace_seconds))
+    removed = freed = 0
+    for directory, prefix in (("output", "MyDGX-"), ("temp", "MyDGX-"), ("input", "mydgx-")):
+        base = root / directory
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for path in base.rglob(f"{prefix}*"):
+            with suppress(OSError):
+                if path.is_symlink() or not path.is_file() or path.stat().st_mtime > cutoff:
+                    continue
+                freed += path.stat().st_size
+                path.unlink()
+                removed += 1
+    if removed:
+        with suppress(Exception):
+            db.audit("comfyui.leftovers", "cleanup", True, f"{removed} file(s)")
+    return {"files": removed, "bytes": freed}
 
 
 def purge_privileged(category: str) -> dict[str, Any]:

@@ -12,6 +12,7 @@ import hashlib
 import uuid
 import os
 import struct
+import socket
 import subprocess
 import sys
 import tarfile
@@ -1029,6 +1030,53 @@ class DatabaseTests(unittest.TestCase):
             args = build_llama_args("/usr/bin/llama-server", Path("/models/vision.gguf"), profile)
             self.assertEqual(Path(args[args.index("--mmproj") + 1]).resolve(), mmproj.resolve())
 
+    def test_engram_table_from_another_repo_is_passed_with_ple_and_required_before_start(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            table = Path(directory) / "engram-00002-of-00002.gguf"
+            table.write_bytes(b"engram")
+            main_file = Path(directory) / "fine-tune-Q4_K_M.gguf"
+            main_file.write_bytes(b"weights")
+            profile = {
+                "engine": "llama.cpp", "model_ref": "coder", "model_alias": "coder", "port": 18082,
+                "context_size": 8192, "gpu_layers": -1, "threads": 4, "parallel": 1,
+                "batch_size": 256, "ubatch_size": 128, "temperature": 0.2, "top_p": 0.9,
+                "flash_attention": 1, "jinja": 1, "model_file": str(main_file),
+                "model_repo": "someone/fine-tune-GGUF", "model_filename": main_file.name,
+                "ple_repo": "other/base-GGUF", "ple_filename": "base-00002-of-00002.gguf",
+            }
+
+            def cached(repo: str, filename: str, *_: Any) -> str:
+                if (repo, filename) != ("other/base-GGUF", "base-00002-of-00002.gguf"):
+                    raise FileNotFoundError(filename)
+                return str(table)
+
+            with patch.object(main_module, "cached_hf_file", side_effect=cached):
+                args = build_llama_args("/usr/bin/llama-server", main_file, profile)
+                self.assertEqual(Path(args[args.index("--ple") + 1]).resolve(), table.resolve())
+                self.assertTrue(main_module.profile_model_is_downloaded(profile))
+            with patch.object(main_module, "cached_hf_file", side_effect=FileNotFoundError("missing")):
+                self.assertFalse(main_module.profile_model_is_downloaded(profile))
+                with self.assertRaisesRegex(RuntimeError, "--ple"):
+                    build_llama_args("/usr/bin/llama-server", main_file, profile)
+            self.assertNotIn("--ple", build_llama_args(
+                "/usr/bin/llama-server", main_file, {**profile, "ple_repo": "", "ple_filename": ""},
+            ))
+
+        base = {"engine": "llama.cpp", "model_ref": "coder", "model_repo": "someone/fine-tune-GGUF",
+                "model_filename": "fine-tune-Q4_K_M.gguf"}
+        main_module.validate_model(main_module.ModelPayload(
+            **base, ple_repo="other/base-GGUF", ple_filename="base-00002-of-00002.gguf",
+        ))
+        for bad in (
+            {"ple_repo": "other/base-GGUF"},
+            {"ple_filename": "../escape.gguf"},
+            {"ple_filename": "/abs/table.gguf"},
+            {"ple_filename": "table.bin"},
+            {"ple_repo": "not a repo", "ple_filename": "table.gguf"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(HTTPException):
+                main_module.validate_model(main_module.ModelPayload(**base, **bad))
+
     def test_legacy_profile_schema_is_migrated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "legacy.db"
@@ -1166,6 +1214,154 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(owners[("udp", 53)], [(640, "systemd-resolve")])
         self.assertEqual(owners[("tcp", 5001)], [(9001, "docker-proxy"), (9002, "docker-proxy")])
         self.assertEqual(len(owners), 3)
+
+    def test_ssh_sessions_link_each_client_to_its_tunnels(self) -> None:
+        dump = (
+            'tcp LISTEN 0 4096 0.0.0.0:65022 0.0.0.0:* users:(("sshd",pid=2230,fd=3),("systemd",pid=1,fd=178))\n'
+            'tcp LISTEN 0 128 127.0.0.1:9090 0.0.0.0:* users:(("sshd",pid=7002,fd=9))\n'
+            f"{main_module.SSH_ESTABLISHED_MARKER}\n"
+            '0 0 127.0.0.1:42134 127.0.0.1:8188 users:(("sshd",pid=7001,fd=23))\n'
+            '0 0 192.168.1.200:65022 192.168.1.131:63393 users:(("sshd",pid=7001,fd=4),("sshd",pid=7000,fd=4))\n'
+            '0 0 127.0.0.1:41614 127.0.0.1:8088 users:(("sshd",pid=7001,fd=7))\n'
+            '0 0 127.0.0.1:41620 127.0.0.1:8088 users:(("sshd",pid=7001,fd=12))\n'
+            '0 0 [::ffff:192.168.1.200]:65022 [::ffff:81.44.10.7]:50211 users:(("sshd",pid=7002,fd=4))\n'
+            '0 0 127.0.0.1:9090 127.0.0.1:55001 users:(("sshd",pid=7002,fd=11))\n'
+            '0 0 127.0.0.1:50000 127.0.0.1:65022 users:(("ssh",pid=8000,fd=3))\n'
+        )
+
+        def fake_process(pid: int) -> MagicMock:
+            process = MagicMock()
+            process.create_time.return_value = 1_800_000_000 + pid
+            process.cmdline.return_value = {
+                7000: ["sshd: yhansen [priv]"], 7001: ["sshd: yhansen@notty"], 7002: ["sshd: ops@pts/1"],
+            }.get(pid, ["sshd"])
+            return process
+
+        main_module._ssh_session_tunnels.clear()
+        try:
+            with (
+                patch("backend.main.privileged_socket_dump", return_value=dump),
+                patch("backend.main.configured_ssh_ports", return_value={65022}),
+                patch("backend.main.reserved_app_ports", return_value={8088: "MyDGX", 8188: "comfyui", 18088: "túnel MyDGX"}),
+                patch("backend.main.psutil.Process", side_effect=fake_process),
+            ):
+                result = main_module.collect_ssh_sessions()
+                idle_dump = dump.replace('0 0 127.0.0.1:42134 127.0.0.1:8188 users:(("sshd",pid=7001,fd=23))\n', "")
+                with patch("backend.main.privileged_socket_dump", return_value=idle_dump):
+                    later = main_module.collect_ssh_sessions()
+        finally:
+            main_module._ssh_session_tunnels.clear()
+
+        self.assertTrue(result["tunnels_visible"])
+        lan, public = result["sessions"]
+        self.assertEqual((lan["ip"], lan["scope"], lan["user"], lan["tty"]), ("192.168.1.131", "lan", "yhansen", "notty"))
+        self.assertEqual(
+            [(t["port"], t["label"], t["connections"], t["kind"]) for t in lan["tunnels"]],
+            [(8088, "MyDGX", 2, "local"), (8188, "comfyui", 1, "local")],
+        )
+        self.assertEqual((public["ip"], public["scope"], public["user"]), ("81.44.10.7", "public", "ops"))
+        self.assertEqual([(t["kind"], t["port"]) for t in public["tunnels"]], [("remote", 9090)])
+        idle = next(t for t in later["sessions"][0]["tunnels"] if t["port"] == 8188)
+        self.assertEqual((idle["active"], idle["connections"]), (False, 0))
+        self.assertEqual(main_module.parse_socket_owners(dump)[("tcp", 65022)], [(2230, "sshd"), (1, "systemd")])
+        self.assertNotIn(("tcp", 42134), main_module.parse_socket_owners(dump))
+
+    def test_ssh_hostname_uses_reverse_dns_then_mdns_and_never_blocks(self) -> None:
+        avahi = subprocess.CompletedProcess([], 0, "192.168.1.131\tMEDLM-YHANSEN2.local\n", "")
+        with (
+            patch("backend.main.socket.gethostbyaddr", side_effect=socket.herror(1, "Unknown host")),
+            patch("backend.main.shutil.which", return_value="/usr/bin/avahi-resolve-address"),
+            patch("backend.main.subprocess.run", return_value=avahi) as run,
+        ):
+            self.assertEqual(main_module.lookup_ssh_hostname("192.168.1.131"), "MEDLM-YHANSEN2.local")
+            run.return_value = subprocess.CompletedProcess([], 0, "192.168.1.131\tbad name;rm\n", "")
+            self.assertIsNone(main_module.lookup_ssh_hostname("192.168.1.131"))
+        with patch("backend.main.socket.gethostbyaddr", return_value=("nas.lan.", [], ["192.168.1.9"])):
+            self.assertEqual(main_module.lookup_ssh_hostname("192.168.1.9"), "nas.lan")
+
+        async def scenario() -> tuple[str | None, str | None]:
+            main_module._ssh_hostname_cache.clear()
+            with patch("backend.main.lookup_ssh_hostname", return_value="spark-mac.local"):
+                first = main_module.ssh_hostname("192.168.1.50")
+                await asyncio.gather(*list(main_module._ssh_hostname_tasks))
+                return first, main_module.ssh_hostname("192.168.1.50")
+
+        try:
+            self.assertEqual(asyncio.run(scenario()), (None, "spark-mac.local"))
+        finally:
+            main_module._ssh_hostname_cache.clear()
+
+    def test_ssh_sessions_fall_back_to_client_ips_without_the_helper(self) -> None:
+        connections = [
+            SimpleNamespace(laddr=SimpleNamespace(ip="192.168.1.200", port=65022),
+                            raddr=SimpleNamespace(ip="::ffff:100.101.2.3", port=6000), status="ESTABLISHED"),
+            SimpleNamespace(laddr=SimpleNamespace(ip="127.0.0.1", port=8088),
+                            raddr=SimpleNamespace(ip="127.0.0.1", port=6001), status="ESTABLISHED"),
+        ]
+        with (
+            patch("backend.main.privileged_socket_dump", return_value=None),
+            patch("backend.main.configured_ssh_ports", return_value={65022}),
+            patch("backend.main.psutil.net_connections", return_value=connections),
+        ):
+            result = main_module.collect_ssh_sessions()
+        self.assertFalse(result["tunnels_visible"])
+        [session] = result["sessions"]
+        self.assertEqual((session["ip"], session["scope"], session["tunnels"]), ("100.101.2.3", "tailscale", []))
+        self.assertEqual(main_module.ssh_ip_scope("10.0.0.4"), "lan")
+        self.assertEqual(main_module.ssh_ip_scope("8.8.8.8"), "public")
+        self.assertEqual(main_module.ssh_ip_scope("::1"), "loopback")
+
+    def test_ssh_sessions_deduplicate_reconnects_from_the_same_client(self) -> None:
+        sessions = main_module.deduplicate_ssh_sessions([
+            {
+                "id": "192.168.1.131:50001", "ip": "192.168.1.131", "client_port": 50001,
+                "user": "nvidia", "tty": "notty", "started_at": "2026-12-12T16:00:00+00:00",
+                "tunnels": [{"kind": "local", "host": "127.0.0.1", "port": 8088,
+                             "label": "MyDGX", "active": True, "connections": 1}],
+            },
+            {
+                "id": "192.168.1.131:50002", "ip": "192.168.1.131", "client_port": 50002,
+                "user": "nvidia", "tty": "pts/1", "started_at": "2026-12-12T16:10:00+00:00",
+                "tunnels": [
+                    {"kind": "local", "host": "127.0.0.1", "port": 8088,
+                     "label": "MyDGX", "active": True, "connections": 2},
+                    {"kind": "local", "host": "127.0.0.1", "port": 8188,
+                     "label": "comfyui", "active": True, "connections": 1},
+                ],
+            },
+            {
+                "id": "192.168.1.133:50003", "ip": "192.168.1.133", "client_port": 50003,
+                "user": "nvidia", "tty": "notty", "started_at": "2026-12-12T16:05:00+00:00",
+                "tunnels": [],
+            },
+        ])
+        self.assertEqual(len(sessions), 2)
+        merged = next(item for item in sessions if item["ip"] == "192.168.1.131")
+        self.assertEqual((merged["started_at"], merged["tty"]), ("2026-12-12T16:00:00+00:00", "pts/1"))
+        self.assertEqual(
+            [(item["port"], item["connections"]) for item in merged["tunnels"]],
+            [(8088, 3), (8188, 1)],
+        )
+
+    def test_ssh_geoip_caches_and_only_trusts_a_country_code(self) -> None:
+        responses = [
+            httpx.Response(200, json={"success": True, "country": "Spain", "country_code": "es",
+                                      "region": "Madrid", "city": "Madrid", "connection": {"isp": "Movistar"}}),
+            httpx.Response(200, json={"success": True, "country": "X", "country_code": "<script>"}),
+        ]
+        client = MagicMock()
+        client.get = AsyncMock(side_effect=responses)
+        main_module._geoip_cache.clear()
+        try:
+            first = asyncio.run(main_module.ssh_geoip(client, "81.44.10.7"))
+            again = asyncio.run(main_module.ssh_geoip(client, "81.44.10.7"))
+            bad = asyncio.run(main_module.ssh_geoip(client, "1.2.3.4"))
+        finally:
+            main_module._geoip_cache.clear()
+        self.assertEqual((first["country_code"], first["city"], first["isp"]), ("ES", "Madrid", "Movistar"))
+        self.assertIs(again, first)
+        self.assertIsNone(bad)
+        self.assertEqual(client.get.await_count, 2)
 
     def test_open_ports_use_the_privileged_reader_for_root_sockets(self) -> None:
         connections = [SimpleNamespace(
@@ -12562,6 +12758,106 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(edit["11"]["inputs"]["noise_seed"], 2)
         self.assertEqual(edit["18"]["class_type"], "PreviewImage")
 
+    def test_ideogram_skin_texture_uses_direct_prompt_and_one_model_lora(self) -> None:
+        choice = main_module.comfyui_image_choice("ideogram-4.6-skin-texture")
+        for prompt, expected in (
+            ("Portrait by a window", "skntxtr Portrait by a window"),
+            ("Portrait by a window, SKNTXTR.", "Portrait by a window, SKNTXTR."),
+        ):
+            with self.subTest(prompt=prompt):
+                graph = main_module.comfyui_workflow("image-generation", prompt, seed=7, width=768, height=1344, spec=choice)
+                loras = {key: node for key, node in graph.items() if node["class_type"].startswith("LoraLoader")}
+                lora_id, = loras
+                self.assertEqual(loras[lora_id]["class_type"], "LoraLoaderModelOnly")
+                self.assertEqual(loras[lora_id]["inputs"], {
+                    "model": ["1", 0], "lora_name": "ID46dev_NB3_000001400.safetensors", "strength_model": 0.65,
+                })
+                self.assertEqual(graph["11"]["inputs"]["model"], [lora_id, 0])
+                self.assertEqual(graph["6"]["inputs"], {"clip": ["2", 0], "text": expected})
+                self.assertEqual(graph["8"]["inputs"]["noise_seed"], 7)
+                self.assertEqual(graph["9"]["inputs"]["sampler_name"], "euler")
+                self.assertEqual(graph["10"]["inputs"], {
+                    "width": 768, "height": 1344, "steps": 12, "mu": 1.25, "std": 2.25, "alpha": 0.25,
+                })
+                referenced = {
+                    value for node in graph.values() for value in node["inputs"].values()
+                    if isinstance(value, str) and value.endswith(".safetensors")
+                }
+                self.assertEqual(referenced, {Path(item["filename"]).name for item in choice["files"]})
+                self.assertEqual(graph["14"]["class_type"], "SaveImage")
+                for node in graph.values():
+                    for value in node["inputs"].values():
+                        if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+                            self.assertIn(value[0], graph)
+        edit = main_module.comfyui_workflow(
+            "image-generation", "Keep her face, add natural pores", seed=3, image_name="photo.png", spec=choice,
+        )
+        loras = [node for node in edit.values() if node["class_type"].startswith("LoraLoader")]
+        self.assertEqual(len(loras), 1)
+        self.assertEqual(
+            (loras[0]["inputs"]["lora_name"], loras[0]["inputs"]["strength_model"]),
+            ("ID46dev_NB3_000001400.safetensors", 0.5),
+        )
+        lora_id = next(key for key, node in edit.items() if node is loras[0])
+        self.assertEqual(edit["14"]["inputs"]["model"], [lora_id, 0])
+        self.assertEqual(edit["5"]["inputs"]["image"], "photo.png")
+        instruction = json.loads(edit["9"]["inputs"]["text"])["instruction_caption"]
+        self.assertEqual(instruction["high_level_instruction"], "skntxtr Keep her face, add natural pores")
+        self.assertEqual(edit["18"]["inputs"]["filename_prefix"], "MyDGX-Ideogram46-SkinTexture-Edit")
+        self.assertNotIn("Ideogram46MagicPrompt", {node["class_type"] for node in edit.values()})
+        self.assertEqual(main_module.visual_chat_commands.sheet_reference_limit({"comfyui": choice}), 1)
+        base_edit = main_module.load_comfyui_spec_workflow("ideogram-4.6-edit-api.json", image=True)
+        self.assertEqual(base_edit["14"]["inputs"]["model"], ["1", 0])
+        original = main_module.load_comfyui_spec_workflow("ideogram-4.6-api.json")
+        self.assertEqual(original["5"]["class_type"], "Ideogram46MagicPrompt")
+        self.assertEqual(original["11"]["inputs"]["model"], ["1", 0])
+
+    @patch("backend.gateway.active_profile", return_value=None)
+    @patch("backend.gateway.running_profiles", return_value=[])
+    @patch("backend.gateway.managed_comfyui_enabled", return_value=True)
+    def test_ideogram_skin_texture_reuses_base_and_activates_without_replacing_it(
+        self, _enabled: MagicMock, _running: MagicMock, _active: MagicMock,
+    ) -> None:
+        from backend import gateway as gateway_module
+
+        model_id = "ideogram-4.6-skin-texture"
+        alias = f"comfyui-image:{model_id}"
+        client = TestClient(main_module.app)
+        report = main_module.comfyui_models_report("image")
+        option = next(item for item in report["optional_models"] if item["id"] == model_id)
+        self.assertTrue(option["requires_gated_access"])
+        self.assertNotIn(model_id, {item["id"] for item in report["bases"]})
+        self.assertNotIn(alias, gateway_module.active_routes()[1])
+
+        self.install("ideogram-4.6")
+        main_module.save_preference(main_module.COMFYUI_IMAGE_MODEL_KEY, "ideogram-4.6")
+        option = next(item for item in main_module.comfyui_models_report("image")["optional_models"] if item["id"] == model_id)
+        self.assertFalse(option["requires_gated_access"])  # Only the public LoRA is missing.
+        with patch("backend.main.download_recipe_files", new=AsyncMock()) as download:
+            response = client.post(f"/api/comfyui/image-models/{model_id}/download")
+        self.assertEqual(response.status_code, 200, response.text)
+        adapter, = main_module.comfyui_missing_files(download.await_args.args[1])
+        self.assertEqual(adapter["repo"], "rdg0409/ideogram-4.6-dev-skin-texture-lora")
+        self.assertEqual(adapter["size_bytes"], 211734048)
+        with main_module.comfyui_file_target(adapter).open("wb") as stream:
+            stream.truncate(adapter["size_bytes"])
+        _, routes = gateway_module.active_routes()
+        self.assertFalse(main_module.openwebui_model_picker_visibility(routes)[alias])
+        self.assertEqual(main_module.gateway_published_model(routes[alias])["full_name"], "Ideogram 4.6 · Skin Texture")
+        self.assertEqual(routes[alias]["input_modalities"], ["text", "image"])
+        self.assertEqual(routes[alias]["comfyui"]["prompt_prefix"], "skntxtr")
+        with (
+            patch("backend.main.release_comfyui_models", new=AsyncMock()),
+            patch("backend.main.schedule_comfyui_preload"),
+        ):
+            response = client.put("/api/comfyui/image-model", json={"id": model_id, "enabled": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        report = response.json()
+        self.assertEqual(report["active_ids"], ["ideogram-4.6", model_id])
+        self.assertTrue(main_module.openwebui_model_picker_visibility(gateway_module.active_routes()[1])[alias])
+        by_id = {item["id"]: item for item in report["models"]}
+        self.assertEqual(by_id[model_id]["generation"], by_id["ideogram-4.6"]["generation"])
+
     def test_moss_image_uncensored_recipe_loads_lora_and_prefixes_trigger(self) -> None:
         choice = main_module.comfyui_image_choice("moss-image-uncensored")
         self.assertTrue(choice["uncensored"])
@@ -12773,7 +13069,8 @@ class ComfyUIImageModelTests(unittest.TestCase):
             {choice["id"] for choice in catalog["models"]},
             {
                 "ltx-2.5", "minimax-h3-10eros", "minimax-h3-10eros-ref2va",
-                "minimax-h3-extreme-realism", "wan2.2-t2v-a14b", "wan2.1-1.3b",
+                "minimax-h3-extreme-realism", "minimax-h3-natural-facial-motion",
+                "wan2.2-t2v-a14b", "wan2.1-1.3b",
             },
         )
         report = main_module.comfyui_models_report("video")
@@ -12864,11 +13161,13 @@ class ComfyUIImageModelTests(unittest.TestCase):
         ), 0])
         self.assertEqual((realism["9"]["inputs"]["sampler_name"], realism["10"]["inputs"]["scheduler"]), ("euler", "simple"))
         self.assertEqual((realism["10"]["inputs"]["steps"], realism["5"]["inputs"]["shift_video"]), (18, 12.0))
-        ref = main_module.comfyui_workflow(
-            "video-generation", "the same woman walks in", seed=4, width=544, height=960, frames=124,
-            spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
-            image_name="character.png",
-        )
+        encoder_ready = patch("backend.main.comfyui_scene_continuity_available", return_value=True)
+        with encoder_ready:
+            ref = main_module.comfyui_workflow(
+                "video-generation", "the same woman walks in", seed=4, width=544, height=960, frames=124,
+                spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
+                image_name="character.png",
+            )
         self.assertEqual(ref["6"]["class_type"], "MiniMaxH3ReferenceToVideo")
         self.assertEqual(ref["6"]["inputs"]["ref_images.ref_image_0"], ["17", 0])
         self.assertNotIn("ref_images.ref_image_1", ref["6"]["inputs"])
@@ -12876,11 +13175,12 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertIn("<Picture 1>", ref["6"]["inputs"]["prompt"])
         self.assertNotIn("<Picture 2>", ref["6"]["inputs"]["prompt"])
         self.assertEqual(ref["17"]["inputs"]["image"], "character.png")
-        both = main_module.comfyui_workflow(
-            "video-generation", "the same woman walks in",
-            spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
-            image_name="character.png", scene_name="place.png",
-        )
+        with encoder_ready:
+            both = main_module.comfyui_workflow(
+                "video-generation", "the same woman walks in",
+                spec={"workflow": "minimax-h3-10eros-ref2va-t2v-api.json", "image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"},
+                image_name="character.png", scene_name="place.png",
+            )
         self.assertEqual(both["6"]["inputs"]["ref_images.ref_image_1"], ["18", 0])
         self.assertEqual(both["18"]["inputs"]["image"], "place.png")
         self.assertIn("<Picture 2>", both["6"]["inputs"]["prompt"])
@@ -12892,6 +13192,95 @@ class ComfyUIImageModelTests(unittest.TestCase):
         )
         self.assertNotIn("<Picture 1>", text_only["6"]["inputs"]["prompt"])
         self.assertNotIn("ref_images.ref_image_0", text_only["6"]["inputs"])
+
+    def test_h3_natural_facial_motion_uses_one_adapter_over_fl2va(self) -> None:
+        choice = main_module.comfyui_model_choice("video", "minimax-h3-natural-facial-motion")
+        realism = main_module.comfyui_model_choice("video", "minimax-h3-extreme-realism")
+        self.assertEqual(choice["files"][1:], [item for item in realism["files"] if item["folder"] != "loras"])
+        spec = {"workflow": choice["workflow"], "image_workflow": choice["image_workflow"]}
+        for image in ("", "opening.png"):
+            with self.subTest(image=image):
+                graph = main_module.comfyui_workflow("video-generation", "a gentle blink", seed=7, image_name=image, spec=spec)
+                loras = {node_id: node["inputs"] for node_id, node in graph.items() if node["class_type"].startswith("LoraLoader")}
+                self.assertEqual(len(loras), 1)
+                lora_id, adapter = next(iter(loras.items()))
+                self.assertEqual(adapter, {
+                    "model": ["1", 0], "lora_name": "Natural_Facial_Motion_H3_v1.safetensors", "strength_model": 0.8,
+                })
+                self.assertEqual(graph["1"]["inputs"]["unet_name"], main_module.MINIMAX_H3_EXTREME_REALISM_BASE)
+                self.assertEqual(graph["5"]["inputs"]["model"], [lora_id, 0])
+                self.assertEqual(graph["5"]["inputs"]["shift_video"], 12.0)
+                self.assertEqual(graph["9"]["inputs"]["sampler_name"], "euler")
+                self.assertEqual((graph["10"]["inputs"]["steps"], graph["10"]["inputs"]["scheduler"]), (18, "simple"))
+                self.assertNotIn("ref_images.ref_image_0", graph["6"]["inputs"])
+                self.assertEqual([node["inputs"]["image"] for node in graph.values() if node["class_type"] == "LoadImage"], [image] if image else [])
+                for node_id, node in graph.items():
+                    if node_id != lora_id:
+                        self.assertNotEqual(node["inputs"].get("model"), ["1", 0], node_id)
+
+    @patch("backend.gateway.active_profile", return_value=None)
+    @patch("backend.gateway.running_profiles", return_value=[])
+    @patch("backend.gateway.managed_comfyui_enabled", return_value=True)
+    def test_h3_natural_facial_motion_download_and_picker_are_opt_in(
+        self, _enabled: MagicMock, _running: MagicMock, _active: MagicMock,
+    ) -> None:
+        from backend import gateway as gateway_module
+
+        choice_id = "minimax-h3-natural-facial-motion"
+        alias = f"comfyui-video:{choice_id}"
+        client = TestClient(main_module.app)
+        report = main_module.comfyui_models_report("video")
+        model = next(item for item in report["optional_models"] if item["id"] == choice_id)
+        self.assertEqual(model["gated_repo"], "SOLRICKS/Natural-Facial-Motion-MiniMax-H3")
+        self.assertEqual(model["repo"], "Comfy-Org/MiniMax-H3")
+        self.assertTrue(model["gated"] and model["image_to_video"])
+        self.assertFalse(model["reference"] or model["installed"] or model["in_use"])
+        self.assertNotIn(choice_id, {item["id"] for item in report["bases"]})
+        self.assertNotIn(alias, main_module.managed_comfyui_models())
+
+        self.install_video("minimax-h3-extreme-realism")
+        main_module.save_preference(main_module.COMFYUI_VIDEO_MODEL_KEY, "minimax-h3-extreme-realism")
+        with patch("backend.main.download_recipe_files", new=AsyncMock()) as download:
+            response = client.post(f"/api/comfyui/video-models/{choice_id}/download")
+        self.assertEqual(response.status_code, 200, response.text)
+        job_model = download.await_args.args[1]
+        adapter, = main_module.comfyui_missing_files(job_model)
+        self.assertEqual(adapter["filename"], "Natural_Facial_Motion_H3_v1.safetensors")
+        self.assertEqual(adapter["size_bytes"], 596449552)
+        target = main_module.comfyui_file_target(adapter)
+        with target.open("wb") as stream:
+            stream.truncate(adapter["size_bytes"] - 1)
+        self.assertNotIn(alias, main_module.managed_comfyui_models())
+        self.assertEqual(client.put("/api/comfyui/video-model", json={"id": choice_id, "enabled": True}).status_code, 409)
+        with target.open("ab") as stream:
+            stream.write(b"\x00")
+
+        realism = main_module.comfyui_model_choice("video", "minimax-h3-extreme-realism")
+        loaded = main_module.comfyui_choice_weight_files("video", realism)
+        with patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=loaded)):
+            report = client.get("/api/comfyui/video-models").json()
+        models = {item["id"]: item for item in report["models"]}
+        self.assertTrue(models[choice_id]["installed"])
+        self.assertTrue(models[realism["id"]]["loaded"])
+        self.assertFalse(models[choice_id]["loaded"])
+        self.assertEqual(models[choice_id]["generation"], models[realism["id"]]["generation"])
+
+        _, routes = gateway_module.active_routes()
+        self.assertFalse(main_module.openwebui_model_picker_visibility(routes)[alias])
+        self.assertEqual(main_module.gateway_published_model(routes[alias])["full_name"], "MiniMax H3 · Natural Facial Motion")
+        self.assertEqual(routes[alias]["input_modalities"], ["text", "image"])
+        with (
+            patch("backend.main.release_comfyui_models", new=AsyncMock()),
+            patch("backend.main.schedule_comfyui_preload"),
+        ):
+            enabled = client.put("/api/comfyui/video-model", json={"id": choice_id, "enabled": True})
+            self.assertEqual(enabled.status_code, 200, enabled.text)
+            self.assertEqual(enabled.json()["active_ids"], ["minimax-h3-extreme-realism", choice_id])
+            self.assertTrue(main_module.openwebui_model_picker_visibility(gateway_module.active_routes()[1])[alias])
+            disabled = client.put("/api/comfyui/video-model", json={"id": choice_id, "enabled": False})
+            self.assertEqual(disabled.status_code, 200, disabled.text)
+            self.assertEqual(disabled.json()["active_ids"], ["minimax-h3-extreme-realism"])
+            self.assertFalse(main_module.openwebui_model_picker_visibility(gateway_module.active_routes()[1])[alias])
 
     def test_comfyui_video_follows_the_installed_choice(self) -> None:
         self.install_video("wan2.1-1.3b")
@@ -13791,6 +14180,27 @@ class GatewayTests(unittest.TestCase):
         self.assertNotIn(earlier, json.dumps(packed))
         self.assertNotIn("data:video/mp4", json.dumps(packed))
 
+    def test_ref2va_images_use_the_official_encoder_and_text_only_keeps_the_community_one(self) -> None:
+        spec = main_module.comfyui_model_choice("video", "minimax-h3-10eros-ref2va")
+        community = "qwen3vl_32b_minimax_h3_int8_convrot_uncensored-by-linjian257.safetensors"
+        official = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+
+        def encoders(graph: dict[str, Any]) -> set[str]:
+            return {node["inputs"]["clip_name"] for node in graph.values() if node["class_type"] == "CLIPLoader"}
+
+        with patch("backend.main.comfyui_scene_continuity_available", return_value=True):
+            animated = comfyui_workflow("video-generation", "walks to the window", spec=spec, image_name="person.png")
+            text_only = comfyui_workflow("video-generation", "walks to the window", spec=spec)
+        self.assertEqual(encoders(animated), {official})
+        self.assertEqual(encoders(text_only), {community})
+        with (
+            patch("backend.main.comfyui_scene_continuity_available", return_value=False),
+            self.assertRaises(HTTPException) as missing,
+        ):
+            comfyui_workflow("video-generation", "walks to the window", spec=spec, image_name="person.png")
+        self.assertEqual(missing.exception.status_code, 409)
+        self.assertIn("codificador oficial", missing.exception.detail)
+
     def test_video_chat_follow_up_drops_earlier_clips_that_exceed_the_request_limit(self) -> None:
         video = {
             "id": "comfyui-video", "name": "ComfyUI · MiniMax H3", "engine": "comfyui",
@@ -14349,6 +14759,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(prompter_module.resolve_dialect("qwen-image-uncensored").id, "qwen-image")
         self.assertEqual(prompter_module.resolve_dialect("z-image-turbo").id, "z-image")
         self.assertEqual(prompter_module.resolve_dialect("moss-image-uncensored").prefix, "moss_xvstyle")
+        self.assertEqual(prompter_module.resolve_dialect("comfyui-image:ideogram-4.6-skin-texture").id, "ideogram-skin-texture")
+        self.assertEqual(prompter_module.resolve_dialect("comfyui-image:ideogram-4.6").id, "ideogram")
         self.assertTrue(prompter_module.resolve_dialect("sdxl").uses_negative)
 
         motion = prompter_module.build_prompter_messages(
@@ -14534,7 +14946,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("PROMPTER_FILTER_ID = \"mydgx-prompter\"", script)
         self.assertIn("apply_prompter_filter", script)
         self.assertIn("MYDGX_PROMPTER_FILTER", script)
-        self.assertIn("PROMPTER_FILTER_VERSION = \"16\"", script)
+        self.assertIn("PROMPTER_FILTER_VERSION = \"21\"", script)
         self.assertIn('payload.get("enhanced") is False', filter_src)
         self.assertIn("self.toggle = True", filter_src)
         self.assertIn("with_prompter_default_filter", script)
@@ -14615,6 +15027,7 @@ class GatewayTests(unittest.TestCase):
             ("--mejora ", None, "--mejora haz un cartel de superheroes"),
             ("--enhance ", None, "--enhance haz un cartel de superheroes"),
             ("--prompter ", None, "--prompter haz un cartel de superheroes"),
+            ("\u2014prompter ", {"prompt": "A superhero poster", "source_model": "writer"}, "--raw A superhero poster"),
         ):
             reply = MagicMock()
             reply.json.return_value = filter_reply
@@ -14623,9 +15036,12 @@ class GatewayTests(unittest.TestCase):
                     attached(f"{marker}haz un cartel de superheroes"),
                     __user__={"id": "u", "valves": flt.UserValves(enabled=True)},
                 ))
-            self.assertEqual(post.call_count, 0 if marker else 1)
-            if not marker:
-                self.assertTrue(post.call_args.kwargs["json"]["has_reference_image"])
+            forced = marker.endswith(("enhance ", "prompter ", "mejora "))
+            self.assertEqual(post.call_count, 1 if forced or not marker else 0)
+            if post.call_count:
+                sent = post.call_args.kwargs["json"]
+                self.assertTrue(sent["has_reference_image"])
+                self.assertEqual(sent["input"], "haz un cartel de superheroes")
             payload = {"messages": result["messages"]}
             self.assertEqual(gateway_module.chat_image_prompt(payload), (expected, False))
             self.assertEqual(gateway_module.chat_image_attachments(payload), ["data:image/png;base64,AAAA"])
@@ -17373,6 +17789,33 @@ class PrivacyPurgeTests(unittest.TestCase):
         with closing(sqlite3.connect(data / "webui.db")) as connection:
             self.assertEqual([row[0] for row in connection.execute("SELECT id FROM file")], ["f2"])
             self.assertEqual(connection.execute("SELECT count(*) FROM chat_file").fetchone()[0], 0)
+
+    def test_openwebui_orphan_cleanup_drops_prompts_of_deleted_chats(self) -> None:
+        self.make_webui()
+        data = self.webui / "data"
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            connection.execute("INSERT INTO chat VALUES ('c2', 'vivo')")
+            connection.execute("INSERT INTO chat_message VALUES ('m2', 'c2', 'prompt vivo')")
+            connection.execute("DELETE FROM chat WHERE id='c1'")
+            connection.commit()
+        cleaned = main_module.cleanup_openwebui_orphan_uploads(grace_seconds=3600)
+        self.assertEqual(cleaned["orphan_chat_rows"], 1)
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            self.assertEqual([row[0] for row in connection.execute("SELECT id FROM chat_message")], ["m2"])
+
+    def test_comfyui_leftover_sweep_only_removes_old_mydgx_files(self) -> None:
+        old = time.time() - main_module.COMFYUI_LEFTOVER_GRACE_SECONDS - 60
+        render = self.write(self.comfy / "output" / "video" / "MyDGX-H3-R2V_00001_.mp4")
+        reference = self.write(self.comfy / "input" / "mydgx-identity-abc.png")
+        fresh = self.write(self.comfy / "input" / "mydgx-overlap-def.mp4")
+        user_render = self.write(self.comfy / "output" / "ComfyUI_00001_.png")
+        stock = self.write(self.comfy / "input" / "example.png")
+        for path in (render, reference, user_render, stock):
+            os.utime(path, (old, old))
+        cleaned = main_module.cleanup_managed_comfyui_leftovers()
+        self.assertEqual(cleaned["files"], 2)
+        self.assertFalse(render.exists() or reference.exists())
+        self.assertTrue(fresh.exists() and user_render.exists() and stock.exists())
 
     def test_privileged_purges_only_call_the_repair_script_modes_allowed_by_sudoers(self) -> None:
         ok = subprocess.CompletedProcess([], 0, "", "")

@@ -131,6 +131,30 @@ nav button.active { color: var(--accent-strong); background: var(--accent-soft);
 .sidebar-operation.benchmark-suite-operation { margin: 0 -3px; padding: 8px 7px 2px; border: 1px solid color-mix(in srgb, var(--blue) 25%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--blue) 6%, var(--surface)); }
 .sidebar-operation.benchmark-suite-operation svg { color: var(--blue); }
 .sidebar-operation.benchmark-suite-operation .sidebar-operation-progress span { background: linear-gradient(90deg, var(--blue), var(--accent)); }
+.sidebar-ssh { display: flex; flex-direction: column; gap: 4px; }
+.sidebar-ssh-session { padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised, var(--surface)); transition: border-color .2s ease; }
+.sidebar-ssh-session:hover, .sidebar-ssh-session[open] { border-color: color-mix(in srgb, var(--blue) 45%, var(--border)); }
+.sidebar-ssh-session.scope-public { border-left: 3px solid var(--amber); }
+.sidebar-ssh-session.scope-lan, .sidebar-ssh-session.scope-loopback { border-left: 3px solid var(--accent); }
+.sidebar-ssh-session.scope-tailscale { border-left: 3px solid var(--blue); }
+.sidebar-ssh-head { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
+.sidebar-ssh-head::-webkit-details-marker { display: none; }
+.sidebar-ssh-flag { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; background: var(--surface-soft); font-size: 20px; line-height: 1; box-shadow: inset 0 0 0 1px var(--border); }
+.sidebar-ssh-flag.is-badge { font-size: calc(10px * var(--font-scale)); font-weight: 800; letter-spacing: .04em; color: var(--text-secondary); }
+.scope-lan .sidebar-ssh-flag.is-badge, .scope-loopback .sidebar-ssh-flag.is-badge { color: var(--accent-strong); background: color-mix(in srgb, var(--accent) 14%, var(--surface)); }
+.scope-tailscale .sidebar-ssh-flag.is-badge { color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, var(--surface)); }
+.sidebar-ssh-who { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sidebar-ssh-who strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: calc(12.5px * var(--font-scale)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-ssh-who small { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: calc(11.5px * var(--font-scale)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-ssh-who small svg { flex: none; color: var(--accent-strong); }
+.sidebar-ssh-head em { font-style: normal; font-variant-numeric: tabular-nums; font-size: calc(11px * var(--font-scale)); color: var(--text-secondary); padding: 2px 6px; border-radius: 6px; background: var(--surface-soft); }
+.sidebar-ssh-tunnels { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 0 0 38px; }
+.sidebar-ssh-tunnel { display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-soft); color: var(--text-muted); font-size: calc(11px * var(--font-scale)); white-space: nowrap; }
+.sidebar-ssh-tunnel b { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; opacity: .8; }
+.sidebar-ssh-tunnel.is-active { color: var(--accent-strong); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
+.sidebar-ssh-tunnel.is-active::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+.sidebar-ssh-tunnel.is-remote { border-style: dashed; }
+.sidebar-ssh-hint { padding-left: 38px; color: var(--text-muted); font-size: calc(11px * var(--font-scale)); }
 .device-mini { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 8px 9px; align-items: center; border: 1px solid var(--border); border-radius: 10px; padding: 9px; background: linear-gradient(145deg, var(--surface), color-mix(in srgb, var(--accent-soft) 24%, var(--surface))); }
 .device-image { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 7px; color: var(--accent); background: var(--surface-soft); }
 .device-image svg { width: 18px; }

@@ -209,6 +209,31 @@ explícito del proveedor detiene la búsqueda de otro prompter. Con mejora
 automática, el filtro de Open WebUI puede seguir con el prompt original si
 la mejora falla; `--prompter` muestra el error y no inicia el render.
 
+Si adjuntas fotos (hasta cuatro PNG, JPEG o WebP de 8 MB como máximo), el
+prompter se las muestra al modelo que escribe solo cuando ese perfil está
+cargado como **visión**, con su proyector (mmproj). Un modelo de chat sin visión
+sabe que hay una referencia, pero no la ve. Las fotos nunca se descargan desde
+URLs y no salen del Spark.
+
+Para Qwen-Image (Omni y Turbo) puedes cargar el prompt enhancer oficial de
+Qwen-Image 2.1 como perfil llama.cpp desde
+[`mozophe/Qwen-Image-2.1-PE-MTP-GGUF`](https://huggingface.co/mozophe/Qwen-Image-2.1-PE-MTP-GGUF):
+
+- Texto a imagen: `qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic.mtp.Q4_K_M.gguf`
+  (unos 6 GB). La variante sin `_heretic` es la original y rechaza más.
+- Edición: `qwen3.5_9b_qwen_image_2.1_pe_i2i_heretic.mtp.Q4_K_M.gguf`, como perfil
+  de visión con `qwen3.5_9b_qwen_image_2.1_pe_i2i.mmproj.bf16.gguf`. Mientras no
+  esté cargado, el perfil de texto a imagen también escribe las ediciones de
+  Omni, describiendo la imagen editada completa.
+- Usa al menos 16384 tokens de contexto. Razona entre 800 y 5400 tokens antes
+  de contestar, así que tarda más que un escritor normal.
+
+Cuando está cargado, MyDGX lo usa antes que cualquier otro escritor, pero solo
+para Qwen-Image. Envía el system prompt oficial (descargado de Hugging Face en el
+primer uso), activa el razonamiento y aplica el muestreo oficial. Nunca lo usa
+para vídeo, para otros modelos de imagen ni para traducir. Licencia: Qwen
+Research License, solo uso no comercial.
+
 En un chat con un modelo de imagen o vídeo de MyDGX, `--raw <prompt>` omite
 la mejora. `--enhance <prompt>`, `--prompter <prompt>` y `--mejora <prompt>`
 la fuerzan solo para ese mensaje, aunque la función esté desactivada en
@@ -328,6 +353,7 @@ Los logs internos (*Logs* y `logs/`) se guardan siempre en español.
 | `ENABLE_SYSTEM_UPDATES` | `false` | Permite aplicar actualizaciones APT y la reparación del sistema. Editable desde Configuración con confirmación. |
 | `ENABLE_FIRMWARE_UPDATES` | `false` | Permite instalar firmware con fwupd. Editable desde Configuración con confirmación. |
 | `ENABLE_SERVICE_CONTROL` | `false` | Permite arrancar, parar y reiniciar servicios de la lista. Editable desde Configuración con confirmación. |
+| `SSH_GEOIP_ENABLED` | `true` | Consulta en ipwho.is el país de las IP públicas de los clientes SSH para la tarjeta de SSH activo de la barra lateral. Las direcciones LAN, Tailscale y loopback nunca se envían. Con `false` ninguna IP sale del Spark. |
 | `MANAGED_SERVICES` | `mydgx,mydgx-gateway,mydgx-searxng,mydgx-comfyui,mydgx-whisper,ollama,docker,open-webui` | Lista cerrada de servicios controlables. |
 
 ## Asistente

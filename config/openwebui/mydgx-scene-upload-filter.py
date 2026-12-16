@@ -1,7 +1,7 @@
 """
 title: MyDGX Scene video upload
 author: MyDGX
-version: 1.2.0
+version: 1.2.3
 description: Replays saved Omni images and uses a video uploaded in the current turn as an H3 guide or a Qwen reference frame.
 """
 
@@ -28,6 +28,28 @@ DEMUXERS = {"video/mp4": "mov", "video/webm": "matroska"}
 # Keep the provenance marker in sync with backend/qwen_image_continuity.py.
 QWEN_RESULT = re.compile(rf"^!\[{re.escape(QWEN_OMNI)}\]\(([^)\s]+)\)[ \t]*$", re.M)
 LOCAL_IMAGE = re.compile(r"/api/v1/files/([0-9a-f-]{36})/content(?:\?[^#]*)?", re.I)
+# Keep the sheet command in sync with backend/visual_chat_commands.py.
+VISUAL_COMMAND = re.compile(
+    r"^(?:(?:--?|[–—―])(?:help|ayuda)|(?:(?:--|[–—―])(?:enhance|prompter|mejora)\s+)?"
+    r"(?:--|[–—―])(?P<sheet>reference-sheet-6b|ficha-personaje-6b|reference-sheet|character-sheet|ficha-personaje))(?=\s|$)", re.I,
+)
+ATTACHED_FILES = re.compile(r"<attached_files\b[^>]*>.*?</attached_files>", re.I | re.S)
+USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
+
+
+def _visual_command(message):
+    content = (message or {}).get("content")
+    if isinstance(content, list):
+        content = "\n".join(
+            part["text"] for part in content if isinstance(part, dict)
+            and part.get("type") == "text" and isinstance(part.get("text"), str)
+        )
+    text = content.strip() if isinstance(content, str) else ""
+    while attached := ATTACHED_FILES.match(text):
+        text = text[attached.end():].lstrip()
+    if not VISUAL_COMMAND.match(text) and (query := USER_QUERY.search(text)):
+        text = query[1].strip()
+    return VISUAL_COMMAND.match(text)
 
 
 def _is_video(item):
@@ -239,6 +261,12 @@ class Filter:
         current = __metadata__.get("user_message")
         files = current.get("files") if isinstance(current, dict) else None
         videos = [item for item in files if _is_video(item)] if isinstance(files, list) else []
+        message = next((item for item in reversed(body.get("messages") or [])
+                        if isinstance(item, dict) and item.get("role") == "user"), None)
+        if command := _visual_command(message):
+            if command["sheet"] and image_frame and videos:
+                raise ValueError("Attach photos, not a video, when generating a reference sheet.")
+            return body
         if not videos:
             if image_frame:
                 await _replay_omni_image(body, (__user__ or {}).get("id"), __model__, self.valves.gateway_url)
@@ -255,8 +283,6 @@ class Filter:
         user_id = (__user__ or {}).get("id")
         if not user_id:
             raise ValueError("Sign in to use a source video.")
-        message = next((item for item in reversed(body.get("messages") or [])
-                        if isinstance(item, dict) and item.get("role") == "user"), None)
         if message is None:
             return body
         content = message.get("content")

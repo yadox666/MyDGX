@@ -1,7 +1,7 @@
 """
 title: MyDGX Enhance prompt
 author: MyDGX
-version: 1.9.8
+version: 1.9.14
 description: Rewrites multimedia prompts automatically. MyDGX visual chats also accept --raw, --enhance, --prompter and --mejora for one turn.
 """
 
@@ -22,12 +22,21 @@ _FEEDBACK_PREFIX = re.compile(r"^.+ prompt: ", re.MULTILINE)
 _RAW_PREFIX = re.compile(r"^(?:--|\u2013|\u2014|\u2015)raw(?:\s+|$)", re.IGNORECASE)
 _FORCE_PREFIX = re.compile(r"^(?:--|[–—―])(?:enhance|prompter|mejora)(?=\s|$)", re.IGNORECASE)
 _TRANSLATION_PREFIX = re.compile(r"^(?:--|/|[–—―])(translate|traduce)(?=\s|$)", re.IGNORECASE)
+# Keep the sheet command in sync with backend/visual_chat_commands.py.
+_VISUAL_COMMAND_PREFIX = re.compile(
+    r"^(?:(?:--?|[–—―])(?:help|ayuda)|(?:(?:--|[–—―])(?:enhance|prompter|mejora)\s+)?"
+    r"(?:--|[–—―])(?:reference-sheet-6b|ficha-personaje-6b|reference-sheet|character-sheet|ficha-personaje))(?=\s|$)", re.I,
+)
 _USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
 _QWEN_OMNI = "comfyui-image:qwen-image-uncensored"
 _QWEN_RESULT = re.compile(
-    rf"^!\[{_QWEN_OMNI}\]\(data:image/(?:png|jpe?g|webp);base64,[A-Za-z0-9+/=]+\)$",
+    rf"^!\[{_QWEN_OMNI}\]\((data:image/(?:png|jpe?g|webp);base64,[A-Za-z0-9+/=]+)\)$",
     re.MULTILINE,
 )
+_IMAGE_RESULT = re.compile(r"!\[comfyui-image[^\]]*\]\(")
+_IMAGE_DATA_URL = re.compile(r"data:image/(?:png|jpe?g|webp);base64,[A-Za-z0-9+/=]+")
+# Keep in sync with PROMPTER_MAX_IMAGES in backend/prompter.py.
+_MAX_IMAGES = 4
 
 
 class Filter:
@@ -159,6 +168,20 @@ class Filter:
                     return True
         return False
 
+    @staticmethod
+    def _message_images(message: dict[str, Any] | None) -> list[str]:
+        """Inline images on the message; Open WebUI converts uploads to data URLs before filters run."""
+        content = (message or {}).get("content")
+        images: list[str] = []
+        for item in content if isinstance(content, list) else []:
+            if not isinstance(item, dict) or item.get("type") != "image_url":
+                continue
+            data = item.get("image_url")
+            url = data.get("url") if isinstance(data, dict) else data
+            if isinstance(url, str) and _IMAGE_DATA_URL.fullmatch(url):
+                images.append(url)
+        return images[:_MAX_IMAGES]
+
     @classmethod
     def _set_message_text(cls, message: dict[str, Any], text: str) -> None:
         # Only replace the instruction text. Do not re-embed <attached_files> into the
@@ -271,15 +294,26 @@ class Filter:
         instruction = self._instruction_text(raw_prompt)
         # A command must reach the gateway verbatim, even if this filter runs first.
         explicit = instruction
-        if not (_RAW_PREFIX.match(instruction) or _FORCE_PREFIX.match(instruction)):
+        if not (_RAW_PREFIX.match(instruction) or _FORCE_PREFIX.match(instruction) or _VISUAL_COMMAND_PREFIX.match(instruction)):
             if match := _USER_QUERY.search(instruction):
-                explicit = match[1]
-        if not instruction or _TRANSLATION_PREFIX.match(instruction) or _FORCE_PREFIX.match(explicit):
+                explicit = match[1].strip()
+        managed_visual = model.casefold().partition(":")[0] in {"comfyui-image", "comfyui-video"}
+        # A forced rewrite runs here so the chat shows its status and prompt. The result goes on as --raw;
+        # on any failure the command is forwarded untouched and the gateway rewrites it instead.
+        forced = bool(_FORCE_PREFIX.match(explicit)) and managed_visual
+        if (
+            not instruction or _TRANSLATION_PREFIX.match(instruction) or _VISUAL_COMMAND_PREFIX.match(explicit)
+            or (_FORCE_PREFIX.match(explicit) and not forced)
+        ):
             return body
+        if forced:
+            instruction = _FORCE_PREFIX.sub("", explicit, count=1).strip()
+            if not instruction:
+                return body
 
         # The gateway consumes --raw for managed visual chats, including when this filter is disconnected.
         if _RAW_PREFIX.match(explicit):
-            if model.casefold().partition(":")[0] in {"comfyui-image", "comfyui-video"}:
+            if managed_visual:
                 return body
             verbatim = _RAW_PREFIX.sub("", explicit, count=1).strip()
             if message_index >= 0 and isinstance(body.get("messages"), list):
@@ -290,21 +324,32 @@ class Filter:
                 body["prompt"] = verbatim
             return body
 
-        if not self.valves.enabled or not self._user_enabled(__user__):
+        if not forced and (not self.valves.enabled or not self._user_enabled(__user__)):
             return body
 
         has_image = bool(user_message and self._message_has_image(user_message, raw_prompt))
+        images = self._message_images(user_message)
         upstream = (__model__ or {}).get("openai")
         caps = (upstream or {}).get("capabilities") if isinstance(upstream, dict) else None
         is_qwen = model == _QWEN_OMNI or (
             model == "comfyui-image" and isinstance(caps, dict) and caps.get("video_reference_frame") is True
         )
         if not has_image and is_qwen and message_index > 0:
-            has_image = any(
-                isinstance(item, dict) and item.get("role") == "assistant"
-                and _QWEN_RESULT.search(self._message_text(item.get("content")))
-                for item in messages[:message_index]
-            )
+            for item in reversed(messages[:message_index]):
+                if not isinstance(item, dict) or item.get("role") != "assistant":
+                    continue
+                if previous := _QWEN_RESULT.search(self._message_text(item.get("content"))):
+                    has_image = True
+                    images = [previous[1]]
+                    break
+        # Open WebUI stores earlier results as file links. Only the gateway can load that picture,
+        # and a prompter that cannot see it invents one.
+        if forced and is_qwen and not images and message_index > 0 and any(
+            isinstance(item, dict) and item.get("role") == "assistant"
+            and _IMAGE_RESULT.search(self._message_text(item.get("content")))
+            for item in messages[:message_index]
+        ):
+            return body
         # auto stays auto. The gateway decides edit versus image-to-video from the
         # loaded ComfyUI model. Forcing edit here rewrote video reference frames.
         target = self.valves.target or "auto"
@@ -321,31 +366,35 @@ class Filter:
                     "model": model,
                     "preserve_identity": bool(self.valves.preserve_identity),
                     "has_reference_image": has_image,
+                    "images": images,
                     "language": "en",
                 },
-                timeout=120,
+                # The Qwen-Image PE reasons for up to a few thousand tokens before it answers.
+                timeout=300,
             )
             response.raise_for_status()
             payload = response.json()
         except Exception:
-            await self._emit(__event_emitter__, "Prompt enhance skipped", done=True)
-            return body
-
-        if payload.get("enhanced") is False:
-            await self._emit(__event_emitter__, "Prompt enhance disabled in MyDGX", done=True)
-            return body
-
-        enhanced = str(payload.get("prompt") or "").strip()
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        enhanced = str(payload.get("prompt") or "").strip() if payload.get("enhanced") is not False else ""
         if not enhanced:
-            await self._emit(__event_emitter__, "Prompt enhance skipped", done=True)
+            if forced:
+                await self._emit(__event_emitter__, "Enhancing prompt in MyDGX…", done=True)
+            elif payload.get("enhanced") is False:
+                await self._emit(__event_emitter__, "Prompt enhance disabled in MyDGX", done=True)
+            else:
+                await self._emit(__event_emitter__, "Prompt enhance skipped", done=True)
             return body
 
+        forwarded = f"--raw {enhanced}" if forced else enhanced
         if message_index >= 0 and isinstance(body.get("messages"), list):
             message = body["messages"][message_index]
             if isinstance(message, dict):
-                self._set_message_text(message, enhanced)
+                self._set_message_text(message, forwarded)
         if isinstance(body.get("prompt"), str):
-            body["prompt"] = enhanced
+            body["prompt"] = forwarded
 
         if isinstance(__metadata__, dict) and self.valves.show_thinking:
             __metadata__["mydgx_prompter"] = {

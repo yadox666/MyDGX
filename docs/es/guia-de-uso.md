@@ -234,6 +234,13 @@ de descarga, plan de memoria y, si tiene, la app asociada.
   - El **puerto** es *Automático* por defecto: al guardar, MyDGX elige uno libre
     entre 18080 y 19999 que no use ningún otro perfil, app web ni servicio, y lo
     conserva mientras siga libre. Con *Manual* se usa el número indicado.
+  - Algunos ajustes de Qwen4 se publican sin la tabla engram
+    (`per_layer_token_embd`) para ahorrar unos 22 GB, y llama.cpp no arranca sin
+    ella. Indica en **Tabla engram (--ple)** el archivo y, si está en otro
+    repositorio, ese repositorio. Vale la segunda parte
+    (`-00002-of-00002.gguf`) de una build de Unsloth del mismo modelo base. Se
+    descarga con el perfil, se pasa con `--ple` y no cuenta como memoria
+    residente, porque llama.cpp la lee del disco con mmap.
   - Puedes añadir hasta 12 modelos adicionales: embeddings, reranking, visión,
     audio, imagen...
   - *Reducir contexto automáticamente tras OOM* reduce el contexto si no cabe en memoria,
@@ -247,6 +254,14 @@ de descarga, plan de memoria y, si tiene, la app asociada.
   detener, pero no editar, activar ni borrar; se gestionan desde
   *Modelos*. Default no cuenta para el límite de cuatro cargados; cada modelo de
   chat o visión encendido en Quick ocupa una de esas cuatro plazas.
+- **Desde la bandeja** (macOS y GNOME), *Perfiles y memoria…* abre una ventana
+  con lo mismo en lenguaje sencillo: el mapa de memoria, lo que está en marcha
+  con su botón *Detener*, y los perfiles disponibles ordenados por si se pueden
+  arrancar ya. Puedes buscarlos y filtrarlos por chat, visión, imagen, vídeo,
+  voz o búsqueda. Si un perfil no cabe y MyDGX sabe qué liberar, *Hacer sitio y
+  arrancar* detiene ese perfil (o vacía ComfyUI) y luego lo arranca. Desde la
+  misma ventana puedes *Parar todos los modelos*, *Vaciar imagen y vídeo*, y
+  elegir qué modelos de imagen y vídeo aparecen en el chat.
 
 ### Perfiles de imagen y vídeo
 

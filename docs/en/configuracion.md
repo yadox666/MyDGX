@@ -207,6 +207,31 @@ change the image or video model, or retry after an explicit provider block.
 With automatic enhancement, the Open WebUI filter may pass through the original
 prompt if enhancement fails; `--prompter` shows the error and does not render.
 
+If you attach photos (up to four PNG, JPEG or WebP files of at most 8 MB), the
+prompter shows them to the writer only when that profile is loaded as
+**vision**, with its projector (mmproj). A chat model without vision knows that
+a reference exists but cannot see it. Photos are never fetched from URLs and do
+not leave the Spark.
+
+For Qwen-Image (Omni and Turbo) you can load the official Qwen-Image 2.1 prompt
+enhancer as a llama.cpp profile from
+[`mozophe/Qwen-Image-2.1-PE-MTP-GGUF`](https://huggingface.co/mozophe/Qwen-Image-2.1-PE-MTP-GGUF):
+
+- Text to image: `qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic.mtp.Q4_K_M.gguf`
+  (about 6 GB). The file without `_heretic` is the original and refuses more.
+- Edits: `qwen3.5_9b_qwen_image_2.1_pe_i2i_heretic.mtp.Q4_K_M.gguf`, as a vision
+  profile with `qwen3.5_9b_qwen_image_2.1_pe_i2i.mmproj.bf16.gguf`. Until it is
+  loaded, the text-to-image profile also writes Omni edits, describing the
+  edited picture as a whole.
+- Use at least 16384 tokens of context. It reasons for 800 to 5400 tokens
+  before it answers, so it is slower than a regular writer.
+
+When it is loaded, MyDGX prefers it over every other writer, but only for
+Qwen-Image. It sends the official system prompt (downloaded from Hugging Face on
+first use), turns reasoning on and applies the official sampling. It is never
+used for video, other image models or translation. License: Qwen Research
+License, non-commercial use only.
+
 In a MyDGX image or video chat, `--raw <prompt>` skips enhancement.
 `--enhance <prompt>`, `--prompter <prompt>`, and `--mejora <prompt>` force it
 for one turn, even if the Open WebUI function is disabled or automatic
@@ -320,6 +345,7 @@ Internal logs (*Logs* and `logs/`) are always stored in Spanish.
 | `ENABLE_SYSTEM_UPDATES` | `false` | Allows applying APT updates and the system repair. Editable from Settings with confirmation. |
 | `ENABLE_FIRMWARE_UPDATES` | `false` | Allows installing firmware with fwupd. Editable from Settings with confirmation. |
 | `ENABLE_SERVICE_CONTROL` | `false` | Allows starting, stopping and restarting services from the list. Editable from Settings with confirmation. |
+| `SSH_GEOIP_ENABLED` | `true` | Looks up the country of public SSH client IPs on ipwho.is for the sidebar's active SSH card. LAN, Tailscale and loopback addresses are never sent. Set to `false` to keep every IP on the Spark. |
 | `MANAGED_SERVICES` | `mydgx,mydgx-gateway,mydgx-searxng,mydgx-comfyui,mydgx-whisper,ollama,docker,open-webui` | Closed list of controllable services. |
 
 ## Assistant

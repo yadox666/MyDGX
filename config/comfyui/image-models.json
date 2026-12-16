@@ -244,6 +244,56 @@
       ]
     },
     {
+      "id": "ideogram-4.6-skin-texture",
+      "name": "Ideogram 4.6 · Skin Texture",
+      "workflow": "ideogram-4.6-skin-texture-api.json",
+      "image_workflow": "ideogram-4.6-skin-texture-edit-api.json",
+      "family": ["ideogram", "ideogram-4", "ideogram4"],
+      "license": "Base: Ideogram 4.6 Non-Commercial · LoRA: HF other",
+      "optional": true,
+      "gated": true,
+      "gated_repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+      "allow_user_base": false,
+      "prompt_prefix": "skntxtr",
+      "size_gb": 18.1,
+      "steps": 12,
+      "description": {
+        "es": "Retratos con el LoRA Skin Texture: desde texto a 0,65 y 12 pasos, o editando una foto adjunta a 0,5 para conservar el parecido. Añade skntxtr automáticamente y no aplica Magic Prompt interno. Si ya tienes Ideogram 4.6, solo descarga el adaptador público (212 MB). Si no, solicita acceso a la base de uso no comercial.",
+        "en": "Portraits with the Skin Texture LoRA: from text at 0.65 and 12 steps, or editing an attached photo at 0.5 to keep the likeness. Adds skntxtr automatically and skips built-in Magic Prompt. If Ideogram 4.6 is installed, only the public adapter (212 MB) is downloaded. Otherwise, request access to the non-commercial base."
+      },
+      "files": [
+        {
+          "repo": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+          "revision": "d93b2476272e07ca999f8931ed950b7d8691c2ac",
+          "filename": "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+          "folder": "diffusion_models",
+          "sha256": "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af"
+        },
+        {
+          "repo": "Comfy-Org/Qwen-Image-2.1",
+          "revision": "aacf31a6d48e707f352ecba714cee0680da3479b",
+          "filename": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+          "folder": "text_encoders",
+          "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f"
+        },
+        {
+          "repo": "Comfy-Org/flux2-dev",
+          "revision": "9630c1b4b6e690497ae0c19bb6b1b35d4ebedcb7",
+          "filename": "split_files/vae/flux2-vae.safetensors",
+          "folder": "vae",
+          "sha256": "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5"
+        },
+        {
+          "repo": "rdg0409/ideogram-4.6-dev-skin-texture-lora",
+          "revision": "4fdcc5e4d4bb8a15acf9520a3bcff6381bce44eb",
+          "filename": "ID46dev_NB3_000001400.safetensors",
+          "folder": "loras",
+          "size_bytes": 211734048,
+          "sha256": "c390c3b27166e311a49689ba4bf770aea19c7acc76b69de0e9a21c5d6695649f"
+        }
+      ]
+    },
+    {
       "id": "flux3-klein",
       "name": "FLUX 3 Image Klein",
       "workflow": "flux3-klein-api.json",

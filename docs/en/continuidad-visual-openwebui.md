@@ -8,6 +8,20 @@ The workflows are included with MyDGX; the weights are downloaded on demand.
 
 A **character reference sheet** (*model sheet*, or *turnaround* for multiple angles) is a set of consistent images of one character. Start with a front portrait, a three-quarter portrait, and a full-body view. Keep them as separate PNG, JPEG, or WebP files. Use even light and a plain background so the face and clothes are easy to see. Save the approved images and reuse them; replacing them with frames from successive clips tends to compound identity drift.
 
+### Four views in one message
+
+1. Select **Qwen-Image 2.1 Uncensored Omni** (1–3 photos) or **Ideogram 4.6** (1 photo).
+2. Attach the photos to this message. In Omni, put the main photo first and use the others to show the same person from different angles. The command doesn't reuse photos from earlier turns.
+3. Send `--reference-sheet` (`--character-sheet` and `--ficha-personaje` also work). Optionally add `character: …` or `personaje: …` to specify appearance, clothing or expression. Example: `--reference-sheet character: Keep the same person and outfit, with a slight smile.`
+
+MyDGX requests one **1536 × 864 (16:9)** image with front, left profile, right three-quarter and back views against a continuous gray backdrop, with the feet visible. The sheet uses its own prompt even with enhancement enabled; a `--prompter` flag next to the sheet command is ignored. The command doesn't change the model's saved resolution. Check the likeness and crop approved views for reuse. To animate, attach **one cropped view**, not the whole sheet.
+
+### Six panels with close-ups
+
+With the same models and photos, send `--reference-sheet-6b` (`--ficha-personaje-6b` also works). It also accepts `character: …`. MyDGX requests one square **1280 × 1280** image split into six panels with a gray backdrop and thin white gutters. The top row shows full-body front, left profile and back views. The bottom row shows close-ups of the same three angles, from the head to mid-chest. Use it when you need a clear look at the face, the hair, or the back of a hairstyle. It has no three-quarter view; use the four-view sheet if you need one.
+
+### Alternative: generate the views separately
+
 1. **Front portrait:** Use Z-Image-Turbo for a quick draft or Qwen-Image Omni from text. Example: “Front-facing photographic reference of [adult character and distinguishing features]. Head and shoulders, neutral expression, visible hairline, soft even lighting, plain gray background. One person, no text.”
 2. **Three-quarter view:** In Qwen-Image Omni, attach the approved front portrait. Example: “Turn the person's head about 45 degrees. Keep both eyes visible. Preserve the face shape, hairline, hair, clothes, lighting and background. Change only the angle.”
 3. **Full body:** Attach the same front portrait again in Qwen-Image Omni. Example: “Show the same person standing at ease, head to shoes, with [build and outfit]. Keep the reference face and hair. Soft even light, gray background, waist-height camera, no wide-angle distortion.”
@@ -66,9 +80,10 @@ Other MyDGX visual workflows generally use the current message and its supported
 ## Improve a prompt, or keep it exactly as written
 
 - **Editing an image:** Say exactly what should change and what must stay. **Animating a still:** Ask for one short action after the opening frame. **Continuing a clip:** Lead with the next movement and specify only the camera, light, wardrobe, or audio details that must stay.
-- **`--enhance` / `--prompter` / `--mejora`:** Use when you have a rough idea. The gateway runs the configured prompter for this turn, even if the Open WebUI function is disabled or automatic enhancement is off. If the reply is malformed, the gateway retries with a simpler format. If it gets no usable prompt, no render starts.
+- **`--enhance` / `--prompter` / `--mejora`:** Use when you have a rough idea. The gateway runs the configured prompter for this turn, even if the Open WebUI function is disabled or automatic enhancement is off. With the function on, the chat shows "Enhancing prompt…" and the rewritten prompt above the result. Without it, the gateway writes "Mejorando el prompt…" as soon as it starts and adds the rewritten prompt above the image or video. If the reply is malformed, the gateway retries with a simpler format. If it gets no usable prompt, no render starts.
 - **`--raw`:** Use for exact wording, known-good reference instructions, quoted signage or fair model comparisons. It skips enhancement for this turn.
 - **`--translate` / `--traduce`:** Translate between Spanish and English in either direction without invoking the selected model or rendering. Copy the translation into a new message when you want to use it.
+- **`--help` / `-ayuda`:** Show available commands and each visual workflow's attachment limits and continuity features without invoking a model.
 
 Place the command at the start of the message. In a new chat, open **Suggestions** for short editable examples for the selected model. Add any references before sending.
 
@@ -84,6 +99,7 @@ Image presets include square canvases at **768, 1024, or 1536 px** per side and 
 
 - **Qwen-Image 2.1 Uncensored Omni:** Edit from up to three photos, revise its latest image in the chat branch, or use the opening frame of an uploaded video. Also generates from text in a fresh chat.
 - **Ideogram 4.6:** Posters, covers, packaging and single-image layout edits. Quote exact text and verify spelling.
+- **Ideogram 4.6 · Skin Texture:** Portraits with natural skin detail, from text or by editing one attached photo. With a photo the adapter runs lighter (0.5 instead of 0.65) to keep the likeness. It also accepts `--reference-sheet`. Compare the result with regular Ideogram 4.6 if the face drifts.
 - **Z-Image-Turbo:** Quick faces and composition drafts from text. No image references.
 - **Qwen-Image 2.1 Turbo:** Detailed compositions from text. Switch to Omni for reference edits.
 - **FLUX 3 Image Klein:** Art direction, lighting and style from text. This workflow is not an image editor.
@@ -91,12 +107,21 @@ Image presets include square canvases at **768, 1024, or 1536 px** per side and 
 - **MOSS-Image NSFW Uncensored:** Photographic adult portraits from text. Use Omni if you need to reuse a face.
 - **FLUX.1 Schnell FP8:** Quick composition drafts from text. Use Ideogram for precise typography.
 
+Install **Skin Texture** from **Profiles → Image → Optional models**. Click **Download**, then **Use** to add it to Open WebUI alongside the current primary model. It reuses Ideogram's INT8 checkpoint, encoder and VAE; if they are installed, only the [public 212 MB adapter](https://huggingface.co/rdg0409/ideogram-4.6-dev-skin-texture-lora) is needed. A fresh install still requires access to the [non-commercial base](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy).
+
+Describe the framing and light, for example `--raw Close-up portrait of an adult by a window, natural freckles, soft side light, relaxed expression`. The profile adds `skntxtr`, uses strength **0.65** and **12 steps**, and skips Ideogram's built-in Magic Prompt. `--raw` also bypasses MyDGX prompt enhancement for that turn. To isolate the LoRA in ComfyUI, compare strengths **0** and **0.65** in the same graph with the same seed, prompt and resolution; regular Ideogram also changes the Magic Prompt path.
+
 ### Video
 
 - **LTX-2.5 Distilled:** Animate a single opening still with movement and audio. Keep action and camera movement simple. Profiles can raise output to **6.04 seconds** or **1536 × 832 px**, separately.
 - **MiniMax H3 · 10Eros-Max v1.0:** H3 text-to-video or single-still animation. Specify action, camera, and audio; do not attach a whole reference sheet.
 - **MiniMax H3 · 10Eros-Max Ref2VA:** Compose a new shot from two references, with `<Picture 1>` for the character and `<Picture 2>` for the location. No video input. **Continue Scene** uses a different encoder and supports up to three identity photos.
 - **MiniMax H3 · Extreme Realism LoRA:** A slower option for a realistic shot from text or an opening still. Settle the composition before using it.
+- **MiniMax H3 · Natural Facial Motion:** For close-ups, dialogue, blinking and changes in gaze. Use text or attach one opening still. No trigger word, reference video or automatic continuation. Default output is **960 × 544 px at 24 fps**, **5.17 seconds** with audio.
 - **MiniMax H3 · Continue Scene:** Extend an existing shot or start from master photos. It does not pin both an exact opening and an exact ending frame.
 - **Wan 2.1 T2V 1.3B:** Quick text-to-video motion sketches without references or audio. Profiles can raise output to **3.38 seconds** or **960 × 544 px**, separately.
 - **Wan 2.2 T2V A14B:** Heavier text-to-video workflow, also without references or audio. Select it only if installed and listed. Profiles can raise duration to **6.06 seconds** or offer **960 × 544 px** for a lighter draft.
+
+To install **Natural Facial Motion**, request access from the [author's repository](https://huggingface.co/SOLRICKS/Natural-Facial-Motion-MiniMax-H3). Once approved, use that account's read token in MyDGX's Hugging Face settings. Go to **Profiles → Video → Optional models → Natural Facial Motion → Download**, then click **Use**. It appears by name in Open WebUI and leaves an installed primary model selected. The installer verifies the v1 adapter's SHA‑256; if Extreme Realism's FL2VA checkpoint, encoder and VAEs are already installed, only the 596 MB adapter is needed. It doesn't load the Extreme Realism LoRA or patch the 10Eros Turbo checkpoint. Check the author's access terms and the [H3 license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
+
+For a practical comparison, give Natural Facial Motion and Extreme Realism the same opening still, `--raw` prompt, resolution and duration. Watch whether blinks, gaze and eyebrow motion fit the action without changing the face. Both profiles use an adapter, so this compares their outputs, not the effect of the new LoRA against the unmodified checkpoint.

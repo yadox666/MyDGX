@@ -17,6 +17,20 @@ Si aún no tienes los modelos, abre **Modelos opcionales** en el perfil de image
 
 Una **ficha de referencia de personaje** (*character reference sheet* o *model sheet*) reúne imágenes coherentes de la misma persona. Si incluye varias vistas alrededor del personaje, también se conoce como *turnaround*. Para MyDGX basta empezar con **un frontal, un tres cuartos y un cuerpo entero**.
 
+### Ficha de cuatro vistas en un mensaje
+
+1. Selecciona **Qwen-Image 2.1 Uncensored Omni** (1–3 fotos), **Ideogram 4.6** o **Ideogram 4.6 · Skin Texture** (1 foto). Skin Texture añade textura de piel a la ficha; si notas que el rostro cambia, repítela con Ideogram 4.6 normal.
+2. Adjunta las fotos al mismo mensaje. En Omni, pon primero la foto principal y usa las otras para mostrar la misma persona desde otros ángulos. La ficha no toma fotos de turnos anteriores.
+3. Envía `--ficha-personaje`, `--reference-sheet` o `--character-sheet`. Si quieres especificar apariencia, vestuario o expresión, añade `personaje: …` o `character: …`. Ejemplo: `--ficha-personaje personaje: La misma persona con la misma ropa y una sonrisa leve.`
+
+MyDGX pide una sola imagen de **1536 × 864 (16:9)** con frontal, perfil hacia la izquierda, tres cuartos hacia la derecha y espalda. Usa fondo gris continuo y pies visibles. La ficha usa su propio prompt aunque el prompter esté activo; si escribes `--prompter` junto al comando de ficha, se ignora. No cambia la resolución guardada del modelo. Revisa el parecido y recorta las vistas aprobadas como imágenes separadas. Para animar, adjunta **una sola vista**, no la ficha completa.
+
+### Ficha de seis paneles con primeros planos
+
+Con los mismos modelos y fotos, envía `--ficha-personaje-6b` o `--reference-sheet-6b`. También admite `personaje: …`. MyDGX pide una imagen cuadrada de **1280 × 1280** dividida en seis paneles con fondo gris y separaciones blancas finas. Arriba van de cuerpo entero el frontal, el perfil hacia la izquierda y la espalda. Abajo van los primeros planos de esos tres ángulos, de la cabeza a medio pecho. Úsala cuando necesites ver bien la cara, el pelo o el peinado por detrás. No incluye la vista de tres cuartos; si la necesitas, usa la ficha de cuatro vistas.
+
+### Alternativa: generar las vistas por separado
+
 Guarda cada toma como archivo independiente, preferiblemente en PNG, JPEG o WebP. Usa un fondo neutro y luz suave. Mantén los rasgos, el pelo, las proporciones y el vestuario entre tomas. Evita collages, filtros de belleza, sombras que oculten la cara y grandes angulares. Para el plano entero, describe la ropa, el calzado y las proporciones que el retrato frontal no muestra.
 
 Si ya tienes un frontal de referencia, empieza en el segundo prompt. Si no, genera el primero con **Z-Image-Turbo** para iterar rápido o con **Qwen-Image Omni**. Para las otras dos tomas, selecciona **Qwen-Image Omni** y adjunta **el mismo retrato frontal en cada mensaje**.
@@ -46,6 +60,8 @@ Abre un chat en **Open WebUI** y usa el selector de modelos de la parte superior
 Elige el nombre concreto del modelo si quieres repetir un flujo. Los alias genéricos `comfyui-image` y `comfyui-video` siguen el perfil principal seleccionado en MyDGX y pueden apuntar a otro modelo más adelante.
 
 El selector de Open WebUI muestra los modelos de imagen y vídeo marcados **En uso** en MyDGX → **Perfiles**. **Continuar escena** aparece cuando su perfil base, **Ref2VA**, está en uso y el encoder oficial está instalado. Los alias genéricos se ocultan si ya existe la opción con nombre propio. Si acabas de cambiar los perfiles, refresca la lista. Los modelos ocultos siguen disponibles para los chats que ya los usan y para los clientes del gateway.
+
+Al arrancar un perfil nuevo, MyDGX puede lanzar sus benchmarks automáticos. Mientras miden, ComfyUI, la voz y Whisper se detienen y en el selector solo quedan los modelos de texto. Espera a que terminen (MyDGX → **Benchmarks**) y recarga Open WebUI. No elijas el perfil del prompter como modelo de chat: es un modelo de texto, así que responde con un prompt reescrito y no genera ninguna imagen.
 
 ### Inicia el plano
 
@@ -121,8 +137,12 @@ Para **continuar un vídeo**, empieza por el movimiento nuevo y añade solo lo q
 
 - **Actívalo** cuando tienes una idea breve y quieres que el filtro la convierta en una instrucción más concreta de acción, cámara o luz.
 - **Desactívalo** cuando ya tienes un prompt preciso, haces una comparación entre modelos, o detectas que el filtro añade cambios que no pediste. Puedes hacerlo en **Configuración → Gateway** de MyDGX o desconectar el filtro del chat desde el menú **+** de Open WebUI.
-- **Para un solo mensaje:** `--raw` evita la mejora. `--enhance`, `--prompter` y `--mejora` la fuerzan desde el gateway, aunque la función esté desactivada en Open WebUI o esté apagada la mejora automática en el gateway. Van al principio del prompt. Si falla el formato, el gateway vuelve a pedir la mejora con un formato más simple; si no recibe un prompt utilizable, no inicia el render.
+- **Para un solo mensaje:** `--raw` evita la mejora. `--enhance`, `--prompter` y `--mejora` la fuerzan desde el gateway, aunque la función esté desactivada en Open WebUI o esté apagada la mejora automática en el gateway. Van al principio del prompt. Con la función activa verás «Enhancing prompt…» y el prompt reescrito encima del resultado. Si no lo está, el gateway escribe «Mejorando el prompt…» en cuanto empieza y añade el prompt reescrito encima de la imagen o el vídeo. Si falla el formato, el gateway vuelve a pedir la mejora con un formato más simple; si no recibe un prompt utilizable, no inicia el render.
+- **Qué modelo escribe el prompt:** MyDGX elige entre los modelos de texto que ya están cargados; no arranca ninguno. Para **Qwen-Image Omni y Turbo**, si tienes cargado el prompt enhancer oficial de Qwen-Image 2.1 (por ejemplo, el perfil `prompter` con `qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic`), se usa ese primero. Escribe descripciones fotográficas largas y razona antes de contestar, así que puede tardar de 30 s a un minuto más. Solo escribe para Qwen-Image: el vídeo, los demás modelos de imagen y `--traduce` siguen usando el resto de modelos de texto. El perfil de texto a imagen se usa cuando generas desde texto y también escribe las ediciones de Omni con foto mientras no tengas cargada la variante `i2i`, que está entrenada para editar y pasa delante en cuanto la cargas. Los pasos para instalarlo están en la [configuración del prompter](configuracion.md#gateway).
+- **Fotos y prompter:** si adjuntas fotos, el modelo que escribe solo las ve cuando su perfil está cargado como **visión**, con su mmproj. Un modelo de texto sin visión, como el Qwen3.8-27B de RAGKit, sabe que hay una referencia, pero no la ve; en ese caso describe con palabras lo que debe cambiar y lo que debe conservarse. Las fotos no salen del DGX.
+- **Si el prompter rechaza la petición:** MyDGX la reintenta con el mismo texto en otro modelo de texto local cargado y, al final, con el asistente local (`llama3.2:3b` por defecto, en Ollama). Si todos la rechazan, verás «El modelo del prompter rechazó la solicitud. No se generó contenido.» y no se inicia el render. Los modelos con la censura de origen, como Qwen3.8-27B, y el asistente pueden rechazar prompts adultos. Para esos prompts, carga un modelo de texto sin censura en Perfiles (para Qwen-Image, el prompt enhancer *heretic*) o usa `--raw`. No hay reintento si fijas un modelo concreto del prompter o si el proveedor bloquea la petición.
 - **Para traducir sin generar:** escribe `--translate` o `--traduce` seguido del texto. El prompter detecta español o inglés y traduce al otro idioma en el mismo chat.
+- **Para ver los comandos y elegir modelo:** envía `-ayuda` o `--help`. La guía explica los adjuntos y la continuidad de cada workflow sin llamar al modelo.
 - Compara con un cambio cada vez: mismo modelo, misma referencia y misma acción, primero con mejora y después sin ella. Si el texto mejorado altera la cara, el vestuario o el encuadre, vuelve al prompt corto.
 
 En un chat nuevo, **Sugerencias** muestra ejemplos de MyDGX para el modelo seleccionado. Selecciona uno para editarlo y adjunta los archivos que indica antes de enviar.
@@ -135,6 +155,7 @@ Estas recomendaciones se refieren a los **workflows de MyDGX**. Otras versiones 
 
 - **Qwen-Image 2.1 Uncensored Omni:** primera opción para **editar conservando identidad**. Adjunta hasta tres fotos o un vídeo del que se extraerá un fotograma. Sin adjuntos, retoca su última imagen en la misma rama o genera desde texto si aún no hay imagen.
 - **Ideogram 4.6:** para **carteles, portadas y packaging**, o para editar una composición adjunta. Una imagen por mensaje; escribe el texto que debe aparecer entre comillas y comprueba el resultado.
+- **Ideogram 4.6 · Skin Texture:** para **retratos con textura natural de piel**, desde texto o editando una foto adjunta. Con foto, el adaptador va más suave (0,5 en lugar de 0,65) para conservar el parecido. También admite `--reference-sheet`. Si la cara se aleja de la referencia, compara con Ideogram 4.6 normal.
 - **Z-Image-Turbo:** para **probar caras, composiciones y titulares cortos rápidamente**, desde texto. No uses este perfil para pasar una foto de referencia.
 - **Qwen-Image 2.1 Turbo:** para **imágenes nuevas desde texto con más detalle**. El perfil Turbo no admite adjuntos de imagen; para editar, elige Omni.
 - **FLUX 3 Image Klein:** para **explorar estilos, iluminación y dirección artística** desde texto. El flujo de MyDGX no lo usa como editor con foto de referencia.
@@ -142,14 +163,25 @@ Estas recomendaciones se refieren a los **workflows de MyDGX**. Otras versiones 
 - **MOSS-Image NSFW Uncensored:** variante para **retrato fotográfico adulto desde texto**. Puede servir para crear una imagen base, no para reutilizar una cara adjunta.
 - **FLUX.1 Schnell FP8:** para **bocetos rápidos de composición** desde texto. No es la opción para tipografía precisa ni para editar una referencia en este chat.
 
+Para instalar **Skin Texture**, ve a **Perfiles → Imagen → Modelos opcionales**, pulsa **Descargar** y luego **Usar**. Aparece con su propio nombre sin cambiar el modelo principal si ya hay uno instalado. Si tienes Ideogram 4.6, se reutilizan la base INT8, el codificador y el VAE; solo se descarga el [adaptador público](https://huggingface.co/rdg0409/ideogram-4.6-dev-skin-texture-lora) de 212 MB. En una instalación nueva necesitas acceso a la [base no comercial](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy).
+
+**Desde texto**, describe el encuadre y la luz, por ejemplo `--raw Close-up portrait of an adult by a window, natural freckles, soft side light, relaxed expression`. MyDGX añade `skntxtr`; el perfil usa fuerza **0,65**, **12 pasos** y no aplica el Magic Prompt interno de Ideogram.
+
+**Con una foto**, adjunta una sola imagen y escribe qué cambia y qué se conserva, por ejemplo `--raw Keep the face, hair and lighting. Add natural pores and fine skin texture`. Se usa el editor de Ideogram 4.6 con el adaptador a **0,5**, también con `skntxtr` y sin Magic Prompt. El autor entrenó el adaptador solo para generar desde texto, así que revisa el parecido; si la cara cambia, compara con Ideogram 4.6 normal y la misma foto. No reutiliza automáticamente imágenes anteriores del chat: adjunta la foto en cada edición. `--raw` también evita el prompter de MyDGX para ese turno. Para aislar el efecto del LoRA en ComfyUI, compara la fuerza **0** y **0,65** en el mismo grafo, con la misma semilla, prompt y resolución; comparar directamente con Ideogram normal también cambia el Magic Prompt.
+
 ### Vídeo
 
 - **LTX-2.5 Distilled:** primera opción para **animar una foto y probar movimiento con audio**. Una imagen inicial; pide una acción y, si hace falta, un movimiento de cámara.
 - **MiniMax H3 · 10Eros-Max v1.0:** alternativa H3 turbo para **texto a vídeo o animar una imagen inicial**. Describe escena, acción, cámara y sonido. No es un flujo de ficha con tres fotos.
-- **MiniMax H3 · 10Eros-Max Ref2VA:** para **componer un plano nuevo con dos funciones distintas**: primera foto, persona y vestuario (`<Picture 1>`); segunda foto, lugar (`<Picture 2>`). No acepta un MP4. Si necesitas una vía ya comprobada con fotos de identidad, empieza con **Continuar escena**: usa un encoder diferente del Ref2VA normal.
+- **MiniMax H3 · 10Eros-Max Ref2VA:** para **componer un plano nuevo con dos funciones distintas**: primera foto, persona y vestuario (`<Picture 1>`); segunda foto, lugar (`<Picture 2>`). No acepta un MP4. Con fotos usa el codificador oficial de MiniMax H3, el mismo de **Continuar escena**, porque el codificador sin censura falla al leer imágenes; sin fotos sigue usando el codificador sin censura. Si el oficial no está instalado, MyDGX te pide instalarlo desde la ficha de Ref2VA. Con fotos, los prompts explícitos pueden seguirse con menos fidelidad que desde texto.
 - **MiniMax H3 · Extreme Realism LoRA:** para probar **un acabado más realista en un plano concreto**, desde texto o una imagen inicial. Reserva este flujo más lento para encuadres ya decididos; no acepta un vídeo de referencia.
+- **MiniMax H3 · Natural Facial Motion:** para **primeros planos, diálogo, parpadeos y cambios de mirada**. Escribe el plano desde cero o adjunta una sola imagen inicial. No necesita palabras de activación, no admite vídeo de referencia ni retoma el último clip del chat.
 - **MiniMax H3 · Continuar escena:** para **mantener un plano entre clips o partir de un vídeo existente**. Hasta tres fotos de identidad; un vídeo adjunto como origen si lo necesitas. No es el flujo para fijar simultáneamente un primer y un último fotograma.
 - **Wan 2.1 T2V 1.3B:** para **bocetos de movimiento desde texto**, sin referencias ni audio. **Wan 2.2 T2V A14B** también es de texto a vídeo en el catálogo, con un perfil más pesado y sin audio; selecciónalo solo si está instalado y aparece en Open WebUI.
+
+Para instalar **Natural Facial Motion**, solicita acceso en el [repositorio del autor](https://huggingface.co/SOLRICKS/Natural-Facial-Motion-MiniMax-H3). La aprobación es manual: no basta con aceptar las condiciones, y hasta que el autor apruebe la solicitud la descarga falla con «Repositorio restringido». Una vez aprobado, usa el token de lectura de esa cuenta en la configuración de Hugging Face de MyDGX. Ve a **Perfiles → Vídeo → Modelos opcionales → Natural Facial Motion → Descargar** y pulsa **Usar** cuando termine. Aparecerá con su propio nombre en Open WebUI sin sustituir el modelo principal si ya hay uno instalado. La descarga verifica el SHA‑256 del adaptador v1; si ya tienes la base FL2VA, el codificador y los VAE de Extreme Realism, solo baja el adaptador (596 MB). No se carga el LoRA de Extreme Realism ni se aplica este adaptador al checkpoint 10Eros Turbo. Consulta las condiciones de acceso del autor y la [licencia de H3](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
+
+Para una comparación práctica, usa la misma imagen, el mismo prompt con `--raw` y la misma resolución y duración en Natural Facial Motion y Extreme Realism. Fíjate en si el parpadeo, la mirada y las cejas acompañan la acción sin cambiar el rostro. Los perfiles usan LoRA distintos; esta prueba compara resultados de usuario, no aísla el efecto del adaptador frente a la base sin LoRA.
 
 ## 5. Tamaño de imagen y duración máxima por clip
 
@@ -163,16 +195,16 @@ Los tamaños siguientes no son máximos teóricos. Otros workflows de ComfyUI pu
 
 ### Imagen: tamaño de salida y fotos adjuntas
 
-- **1024 × 1024 px desde texto:** Z-Image-Turbo, Qwen-Image 2.1 Turbo, Qwen-Image 2.1 Uncensored Omni, Ideogram 4.6, FLUX 3 Image Klein, FLUX.1 Schnell FP8 y las dos variantes MOSS-Image (SFT y NSFW Uncensored).
+- **1024 × 1024 px desde texto:** Z-Image-Turbo, Qwen-Image 2.1 Turbo, Qwen-Image 2.1 Uncensored Omni, Ideogram 4.6 y Skin Texture, FLUX 3 Image Klein, FLUX.1 Schnell FP8 y las dos variantes MOSS-Image (SFT y NSFW Uncensored).
 - **Qwen-Image 2.1 Uncensored Omni con foto:** genera alrededor de **1 megapíxel**; conserva aproximadamente la proporción de la primera foto, dentro del rango de 1:4 a 4:1, y ajusta cada lado a múltiplos de 32 px. Ejemplos: **1024 × 1024** para una foto cuadrada, **1376 × 768** para 16:9 y **768 × 1376** para 9:16. Acepta hasta tres fotos que comparten un máximo de **64 MiB** por defecto, o un solo vídeo del que se extrae el primer fotograma, no ambos.
-- **Ideogram 4.6 con foto:** conserva aproximadamente el ancho y alto de la referencia y ajusta los lados a múltiplos de 32 px. No reduce la salida a 1024 × 1024 ni fija un máximo propio de píxeles en el workflow. Una foto muy grande cuesta más memoria y puede fallar; para editar, empieza con una referencia de **alrededor de 1 megapíxel**.
+- **Ideogram 4.6 y Skin Texture con foto:** conserva aproximadamente el ancho y alto de la referencia y ajusta los lados a múltiplos de 32 px. No reduce la salida a 1024 × 1024 ni fija un máximo propio de píxeles en el workflow. Una foto muy grande cuesta más memoria y puede fallar; para editar, empieza con una referencia de **alrededor de 1 megapíxel**.
 - **Adjuntos de imagen:** usa **PNG, JPEG o WebP**. El límite de MyDGX es **64 MiB por archivo** por defecto; en **Continuar escena**, los **64 MiB se reparten entre las hasta tres fotos**. Open WebUI o el proxy pueden imponer un límite menor. El peso permitido no garantiza que una imagen enorme se pueda procesar.
 
 ### Vídeo: resolución y duración por generación
 
 La duración indicada es la del archivo de vídeo (fotogramas ÷ fps), no el tiempo que tarda el DGX en renderizarlo. Estos son los valores originales y las ampliaciones de cada perfil:
 
-- **MiniMax H3 · 10Eros-Max v1.0, 10Eros-Max Ref2VA y Extreme Realism LoRA:** **960 × 544 px**, **124 fotogramas a 24 fps = 5,17 s**, con audio. En el flujo con imagen, si el alto de la referencia principal supera el ancho en más del 10 %, MyDGX usa un lienzo vertical de **544 × 960 px**.
+- **MiniMax H3 · 10Eros-Max v1.0, 10Eros-Max Ref2VA, Extreme Realism LoRA y Natural Facial Motion:** **960 × 544 px**, **124 fotogramas a 24 fps = 5,17 s**, con audio. En el flujo con imagen, si el alto de la referencia principal supera el ancho en más del 10 %, MyDGX usa un lienzo vertical de **544 × 960 px**.
 - **MiniMax H3 · Continuar escena:** **960 × 544 px** horizontales, **124 fotogramas a 24 fps = 5,17 s nuevos** por respuesta, con audio. El solape que guía la transición no se repite en el archivo. Verificado en los archivos de prueba original y de continuación.
 - **LTX-2.5 Distilled:** **1280 × 704 px**, **121 fotogramas a 24 fps = 5,04 s** con audio. Con una foto inicial vertical, **704 × 1280 px**. En Perfiles puedes subir a **6,04 s** o a **1536 × 832 px**, por separado.
 - **Wan 2.1 T2V 1.3B:** **832 × 480 px**, **33 fotogramas a 24 fps = 1,38 s**, sin audio ni foto adjunta. Puedes subir a **3,38 s** o a **960 × 544 px**, por separado.

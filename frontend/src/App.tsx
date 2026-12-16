@@ -2439,6 +2439,104 @@ function SidebarOperations({ jobs, restoring = [] }: { jobs: Job[]; restoring?: 
   );
 }
 
+type SshTunnel = { kind: "local" | "remote"; host: string; port: number; label: string | null; active: boolean; connections: number };
+type SshLocation = { country: string; country_code: string; region: string; city: string; isp: string };
+type SshSession = {
+  id: string; ip: string; client_port: number; scope: "public" | "lan" | "tailscale" | "loopback" | "unknown";
+  user: string | null; tty: string | null; started_at: string | null; location?: SshLocation | null; hostname?: string | null;
+  tunnels: SshTunnel[];
+};
+type SshSessionsSnapshot = { sessions: SshSession[]; tunnels_visible: boolean; geoip: boolean };
+
+const SSH_SESSIONS_REFRESH_MS = 10_000;
+const SSH_TUNNEL_NAMES: Record<string, string> = {
+  openwebui: "Open WebUI", comfyui: "ComfyUI", ollama: "Ollama", gateway: "Gateway", "dgx dashboard": "DGX Dashboard",
+  whisper: "Whisper", tts: "TTS", vllm: "vLLM", sglang: "SGLang",
+};
+
+function countryFlag(code: string): string {
+  return /^[A-Z]{2}$/.test(code) ? String.fromCodePoint(...[...code].map((letter) => 0x1f1a5 + letter.charCodeAt(0))) : "";
+}
+
+function sshDuration(startedAt: string | null): string {
+  if (!startedAt) return "";
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 60_000));
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h ${minutes % 60}m` : `${Math.floor(hours / 24)}d ${hours % 24}h`;
+}
+
+function SidebarSshSessions() {
+  const [snapshot, setSnapshot] = useState<SshSessionsSnapshot | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      if (document.hidden) return;
+      api<SshSessionsSnapshot>("/api/ssh/sessions")
+        .then((data) => { if (!cancelled) setSnapshot(data); })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, SSH_SESSIONS_REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+  }, []);
+  const sessions = snapshot?.sessions ?? [];
+  if (!sessions.length) return null;
+  return (
+    <section className="sidebar-ssh" aria-label={t("Conexiones SSH activas")}>
+      {sessions.map((session) => {
+        const flag = session.location ? countryFlag(session.location.country_code) : "";
+        const place = session.location
+          ? [session.location.city, session.location.country].filter(Boolean).join(", ")
+          : session.scope === "lan" ? t("Red local")
+          : session.scope === "tailscale" ? "Tailscale"
+          : session.scope === "loopback" ? t("Este equipo")
+          : session.scope === "public" && snapshot?.geoip ? t("Ubicación desconocida") : t("Internet");
+        const badge = session.scope === "lan" ? "LAN" : session.scope === "tailscale" ? "TS" : session.scope === "loopback" ? "LO" : "?";
+        const interactive = Boolean(session.tty && session.tty !== "notty");
+        const host = session.hostname?.replace(/\.local$/i, "") || "";
+        const who = host || session.user || "";
+        return (
+          <details className={`sidebar-ssh-session scope-${session.scope}`} key={session.id}
+            title={[
+              `${session.ip}:${session.client_port}`, session.hostname, session.user && t("usuario {user}", { user: session.user }),
+              session.location?.isp, session.location?.region,
+            ].filter(Boolean).join(" · ")}>
+            <summary className="sidebar-ssh-head">
+              <span className={flag ? "sidebar-ssh-flag" : "sidebar-ssh-flag is-badge"} aria-label={session.location?.country || place}>{flag || badge}</span>
+              <span className="sidebar-ssh-who">
+                <strong>{session.ip}</strong>
+                <small>{place}{who ? ` · ${who}` : ""}{interactive ? <Terminal size={10} aria-label={t("Terminal abierto")} /> : null}</small>
+              </span>
+              <em>{sshDuration(session.started_at)}</em>
+            </summary>
+            {session.tunnels.length ? (
+              <div className="sidebar-ssh-tunnels">
+                {session.tunnels.map((tunnel) => {
+                  const name = tunnel.label ? (SSH_TUNNEL_NAMES[tunnel.label] ?? tunnel.label) : null;
+                  return (
+                    <span key={`${tunnel.kind}:${tunnel.host}:${tunnel.port}`}
+                      className={`sidebar-ssh-tunnel${tunnel.active ? " is-active" : ""}${tunnel.kind === "remote" ? " is-remote" : ""}`}
+                      title={tunnel.active
+                        ? t("{target} · {count} conexiones abiertas", { target: `${tunnel.host}:${tunnel.port}`, count: tunnel.connections })
+                        : t("{target} · sin tráfico ahora", { target: `${tunnel.host}:${tunnel.port}` })}>
+                      {tunnel.kind === "remote" ? "R " : ""}{name ? <>{name} <b>{tunnel.port}</b></> : <b>{tunnel.port}</b>}
+                    </span>
+                  );
+                })}
+              </div>
+            ) : snapshot?.tunnels_visible ? null : (
+              <small className="sidebar-ssh-hint">{t("Los túneles se verán tras el próximo deploy")}</small>
+            )}
+          </details>
+        );
+      })}
+    </section>
+  );
+}
+
 function ActivitySummary({ jobs }: { jobs: Job[] }) {
   const active = jobs.filter((job) => activeJobStatuses.has(job.status));
   const eventLog = jobs
@@ -2682,6 +2780,8 @@ type ModelConfig = {
   mmproj_file: string;
   mmproj_repo: string;
   mmproj_filename: string;
+  ple_repo?: string;
+  ple_filename?: string;
   model_alias: string;
   port: number;
   port_auto?: boolean | number;
@@ -7514,7 +7614,13 @@ function PortField({ auto, port, onAuto, onPort }: {
   </label>;
 }
 
-function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string, error?: boolean) => void }) {
+function ProfilesView({ models, overview, modelMetrics, jobs, notify }: {
+  models: Models | null;
+  overview: Overview | null;
+  modelMetrics: ModelMetricsResponse;
+  jobs: Job[];
+  notify: (message: string, error?: boolean) => void;
+}) {
   type ProfileForm = Omit<Profile, "id" | "active" | "favorite" | "downloaded" | "models" | "memory_plan" | "runs">;
   const blank = (): ProfileForm => ({
     name: "",
@@ -7527,6 +7633,8 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
     mmproj_file: "",
     mmproj_repo: "",
     mmproj_filename: "",
+    ple_repo: "",
+    ple_filename: "",
     model_alias: "",
     port: 0,
     port_auto: true,
@@ -8324,6 +8432,7 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
         </div>}
       />
       {recipesOpen && <RecipesDialog notify={notify} onClose={() => setRecipesOpen(false)} onInstalled={() => load()} />}
+      <UnifiedMemoryMap models={models} overview={overview} modelMetrics={modelMetrics} />
       <div className="profile-summary">
         <Card><small>{t("Perfil predeterminado")}</small><strong>{data?.profiles.find((profile) => profile.active)?.name ?? t("Sin seleccionar")}</strong></Card>
         <Card><small>{t("Runtime")}</small><strong>{data?.runtime.running ? t("{loaded}/{max} perfiles o modelos Quick{extra} · {runningModels} modelo(s)", { loaded: data.runtime.llm_slots, max: data.runtime.max_llm_slots, extra: (data.runtime.profile_ids ?? []).includes("mydgx-default") ? " + Default" : "", runningModels: data.runtime.running_models }) : t("Detenido")}</strong></Card>
@@ -8416,6 +8525,8 @@ function ProfilesView({ jobs, notify }: { jobs: Job[]; notify: (message: string,
                 <label>{t("Archivo GGUF remoto")}<input value={form.model_filename} onChange={(event) => setField("model_filename", event.target.value)} placeholder="modelo.Q4_K_M.gguf" /></label>
                 <label className="wide">{t("Archivo GGUF local")}<input value={form.model_file} onChange={(event) => setField("model_file", event.target.value)} placeholder={t("Se completa al descargar, o indica una ruta absoluta")} /></label>
                 <label className="wide">{t("Shards GGUF remotos")}{" "}<small>{t("(uno por línea)")}</small><textarea value={form.model_files.join("\n")} onChange={(event) => setField("model_files", event.target.value.split("\n").map((item) => item.trim()).filter(Boolean))} placeholder={"UD-IQ4_XS/model-00001-of-00003.gguf\nUD-IQ4_XS/model-00002-of-00003.gguf"} /></label>
+                <label title={t("Solo para GGUF publicados sin la tabla engram (per_layer_token_embd), como algunos ajustes de Qwen4; se pasa a llama.cpp con --ple")}>{t("Repositorio de la tabla engram")}<input value={form.ple_repo ?? ""} onChange={(event) => setField("ple_repo", event.target.value)} placeholder={form.model_repo || t("organización/modelo-GGUF")} /></label>
+                <label>{t("Tabla engram (--ple)")}<input value={form.ple_filename ?? ""} onChange={(event) => setField("ple_filename", event.target.value)} placeholder={t("Vacío si el GGUF ya la incluye")} /></label>
                 {form.task === "vision" && <>
                   <label>{t("Repositorio mmproj")}<input value={form.mmproj_repo} onChange={(event) => setField("mmproj_repo", event.target.value)} placeholder={form.model_repo || t("organización/modelo-GGUF")} /></label>
                   <label>{t("Archivo mmproj remoto")}<input value={form.mmproj_filename} onChange={(event) => setField("mmproj_filename", event.target.value)} placeholder="mmproj-model-f16.gguf" /></label>
@@ -8833,6 +8944,8 @@ type ComfyUIModel = {
   name: string;
   license: string;
   gated: boolean;
+  gated_repo?: string;
+  requires_gated_access?: boolean;
   uncensored?: boolean;
   size_gb: number;
   seconds: number;
@@ -9277,7 +9390,9 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
     if (model.license) specs.push({ label: t("Licencia"), value: model.license.length > 28 ? `${model.license.slice(0, 26)}…` : model.license, title: model.license });
     if (model.user && model.base) specs.push({ label: t("Base"), value: baseName(model.base) });
     if (model.steps) specs.push({ label: t("Pasos"), value: String(model.steps) });
-    if (model.gated) specs.push({ label: t("Acceso"), value: t("requiere HF_TOKEN") });
+    const needsAccess = model.requires_gated_access ?? model.gated;
+    if (needsAccess) specs.push({ label: t("Acceso"), value: t("requiere HF_TOKEN") });
+    const gatedRepo = needsAccess && !model.installed && model.gated_repo?.match(/^[\w-][\w.-]*\/[\w-][\w.-]*$/)?.[0];
     const description = model.description[language] || model.description.en || model.description.es || "";
     return <div key={model.id} className="profile-model-row">
       <span className={`status-dot ${model.loaded ? "ok" : model.installed ? "online" : "warn"}`} />
@@ -9297,6 +9412,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
         {model.alias && <small className="profile-model-alias" title={t("Alias publicado en el gateway y en Open WebUI")}>{model.alias}</small>}
         {specs.length > 0 && <div className="profile-model-specs">
           {specs.map((spec) => <span className="profile-model-spec" key={spec.label} title={spec.title}><span>{spec.label}</span><b>{spec.value}</b></span>)}
+          {gatedRepo && <a className="profile-model-spec" href={`https://huggingface.co/${gatedRepo}`} target="_blank" rel="noopener noreferrer">{t("Solicitar acceso en Hugging Face")}</a>}
         </div>}
         {job && <small><RefreshCw className="spin" size={11} />{" "}{translateServerText(job.message)}</small>}
         {model.installed && model.generation && generationEditor(model.id, model.generation)}
@@ -16065,7 +16181,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
   if (view === "dashboard") content = <Dashboard overview={overview} models={models} modelMetrics={modelMetrics} config={config} jobs={jobs} />;
   else if (view === "models") content = <ModelsView models={models} overview={overview} modelMetrics={modelMetrics} jobs={jobs} refresh={refreshModels} notify={notify} />;
   else if (view === "benchmarks") content = <BenchmarksView jobs={jobs} notify={notify} />;
-  else if (view === "profiles") content = <ProfilesView jobs={jobs} notify={notify} />;
+  else if (view === "profiles") content = <ProfilesView models={models} overview={overview} modelMetrics={modelMetrics} jobs={jobs} notify={notify} />;
   else if (view === "skills") content = <SkillsView notify={notify} />;
   else if (view === "engines") content = <EnginesView notify={notify} />;
   else if (view === "multimodal") content = <MultimodalLabView notify={notify} />;
@@ -16127,6 +16243,7 @@ export default function App({ onLogout }: { onLogout?: () => void }) {
           })}
         </nav>
         <div className="sidebar-bottom">
+          <SidebarSshSessions />
           <div className="device-mini">
             <div className="device-image">{overview?.host.instance ? <InstanceAvatar id={overview.host.instance.avatar} size={28} /> : <Cpu />}</div>
             <div>

@@ -76,6 +76,7 @@ class PromptOverrideTests(unittest.TestCase):
             patch.object(gateway, "loaded_prompter_models", return_value=models),
             patch.object(prompter, "loaded_prompter_models", return_value=models),
             patch.object(prompter, "candidate_evidence", return_value="general"),
+            patch.object(prompter, "local_assistant_fallback", return_value=None),
             TestClient(gateway.app, base_url="http://127.0.0.1:4000", client=("127.0.0.1", 50000)) as client,
         ):
             for payload, replies, detail in (
@@ -91,6 +92,35 @@ class PromptOverrideTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 422, response.text)
                 self.assertIn(detail, response.json()["error"]["message"])
                 self.assertEqual([call.args[0] for call in write.await_args_list], [candidate, other][:len(replies)])
+
+    def test_prompter_falls_back_to_local_assistant_after_the_only_loaded_writer_refuses(self):
+        qwen, llama = "profile:ragkit:qwen", "llama3.2:3b"
+        models = [{"candidate": qwen, "_local": True, "_runtime": ("http", "127.0.0.1", 9001, "", "rag")}]
+        config = {**gateway.gateway_runtime_config(), "prompter_enabled": True, "prompter_model": "auto"}
+        prompt = "A red bicycle leaning on a wet brick wall at dusk."
+        for ollama_url, writers, status in (
+            ("http://127.0.0.1:11434", [qwen, llama], 200),
+            ("http://192.168.1.50:11434", [qwen], 422),
+        ):
+            with (
+                self.subTest(ollama_url=ollama_url),
+                patch.object(gateway, "gateway_runtime_config", return_value=config),
+                patch.object(prompter, "loaded_prompter_models", return_value=models),
+                patch.object(prompter, "candidate_evidence", return_value="general"),
+                patch.object(prompter.settings, "assistant_model", llama),
+                patch.object(prompter.settings, "ollama_url", ollama_url),
+                patch.object(prompter, "call_assistant_model", new=AsyncMock(side_effect=[
+                    ({"content": "", "refused": True}, qwen),
+                    ({"content": json.dumps({"prompt": prompt})}, llama),
+                ])) as write,
+                TestClient(gateway.app, base_url="http://127.0.0.1:4000", client=("127.0.0.1", 50000)) as client,
+            ):
+                response = client.post("/v1/prompter", json={"input": "A bicycle in the rain.", "model": ALIAS})
+            self.assertEqual(response.status_code, status, response.text)
+            self.assertEqual([call.args[0] for call in write.await_args_list], writers)
+            if status == 200:
+                self.assertEqual(response.json()["prompt"], prompt)
+                self.assertEqual(write.await_args_list[0].args[1], write.await_args_list[1].args[1])
 
     def test_prompter_recovers_invalid_json_and_edits_the_same_image_once(self):
         candidate = "profile:p:m"
@@ -183,13 +213,52 @@ class PromptOverrideTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200, response.text)
                     enhance.assert_awaited_once_with(
                         user_input="Change the background.", model=ALIAS, llm="profile:p:m",
-                        has_reference_image=True,
+                        has_reference_image=True, images=[IMAGE],
                     )
                     render.assert_awaited_once()
                     self.assertEqual(render.await_args.args[0].prompt, "Only change the background.")
                     self.assertEqual(render.await_args.args[0].data_url, IMAGE)
                     enhance.reset_mock()
                     render.reset_mock()
+
+    def test_streamed_forced_enhancement_shows_progress_and_written_prompt_mid_conversation(self):
+        config = {**gateway.gateway_runtime_config(), "prompter_model": "profile:p:m"}
+        written = {"prompt": "Show her full body.", "source_model": "PE heretic"}
+        with (
+            patch.object(gateway, "gateway_runtime_config", return_value=config),
+            patch.object(gateway, "resolve_route", new=AsyncMock(return_value=(ALIAS, MODEL))),
+            patch.object(gateway, "loaded_prompter_models", return_value=[{"candidate": "profile:p:m"}]),
+            patch.object(gateway, "enhance_prompt", new=AsyncMock(return_value=written)) as enhance,
+            patch.object(gateway, "execute_multimodal_request", new=AsyncMock(return_value={"data_base64": "AAAA"})) as render,
+            TestClient(gateway.app, base_url="http://127.0.0.1:4000", client=("127.0.0.1", 50000)) as client,
+        ):
+            response = client.post("/v1/chat/completions", json={"model": ALIAS, "stream": True, "messages": [
+                {"role": "user", "content": "Make a portrait."},
+                {"role": "assistant", "content": f"![{ALIAS}]({IMAGE})"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "—prompter show the rest of the girl"},
+                    {"type": "image_url", "image_url": {"url": IMAGE}},
+                ]},
+            ]})
+            self.assertEqual(response.status_code, 200, response.text)
+            deltas = [
+                json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+                for line in response.text.splitlines() if line.startswith("data: {")
+            ]
+            self.assertEqual(deltas[0], gateway.CHAT_PROMPTER_STATUS)
+            self.assertEqual(deltas[1], "PE heretic prompt: Show her full body.\n\n")
+            self.assertTrue(deltas[2].startswith(f"![{ALIAS}](data:image/png;base64,AAAA"))
+            self.assertEqual(enhance.await_args.kwargs["images"], [IMAGE])
+            self.assertEqual(render.await_args.args[0].prompt, "Show her full body.")
+            self.assertEqual(render.await_args.args[0].data_url, IMAGE)
+
+            enhance.return_value = {"prompt": "Show her full body."}
+            response = client.post("/v1/chat/completions", json={"model": ALIAS, "messages": [
+                {"role": "user", "content": "--prompter show the rest of the girl"},
+            ]})
+            self.assertTrue(response.json()["choices"][0]["message"]["content"].startswith(
+                "MyDGX prompt: Show her full body.\n\n![",
+            ))
 
     def test_force_enhancement_keeps_continuation_video_and_historical_photos(self):
         alias = scene_continuity.ALIAS
@@ -334,18 +403,170 @@ class PromptFilterOverrideTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(reply.get("refused"))
             self.assertNotIn("blocked", main.assistant_provider_messages([reply], "openai")[0])
 
-    async def test_optional_filter_does_not_consume_or_rewrite_explicit_commands(self):
+    async def test_optional_filter_runs_forced_commands_visibly_and_leaves_failures_to_the_gateway(self):
         plugin = load_filter("prompter")
         for enabled in (False, True):
             flt = plugin.Filter()
             flt.valves.enabled = enabled
-            for command in ("--raw", "--enhance", "--prompter", "--mejora"):
+            for command in ("--raw", "--enhance", "—prompter", "--mejora"):
                 text = f"<context>Notes</context>\n<user_query>{command} paint a bicycle</user_query>"
-                body = {"model": ALIAS, "messages": [{"role": "user", "content": text}]}
-                with patch.object(plugin.requests, "post") as post:
-                    result = await flt.inlet(body)
-                    post.assert_not_called()
-                    self.assertEqual(result["messages"][0]["content"], text)
+                for reply in (None, {"prompt": "A red bicycle at dusk.", "source_model": "writer"}):
+                    with self.subTest(enabled=enabled, command=command, reply=bool(reply)):
+                        body = {"model": ALIAS, "messages": [{"role": "user", "content": text}]}
+                        metadata: dict = {}
+                        with patch.object(plugin.requests, "post") as post:
+                            post.return_value.json.return_value = reply
+                            result = await flt.inlet(body, __metadata__=metadata)
+                        content = result["messages"][0]["content"]
+                        if command == "--raw":
+                            post.assert_not_called()
+                            self.assertEqual(content, text)
+                            continue
+                        self.assertEqual(post.call_args.kwargs["json"]["input"], "paint a bicycle")
+                        if reply:
+                            self.assertEqual(content, "--raw A red bicycle at dusk.")
+                            self.assertEqual(metadata["mydgx_prompter"]["prompt"], "A red bicycle at dusk.")
+                        else:
+                            self.assertEqual(content, text)
+        continuation = {"model": ALIAS, "messages": [
+            {"role": "user", "content": "paint a bicycle"},
+            {"role": "assistant", "content": f"![{ALIAS}](/api/v1/files/abc/content)"},
+            {"role": "user", "content": "—prompter make it red"},
+        ]}
+        with patch.object(plugin.requests, "post") as post:
+            result = await plugin.Filter().inlet(continuation)
+        post.assert_not_called()
+        self.assertEqual(result["messages"][-1]["content"], "—prompter make it red")
+        other = {"model": "llama3.2:3b", "messages": [{"role": "user", "content": "--prompter paint a bicycle"}]}
+        with patch.object(plugin.requests, "post") as post:
+            await plugin.Filter().inlet(other)
+        post.assert_not_called()
+
+
+PNG = "data:image/png;base64," + __import__("base64").b64encode(b"\x89PNG\r\n\x1a\n" + bytes(16)).decode()
+PE_T2I = "mozophe/Qwen-Image-2.1-PE-MTP-GGUF qwen3.5_9b_qwen_image_2.1_pe_t2i_heretic.mtp.Q4_K_M.gguf"
+PE_I2I = "mozophe/Qwen-Image-2.1-PE-MTP-GGUF qwen3.5_9b_qwen_image_2.1_pe_i2i.mtp.Q4_K_M.gguf"
+
+
+class PrompterWriterTests(unittest.IsolatedAsyncioTestCase):
+    def test_qwen_image_pe_only_writes_for_qwen_image_and_never_as_a_general_model(self):
+        models = [
+            {"candidate": "profile:p:pe", "_evidence": PE_T2I, "uncensored": True, "_local": True},
+            {"candidate": "profile:p:pe-edit", "_evidence": PE_I2I, "_local": True},
+            {"candidate": "profile:p:writer", "_evidence": "unsloth/Qwen3.5-9B-GGUF", "_local": True},
+        ]
+
+        def first(target, dialect):
+            return [(m["candidate"], w.id) for m, w in prompter.ranked_loaded_writers(target, models, dialect)]
+
+        self.assertEqual(first("image", "qwen-image")[0], ("profile:p:pe", "qwen-image-pe-t2i"))
+        self.assertEqual(first("edit", "qwen-image")[0], ("profile:p:pe-edit", "qwen-image-pe-i2i"))
+        self.assertNotIn("profile:p:pe", [candidate for candidate, _ in first("edit", "qwen-image")])
+        # Without the i2i PE, the uncensored t2i PE writes Omni edits before any general model.
+        del models[1]
+        self.assertEqual(first("edit", "qwen-image")[0], ("profile:p:pe", "qwen-image-pe-t2i"))
+        self.assertEqual(first("edit", "flux"), [("profile:p:writer", "qwen3.5-9b")])
+        blind = prompter.ranked_loaded_writers("edit", models, "qwen-image", fallback=False)
+        self.assertEqual([m["candidate"] for m, _ in blind], ["profile:p:writer"])
+        for target, dialect, writer in (
+            ("image", "flux", "qwen3.5-9b"), ("video", "minimax", "qwen3.5-9b"), ("translation", "", "general"),
+        ):
+            self.assertEqual(first(target, dialect), [("profile:p:writer", writer)])
+        self.assertIsNone(prompter.writer_for_evidence(PE_T2I, "video"))
+
+    async def test_qwen_image_pe_uses_the_official_recipe_and_reads_the_json_answer(self):
+        model = {"engine": "llama.cpp", "task": "vision", "model_ref": "pe", "port": 9001}
+        answer = '<think>plan {"draft": 1}</think>\n{"rewritten_prompt": "A red bicycle on wet cobbles.", "wh_ratio": "3:2"}'
+        response = httpx.Response(200, request=httpx.Request("POST", "http://127.0.0.1:9001"),
+                                  json={"choices": [{"finish_reason": "stop", "message": {"content": answer}}]})
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = response
+        writer = next(w for w in prompter.PROMPTER_WRITERS if w.id == "qwen-image-pe-i2i")
+        with (
+            patch.object(prompter, "assistant_profile_model", return_value=model),
+            patch.object(prompter, "model_endpoint", return_value="http://127.0.0.1:9001"),
+            patch.object(prompter, "qwen_pe_system_prompt", new=AsyncMock(return_value="OFFICIAL")),
+            patch.object(prompter.httpx, "AsyncClient", return_value=client),
+        ):
+            parsed, _ = await prompter._write_with_qwen_pe("profile:p:pe", writer, "make it red", [PNG])
+        self.assertEqual((parsed["prompt"], parsed["wh_ratio"]), ("A red bicycle on wet cobbles.", "3:2"))
+        body = client.post.await_args.kwargs["json"]
+        self.assertEqual(body["messages"][0], {"role": "system", "content": "OFFICIAL"})
+        self.assertEqual(body["messages"][1]["content"][0]["image_url"]["url"], PNG)
+        self.assertEqual(body["messages"][1]["content"][-1], {"type": "text", "text": "make it red"})
+        self.assertEqual((body["temperature"], body["top_k"], body["presence_penalty"]), (1.0, 20, 0.0))
+        self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
+        for content, status in (('{"note": "no prompt"}', 502), ("I can't help with that.", 422)):
+            client.post.return_value = httpx.Response(200, request=response.request, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}]})
+            with (
+                self.subTest(content=content),
+                patch.object(prompter, "assistant_profile_model", return_value=model),
+                patch.object(prompter, "model_endpoint", return_value="http://127.0.0.1:9001"),
+                patch.object(prompter, "qwen_pe_system_prompt", new=AsyncMock(return_value="OFFICIAL")),
+                patch.object(prompter.httpx, "AsyncClient", return_value=client),
+                self.assertRaises(HTTPException) as raised,
+            ):
+                await prompter._write_with_qwen_pe("profile:p:pe", writer, "make it red", [])
+            self.assertEqual(raised.exception.status_code, status)
+        t2i = next(w for w in prompter.PROMPTER_WRITERS if w.id == "qwen-image-pe-t2i")
+        client.post.return_value = response
+        with (
+            patch.object(prompter, "assistant_profile_model", return_value=model),
+            patch.object(prompter, "model_endpoint", return_value="http://127.0.0.1:9001"),
+            patch.object(prompter, "qwen_pe_system_prompt", new=AsyncMock(return_value="OFFICIAL")) as system,
+            patch.object(prompter.httpx, "AsyncClient", return_value=client),
+        ):
+            await prompter._write_with_qwen_pe("profile:p:pe", t2i, "make it red", [PNG], "edit")
+        system.assert_awaited_once_with("t2i")
+        body = client.post.await_args.kwargs["json"]
+        text = body["messages"][1]["content"][-1]["text"]
+        self.assertTrue(text.startswith("Describe the final picture: the attached image after the change below."))
+        self.assertTrue(text.endswith("Change: make it red"))
+        self.assertEqual(body["presence_penalty"], 1.5)
+
+    def test_reference_images_accept_only_small_inline_pictures(self):
+        fake = "data:image/png;base64," + __import__("base64").b64encode(b"not a png").decode()
+        self.assertEqual(prompter.reference_images([PNG, "https://example.com/a.png", fake, 7, "data:image/png;base64,@@"]), [PNG])
+        self.assertEqual(len(prompter.reference_images([PNG] * 9)), prompter.PROMPTER_MAX_IMAGES)
+
+    async def test_only_vision_writers_receive_the_reference_images(self):
+        reply = ({"content": json.dumps({"prompt": "Paint the frame red."})}, "writer")
+        for task, sees in (("vision", True), ("chat", False)):
+            with (
+                self.subTest(task=task),
+                patch.object(prompter, "loaded_prompter_models", return_value=[{"candidate": "profile:p:m", "_task": task}]),
+                patch.object(prompter, "assistant_profile_model", return_value={"task": task}),
+                patch.object(prompter, "active_comfy_choice", return_value=None),
+                patch.object(prompter, "call_assistant_model", new=AsyncMock(return_value=reply)) as write,
+            ):
+                await prompter.enhance_prompt(user_input="make the frame red", model=ALIAS, images=[PNG], llm="profile:p:m")
+            content = write.await_args.args[1][1]["content"]
+            self.assertEqual(isinstance(content, list), sees)
+            text = content[-1]["text"] if sees else content
+            self.assertEqual("cannot see" in text, not sees)
+
+    def test_ollama_writers_get_images_in_their_own_field(self):
+        message = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": PNG}}, {"type": "text", "text": "hi"}]}
+        converted = main.assistant_provider_messages([message], "ollama")[0]
+        self.assertEqual(converted["content"], "hi")
+        self.assertEqual(converted["images"], [PNG.partition(",")[2]])
+        self.assertEqual(main.assistant_provider_messages([message], "openai")[0]["content"], message["content"])
+
+    async def test_filter_forwards_attached_images_to_the_prompter(self):
+        plugin = load_filter("prompter")
+        flt = plugin.Filter()
+        body = {"model": ALIAS, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "make the frame red"}, {"type": "image_url", "image_url": {"url": PNG}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        ]}]}
+        reply = type("Reply", (), {"raise_for_status": lambda self: None, "json": lambda self: {"prompt": "Red frame."}})()
+        with patch.object(plugin.requests, "post", return_value=reply) as post:
+            await flt.inlet(body)
+        sent = post.call_args.kwargs["json"]
+        self.assertEqual(sent["images"], [PNG])
+        self.assertTrue(sent["has_reference_image"])
 
 
 class PrompterInstallerTests(unittest.TestCase):
@@ -410,8 +631,8 @@ class StarterSuggestionsTests(unittest.TestCase):
             self.assertNotIn("info", listed["text"])
             self.assertEqual(listed[ALIAS]["info"], detailed["info"])
             metadata = listed[ALIAS]["info"]["meta"]
-            self.assertEqual(metadata["suggestion_prompts"][0]["title"][0], "Character reference")
-            self.assertEqual(metadata["i18n"]["es"]["suggestion_prompts"][0]["title"][0], "Ficha de personaje")
+            self.assertEqual(metadata["suggestion_prompts"][0]["content"], "--character-sheet")
+            self.assertEqual(metadata["i18n"]["es"]["suggestion_prompts"][0]["content"], "--ficha-personaje")
 
     def test_shared_model_starters_follow_the_gateway_and_keep_custom_translations(self):
         first = suggestions.model_suggestion_info(MODEL)["info"]["meta"]

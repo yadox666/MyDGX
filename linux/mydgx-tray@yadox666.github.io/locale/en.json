@@ -221,6 +221,7 @@
 "El Spark no aceptó la clave SSH. Escribe la contraseña para instalar una nueva.": "The Spark didn’t accept the SSH key. Enter the password to install a new one.",
 "El Spark responde por SSH, pero la API de MyDGX no contestó a tiempo.": "The Spark answers over SSH, but the MyDGX API did not reply in time.",
 "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI.": "The Spark answers over SSH, but it is running out of memory and MyDGX takes too long to reply. Stop a model or cancel the ComfyUI job.",
+"El Spark se está quedando sin memoria y MyDGX contesta con retraso. Para un modelo o cancela el trabajo de ComfyUI.": "The Spark is running out of memory and MyDGX replies late. Stop a model or cancel the ComfyUI job.",
 "El Spark ya no acepta la clave de este equipo": "The Spark no longer accepts this computer's key",
 "El Spark ya tiene MyDGX %s (última release publicada).": "This Spark already has MyDGX %s (latest published release).",
 "El alias del equipo no es válido.": "The device alias isn’t valid.",

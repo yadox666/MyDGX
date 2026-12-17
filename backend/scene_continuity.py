@@ -32,6 +32,9 @@ MAX_REFERENCES = 3
 FPS = 24
 OVERLAP = 22  # H3 guide batches must use 17k + 5 frames.
 _VIDEO = re.compile(r"(?:\A|\n)<video>\s*(data:video/(?:mp4|webm);base64,[A-Za-z0-9+/=]+)\s*</video>(?=\s|$)")
+# A drawn image as the gateway replies with it: a markdown image on its own line.
+_DRAWN_IMAGE = re.compile(r"^!\[[^\]\n]*\]\(([^)\s]+)\)[ \t]*$", re.MULTILINE)
+LAST_FRAME_MAX_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,80 @@ def chat_media(messages: Any) -> tuple[tuple[str, ...], str]:
         if images and clip:
             break
     return images, clip
+
+
+def latest_visual(messages: Any) -> tuple[str, str]:
+    """Newest picture before the current turn: ("video", clip), ("image", url) or ("", "")."""
+    if not isinstance(messages, list):
+        return "", ""
+    started = False
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        role, content = message.get("role"), message.get("content")
+        if role == "user":
+            if started and isinstance(content, list):
+                urls = [
+                    part["image_url"].get("url") for part in content
+                    if isinstance(part, dict) and part.get("type") == "image_url"
+                    and isinstance(part.get("image_url"), dict)
+                ]
+                if urls := [url for url in urls if isinstance(url, str) and url]:
+                    return "image", urls[-1]
+            started = True
+        elif started and role == "assistant":
+            parts = [content] if isinstance(content, str) else (
+                [part.get("text") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+                if isinstance(content, list) else []
+            )
+            for text in reversed(parts):
+                if not isinstance(text, str) or text.lstrip().startswith(f"{PREVIEW_LABEL} "):
+                    continue
+                found = [
+                    (match.start(), kind, match[1])
+                    for kind, pattern in (("video", _VIDEO), ("image", _DRAWN_IMAGE))
+                    for match in pattern.finditer(text)
+                ]
+                if found:
+                    _, kind, url = max(found)
+                    return kind, url
+    return "", ""
+
+
+def last_frame(mime: str, clip: bytes) -> bytes:
+    """The final frame of a clip as a PNG, to open the next clip where this one ends."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(503, "Continuar desde un vídeo requiere FFmpeg en el DGX")
+    if mime == "video/mp4" and clip[4:8] == b"ftyp":
+        demuxer = "mov"
+    elif mime == "video/webm" and clip.startswith(b"\x1a\x45\xdf\xa3"):
+        demuxer = "matroska"
+    else:
+        raise HTTPException(415, "El vídeo anterior no es un MP4 o WebM válido")
+    try:
+        with tempfile.TemporaryDirectory(prefix="mydgx-frame-") as directory:
+            source = Path(directory) / "source"
+            frame = Path(directory) / "last.png"
+            source.write_bytes(clip)
+            # -update keeps overwriting one image, so the file ends up holding the final frame.
+            result = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-v", "warning", "-protocol_whitelist", "file", "-f", demuxer,
+                    "-threads", "2", "-max_pixels", "4194304", "-sseof", "-1", "-i", str(source),
+                    "-map", "0:v:0", "-an", "-sn", "-dn", "-update", "1", "-c:v", "png", "-f", "image2",
+                    str(frame),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30,
+            )
+            if b"Cannot use -sseof" in result.stderr:
+                raise HTTPException(422, "El vídeo anterior no indica su duración; adjunta la imagen de partida")
+            data = frame.read_bytes()
+            if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) <= LAST_FRAME_MAX_BYTES:
+                return data
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise HTTPException(422, "No se pudo extraer el último fotograma del vídeo anterior; adjunta la imagen de partida")
 
 
 def prepare_overlap(mime: str, clip: bytes, size: tuple[int, int] = (960, 544)) -> bytes:

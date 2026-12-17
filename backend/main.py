@@ -39,6 +39,7 @@ import wave
 import zlib
 from collections import deque
 from contextlib import asynccontextmanager, closing, suppress
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from html.parser import HTMLParser
@@ -86,6 +87,7 @@ from backend.i18n import (
     translate_payload,
     translate_text,
 )
+from backend.media_metadata import strip_metadata
 from backend.model_cards import benchmark_curated_card, curated_model_card
 from backend.openwebui_suggestions import model_suggestion_info, sync_model_suggestions, without_managed_model_suggestions
 
@@ -155,6 +157,7 @@ class Settings(BaseSettings):
     gateway_prompter_enabled: bool = True
     # Looks up public SSH client IPs on ipwho.is to show their country; LAN and Tailscale IPs never leave the box.
     ssh_geoip_enabled: bool = True
+    comfyui_memory_admission: bool = True
     spark_cluster_size: int = 1
     spark_memory_bandwidth_gbps: int = 273
     vllm_url: str = "http://127.0.0.1:8000"
@@ -5611,11 +5614,12 @@ def record_ssh_login(*, user: str, ip: str, method: str, port: str, raw: str, so
     safe_user = redact_log_text(user, 64)
     safe_ip = redact_log_text(ip, 80)
     safe_method = redact_log_text(method, 40)
+    location = access_geoip(ip)
     db.log(
         "info",
         "ssh",
         "ssh.login",
-        f"SSH {safe_user}@{safe_ip} ({safe_method})",
+        f"SSH {safe_user}@{safe_ip} ({safe_method}) · {describe_access_origin(ip, location)}",
         entity_type="ssh",
         entity_id=safe_ip,
         detail={
@@ -5624,6 +5628,8 @@ def record_ssh_login(*, user: str, ip: str, method: str, port: str, raw: str, so
             "method": safe_method,
             "port": int(port) if port.isdigit() else port,
             "source": source,
+            "scope": ssh_ip_scope(ip),
+            "location": location,
         },
     )
     save_ssh_login_state()
@@ -5711,19 +5717,147 @@ def harvest_ssh_logins() -> int:
     return recorded
 
 
-async def ssh_login_watcher() -> None:
-    """Persist successful SSH logins (user + IP) into system_logs for the Logs view."""
-    while True:
+PUBLIC_PROXY_UNIT = "mydgx-public-proxy.service"
+PUBLIC_LOGIN_PATH = re.compile(r"^/(?:api/)?(?:v\d+/)?(?:auth/)?(?:login|signin|sign-in|session|token)/?$", re.IGNORECASE)
+PUBLIC_VISIT_DEDUP_SECONDS = 24 * 3600
+_public_visit_recent: dict[str, float] = {}
+
+
+def public_proxy_cursor_path() -> Path:
+    return Path(settings.database_path).expanduser().resolve().parent / "public-proxy-journal.cursor"
+
+
+def public_access_entries(text: str) -> list[dict[str, Any]]:
+    """Caddy access records from `journalctl -o json` lines (or raw Caddy JSON lines)."""
+    entries: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        payload: Any = line.strip()
+        with suppress(json.JSONDecodeError, TypeError):
+            payload = json.loads(payload)
+            if isinstance(payload, dict) and "MESSAGE" in payload:
+                payload = json.loads(str(payload["MESSAGE"]))
+        if (
+            isinstance(payload, dict)
+            and str(payload.get("logger") or "").startswith("http.log.access")
+            and isinstance(payload.get("request"), dict)
+        ):
+            entries.append(payload)
+    return entries
+
+
+def public_visit_recently_logged(ip: str, host: str) -> bool:
+    key = f"{ip}|{host}"
+    now = time.time()
+    last = _public_visit_recent.get(key)
+    if last is not None and now - last < PUBLIC_VISIT_DEDUP_SECONDS:
+        return True
+    cutoff = datetime.fromtimestamp(now - PUBLIC_VISIT_DEDUP_SECONDS, timezone.utc).isoformat()
+    try:
+        rows = db.rows(
+            "SELECT id FROM system_logs WHERE category = 'public' AND action = 'public.visit'"
+            " AND entity_id = ? AND created_at >= ? AND message LIKE ? LIMIT 1",
+            (ip, cutoff, f"% {host} %"),
+        )
+    except Exception:
+        rows = []
+    _public_visit_recent[key] = now
+    if len(_public_visit_recent) > 5000:
+        for stale in [item for item, stamp in _public_visit_recent.items() if now - stamp > PUBLIC_VISIT_DEDUP_SECONDS]:
+            _public_visit_recent.pop(stale, None)
+    return bool(rows)
+
+
+def record_public_access(entries: list[dict[str, Any]]) -> int:
+    """Log the first visit of each IP per day and every login attempt, with the caller's location."""
+    recorded = 0
+    failures: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in entries:
+        request = entry["request"]
+        ip = normalize_ssh_ip(str(request.get("client_ip") or request.get("remote_ip") or ""))
+        if not ip:
+            continue
+        host = redact_log_text(str(request.get("host") or "").split(":", 1)[0], 120)
+        path = redact_log_text(str(request.get("uri") or "").split("?", 1)[0], 200)
+        method = str(request.get("method") or "").upper()[:10]
         try:
-            await asyncio.to_thread(harvest_ssh_logins)
-        except Exception as exc:
-            with suppress(Exception):
+            status = int(entry.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        headers = request.get("headers") if isinstance(request.get("headers"), dict) else {}
+        agent = headers.get("User-Agent") or [""]
+        user_agent = redact_log_text(agent[0] if isinstance(agent, list) and agent else agent, 200)
+        detail = {"ip": ip, "host": host, "method": method, "path": path, "status": status, "user_agent": user_agent}
+        if method == "POST" and PUBLIC_LOGIN_PATH.match(path):
+            if 200 <= status < 300:
+                location = access_geoip(ip)
                 db.log(
-                    "warning",
-                    "ssh",
-                    "ssh.watcher_failed",
-                    redact_log_text(f"{type(exc).__name__}: {exc}", 300),
+                    "info", "public", "public.login",
+                    f"Inicio de sesión en {host} desde {ip} · {describe_access_origin(ip, location)}",
+                    entity_type="public", entity_id=ip,
+                    detail={**detail, "scope": ssh_ip_scope(ip), "location": location},
                 )
+                recorded += 1
+            else:
+                failed = failures.setdefault((ip, host), {**detail, "attempts": 0, "statuses": []})
+                failed["attempts"] += 1
+                failed["statuses"] = sorted({*failed["statuses"], status})
+            continue
+        if public_visit_recently_logged(ip, host):
+            continue
+        location = access_geoip(ip)
+        db.log(
+            "info", "public", "public.visit",
+            f"Acceso a {host} desde {ip} · {describe_access_origin(ip, location)}",
+            entity_type="public", entity_id=ip,
+            detail={**detail, "scope": ssh_ip_scope(ip), "location": location},
+        )
+        recorded += 1
+    for (ip, host), failed in failures.items():
+        location = access_geoip(ip)
+        attempts = failed["attempts"]
+        db.log(
+            "warning", "public", "public.login_failed",
+            f"{attempts} intento{'s' if attempts != 1 else ''} de inicio de sesión fallido"
+            f"{'s' if attempts != 1 else ''} en {host} desde {ip} · {describe_access_origin(ip, location)}",
+            entity_type="public", entity_id=ip,
+            detail={**failed, "scope": ssh_ip_scope(ip), "location": location},
+        )
+        recorded += 1
+    return recorded
+
+
+def harvest_public_proxy_access() -> int:
+    """Read new access records of the public HTTPS proxy from the journal."""
+    if not shutil.which("journalctl"):
+        return 0
+    cursor = public_proxy_cursor_path()
+    cursor.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "journalctl", "-u", PUBLIC_PROXY_UNIT, "--no-pager", "-o", "json",
+        "--output-fields=MESSAGE", "--cursor-file", str(cursor),
+    ]
+    if not cursor.exists() or not cursor.read_text(encoding="utf-8", errors="ignore").strip():
+        command.extend(["--since", "24 hours ago"])
+    result = run_command(command, 12)
+    if result.returncode != 0:
+        return 0
+    return record_public_access(public_access_entries(result.stdout))
+
+
+async def ssh_login_watcher() -> None:
+    """Persist SSH logins and public proxy access, with their origin, into system_logs for the Logs view."""
+    while True:
+        for category, harvest in (("ssh", harvest_ssh_logins), ("public", harvest_public_proxy_access)):
+            try:
+                await asyncio.to_thread(harvest)
+            except Exception as exc:
+                with suppress(Exception):
+                    db.log(
+                        "warning",
+                        category,
+                        f"{category}.watcher_failed",
+                        redact_log_text(f"{type(exc).__name__}: {exc}", 300),
+                    )
         await asyncio.sleep(SSH_LOGIN_INTERVAL_SECONDS)
 
 
@@ -6769,6 +6903,28 @@ async def _cached_async_snapshot(
     return await asyncio.shield(task)
 
 
+# Under memory pressure a /proc read or a local probe can stall for minutes; the tray would drop the connection.
+SNAPSHOT_DEADLINE_SECONDS = 6.0
+
+
+async def snapshot_within_deadline(
+    holder: dict[str, Any], ttl_seconds: float, factory: Callable[[], Any],
+) -> tuple[Any, bool]:
+    """Return (snapshot, stale): the last snapshot when a new one takes longer than the deadline.
+
+    The build keeps running and refreshes the cache. With no earlier snapshot, wait for it.
+    """
+    build = asyncio.ensure_future(_cached_async_snapshot(holder, ttl_seconds, factory))
+    try:
+        return await asyncio.wait_for(asyncio.shield(build), SNAPSHOT_DEADLINE_SECONDS), False
+    except asyncio.TimeoutError:
+        previous = holder.get("value")
+        if previous is None:
+            return await build, False
+        build.add_done_callback(lambda done: done.cancelled() or done.exception())
+        return previous, True
+
+
 async def resident_service_memory(*, fresh: bool = False) -> dict[str, int]:
     async def _build() -> dict[str, int]:
         try:
@@ -7785,6 +7941,24 @@ MEMORY_PRESSURE_THRESHOLD = 40.0
 MEMORY_PRESSURE_SUSTAINED_SAMPLES = 3
 MEMORY_PRESSURE_COOLDOWN_SECONDS = 900
 _memory_pressure_state: dict[str, float] = {"high": 0, "notified_at": float("-inf")}
+# Reading /proc of a process stuck in the NVIDIA driver can block; never wait on it for long.
+MEMORY_CONSUMERS_TIMEOUT_SECONDS = 5.0
+
+
+async def memory_breakdown_within(timeout: float) -> dict[str, Any]:
+    """Memory breakdown, or the last one measured when the system is too stalled to measure it now."""
+    try:
+        return await asyncio.wait_for(asyncio.shield(safe_memory_breakdown()), timeout)
+    except asyncio.TimeoutError:
+        return _memory_breakdown_cache.get("value") or {}
+
+
+def memory_consumers_text(memory: dict[str, Any], limit: int = 4) -> str:
+    return ", ".join(
+        f"{item['name']} {item['bytes'] / 1024**3:.0f} GB"
+        for item in memory.get("runtimes", [])[:limit]
+        if item["bytes"] >= 1024**3
+    ) or "sin datos"
 
 
 def memory_pressure_full_avg10() -> float | None:
@@ -7814,12 +7988,8 @@ async def memory_pressure_tick(now: float | None = None) -> bool:
     if state["high"] < MEMORY_PRESSURE_SUSTAINED_SAMPLES or now - state["notified_at"] < MEMORY_PRESSURE_COOLDOWN_SECONDS:
         return False
     state["notified_at"] = now
-    memory = await safe_memory_breakdown()
-    consumers = ", ".join(
-        f"{item['name']} {item['bytes'] / 1024**3:.0f} GB"
-        for item in memory.get("runtimes", [])[:4]
-        if item["bytes"] >= 1024**3
-    ) or "sin datos"
+    memory = await memory_breakdown_within(MEMORY_CONSUMERS_TIMEOUT_SECONDS)
+    consumers = memory_consumers_text(memory)
     message = (
         f"El sistema pasa el {pressure:.0f} % del tiempo esperando memoria; el panel, los modelos y "
         f"ComfyUI se ralentizan o fallan. Mayor consumo: {consumers}. Para un modelo o cancela el trabajo de ComfyUI."
@@ -10052,7 +10222,14 @@ async def _collect_gpu_activity_uncached() -> dict[str, list[dict[str, Any]]]:
 
 @app.get("/api/overview", dependencies=secure)
 async def overview() -> dict[str, Any]:
-    return await _cached_async_snapshot(_overview_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build_overview)
+    value, stale = await snapshot_within_deadline(_overview_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build_overview)
+    if not stale:
+        return value
+    try:
+        metrics = await asyncio.wait_for(asyncio.to_thread(collect_metrics), MEMORY_CONSUMERS_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        metrics = {**value["metrics"], **memory_pressure_metrics()}
+    return {**value, "metrics": metrics, "degraded": True}
 
 
 async def _build_overview() -> dict[str, Any]:
@@ -14490,7 +14667,7 @@ async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str
     await execute_managed_comfyui(
         task, "MyDGX warm-up", COMFYUI_PRELOAD_TIMEOUT_SECONDS,
         model_endpoint(model) or settings.comfyui_url,
-        seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
+        check_memory=False, seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
     )
     remember_comfyui_preloaded_choice(identity, kind, choice_id)
     return f"{name}: cargado en memoria", False
@@ -19377,7 +19554,8 @@ def retire_recipe_profiles(recipe_ids: set[str]) -> list[str]:
 
 @app.get("/api/profiles", dependencies=secure)
 async def profiles() -> dict[str, Any]:
-    return await _cached_async_snapshot(_profiles_cache, PROFILES_SNAPSHOT_TTL_SECONDS, _build_profiles)
+    value, stale = await snapshot_within_deadline(_profiles_cache, PROFILES_SNAPSHOT_TTL_SECONDS, _build_profiles)
+    return {**value, "degraded": True} if stale else value
 
 
 async def _build_profiles() -> dict[str, Any]:
@@ -22393,7 +22571,7 @@ async def fetch_comfyui_view(
             if size > maximum_bytes:
                 raise ValueError("La salida de ComfyUI supera el límite permitido")
             chunks.append(chunk)
-    return b"".join(chunks), content_type
+    return await asyncio.to_thread(strip_metadata, b"".join(chunks), filename), content_type
 
 
 async def forget_comfyui_prompt(client: httpx.AsyncClient, base_url: str, prompt_id: str) -> None:
@@ -22458,12 +22636,149 @@ def fit_ideogram_sheet_reference(
     }}
 
 
+COMFYUI_ADMISSION_MARGIN = 1.1
+COMFYUI_ADMISSION_RESERVE_BYTES = 8 * 1024**3
+COMFYUI_POLL_TIMEOUT_SECONDS = 10.0
+COMFYUI_STALL_WARN_SECONDS = 180.0
+COMFYUI_STALL_ABORT_SECONDS = 900.0
+COMFYUI_TASK_NOUNS = {"image-generation": "la imagen", "video-generation": "el vídeo"}
+# The gateway sets a sink so stall and recovery notes reach the chat while a clip renders.
+comfyui_status_sink: ContextVar[Callable[[str], None] | None] = ContextVar("comfyui_status_sink", default=None)
+
+
+def publish_comfyui_status(message: str) -> None:
+    sink = comfyui_status_sink.get()
+    if sink is not None:
+        with suppress(Exception):
+            sink(message)
+
+
+def comfyui_spec_weight_bytes(spec: dict[str, Any] | None) -> int:
+    total = 0
+    for item in (spec or {}).get("files") or []:
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            total += comfyui_file_target(item).stat().st_size
+    return total
+
+
+async def comfyui_memory_admission(task: str, spec: dict[str, Any] | None) -> None:
+    """Refuse a job whose weights do not fit, instead of letting the driver run out of memory mid-load.
+
+    What ComfyUI already holds counts as usable: it drops its other models to load new ones.
+    """
+    noun = COMFYUI_TASK_NOUNS.get(task)
+    if not settings.comfyui_memory_admission or noun is None:
+        return
+    weights = await asyncio.to_thread(comfyui_spec_weight_bytes, spec)
+    available = (await asyncio.to_thread(meminfo_bytes)).get("MemAvailable", 0)
+    if not weights or not available:
+        return
+    try:
+        processes = await asyncio.wait_for(
+            asyncio.to_thread(memory_runtime_processes), MEMORY_CONSUMERS_TIMEOUT_SECONDS,
+        )
+        _, comfyui_resident = comfyui_resident_footprint(processes)
+    except asyncio.TimeoutError:
+        comfyui_resident = 0
+    usable = available + comfyui_resident
+    required = int(weights * COMFYUI_ADMISSION_MARGIN) + COMFYUI_ADMISSION_RESERVE_BYTES
+    pressure = await asyncio.to_thread(memory_pressure_full_avg10)
+    saturated = pressure is not None and pressure >= MEMORY_PRESSURE_THRESHOLD
+    if usable >= required and not saturated:
+        return
+    consumers = memory_consumers_text(await memory_breakdown_within(MEMORY_CONSUMERS_TIMEOUT_SECONDS))
+    if saturated:
+        reason = f"el DGX ya pasa el {pressure:.0f} % del tiempo esperando memoria"
+    else:
+        reason = f"necesita ~{required / GIB:.0f} GiB y hay {usable / GIB:.0f} GiB disponibles"
+    message = (
+        f"No se ha lanzado {noun}: {reason}. Mayor consumo: {consumers}. "
+        "Para un modelo en Perfiles y vuelve a intentarlo."
+    )
+    db.log(
+        "warning", "comfyui", "comfyui.memory_rejected", message,
+        detail={
+            "task": task, "required_bytes": required, "usable_bytes": usable,
+            "available_bytes": available, "full_avg10": pressure,
+        },
+    )
+    notify_safely("comfyui.memory_rejected", "ComfyUI: falta memoria", message, level="warning")
+    raise HTTPException(status_code=503, detail=message)
+
+
+class ComfyUIStallWatch:
+    """Track a queued job whose ComfyUI stops answering or whose system starves for memory."""
+
+    def __init__(self, task: str, clock: Callable[[], float] = time.monotonic) -> None:
+        self.noun = COMFYUI_TASK_NOUNS.get(task, "el trabajo")
+        self.clock = clock
+        self.since: float | None = None
+        self.warning = ""
+
+    async def observe(self, responsive: bool) -> None:
+        """Warn once after COMFYUI_STALL_WARN_SECONDS; raise HTTPException after COMFYUI_STALL_ABORT_SECONDS."""
+        now = self.clock()
+        pressure = await asyncio.to_thread(memory_pressure_full_avg10)
+        starving = pressure is not None and pressure >= MEMORY_PRESSURE_THRESHOLD
+        if responsive and not starving:
+            if self.warning:
+                db.log("info", "comfyui", "comfyui.recovered", f"ComfyUI vuelve a avanzar con {self.noun}")
+                publish_comfyui_status("ComfyUI vuelve a avanzar.")
+            self.since, self.warning = None, ""
+            return
+        if self.since is None:
+            self.since = now
+        stalled = now - self.since
+        if not self.warning and stalled >= COMFYUI_STALL_WARN_SECONDS:
+            reason = (
+                f"el DGX pasa el {pressure:.0f} % del tiempo esperando memoria" if starving
+                else "ComfyUI no responde"
+            )
+            consumers = memory_consumers_text(await memory_breakdown_within(MEMORY_CONSUMERS_TIMEOUT_SECONDS))
+            self.warning = (
+                f"{self.noun[0].upper()}{self.noun[1:]} lleva {stalled / 60:.0f} min atascado: {reason}. "
+                f"Mayor consumo: {consumers}. Para un modelo en Perfiles para que siga; "
+                f"si no avanza, se cancelará a los {COMFYUI_STALL_ABORT_SECONDS / 60:.0f} min."
+            )
+            db.log("warning", "comfyui", "comfyui.stalled", self.warning, detail={"full_avg10": pressure, "responsive": responsive})
+            notify_safely("comfyui.stalled", "ComfyUI atascado", self.warning, level="warning")
+            publish_comfyui_status(self.warning)
+        if stalled >= COMFYUI_STALL_ABORT_SECONDS:
+            message = (
+                f"Se ha cancelado {self.noun}: llevaba {stalled / 60:.0f} min atascado "
+                "por falta de memoria o sin respuesta de ComfyUI. Para un modelo en Perfiles y vuelve a intentarlo."
+            )
+            db.log("error", "comfyui", "comfyui.stall_aborted", message, detail={"full_avg10": pressure})
+            notify_safely("comfyui.stall_aborted", "ComfyUI: trabajo cancelado", message, level="error")
+            raise HTTPException(status_code=503, detail=message)
+
+
+async def cancel_comfyui_prompt(client: httpx.AsyncClient, base_url: str, prompt_id: str) -> None:
+    """Drop the prompt if still queued and interrupt it if running; ComfyUI may be too stalled to answer.
+
+    Older ComfyUI ignores prompt_id in /interrupt and stops whatever runs, so only interrupt our own prompt.
+    """
+    running: set[str] = set()
+    with suppress(httpx.HTTPError, ValueError, AttributeError, TypeError):
+        response = await client.get(f"{base_url}/queue", timeout=COMFYUI_POLL_TIMEOUT_SECONDS)
+        running = {
+            str(item[1]) for item in response.json().get("queue_running") or []
+            if isinstance(item, list) and len(item) > 1
+        }
+    with suppress(httpx.HTTPError):
+        await client.post(f"{base_url}/queue", json={"delete": [prompt_id]}, timeout=COMFYUI_POLL_TIMEOUT_SECONDS)
+    if prompt_id in running:
+        with suppress(httpx.HTTPError):
+            await client.post(f"{base_url}/interrupt", json={"prompt_id": prompt_id}, timeout=COMFYUI_POLL_TIMEOUT_SECONDS)
+
+
 async def execute_managed_comfyui(
     task: str,
     prompt: str,
     timeout: float,
     base_url: str,
     *,
+    check_memory: bool = True,
     seed: int | None = None,
     width: int | None = None,
     height: int | None = None,
@@ -22549,6 +22864,8 @@ async def execute_managed_comfyui(
         return graph
 
     workflow = None if image else build()
+    if check_memory:
+        await comfyui_memory_admission(task, spec)
     uploaded: list[dict[str, Any]] = []
     client_id = str(uuid.uuid4())
     base_url = base_url.rstrip("/")
@@ -22596,15 +22913,27 @@ async def execute_managed_comfyui(
                 raise ValueError("prompt_id inválido")
             deadline = time.monotonic() + timeout
             history: dict[str, Any] | None = None
+            watch = ComfyUIStallWatch(task)
             while time.monotonic() < deadline:
-                response = await client.get(
-                    f"{base_url}/history/{prompt_id}"
-                )
-                response.raise_for_status()
-                payload = response.json()
+                try:
+                    response = await client.get(
+                        f"{base_url}/history/{prompt_id}", timeout=COMFYUI_POLL_TIMEOUT_SECONDS,
+                    )
+                except httpx.TimeoutException:
+                    payload: Any = None
+                    responsive = False
+                else:
+                    response.raise_for_status()
+                    payload = response.json()
+                    responsive = True
                 if isinstance(payload, dict) and isinstance(payload.get(prompt_id), dict):
                     history = payload[prompt_id]
                     break
+                try:
+                    await watch.observe(responsive)
+                except HTTPException:
+                    await cancel_comfyui_prompt(client, base_url, prompt_id)
+                    raise
                 await asyncio.sleep(1)
             if not history:
                 raise httpx.TimeoutException("ComfyUI agotó el tiempo")
@@ -22738,9 +23067,11 @@ async def upload_comfyui_input(
     *, suffix: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Upload a media input and return the loader path and the record used to remove it."""
+    filename = f"{stem}-{uuid.uuid4().hex}{suffix or COMFYUI_INPUT_SUFFIXES[mime]}"
+    content = await asyncio.to_thread(strip_metadata, content, filename)
     response = await client.post(
         f"{base_url.rstrip('/')}/upload/image",
-        files={"image": (f"{stem}-{uuid.uuid4().hex}{suffix or COMFYUI_INPUT_SUFFIXES[mime]}", content, mime)},
+        files={"image": (filename, content, mime)},
         data={"type": "input", "overwrite": "false"},
     )
     response.raise_for_status()
@@ -35812,28 +36143,69 @@ def collect_ssh_sessions() -> dict[str, Any]:
     return {"sessions": result, "ssh_ports": sorted(ssh_ports), "tunnels_visible": detailed, "checked_at": utc_now()}
 
 
-async def ssh_geoip(client: httpx.AsyncClient, ip: str) -> dict[str, Any] | None:
-    now = time.monotonic()
+def parse_geoip(data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    code = str(data.get("country_code") or "").upper()
+    if not data.get("success") or not re.fullmatch(r"[A-Z]{2}", code):
+        return None
+    connection = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+    return {
+        "country": str(data.get("country") or "")[:60],
+        "country_code": code,
+        "region": str(data.get("region") or "")[:60],
+        "city": str(data.get("city") or "")[:60],
+        "isp": str(connection.get("isp") or "")[:80],
+    }
+
+
+def cached_geoip(ip: str) -> tuple[bool, dict[str, Any] | None]:
     cached = _geoip_cache.get(ip)
-    if cached and cached[0] > now:
-        return cached[1]
-    location: dict[str, Any] | None = None
+    if cached and cached[0] > time.monotonic():
+        return True, cached[1]
+    return False, None
+
+
+def remember_geoip(ip: str, location: dict[str, Any] | None) -> None:
+    ttl = GEOIP_TTL_SECONDS if location else GEOIP_FAILURE_TTL_SECONDS
+    _geoip_cache[ip] = (time.monotonic() + ttl, location)
+
+
+async def ssh_geoip(client: httpx.AsyncClient, ip: str) -> dict[str, Any] | None:
+    hit, location = cached_geoip(ip)
+    if hit:
+        return location
     try:
         response = await client.get(GEOIP_URL.format(ip=ip))
-        data = response.json() if response.status_code == 200 else {}
-        code = str(data.get("country_code") or "").upper()
-        if data.get("success") and re.fullmatch(r"[A-Z]{2}", code):
-            location = {
-                "country": str(data.get("country") or "")[:60],
-                "country_code": code,
-                "region": str(data.get("region") or "")[:60],
-                "city": str(data.get("city") or "")[:60],
-                "isp": str((data.get("connection") or {}).get("isp") or "")[:80],
-            }
+        location = parse_geoip(response.json() if response.status_code == 200 else {})
     except (httpx.HTTPError, ValueError, AttributeError):
         location = None
-    _geoip_cache[ip] = (now + (GEOIP_TTL_SECONDS if location else GEOIP_FAILURE_TTL_SECONDS), location)
+    remember_geoip(ip, location)
     return location
+
+
+def access_geoip(ip: str) -> dict[str, Any] | None:
+    """Location of a public IP for Logs; LAN, loopback and Tailscale addresses are never sent out."""
+    if not settings.ssh_geoip_enabled or ssh_ip_scope(ip) != "public":
+        return None
+    hit, location = cached_geoip(ip)
+    if hit:
+        return location
+    try:
+        response = httpx.get(GEOIP_URL.format(ip=ip), timeout=4.0, headers={"User-Agent": "MyDGX"})
+        location = parse_geoip(response.json() if response.status_code == 200 else {})
+    except (httpx.HTTPError, ValueError, AttributeError):
+        location = None
+    remember_geoip(ip, location)
+    return location
+
+
+def describe_access_origin(ip: str, location: dict[str, Any] | None) -> str:
+    if location:
+        place = ", ".join(part for part in (location.get("city"), location.get("region")) if part)
+        place = f"{place} ({location['country_code']})" if place else str(location.get("country") or location["country_code"])
+        return f"{place} · {location['isp']}" if location.get("isp") else place
+    return {"lan": "red local", "tailscale": "Tailscale", "loopback": "este equipo"}.get(ssh_ip_scope(ip), "ubicación desconocida")
 
 
 def lookup_ssh_hostname(ip: str) -> str | None:

@@ -841,7 +841,15 @@ export class TrayModel {
             }
             this.lastError = null;
             this.connectionIssue = null;
-            this._notifyConnectionState(State.CONNECTED);
+            // Same threshold as the Spark's memory watchdog; it still answers, with its last snapshot if needed.
+            if ((overview.metrics?.memory_psi_full_avg10 ?? 0) >= 40) {
+                this._expectSlowAPI = true;
+                this.statusMessage = _('Spark saturado (memoria)');
+                this.lastError = _('El Spark se está quedando sin memoria y MyDGX contesta con retraso. Para un modelo o cancela el trabajo de ComfyUI.');
+                this._notifyConnectionState(State.SATURATED);
+            } else {
+                this._notifyConnectionState(State.CONNECTED);
+            }
             await this._ensureWebAppForwards(overview.web_apps ?? []);
             await this._updateCodingAgentReadiness();
         } catch (error) {
@@ -852,11 +860,14 @@ export class TrayModel {
     }
 
     async _handleRefreshFailure(connection, client, tunnel, error) {
-        this.overview = null;
-        this.profiles = [];
-        this.runtime = null;
+        const forgetSnapshot = () => {
+            this.overview = null;
+            this.profiles = [];
+            this.runtime = null;
+        };
         this.codingAgentBlockReason = _('MyDGX no está conectado.');
         if (error?.tls && connection.scheme === 'https' && !connection.tunnel.enabled) {
+            forgetSnapshot();
             this.apiReachable = false;
             this.connectionIssue = {kind: Doctor.Issue.CERTIFICATE};
             this.statusMessage = _('Certificado no válido');
@@ -873,6 +884,7 @@ export class TrayModel {
                 this._changed();
                 return;
             }
+            // Keep the last overview: the menu still shows the latest GPU and RAM instead of "—".
             this.apiReachable = false;
             this._expectSlowAPI = true;
             if (await this._remoteMemoryIsSaturated()) {
@@ -886,6 +898,7 @@ export class TrayModel {
             }
             return;
         }
+        forgetSnapshot();
         let healthAvailable = false;
         if (client) {
             try {

@@ -9,9 +9,11 @@ struct OverviewResponse: Decodable {
     let dashboardPasswordClaimed: Bool?
     let language: String?
     let memory: MemoryBreakdown?
+    /// The Spark answered with its last snapshot because building a new one took too long.
+    let degraded: Bool
 
     enum CodingKeys: String, CodingKey {
-        case metrics, host, services, language, memory
+        case metrics, host, services, language, memory, degraded
         case benchmarkSuite = "benchmark_suite"
         case webApps = "web_apps"
         case dashboardPasswordClaimed = "dashboard_password_claimed"
@@ -28,6 +30,7 @@ struct OverviewResponse: Decodable {
         language = try values.decodeIfPresent(String.self, forKey: .language)
         // An empty `{}` (no /proc/meminfo) or an older backend must not break the whole overview.
         memory = try? values.decodeIfPresent(MemoryBreakdown.self, forKey: .memory)
+        degraded = (try? values.decodeIfPresent(Bool.self, forKey: .degraded)) ?? false
     }
 }
 
@@ -129,6 +132,8 @@ struct Metrics: Decodable {
     let gpuMemoryUsed: Int64?
     let gpuMemoryTotal: Int64?
     let gpuTemperature: Double?
+    /// Share of the last 10 s in which every task waited for memory (`/proc/pressure/memory`).
+    let memoryPressureFull: Double?
 
     enum CodingKeys: String, CodingKey {
         case memoryPercent = "memory_percent"
@@ -139,7 +144,11 @@ struct Metrics: Decodable {
         case gpuMemoryUsed = "gpu_memory_used"
         case gpuMemoryTotal = "gpu_memory_total"
         case gpuTemperature = "gpu_temperature"
+        case memoryPressureFull = "memory_psi_full_avg10"
     }
+
+    /// Same threshold as the Spark's memory watchdog.
+    var memorySaturated: Bool { (memoryPressureFull ?? 0) >= 40 }
 
     var gpuMemoryPercent: Double? {
         guard let used = gpuMemoryUsed, let total = gpuMemoryTotal, total > 0 else { return nil }

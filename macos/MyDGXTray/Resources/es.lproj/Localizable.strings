@@ -278,6 +278,7 @@
 "El Spark no aceptó la clave SSH. Escribe la contraseña para instalar una nueva." = "El Spark no aceptó la clave SSH. Escribe la contraseña para instalar una nueva.";
 "El Spark responde por SSH, pero la API de MyDGX no contestó a tiempo." = "El Spark responde por SSH, pero la API de MyDGX no contestó a tiempo.";
 "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI." = "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI.";
+"El Spark se está quedando sin memoria y MyDGX contesta con retraso. Para un modelo o cancela el trabajo de ComfyUI." = "El Spark se está quedando sin memoria y MyDGX contesta con retraso. Para un modelo o cancela el trabajo de ComfyUI.";
 "El Spark ya no acepta la clave de este Mac" = "El Spark ya no acepta la clave de este Mac";
 "El Spark ya tiene MyDGX %@ (última release publicada)." = "El Spark ya tiene MyDGX %@ (última release publicada).";
 "El túnel con %@ funciona, pero la API MyDGX no responde." = "El túnel con %@ funciona, pero la API MyDGX no responde.";

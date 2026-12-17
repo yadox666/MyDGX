@@ -46,6 +46,7 @@ from backend.main import (
     active_profile,
     benchmark_gate_active,
     browser_request_rejection,
+    comfyui_status_sink,
     db,
     decode_media_data_url,
     execute_managed_comfyui,
@@ -1506,6 +1507,51 @@ def chat_image_attachments(payload: dict[str, Any]) -> list[str]:
     return []
 
 
+_TEXT_ONLY_FLAG = re.compile(
+    r"^((?:(?:--|[–—―])(?:raw|enhance|prompter|mejora)[ \t]+)?)(?:--|[–—―])(?:texto|text)(?=\s|$)[ \t]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+CHAT_START_FRAME_NOTE = (
+    "Animando la última imagen del chat. Escribe `--texto` al principio para generar solo desde el texto.\n\n"
+)
+CHAT_LAST_FRAME_NOTE = (
+    "Continuando desde el último fotograma del vídeo anterior. "
+    "Escribe `--texto` al principio para generar solo desde el texto.\n\n"
+)
+
+
+def video_start_frame_model(model: dict[str, Any]) -> bool:
+    """A video model that animates one opening still; Ref2VA and scene continuation take references instead."""
+    workflow = str((model.get("comfyui") or {}).get("image_workflow") or "")
+    return (
+        model.get("_profile_id") == "managed-comfyui"
+        and model.get("task") == "video-generation"
+        and bool(workflow)
+        and not model.get("_scene_continuity")
+        and not comfyui_image_workflow_accepts_scene(workflow)
+    )
+
+
+def strip_text_only_flag(payload: dict[str, Any]) -> bool:
+    """Remove `--texto` from the last user message; it asks a video model not to animate the last image."""
+    for message in reversed(payload.get("messages") or []):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        for part in parts:
+            text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
+            if isinstance(text, str) and _TEXT_ONLY_FLAG.search(text):
+                revised = _TEXT_ONLY_FLAG.sub(r"\1", text, count=1)
+                if isinstance(content, list):
+                    part["text"] = revised
+                else:
+                    message["content"] = revised
+                return True
+        return False
+    return False
+
+
 def chat_image_attachment(payload: dict[str, Any]) -> str:
     """Data URL of the last image attached to the last user message, as Open WebUI sends uploads."""
     images = chat_image_attachments(payload)
@@ -1913,6 +1959,24 @@ def chat_video_content(result: dict[str, Any]) -> str | None:
     return f"\n<video>\ndata:{content_type};base64,{encoded}\n</video>\n"
 
 
+def start_with_comfyui_status(
+    work: Callable[[], Awaitable[Any]], statuses: asyncio.Queue[str],
+) -> asyncio.Task:
+    """Start a ComfyUI job whose stall and recovery notes land in statuses (the task copies the context)."""
+    token = comfyui_status_sink.set(statuses.put_nowait)
+    try:
+        return asyncio.create_task(work())
+    finally:
+        comfyui_status_sink.reset(token)
+
+
+def comfyui_status_text(statuses: asyncio.Queue[str]) -> str:
+    notes: list[str] = []
+    while not statuses.empty():
+        notes.append(f"> **Aviso:** {statuses.get_nowait()}\n\n")
+    return "".join(notes)
+
+
 async def managed_comfyui_video_chat_stream(
     model: dict[str, Any], generate: Callable[[], Awaitable[dict[str, Any]]], action: str, prompt_note: str = "",
 ) -> AsyncIterator[bytes]:
@@ -1929,11 +1993,17 @@ async def managed_comfyui_video_chat_stream(
     name = str(model.get("name") or alias)
     yield chunk({"role": "assistant", "content": f"{prompt_note}{action} con {name}…\n\n"})
     # Ephemeral: return the clip in the chat reply and delete ComfyUI's copy so nothing remains on disk.
-    generation = asyncio.create_task(generate())
+    statuses: asyncio.Queue[str] = asyncio.Queue()
+    generation = start_with_comfyui_status(generate, statuses)
     try:
         # A clip takes minutes; comment lines keep the connection and any proxy in between open.
         while not (await asyncio.wait({generation}, timeout=CHAT_VIDEO_KEEPALIVE_SECONDS))[0]:
-            yield b": generando\n\n"
+            if notes := comfyui_status_text(statuses):
+                yield chunk({"content": notes})
+            else:
+                yield b": generando\n\n"
+        if notes := comfyui_status_text(statuses):
+            yield chunk({"content": notes})
         try:
             text = chat_video_content(generation.result()) or "ComfyUI no devolvió un vídeo."
         except HTTPException as exc:
@@ -1986,9 +2056,16 @@ async def prompter_image_chat_stream(
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
         }) + "\n\n").encode()
 
+    statuses: asyncio.Queue[str] = asyncio.Queue()
+
     async def stage(task: asyncio.Task) -> AsyncIterator[bytes]:
         while not (await asyncio.wait({task}, timeout=CHAT_VIDEO_KEEPALIVE_SECONDS))[0]:
-            yield b": generando\n\n"
+            if notes := comfyui_status_text(statuses):
+                yield chunk({"content": notes})
+            else:
+                yield b": generando\n\n"
+        if notes := comfyui_status_text(statuses):
+            yield chunk({"content": notes})
 
     yield chunk({"role": "assistant", "content": CHAT_PROMPTER_STATUS})
     task = asyncio.create_task(enhance())
@@ -2005,7 +2082,7 @@ async def prompter_image_chat_stream(
             override, note = overridden or (None, "")
             if note:
                 yield chunk({"content": note})
-            task = asyncio.create_task(render(override, ""))
+            task = start_with_comfyui_status(lambda: render(override, ""), statuses)
             async for keepalive in stage(task):
                 yield keepalive
             try:
@@ -2026,12 +2103,16 @@ async def prompter_image_chat_stream(
 
 async def managed_comfyui_video_chat_response(
     model: dict[str, Any], payload: dict[str, Any], *, prompt_override: str | None = None, prompt_note: str = "",
+    start_frame: str = "", start_note: str = CHAT_START_FRAME_NOTE,
 ) -> Response:
     alias = str(model.get("model_alias") or model["model_ref"])
     prompt, background_task = chat_image_prompt(payload) if prompt_override is None else (prompt_override, False)
     if background_task:
         return chat_completion_response(payload, alias, "{}")
     images = [item for item in chat_image_attachments(payload) if item]
+    if not images and start_frame:
+        images = [start_frame]
+        prompt_note = start_note + prompt_note
     if any(not item.startswith("data:") for item in images):
         return openai_error("Adjunta la imagen al mensaje; no se descargan imágenes por URL", 400, "image_url_unsupported")
     workflow = str((model.get("comfyui") or {}).get("image_workflow") or "")
@@ -2612,6 +2693,31 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
             "Attach the last approved image to resume editing.",
             409, "reference_image_unavailable",
         )
+    start_frame, start_note = "", CHAT_START_FRAME_NOTE
+    text_only = bool(video_chat and not continuity and strip_text_only_flag(payload))
+    if video_chat and not text_only and video_start_frame_model(model) and not any(chat_image_attachments(payload)):
+        kind, start_frame = scene_continuity.latest_visual(payload.get("messages"))
+        if start_frame and chat_image_prompt(payload)[1]:
+            return chat_completion_response(payload, requested, "{}")
+        if kind == "video":
+            try:
+                mime, clip = decode_media_data_url(start_frame, settings.multimodal_max_upload_mb * 1024 * 1024)
+                frame = await asyncio.to_thread(scene_continuity.last_frame, mime, clip)
+            except HTTPException as exc:
+                return openai_error(
+                    f"{exc.detail} No se ha generado ningún vídeo; también puedes escribir --texto al principio.",
+                    exc.status_code, "reference_image_unavailable",
+                )
+            start_frame = f"data:image/png;base64,{base64.b64encode(frame).decode()}"
+            start_note = CHAT_LAST_FRAME_NOTE
+        elif qwen_image_continuity.is_stored_image(start_frame):
+            return openai_error(
+                "No se pudo cargar la última imagen del chat y no se ha generado ningún vídeo. "
+                "Adjunta la imagen o escribe --texto al principio para generar solo desde el texto.",
+                409, "reference_image_unavailable",
+            )
+        elif not qwen_image_continuity.is_inline_image(start_frame):
+            start_frame = ""
     media: tuple[tuple[str, ...], str] = ((), "")
     if continuity:
         messages = payload.get("messages")
@@ -2638,12 +2744,13 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
         try:
             if image_chat or video_chat:
                 attachments = [url for url in chat_image_attachments(payload) if url]
-                references = [*media[0], *attachments] or ([previous_image] if previous_image else [])
+                earlier = previous_image or start_frame
+                references = [*media[0], *attachments] or ([earlier] if earlier else [])
 
                 def enhance(body: dict[str, Any]) -> Awaitable[tuple[str, str] | Response | None]:
                     return chat_media_prompt_override(
                         body, config, requested,
-                        has_reference_image=bool(media[0] or previous_image or attachments),
+                        has_reference_image=bool(media[0] or earlier or attachments),
                         reference_images=references,
                     )
 
@@ -2671,6 +2778,7 @@ async def proxy_openai_request(request: Request, endpoint: str) -> Response:
                     )
                 return await managed_comfyui_video_chat_response(
                     model, payload, prompt_override=override, prompt_note=note,
+                    start_frame=start_frame, start_note=start_note,
                 )
             return await managed_comfyui_response(model, endpoint, payload)
         except HTTPException as exc:
@@ -3965,6 +4073,9 @@ def model_capabilities(model: dict[str, Any]) -> dict[str, bool]:
     }
     if model.get("_profile_id") == "managed-comfyui" and model.get("model_ref") == "qwen-image-uncensored":
         capabilities["video_reference_frame"] = True
+    if video_start_frame_model(model):
+        # Open WebUI's MyDGX filter replays the chat's last drawn image for these models.
+        capabilities["video_start_frame"] = True
     return capabilities
 
 

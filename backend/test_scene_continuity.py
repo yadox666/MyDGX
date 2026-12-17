@@ -113,6 +113,77 @@ class SceneUploadFilterTests(unittest.IsolatedAsyncioTestCase):
                 await flt.inlet(body, __user__=user, __metadata__=metadata, __model__=upstream)
             self.assertEqual(extract.await_count, 2)
 
+    async def test_opening_frame_video_models_replay_the_last_drawn_image_the_user_owns(self):
+        flt = self.module.Filter()
+        file_id = str(uuid4())
+        stored = f"/api/v1/files/{file_id}/content"
+        upstream = {"urlIdx": 0, "openai": {"capabilities": {"video_start_frame": True}}}
+        user = {"id": "owner"}
+
+        def body(last):
+            return {"model": "comfyui-video:minimax-h3-extreme-realism", "messages": [
+                {"role": "user", "content": "Una mujer en la playa"},
+                {"role": "assistant", "content": f"![comfyui-image:ideogram-4.6]({stored})"},
+                last,
+            ]}
+
+        with (
+            patch.object(self.module, "_uses_local_gateway", new=AsyncMock(return_value=True)),
+            patch.object(self.module, "_owned_saved_image", new=AsyncMock(return_value=IMAGE)) as load,
+        ):
+            result = await flt.inlet(body(reference_turn("Que camine")), __user__=user, __metadata__={}, __model__=upstream)
+            self.assertEqual(result["messages"][1]["content"], f"![comfyui-image:ideogram-4.6]({IMAGE})")
+            load.assert_awaited_once_with(file_id, "owner")
+            attached = await flt.inlet(
+                body(reference_turn("Que camine", IMAGE)), __user__=user, __metadata__={}, __model__=upstream,
+            )
+            self.assertEqual(attached["messages"][1]["content"], f"![comfyui-image:ideogram-4.6]({stored})")
+            plain = await flt.inlet(body(reference_turn("Que camine")), __user__=user, __metadata__={}, __model__={"urlIdx": 0})
+            self.assertEqual(plain["messages"][1]["content"], f"![comfyui-image:ideogram-4.6]({stored})")
+            self.assertEqual(load.await_count, 1)
+            after_video = body(reference_turn("continua"))
+            after_video["messages"][2:2] = [reference_turn("Que camine"), clip_turn(VIDEO)]
+            kept = await flt.inlet(after_video, __user__=user, __metadata__={}, __model__=upstream)
+            self.assertEqual(kept["messages"][1]["content"], f"![comfyui-image:ideogram-4.6]({stored})")
+            self.assertEqual(load.await_count, 1)
+
+    def test_latest_visual_is_the_newest_clip_drawing_or_photo_before_the_current_turn(self):
+        drawing = {"role": "assistant", "content": f"![comfyui-image:qwen-image-uncensored]({IMAGE})"}
+        photo = "data:image/png;base64,cGhvdG8="
+        self.assertEqual(continuity.latest_visual([drawing, reference_turn("x", photo), clip_turn(VIDEO),
+                                                   reference_turn("continua")]), ("video", VIDEO))
+        self.assertEqual(continuity.latest_visual([drawing, reference_turn("anima", photo),
+                                                   reference_turn("continua")]), ("image", photo))
+        self.assertEqual(continuity.latest_visual([clip_turn(VIDEO), reference_turn("x"), drawing,
+                                                   reference_turn("anima")]), ("image", IMAGE))
+        both = {"role": "assistant", "content": f"<video>\n{VIDEO}\n</video>\n\n![sheet]({IMAGE})"}
+        self.assertEqual(continuity.latest_visual([both, reference_turn("x")]), ("image", IMAGE))
+        preview = {"role": "assistant", "content": f"{continuity.PREVIEW_LABEL} <video>\n{VIDEO}\n</video>"}
+        self.assertEqual(continuity.latest_visual([drawing, preview, reference_turn("x")]), ("image", IMAGE))
+        self.assertEqual(continuity.latest_visual([reference_turn("solo texto", photo)]), ("", ""))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg unavailable")
+    def test_last_frame_is_the_final_picture_of_the_clip(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            for ext, codec, mime in (("mp4", "libx264", "video/mp4"), ("webm", "libvpx-vp9", "video/webm")):
+                with self.subTest(format=ext):
+                    clip = root / f"source.{ext}"
+                    subprocess.run([
+                        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64:r=12:d=2",
+                        "-vf", "drawbox=color=blue:t=fill:enable='gte(n,23)'", "-c:v", codec, str(clip),
+                    ], check=True)
+                    frame = continuity.last_frame(mime, clip.read_bytes())
+                    pixels = subprocess.check_output([
+                        "ffmpeg", "-v", "error", "-i", "pipe:0", "-vf", "crop=2:2,format=rgb24",
+                        "-frames:v", "1", "-f", "rawvideo", "pipe:1",
+                    ], input=frame)
+                    self.assertTrue(all(blue > 200 for blue in pixels[2::3]))
+                    self.assertTrue(all(red < 30 for red in pixels[0::3]))
+        with self.assertRaises(HTTPException) as caught:
+            continuity.last_frame("video/mp4", b"not a video")
+        self.assertEqual(caught.exception.status_code, 415)
+
     def test_gateway_only_advertises_video_reference_frame_for_managed_qwen_omni(self):
         model = {"model_ref": "qwen-image-uncensored", "_profile_id": "managed-comfyui"}
         self.assertTrue(gateway.model_capabilities(model)["video_reference_frame"])

@@ -667,16 +667,27 @@ final class AppModel: ObservableObject {
             }
             lastError = nil
             connectionIssue = nil
-            notifyConnectionState(.connected)
+            if newOverview.metrics.memorySaturated {
+                // Still connected: the Spark answers, with its last snapshot if needed, while memory runs out.
+                expectSlowAPI = true
+                statusMessage = String(localized: "Spark saturado (memoria)")
+                lastError = String(localized: "El Spark se está quedando sin memoria y MyDGX contesta con retraso. Para un modelo o cancela el trabajo de ComfyUI.")
+                notifyConnectionState(.saturated)
+            } else {
+                notifyConnectionState(.connected)
+            }
             await ensureWebAppForwards(newOverview.webApps ?? [])
             await updateCodingAgentReadiness()
         } catch {
             await waitWhileMenuIsOpen()
-            overview = nil
-            profiles = []
-            runtime = nil
-            setCodingAgentBlockReason(String(localized: "MyDGX no está conectado."))
+            func forgetSnapshot() {
+                overview = nil
+                profiles = []
+                runtime = nil
+                setCodingAgentBlockReason(String(localized: "MyDGX no está conectado."))
+            }
             if Self.isCertificateFailure(error, profile: configuration.activeConnection) {
+                forgetSnapshot()
                 apiReachable = false
                 connectionIssue = .certificateMismatch
                 statusMessage = String(localized: "Certificado no válido")
@@ -713,8 +724,10 @@ final class AppModel: ObservableObject {
                         // Fall through to the busy/offline messaging below.
                     }
                 }
+                // Keep the last overview: the menu still shows the latest GPU and RAM instead of "—".
                 apiReachable = false
                 expectSlowAPI = true
+                setCodingAgentBlockReason(String(localized: "MyDGX no está conectado."))
                 if await remoteMemoryIsSaturated() {
                     statusMessage = String(localized: "Spark saturado (memoria)")
                     lastError = String(localized: "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI.")
@@ -726,6 +739,7 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
+            forgetSnapshot()
             let healthAvailable: Bool
             if let client = try? MyDGXClient(configuration: configuration),
                (try? await client.health()) != nil {

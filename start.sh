@@ -374,12 +374,21 @@ serve_comfyui() {
     [[ "$torch_state" == "0" ]] || say "Se arranca ComfyUI con una versión de PyTorch distinta de la fijada." \
       "Starting ComfyUI with a PyTorch version other than the pinned one." >&2
   fi
+  # Generated files embed the prompt and the whole workflow unless this flag is set.
+  # The systemd unit hides .env from ComfyUI; there the value comes from comfyui.env.
+  local save_metadata="${COMFYUI_SAVE_METADATA:-}"
+  if [[ -z "$save_metadata" && -r "$ROOT/.env" ]]; then
+    save_metadata="$(sed -n 's/^COMFYUI_SAVE_METADATA=//p' "$ROOT/.env" | tail -1 | tr -d "\"'\r")" || save_metadata=""
+  fi
+  local -a metadata_args=(--disable-metadata)
+  [[ "$save_metadata" =~ ^(1|true|yes|on)$ ]] && metadata_args=()
   exec "$python" "$COMFYUI_ROOT/main.py" \
     --listen "$COMFYUI_HOST" \
     --port "$COMFYUI_PORT" \
     --disable-auto-launch \
     --disable-pinned-memory \
-    --disable-cuda-malloc
+    --disable-cuda-malloc \
+    "${metadata_args[@]}"
 }
 
 wait_ready() {

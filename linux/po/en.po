@@ -615,6 +615,12 @@ msgstr "LAN"
 msgid "Conectado a %s · %s"
 msgstr "Connected to %s · %s"
 
+msgid "Spark saturado (memoria)"
+msgstr "Spark saturated (memory)"
+
+msgid "El Spark se está quedando sin memoria y MyDGX contesta con retraso. Para un modelo o cancela el trabajo de ComfyUI."
+msgstr "The Spark is running out of memory and MyDGX replies late. Stop a model or cancel the ComfyUI job."
+
 msgid "MyDGX no está conectado."
 msgstr "MyDGX isn’t connected."
 
@@ -623,9 +629,6 @@ msgstr "Invalid certificate"
 
 msgid "Túnel reconstruido · reconectando…"
 msgstr "Tunnel rebuilt · reconnecting…"
-
-msgid "Spark saturado (memoria)"
-msgstr "Spark saturated (memory)"
 
 msgid "El Spark responde por SSH, pero se está quedando sin memoria y MyDGX tarda demasiado en contestar. Para un modelo o cancela el trabajo de ComfyUI."
 msgstr "The Spark answers over SSH, but it is running out of memory and MyDGX takes too long to reply. Stop a model or cancel the ComfyUI job."

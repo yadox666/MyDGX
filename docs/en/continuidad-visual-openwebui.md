@@ -42,6 +42,7 @@ In the Open WebUI model picker, select **MiniMax H3 · Continue Scene** (`minima
 
 - **Start from a reference sheet:** Open a new chat with **Continue Scene**, attach up to three approved character photos, and describe the shot. References guide appearance and wardrobe; none is locked as the opening frame.
 - **Start from an exact still:** Use **LTX-2.5 Distilled** or an H3 image-to-video profile and attach the still. Describe the action after the opening pose. After the clip is generated, you can switch to **Continue Scene** in that same chat.
+- **Keep going with an opening-still model:** With no attachment, LTX-2.5 and the H3 image-to-video profiles start from the newest visual in the branch. A previous clip contributes its **last frame**, so "continue" picks up where it ended. A drawn image or an earlier photo is used as it is. The reply says which one it used. Start the message with `--texto` (or `--text`) to generate from text alone. Only one frame carries over, without motion, audio or identity photos; use **Continue Scene** for those.
 - **Extend a clip:** In the branch that contains the previous clip, ask what happens next. To use an external clip or replace the source, attach an MP4 or WebM (up to 64 MB and about one second or longer). The upload takes precedence over chat history; links are not downloaded.
 - **New angle or setting:** Start a new chat with the same reference photos and no previous clip. Use the exact-still workflow if composition matters. Continuing a scene is for extending the current shot, not for replacing a cut.
 

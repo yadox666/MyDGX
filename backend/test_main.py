@@ -321,6 +321,150 @@ class DatabaseTests(unittest.TestCase):
                 self.assertIsNone(main_module.memory_pressure_full_avg10())
                 self.assertFalse(tick(2000))
 
+    def test_comfyui_refuses_a_job_whose_weights_do_not_fit_in_memory(self) -> None:
+        gib = 1024**3
+        breakdown = {"runtimes": [{"name": "Coder", "bytes": 23 * gib}, {"name": "RAG", "bytes": 25 * gib}]}
+
+        def admit(available: int, *, comfyui: int = 0, pressure: float | None = None, enabled: bool = True,
+                  task: str = "video-generation") -> None:
+            processes = [{"kind": "comfyui", "started_at": 1.0, "anon_bytes": comfyui, "shared_bytes": 0}] if comfyui else []
+            with (
+                patch("backend.main.comfyui_spec_weight_bytes", return_value=45 * gib),
+                patch("backend.main.meminfo_bytes", return_value={"MemAvailable": available}),
+                patch("backend.main.memory_runtime_processes", return_value=processes),
+                patch("backend.main.memory_pressure_full_avg10", return_value=pressure),
+                patch("backend.main.safe_memory_breakdown", new=AsyncMock(return_value=breakdown)),
+                patch.object(main_module.settings, "comfyui_memory_admission", enabled),
+                patch("backend.main.notify_safely") as notified,
+                patch("backend.main.db.log") as logged,
+            ):
+                try:
+                    asyncio.run(main_module.comfyui_memory_admission(task, {"files": [{}]}))
+                finally:
+                    self.notified, self.logged = notified, logged
+
+        # 45 GiB of weights need ~57.5 GiB with the margin and the reserve.
+        admit(60 * gib)
+        admit(40 * gib, comfyui=20 * gib)  # ComfyUI drops its other models to load these
+        admit(10 * gib, enabled=False)
+        admit(10 * gib, task="speech")
+        self.notified.assert_not_called()
+        with self.assertRaises(HTTPException) as short:
+            admit(22 * gib)
+        self.assertEqual(short.exception.status_code, 503)
+        self.assertTrue(short.exception.detail.startswith("No se ha lanzado el vídeo: necesita ~"))
+        self.assertIn("GiB y hay 22 GiB disponibles. Mayor consumo: Coder 23 GB, RAG 25 GB.", short.exception.detail)
+        self.assertEqual(self.logged.call_args.args[2], "comfyui.memory_rejected")
+        self.assertEqual(self.notified.call_args.args[0], "comfyui.memory_rejected")
+        with self.assertRaises(HTTPException) as saturated:
+            admit(80 * gib, pressure=61.0, task="image-generation")
+        self.assertIn("No se ha lanzado la imagen: el DGX ya pasa el 61 %", saturated.exception.detail)
+
+    def test_comfyui_stall_watch_warns_then_cancels_and_resets_on_recovery(self) -> None:
+        now = [0.0]
+        pressure: list[float | None] = [None]
+        notes: list[str] = []
+
+        def observe(responsive: bool) -> None:
+            asyncio.run(watch.observe(responsive))
+
+        token = main_module.comfyui_status_sink.set(notes.append)
+        try:
+            with (
+                patch("backend.main.memory_pressure_full_avg10", side_effect=lambda: pressure[0]),
+                patch("backend.main.safe_memory_breakdown", new=AsyncMock(return_value={
+                    "runtimes": [{"name": "ComfyUI", "bytes": 44 * 1024**3}],
+                })),
+                patch("backend.main.notify_safely") as notified,
+                patch("backend.main.db.log"),
+            ):
+                watch = main_module.ComfyUIStallWatch("video-generation", clock=lambda: now[0])
+                observe(True)
+                pressure[0] = 89.0
+                for now[0] in (10.0, 100.0):
+                    observe(True)
+                self.assertEqual(notes, [])
+                now[0] = 190.0
+                observe(True)
+                self.assertEqual(len(notes), 1)
+                self.assertTrue(notes[0].startswith("El vídeo lleva 3 min atascado: el DGX pasa el 89 %"))
+                self.assertIn("Mayor consumo: ComfyUI 44 GB", notes[0])
+                now[0] = 300.0
+                observe(False)
+                self.assertEqual(len(notes), 1)
+                pressure[0] = 2.0
+                observe(True)
+                self.assertEqual(notes[-1], "ComfyUI vuelve a avanzar.")
+                now[0] = 400.0
+                observe(False)  # ComfyUI stops answering: a new stall starts from here
+                now[0] = 400.0 + main_module.COMFYUI_STALL_ABORT_SECONDS
+                with self.assertRaises(HTTPException) as aborted:
+                    observe(False)
+                self.assertTrue(aborted.exception.detail.startswith("Se ha cancelado el vídeo: llevaba 15 min atascado"))
+                self.assertIn("ComfyUI no responde", notes[-1])
+                self.assertEqual(
+                    [call.args[0] for call in notified.call_args_list],
+                    ["comfyui.stalled", "comfyui.stalled", "comfyui.stall_aborted"],
+                )
+        finally:
+            main_module.comfyui_status_sink.reset(token)
+
+    def test_cancelling_a_stalled_comfyui_prompt_only_interrupts_our_own(self) -> None:
+        def run(running_id: str) -> list[tuple[str, str, Any]]:
+            calls: list[tuple[str, str, Any]] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content) if request.content else None
+                calls.append((request.method, request.url.path, body))
+                if request.method == "GET":
+                    return httpx.Response(200, json={"queue_running": [[0, running_id, {}, {}, []]], "queue_pending": []})
+                return httpx.Response(200, json={})
+
+            async def cancel() -> None:
+                async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                    await main_module.cancel_comfyui_prompt(client, "http://comfy", "ours-1234")
+
+            asyncio.run(cancel())
+            return calls
+
+        self.assertEqual(run("ours-1234")[1:], [
+            ("POST", "/queue", {"delete": ["ours-1234"]}),
+            ("POST", "/interrupt", {"prompt_id": "ours-1234"}),
+        ])
+        self.assertEqual(run("someone-else")[1:], [("POST", "/queue", {"delete": ["ours-1234"]})])
+
+    def test_overview_answers_with_its_last_snapshot_when_a_new_one_stalls(self) -> None:
+        release = asyncio.Event()
+        builds = [0]
+
+        async def build() -> dict[str, Any]:
+            builds[0] += 1
+            if builds[0] > 1:
+                await release.wait()
+            return {"metrics": {"gpu_utilization": 96.0, "memory_psi_full_avg10": 0.0}, "build": builds[0]}
+
+        async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            first = await main_module.overview()
+            main_module._overview_cache["at"] = 0.0
+            stale = await main_module.overview()
+            release.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return first, stale, await main_module.overview()
+
+        holder = {"at": 0.0, "value": None, "task": None}
+        with (
+            patch.dict(main_module._overview_cache, holder, clear=True),
+            patch("backend.main._build_overview", new=build),
+            patch.object(main_module, "SNAPSHOT_DEADLINE_SECONDS", 0.05),
+            patch("backend.main.collect_metrics", return_value={"gpu_utilization": 0.0, "memory_psi_full_avg10": 88.0}),
+        ):
+            first, stale, fresh = asyncio.run(scenario())
+        self.assertNotIn("degraded", first)
+        self.assertEqual((stale["build"], stale["degraded"]), (1, True))
+        self.assertEqual(stale["metrics"]["memory_psi_full_avg10"], 88.0)
+        self.assertEqual((fresh["build"], fresh.get("degraded")), (2, None))
+
     def test_model_load_job_reports_progress_and_outcome(self) -> None:
         updates: list[tuple[str, str, float, str]] = []
         record = lambda job_id, status, progress, message: updates.append((job_id, status, progress, message))
@@ -12565,6 +12709,68 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertFalse(any("9.9.9.9" in str(row["message"]) for row in rows))
 
+    def test_ssh_login_from_a_public_ip_logs_its_location(self) -> None:
+        main_module._ssh_login_recent.clear()
+        main_module._ssh_login_state_loaded = True
+        madrid = {"country": "Spain", "country_code": "ES", "region": "Madrid", "city": "Madrid", "isp": "Example ISP"}
+        with patch("backend.main.access_geoip", return_value=madrid) as lookup:
+            main_module.harvest_ssh_logins_from_text(
+                "sshd[1]: Accepted publickey for nvidia from 81.44.10.7 port 22 ssh2\n", source="test"
+            )
+        lookup.assert_called_once_with("81.44.10.7")
+        row = main_module.db.rows(
+            "SELECT message, detail_json FROM system_logs WHERE action = 'ssh.login' AND entity_id = '81.44.10.7' ORDER BY id DESC LIMIT 1"
+        )[0]
+        self.assertIn("Madrid, Madrid (ES) · Example ISP", row["message"])
+        self.assertEqual(json.loads(row["detail_json"])["location"]["country_code"], "ES")
+
+    def test_access_geoip_never_sends_private_addresses_out(self) -> None:
+        with patch("backend.main.httpx.get") as remote:
+            for ip in ("192.168.1.131", "127.0.0.1", "100.101.102.103", "10.0.0.8"):
+                self.assertIsNone(main_module.access_geoip(ip))
+        remote.assert_not_called()
+        self.assertEqual(main_module.describe_access_origin("192.168.1.131", None), "red local")
+
+    def test_public_proxy_access_logs_logins_failures_and_first_visits_with_location(self) -> None:
+        main_module._public_visit_recent.clear()
+
+        def access(ip: str, method: str, uri: str, status: int) -> str:
+            record = {
+                "logger": "http.log.access.log0", "status": status,
+                "request": {"remote_ip": ip, "client_ip": ip, "host": "app.example.org:65443", "method": method,
+                            "uri": uri, "headers": {"User-Agent": ["Firefox"], "Cookie": ["REDACTED"]}},
+            }
+            return json.dumps({"MESSAGE": json.dumps(record)})
+
+        lines = "\n".join([
+            access("81.44.10.7", "GET", "/", 200),
+            access("81.44.10.7", "GET", "/assets/app.js", 200),
+            access("81.44.10.7", "POST", "/api/auth/login", 200),
+            access("203.0.113.9", "POST", "/api/auth/login", 401),
+            access("203.0.113.9", "POST", "/api/auth/login", 401),
+            access("203.0.113.9", "POST", "/api/auth/login?token=secret-value", 429),
+            json.dumps({"MESSAGE": "caddy started"}),
+        ])
+        location = {"country": "Spain", "country_code": "ES", "region": "", "city": "Valencia", "isp": ""}
+        with patch("backend.main.access_geoip", return_value=location):
+            recorded = main_module.record_public_access(main_module.public_access_entries(lines))
+            again = main_module.record_public_access(main_module.public_access_entries(lines.split("\n")[0]))
+        self.assertEqual((recorded, again), (3, 0))
+        rows = main_module.db.rows(
+            "SELECT level, action, message, detail_json FROM system_logs WHERE category = 'public' ORDER BY id DESC LIMIT 3"
+        )
+        by_action = {row["action"]: row for row in rows}
+        self.assertEqual(set(by_action), {"public.visit", "public.login", "public.login_failed"})
+        self.assertIn("Acceso a app.example.org desde 81.44.10.7 · Valencia (ES)", by_action["public.visit"]["message"])
+        self.assertIn("Inicio de sesión en app.example.org", by_action["public.login"]["message"])
+        failed = by_action["public.login_failed"]
+        self.assertEqual(failed["level"], "warning")
+        self.assertIn("3 intentos de inicio de sesión fallidos", failed["message"])
+        self.assertEqual(json.loads(failed["detail_json"])["statuses"], [401, 429])
+        for row in rows:
+            self.assertNotIn("secret-value", row["detail_json"] + row["message"])
+            self.assertNotIn("REDACTED", row["detail_json"])
+
     def test_comfyui_report_stays_releasable_when_history_is_empty_but_gpu_is_held(self) -> None:
         with patch("backend.main.comfyui_loaded_model_files", new=AsyncMock(return_value=set())), \
                 patch("backend.main.memory_runtime_processes", return_value=[]), \
@@ -14071,6 +14277,38 @@ class GatewayTests(unittest.TestCase):
         )
         self.assertTrue(failed.text.rstrip().endswith("data: [DONE]"))
 
+    def test_video_chat_streams_comfyui_stall_notes_before_the_result(self) -> None:
+        model = {
+            "id": "comfyui-video", "name": "ComfyUI · MiniMax H3", "engine": "comfyui", "model_ref": "minimax-h3",
+            "model_alias": "comfyui-video", "api_protocol": "comfyui", "task": "video-generation",
+        }
+
+        async def generate(request: Any, **_: Any) -> dict[str, Any]:
+            main_module.publish_comfyui_status("El vídeo lleva 3 min atascado: falta memoria.")
+            await asyncio.sleep(0.05)
+            main_module.publish_comfyui_status("ComfyUI vuelve a avanzar.")
+            return {"content_type": "video/mp4", "data_base64": "AAAAIGZ0eXA="}
+
+        with (
+            patch(
+                "backend.gateway.loaded_routes",
+                new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-video": model})),
+            ),
+            patch("backend.gateway.execute_multimodal_request", new=AsyncMock(side_effect=generate)),
+            patch("backend.gateway.CHAT_VIDEO_KEEPALIVE_SECONDS", 0.01),
+            TestClient(gateway_app) as gateway,
+        ):
+            streamed = gateway.post("/v1/chat/completions", json={
+                "model": "comfyui-video", "stream": True, "messages": [{"role": "user", "content": "Lluvia"}],
+            })
+        events = [json.loads(line[6:]) for line in streamed.text.splitlines() if line.startswith("data: {")]
+        content = "".join(event["choices"][0]["delta"].get("content", "") for event in events)
+        stalled = content.index("> **Aviso:** El vídeo lleva 3 min atascado: falta memoria.")
+        recovered = content.index("> **Aviso:** ComfyUI vuelve a avanzar.")
+        self.assertLess(stalled, recovered)
+        self.assertLess(recovered, content.index("<video>"))
+        self.assertIsNone(main_module.comfyui_status_sink.get())
+
     def test_an_image_attached_in_the_video_chat_is_animated(self) -> None:
         model = {
             "id": "comfyui-video", "name": "ComfyUI · MiniMax H3", "engine": "comfyui", "model_ref": "minimax-h3-10eros",
@@ -14121,7 +14359,104 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual((requests[2].prompt, requests[2].data_url), ("Olas", ""))
         self.assertEqual(requests[0].scene_data_url, "")
 
-    def test_ref2va_chat_uses_the_first_photo_as_the_person_and_the_second_as_the_place(self) -> None:
+    def test_video_chat_animates_the_last_drawn_image_unless_the_turn_says_texto(self) -> None:
+        model = {
+            "id": "comfyui-video", "name": "ComfyUI · MiniMax H3", "engine": "comfyui", "model_ref": "minimax-h3-10eros",
+            "model_alias": "comfyui-video", "api_protocol": "comfyui", "task": "video-generation",
+            "_profile_id": "managed-comfyui",
+            "comfyui": {"workflow": "minimax-h3-10eros-t2v-api.json", "image_workflow": "minimax-h3-10eros-i2v-api.json"},
+        }
+        drawn = "data:image/png;base64,iVBORw0KGgo="
+        attached = "data:image/png;base64,bmV3"
+
+        def chat(*, last: Any, drawn_url: str = drawn) -> list[dict[str, Any]]:
+            return [
+                {"role": "user", "content": "Una mujer en la playa"},
+                {"role": "assistant", "content": f"![comfyui-image:qwen-image-uncensored]({drawn_url})"},
+                {"role": "user", "content": last},
+            ]
+
+        generate_mock = AsyncMock(return_value={"content_type": "video/mp4", "data_base64": "AAAAIGZ0eXA="})
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-video": model}))),
+            patch("backend.gateway.execute_multimodal_request", new=generate_mock),
+            TestClient(gateway_app) as gateway,
+        ):
+            def send(messages: list[dict[str, Any]]) -> Any:
+                return gateway.post("/v1/chat/completions", json={"model": "comfyui-video", "messages": messages})
+
+            replayed = send(chat(last="Que camine hacia el mar"))
+            fresh = send(chat(last=[
+                {"type": "text", "text": "Que camine"}, {"type": "image_url", "image_url": {"url": attached}},
+            ]))
+            text_only = send(chat(last="--texto Olas al atardecer"))
+            enhanced_text_only = send(chat(last="--raw --texto Lluvia"))
+            unloaded = send(chat(last="Que camine", drawn_url=f"/api/v1/files/{uuid.uuid4()}/content"))
+            remote = send(chat(last="Que camine", drawn_url="https://example.com/a.png"))
+        requests = [call.args[0] for call in generate_mock.await_args_list]
+        self.assertEqual((requests[0].prompt, requests[0].data_url), ("Que camine hacia el mar", drawn))
+        self.assertTrue(
+            replayed.json()["choices"][0]["message"]["content"].startswith(gateway_module.CHAT_START_FRAME_NOTE),
+        )
+        self.assertEqual(requests[1].data_url, attached)
+        self.assertNotIn(gateway_module.CHAT_START_FRAME_NOTE, fresh.json()["choices"][0]["message"]["content"])
+        self.assertEqual((requests[2].prompt, requests[2].data_url), ("Olas al atardecer", ""))
+        self.assertEqual(text_only.status_code, 200)
+        self.assertEqual((requests[3].prompt, requests[3].data_url), ("Lluvia", ""))
+        self.assertEqual(enhanced_text_only.status_code, 200)
+        self.assertEqual(unloaded.status_code, 409)
+        self.assertIn("--texto", unloaded.json()["error"]["message"])
+        self.assertEqual(remote.status_code, 200)
+        self.assertEqual(requests[4].data_url, "")
+        self.assertEqual(len(requests), 5)
+
+    def test_video_chat_continues_from_the_last_frame_of_the_previous_clip(self) -> None:
+        model = {
+            "id": "comfyui-video", "name": "ComfyUI · MiniMax H3", "engine": "comfyui", "model_ref": "minimax-h3-10eros",
+            "model_alias": "comfyui-video", "api_protocol": "comfyui", "task": "video-generation",
+            "_profile_id": "managed-comfyui",
+            "comfyui": {"workflow": "minimax-h3-10eros-t2v-api.json", "image_workflow": "minimax-h3-10eros-i2v-api.json"},
+        }
+        clip = "data:video/mp4;base64,AAAAIGZ0eXA="
+        messages = [
+            {"role": "assistant", "content": "![comfyui-image:qwen-image-uncensored](data:image/png;base64,b2xk)"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Anímala"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,bmV3"}},
+            ]},
+            {"role": "assistant", "content": f"Animando la imagen…\n\n\n<video>\n{clip}\n</video>\n"},
+            {"role": "user", "content": "continua"},
+        ]
+        generate_mock = AsyncMock(return_value={"content_type": "video/mp4", "data_base64": "AAAAIGZ0eXA="})
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=({"id": "managed-comfyui"}, {"comfyui-video": model}))),
+            patch("backend.gateway.execute_multimodal_request", new=generate_mock),
+            patch("backend.scene_continuity.last_frame", return_value=b"\x89PNGlast") as extract,
+            TestClient(gateway_app) as gateway,
+        ):
+            continued = gateway.post("/v1/chat/completions", json={"model": "comfyui-video", "messages": messages})
+            extract.side_effect = HTTPException(422, "No se pudo extraer el último fotograma.")
+            broken = gateway.post("/v1/chat/completions", json={"model": "comfyui-video", "messages": messages})
+        extract.assert_called_with("video/mp4", base64.b64decode("AAAAIGZ0eXA="))
+        request = generate_mock.await_args.args[0]
+        self.assertEqual(request.data_url, "data:image/png;base64," + base64.b64encode(b"\x89PNGlast").decode())
+        self.assertTrue(continued.json()["choices"][0]["message"]["content"].startswith(gateway_module.CHAT_LAST_FRAME_NOTE))
+        self.assertEqual(broken.status_code, 422)
+        self.assertIn("--texto", broken.json()["error"]["message"])
+        self.assertEqual(generate_mock.await_count, 1)
+
+    def test_only_opening_frame_video_models_advertise_start_frame_replay(self) -> None:
+        base = {"_profile_id": "managed-comfyui", "task": "video-generation"}
+        opening = {**base, "comfyui": {"image_workflow": "minimax-h3-10eros-i2v-api.json"}}
+        self.assertTrue(gateway_module.model_capabilities(opening)["video_start_frame"])
+        for model in (
+            {**base, "comfyui": {"image_workflow": "minimax-h3-10eros-ref2va-i2v-api.json"}},
+            {**opening, "_scene_continuity": True},
+            {**opening, "task": "image-generation"},
+            {**opening, "_profile_id": "other"},
+            {**base, "comfyui": {"workflow": "wan.json"}},
+        ):
+            self.assertNotIn("video_start_frame", gateway_module.model_capabilities(model))
+
         ref = {
             "id": "comfyui-video", "name": "ComfyUI · MiniMax H3 Ref2VA", "engine": "comfyui",
             "model_ref": "minimax-h3-10eros-ref2va", "model_alias": "comfyui-video",

@@ -13,6 +13,8 @@ _CHAT_IMAGE = re.compile(
     re.MULTILINE,
 )
 _INLINE_IMAGE = re.compile(r"data:image/(?:png|jpe?g|webp);base64,[A-Za-z0-9+/=]+")
+# Open WebUI stores generated images as its own files; only its filter can read them back.
+_STORED_IMAGE = re.compile(r"/api/v1/files/[0-9a-f-]{36}/content(?:\?[^#\s]*)?", re.IGNORECASE)
 
 
 def is_model(model: dict[str, Any]) -> bool:
@@ -48,6 +50,10 @@ def previous_image(messages: Any) -> str:
 
 def is_inline_image(source: str) -> bool:
     return bool(_INLINE_IMAGE.fullmatch(source))
+
+
+def is_stored_image(source: str) -> bool:
+    return bool(_STORED_IMAGE.fullmatch(source))
 
 
 def add_references(workflow: dict[str, Any], names: list[str]) -> None:

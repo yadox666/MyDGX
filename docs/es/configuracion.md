@@ -123,6 +123,81 @@ directamente en el `.env` del DGX y ejecuta desde una terminal:
 El token no se copia desde el Mac ni aparece en los logs. El temporizador se
 ejecuta al arrancar y después aproximadamente cada hora.
 
+### Publicar una app en Internet
+
+Con DuckDNS configurado, una app que escuche en `127.0.0.1` se puede publicar en
+`https://<tu-dominio>.duckdns.org:65443`. Por ejemplo, una app en el puerto 8000:
+
+```bash
+./start.sh deploy --duckdns --public-app miapp:8000 --confirm-app-auth --repair --interactive
+```
+
+`scripts/install-public-proxy.sh` instala Caddy como servicio
+`mydgx-public-proxy`. Let's Encrypt valida el certificado por DNS a través de
+DuckDNS, y Caddy lo renueva solo, sin abrir los puertos 80 ni 443. En el router,
+redirige únicamente el TCP 65443 al DGX. La app sigue escuchando solo en
+`127.0.0.1`.
+
+Medidas de seguridad:
+
+- La primera publicación exige `--confirm-app-auth`: la app debe tener su propio
+  inicio de sesión, porque el proxy no añade ninguno.
+- `--block-path` (en el script) responde 404 en rutas internas como `/health`.
+  `--max-body` limita el tamaño de las peticiones (512MB por defecto).
+- Caddy corre como el usuario sin privilegios `mydgx-caddy` y con el
+  aislamiento de systemd.
+- El token de DuckDNS se copia a `/etc/mydgx/public-proxy/duckdns.env`, legible
+  solo por root, y no aparece en el Caddyfile. Si cambias el token, repite el
+  deploy con `--repair`.
+- Las respuestas llevan HSTS, `nosniff` y prohibición de incrustarse en marcos,
+  salvo que la app ya envíe sus propias cabeceras. Una petición HTTP al puerto
+  publicado se redirige a HTTPS. Los registros de acceso van a journald, sin
+  cookies ni cabeceras `Authorization`.
+
+#### Con tu propio dominio
+
+`--public-domain` (o `--domain` en el script) acepta otro nombre de DuckDNS o un
+dominio propio. Para un dominio propio, crea en tu proveedor de DNS:
+
+| Registro | Tipo | Valor |
+|---|---|---|
+| `app.midominio.es` | `A` o `CNAME` | Tu IP pública o `tunombre.duckdns.org` |
+| `_acme-challenge.app.midominio.es` | `CNAME` | `tunombre.duckdns.org` |
+
+```bash
+./start.sh deploy --public-app miapp:8000 --public-domain app.midominio.es --confirm-app-auth --repair --interactive
+```
+
+Let's Encrypt sigue el CNAME de `_acme-challenge` hasta DuckDNS, así que Caddy
+emite y renueva el certificado solo, sin abrir más puertos. El instalador
+comprueba ese CNAME antes de aplicar nada. Si el `A` apunta a tu IP directamente,
+no necesitas `--duckdns`, aunque el token sigue haciendo falta para la
+validación.
+
+Si tu proveedor ya te da el certificado, pásalo en lugar de delegar. En ese caso
+la renovación es cosa tuya: repite el comando con el certificado nuevo.
+
+```bash
+sudo ./scripts/install-public-proxy.sh add miapp --domain app.midominio.es --cert fullchain.pem --key privkey.pem
+```
+
+Al repetir `add` sin opciones se conservan el dominio, los puertos, el
+certificado y las rutas bloqueadas. Cada deploy con `--repair` ejecuta `refresh`,
+que regenera todos los sitios publicados con su configuración.
+
+#### Varias apps
+
+Cada app se publica en su propio puerto:
+
+```bash
+sudo ./scripts/install-public-proxy.sh add NOMBRE --upstream-port 8123 --port 65444 --block-path /health --confirm-app-auth
+./scripts/install-public-proxy.sh status
+sudo ./scripts/install-public-proxy.sh remove NOMBRE
+```
+
+`./start.sh deploy --no-public-app NOMBRE --repair --interactive` retira una app.
+Si era la última publicada, también detiene el proxy.
+
 ## Telemetría y logs
 
 | Variable | Por defecto | Descripción |
@@ -146,6 +221,8 @@ ejecuta al arrancar y después aproximadamente cada hora.
 | `LMSTUDIO_URL` | `http://127.0.0.1:1234` | LM Studio (servidor compatible con OpenAI). |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | ComfyUI. |
 | `COMFYUI_PUBLIC_URL` | vacío | URL de ComfyUI para el navegador. |
+| `COMFYUI_MEMORY_ADMISSION` | `1` | Antes de generar, comprueba que los pesos del workflow caben en memoria; si no, no lanza el trabajo y dice qué ocupa la memoria. `0` lo desactiva. |
+| `COMFYUI_SAVE_METADATA` | `0` | `1` hace que ComfyUI guarde el prompt y el workflow en sus archivos. Con el servicio systemd se pone en `~/.local/share/mydgx/comfyui/comfyui.env`. |
 | `WHISPER_URL` | `http://127.0.0.1:9000` | Servicio de transcripción. |
 | `TTS_URL` | `http://127.0.0.1:9010` | Servicio de síntesis de voz. |
 | `RIVA_URL` | `http://127.0.0.1:8002` | NVIDIA Riva. |

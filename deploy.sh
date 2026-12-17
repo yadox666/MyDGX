@@ -44,6 +44,9 @@ INTERACTIVE=0
 SUDO_PASSWORD_STDIN=0
 SETUP_SECRETS_STDIN=0
 INSTALL_DUCKDNS=0
+PUBLIC_APP="keep"
+PUBLIC_DOMAIN=""
+PUBLIC_APP_AUTH=0
 DEPLOY_MODE="incremental"
 
 die() {
@@ -178,12 +181,36 @@ while (($#)); do
       INSTALL_DUCKDNS=1
       shift
       ;;
+    --public-app)
+      [[ "${2:-}" =~ ^[a-z0-9][a-z0-9-]{0,30}:[0-9]{4,5}$ ]] ||
+        die "--public-app necesita NOMBRE:PUERTO_LOCAL (p. ej. miapp:8000)." "--public-app needs NAME:LOCAL_PORT (e.g. myapp:8000)."
+      PUBLIC_APP="add:$2"
+      shift 2
+      ;;
+    --no-public-app)
+      [[ "${2:-}" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "--no-public-app necesita el nombre de la app." "--no-public-app needs the app name."
+      PUBLIC_APP="remove:$2"
+      shift 2
+      ;;
+    --confirm-app-auth)
+      PUBLIC_APP_AUTH=1
+      shift
+      ;;
+    --public-domain)
+      [[ -n "${2:-}" ]] || die "--public-domain necesita un dominio." "--public-domain needs a domain."
+      PUBLIC_DOMAIN="$(printf '%s' "$2" | tr 'A-Z' 'a-z')"
+      [[ "$PUBLIC_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+        die "Dominio público no válido: $2" "Invalid public domain: $2"
+      shift 2
+      ;;
     -h|--help)
-      say "Uso: ./start.sh deploy [USUARIO@HOST [-p PUERTO] [-i RUTA_CLAVE] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database RUTA] [--duckdns] [--frontend|--full|--repair] [--github [RAMA|TAG]]" "Usage: ./start.sh deploy [USER@HOST [-p PORT] [-i KEY_PATH] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database PATH] [--duckdns] [--frontend|--full|--repair] [--github [BRANCH|TAG]]"
+      say "Uso: ./start.sh deploy [USUARIO@HOST [-p PUERTO] [-i RUTA_CLAVE] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database RUTA] [--duckdns] [--public-app NOMBRE:PUERTO [--public-domain DOMINIO] [--confirm-app-auth]|--no-public-app NOMBRE] [--frontend|--full|--repair] [--github [RAMA|TAG]]" "Usage: ./start.sh deploy [USER@HOST [-p PORT] [-i KEY_PATH] [--interactive|--sudo-password-stdin] [--setup-secrets-stdin]] [--database PATH] [--duckdns] [--public-app NAME:PORT [--public-domain DOMAIN] [--confirm-app-auth]|--no-public-app NAME] [--frontend|--full|--repair] [--github [BRANCH|TAG]]"
       say "La primera instalación pide dos veces la contraseña del panel y, si el Spark no tiene, la clave API (Intro la genera). --setup-secrets-stdin las lee por la entrada estándar: una línea cada una, tras la de sudo si se usa --sudo-password-stdin; una línea vacía conserva o genera el valor." \
         "The first install asks twice for the dashboard password and, if the Spark has none, the API key (Enter generates one). --setup-secrets-stdin reads them from stdin: one line each, after the sudo line when --sudo-password-stdin is used; an empty line keeps or generates the value."
       say "También pregunta el idioma del Spark (es o en; MYDGX_SPARK_LANGUAGE lo indica sin preguntar): el idioma por defecto del panel, las bandejas, Open WebUI, el OCR y la lectura en voz alta. Después se cambia en Configuración." \
         "It also asks for the Spark language (es or en; MYDGX_SPARK_LANGUAGE sets it without asking): the default language of the dashboard, the trays, Open WebUI, OCR and read-aloud. Change it later in Settings."
+      say "--public-app NOMBRE:PUERTO publica la app que escucha en 127.0.0.1:PUERTO en https://<dominio>:65443 con Caddy y un certificado de Let's Encrypt validado por DNS (requiere --repair --interactive). La primera vez exige --confirm-app-auth: la app debe tener su propio inicio de sesión. El dominio es el de DuckDNS (requiere --duckdns) o el de --public-domain: otro X.duckdns.org o uno propio con CNAME _acme-challenge.<dominio> → tu nombre de DuckDNS. --no-public-app NOMBRE la retira." \
+        "--public-app NAME:PORT publishes the app listening on 127.0.0.1:PORT at https://<domain>:65443 through Caddy with a Let's Encrypt certificate validated over DNS (requires --repair --interactive). The first time it requires --confirm-app-auth: the app must have its own sign-in. The domain is your DuckDNS one (requires --duckdns) or --public-domain: another X.duckdns.org or your own with a CNAME _acme-challenge.<domain> → your DuckDNS name. --no-public-app NAME removes it."
       exit 0
       ;;
     *@*)
@@ -992,6 +1019,16 @@ spark_language="${31:-__MYDGX_EMPTY__}"
   { say "Idioma del Spark no válido." "Spark language is not valid." >&2; exit 1; }
 install_tensorfold="${32:-1}"
 [[ "$install_tensorfold" =~ ^[01]$ ]] || { say "Estado de TensorFold no válido." "TensorFold state is not valid." >&2; exit 1; }
+public_app="${33:-keep}"
+public_domain="${34:-__MYDGX_EMPTY__}"
+[[ "$public_domain" == "__MYDGX_EMPTY__" ]] && public_domain=""
+public_app_auth="${35:-0}"
+[[ -z "$public_domain" || "$public_domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+  { say "Dominio público remoto no válido." "Remote public domain is not valid." >&2; exit 1; }
+[[ "$public_app" == "keep" || "$public_app" =~ ^add:[a-z0-9][a-z0-9-]{0,30}:[0-9]{4,5}$ ||
+   "$public_app" =~ ^remove:[a-z0-9][a-z0-9-]{0,30}$ ]] ||
+  { say "Estado del proxy público no válido." "Public proxy state is not valid." >&2; exit 1; }
+[[ "$public_app_auth" =~ ^[01]$ ]] || { say "Confirmación de inicio de sesión no válida." "Sign-in confirmation is not valid." >&2; exit 1; }
 setup_secrets_file="$HOME/${remote_dir}.setup-secrets"
 chosen_dashboard_password=""
 chosen_api_key=""
@@ -1086,6 +1123,15 @@ if [[ "$install_duckdns" == "1" &&
       ! -f /etc/systemd/system/mydgx-duckdns.timer &&
       "$privileged_deploy" != "1" ]]; then
   say "La primera instalación de DuckDNS requiere --repair --interactive." "First DuckDNS install requires --repair --interactive." >&2
+  exit 1
+fi
+if [[ "$public_app" != "keep" && "$privileged_deploy" != "1" ]]; then
+  say "Publicar o retirar una app requiere --repair --interactive." "Publishing or removing an app requires --repair --interactive." >&2
+  exit 1
+fi
+if [[ "$public_app" == add:* && "$install_duckdns" != "1" &&
+      ( -z "$public_domain" || "$public_domain" == *.duckdns.org ) ]]; then
+  say "--public-app requiere DuckDNS: añade --duckdns." "--public-app requires DuckDNS: add --duckdns." >&2
   exit 1
 fi
 sudo_secret_dir=""
@@ -2179,6 +2225,27 @@ if [[ -d /run/systemd/system ]] &&
       say "No se pudo activar linger: las apps de perfil se reiniciarán con MyDGX." \
         "Could not enable linger: profile apps will restart with MyDGX." >&2
   fi
+  public_proxy_args=()
+  case "$public_app" in
+    add:*)
+      public_app_spec="${public_app#add:}"
+      public_proxy_args=(add "${public_app_spec%%:*}" --upstream-port "${public_app_spec##*:}")
+      [[ -n "$public_domain" ]] && public_proxy_args+=(--domain "$public_domain")
+      [[ "$public_app_auth" == "1" ]] && public_proxy_args+=(--confirm-app-auth)
+      ;;
+    remove:*) public_proxy_args=(remove "${public_app#remove:}") ;;
+    keep)
+      if [[ "$privileged_deploy" == "1" ]] && compgen -G "/etc/mydgx/public-proxy/sites/*.caddy" >/dev/null; then
+        public_proxy_args=(refresh)
+      fi
+      ;;
+  esac
+  if ((${#public_proxy_args[@]})); then
+    log "Proxy público" "Public proxy"
+    sudo -n env MYDGX_LANGUAGE="${MYDGX_LANGUAGE:-en}" ./scripts/install-public-proxy.sh "${public_proxy_args[@]}" ||
+      say "No se pudo actualizar el proxy público; el resto del despliegue sigue. Repite en el DGX con: cd $app_root && sudo ./scripts/install-public-proxy.sh ${public_proxy_args[*]}" \
+        "Could not update the public proxy; the rest of the deploy continues. Retry on the DGX with: cd $app_root && sudo ./scripts/install-public-proxy.sh ${public_proxy_args[*]}" >&2
+  fi
   if [[ "$restart_required" == "1" ]]; then
     sudo -n systemctl restart mydgx-repair
     sudo -n systemctl restart mydgx
@@ -2535,6 +2602,9 @@ remote_args=(
   "$INSTALL_TTS"
   "${SPARK_LANGUAGE:-__MYDGX_EMPTY__}"
   "$INSTALL_TENSORFOLD"
+  "$PUBLIC_APP"
+  "${PUBLIC_DOMAIN:-__MYDGX_EMPTY__}"
+  "$PUBLIC_APP_AUTH"
 )
 # The remote runtime reads this 0600 file outside the staging area first and deletes it.
 if [[ -n "$setup_dashboard_password$setup_api_key" ]]; then

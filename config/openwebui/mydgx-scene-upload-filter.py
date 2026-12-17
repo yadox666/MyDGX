@@ -1,8 +1,8 @@
 """
 title: MyDGX Scene video upload
 author: MyDGX
-version: 1.2.3
-description: Replays saved Omni images and uses a video uploaded in the current turn as an H3 guide or a Qwen reference frame.
+version: 1.3.1
+description: Replays saved Omni images and, unless a newer video follows it, the last drawn image for opening-frame video models, and uses a video uploaded in the current turn as an H3 guide or a Qwen reference frame.
 """
 
 import asyncio
@@ -27,6 +27,8 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 DEMUXERS = {"video/mp4": "mov", "video/webm": "matroska"}
 # Keep the provenance marker in sync with backend/qwen_image_continuity.py.
 QWEN_RESULT = re.compile(rf"^!\[{re.escape(QWEN_OMNI)}\]\(([^)\s]+)\)[ \t]*$", re.M)
+# Keep in sync with _ANY_CHAT_IMAGE in backend/qwen_image_continuity.py: any image a model drew.
+DRAWN_RESULT = re.compile(r"^!\[[^\]\n]*\]\(([^)\s]+)\)[ \t]*$", re.M)
 LOCAL_IMAGE = re.compile(r"/api/v1/files/([0-9a-f-]{36})/content(?:\?[^#]*)?", re.I)
 # Keep the sheet command in sync with backend/visual_chat_commands.py.
 VISUAL_COMMAND = re.compile(
@@ -171,7 +173,7 @@ async def _owned_saved_image(file_id, user_id):
         return None
 
 
-def _latest_omni_result(messages, user_index):
+def _latest_omni_result(messages, user_index, pattern=QWEN_RESULT, stop_at_video=False):
     for msg in reversed(messages[:user_index]):
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -179,12 +181,19 @@ def _latest_omni_result(messages, user_index):
         parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
         for part in reversed(parts):
             text = part.get("text") if isinstance(part, dict) and part.get("type") == "text" else None
-            if isinstance(text, str) and (match := QWEN_RESULT.search(text)):
+            if not isinstance(text, str):
+                continue
+            match = pattern.search(text)
+            video = text.rfind("<video>") if stop_at_video else -1
+            # The gateway opens the next clip from a newer video's last frame, not from an older image.
+            if video >= 0 and (not match or video > match.start()):
+                return None
+            if match:
                 return msg, part, match
     return None
 
 
-async def _replay_omni_image(body, user_id, model, gateway_url):
+async def _replay_omni_image(body, user_id, model, gateway_url, pattern=QWEN_RESULT):
     messages = body.get("messages") or []
     user_index = next((i for i in range(len(messages)-1, -1, -1)
                        if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
@@ -194,7 +203,7 @@ async def _replay_omni_image(body, user_id, model, gateway_url):
     parts = content if isinstance(content, list) else []
     if any(isinstance(part, dict) and part.get("type") == "image_url" for part in parts):
         return  # A new reference always wins.
-    result = _latest_omni_result(messages, user_index)
+    result = _latest_omni_result(messages, user_index, pattern, stop_at_video=pattern is DRAWN_RESULT)
     if not result:
         return
     message, part, match = result
@@ -221,6 +230,12 @@ def _wants_image_frame(alias, model):
     upstream = model.get("openai") if isinstance(model, dict) else None
     caps = upstream.get("capabilities") if isinstance(upstream, dict) else None
     return alias == "comfyui-image" and isinstance(caps, dict) and caps.get("video_reference_frame") is True
+
+
+def _wants_start_frame(model):
+    upstream = model.get("openai") if isinstance(model, dict) else None
+    caps = upstream.get("capabilities") if isinstance(upstream, dict) else None
+    return isinstance(caps, dict) and caps.get("video_start_frame") is True
 
 
 async def _uses_local_gateway(model, gateway_url):
@@ -256,7 +271,12 @@ class Filter:
             return body
         alias = body.get("model")
         image_frame = _wants_image_frame(alias, __model__)
-        if not (alias == MODEL or image_frame):
+        if alias != MODEL and not image_frame:
+            if _wants_start_frame(__model__):
+                # The gateway animates this image only when the turn attaches none and has no --texto.
+                await _replay_omni_image(
+                    body, (__user__ or {}).get("id"), __model__, self.valves.gateway_url, DRAWN_RESULT,
+                )
             return body
         current = __metadata__.get("user_message")
         files = current.get("files") if isinstance(current, dict) else None

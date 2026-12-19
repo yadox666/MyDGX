@@ -16454,6 +16454,54 @@ class GatewayTests(unittest.TestCase):
         self.assertIn(b"whisper-large-v3", captured["content"])
         settings.gateway_api_key = original_key
 
+    def test_diarize_model_gets_every_known_speaker_and_only_transcriptions(self) -> None:
+        original_key = settings.gateway_api_key
+        settings.gateway_api_key = None
+        self.addCleanup(setattr, settings, "gateway_api_key", original_key)
+        model = {
+            "id": "voices", "name": "pyannote", "engine": "openai-compatible",
+            "model_ref": "pyannote/speaker-diarization-community-1", "model_alias": "voices",
+            "task": "diarize", "endpoint_url": "http://127.0.0.1:9020",
+        }
+        captured: list[bytes] = []
+
+        async def send_request(request: httpx.Request, **_: object) -> httpx.Response:
+            captured.append(request.read())
+            return httpx.Response(200, json={"text": "", "segments": []}, request=request)
+
+        with patch(
+            "backend.gateway.loaded_routes",
+            new=AsyncMock(return_value=({"id": "profile"}, {"voices": model})),
+        ), patch("httpx.AsyncClient.send", new=AsyncMock(side_effect=send_request)):
+            with TestClient(gateway_app) as gateway:
+                response = gateway.post(
+                    "/v1/audio/transcriptions",
+                    data={
+                        "model": "voices", "response_format": "diarized_json",
+                        "known_speaker_names[]": ["Ana", "Luis"],
+                        "known_speaker_references[]": ["data:audio/wav;base64,QQ==", "data:audio/wav;base64,Qg=="],
+                    },
+                    files={"file": ("session.ogg", b"OggS", "audio/ogg")},
+                )
+                translated = gateway.post(
+                    "/v1/audio/translations", data={"model": "voices"},
+                    files={"file": ("session.ogg", b"OggS", "audio/ogg")},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(captured), 1)
+        for value in (b"Ana", b"Luis", b"base64,QQ==", b"base64,Qg==", b"diarized_json"):
+            self.assertIn(value, captured[0])
+        self.assertEqual(captured[0].count(b'name="known_speaker_names[]"'), 2)
+        self.assertEqual(translated.status_code, 400)
+        self.assertEqual(
+            {"asr", "diarize"}, gateway_module.ENDPOINT_TASKS["/v1/audio/transcriptions"],
+        )
+        main_module.validate_model(main_module.ModelPayload(
+            engine="openai-compatible", model_ref="pyannote/speaker-diarization-community-1",
+            model_alias="voices", task="diarize", input_modalities=["audio"], output_modalities=["text"],
+            runtime_backend="external", endpoint_url="http://127.0.0.1:9020",
+        ))
+
 
 class ReviewRegressionTests(unittest.TestCase):
     def test_snapshot_cache_drops_builds_started_before_an_invalidation(self) -> None:

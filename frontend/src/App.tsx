@@ -156,7 +156,7 @@ function clearSparkAccent() {
   localStorage.removeItem("mydgx-accent-strong");
 }
 type LocalModelFilter = "all" | "loaded" | "text" | "vision" | "audio" | "embeddings" | "ollama" | "huggingface" | "compact" | "medium" | "large";
-type ModelTask = "chat" | "vision" | "embeddings" | "image-generation" | "asr" | "tts" | "video-generation" | "reranking" | "redaction";
+type ModelTask = "chat" | "vision" | "embeddings" | "image-generation" | "asr" | "diarize" | "tts" | "video-generation" | "reranking" | "redaction";
 type InputModality = "text" | "image" | "audio" | "video";
 type OutputModality = "text" | "image" | "audio" | "video" | "embedding" | "scores";
 
@@ -2983,6 +2983,7 @@ const taskOptions: Array<{ id: ModelTask; label: string; input: InputModality[];
   { id: "embeddings", label: t("Embeddings"), input: ["text"], output: ["embedding"] },
   { id: "image-generation", label: t("Generación de imagen"), input: ["text"], output: ["image"] },
   { id: "asr", label: t("Audio a texto (ASR)"), input: ["audio"], output: ["text"] },
+  { id: "diarize", label: t("Separación de hablantes"), input: ["audio"], output: ["text"] },
   { id: "tts", label: t("Texto a audio (TTS)"), input: ["text"], output: ["audio"] },
   { id: "video-generation", label: t("Generación de vídeo"), input: ["text"], output: ["video"] },
   { id: "reranking", label: t("Reranking"), input: ["text"], output: ["scores"] },
@@ -3127,7 +3128,7 @@ function localModelCategory(searchable: string): { label: string; icon: typeof G
 }
 
 function profileModelCategory(model: ProfileModel): ModelCategoryKey {
-  if (model.task === "tts" || model.task === "asr") return "audio";
+  if (model.task === "tts" || model.task === "asr" || model.task === "diarize") return "audio";
   if (model.task === "image-generation") return "image";
   if (model.task === "video-generation") return "video";
   if (model.task === "embeddings" || model.task === "reranking") return "embeddings";

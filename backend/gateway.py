@@ -1302,7 +1302,7 @@ ENDPOINT_TASKS: dict[str, set[str]] = {
     "/v1/responses/input_tokens": {"chat", "vision"},
     "/v1/images/generations": {"image-generation"},
     "/v1/images/edits": {"image-generation"},
-    "/v1/audio/transcriptions": {"asr"},
+    "/v1/audio/transcriptions": {"asr", "diarize"},
     "/v1/audio/translations": {"asr"},
     "/v1/audio/speech": {"tts"},
     "/v1/audio/voices": {"tts"},
@@ -2921,7 +2921,8 @@ async def proxy_multipart_request(request: Request, endpoint: str) -> Response:
         return route
     requested, model = route
     note_model(request, requested, model)
-    fields: dict[str, str] = {}
+    # Lists keep repeated fields such as known_speaker_names[]; httpx sends one part per value.
+    fields: dict[str, list[str]] = {}
     files: list[tuple[str, tuple[str, bytes, str]]] = []
     allowed_audio = {
         "audio/mpeg", "audio/mp3", "audio/mp4", "audio/wav", "audio/x-wav",
@@ -2937,9 +2938,9 @@ async def proxy_multipart_request(request: Request, endpoint: str) -> Response:
                 return openai_error("Archivo demasiado grande", 413, "request_too_large")
             files.append((key, (Path(value.filename or "audio").name, content, content_type)))
         elif key == "model":
-            fields[key] = upstream_model_id(model)
+            fields[key] = [upstream_model_id(model)]
         else:
-            fields[key] = str(value)
+            fields.setdefault(key, []).append(str(value))
     client = upstream_client()
     try:
         upstream = await client.send(

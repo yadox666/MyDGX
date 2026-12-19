@@ -1933,6 +1933,19 @@ elif [[ "$install_tts" == "1" ]]; then
   say "AVISO: sin Docker y sudo no interactivo no se instala el runtime TTS CUDA." "WARNING: without Docker and non-interactive sudo, CUDA TTS runtime is not installed." >&2
 fi
 
+# Speaker diarization is opt-in (scripts/install-diarize.sh); once installed, deploys keep it current.
+if [[ -f /etc/systemd/system/mydgx-diarize.service ]]; then
+  if parked_by_memory_mode diarize; then
+    log_memory_mode_kept "Separación de hablantes"
+  elif [[ "${docker_ready:-0}" == "1" ]] && sudo -n docker info >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    log "Comprobando la separación de hablantes" "Checking speaker diarization"
+    MYDGX_FORCE_INSTALL=0 ./scripts/install-diarize.sh "$app_root" ||
+      optional_failed "Separación de hablantes"
+  else
+    say "AVISO: sin Docker y sudo no interactivo no se actualiza la separación de hablantes." "WARNING: without Docker and non-interactive sudo, speaker diarization is not updated." >&2
+  fi
+fi
+
 if [[ "$restore_database" == "1" ]]; then
   log "Restaurando la base de datos MyDGX indicada" "Restoring the specified MyDGX database"
   incoming_database="$stage_root/.mydgx-restore.db"

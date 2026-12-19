@@ -19068,7 +19068,7 @@ class ModelPayload(BaseModel):
     runtime_requirement: str = Field(default="", max_length=300)
     task: Literal[
         "chat", "vision", "embeddings", "image-generation", "asr", "tts",
-        "video-generation", "reranking", "redaction",
+        "video-generation", "reranking", "redaction", "diarize",
     ] = "chat"
     input_modalities: list[Literal["text", "image", "audio", "video"]] = Field(
         default_factory=lambda: ["text"], min_length=1, max_length=4
@@ -19269,6 +19269,7 @@ def validate_model(payload: ModelPayload) -> None:
         "embeddings": ({"text"}, {"embedding"}),
         "image-generation": ({"text"}, {"image"}),
         "asr": ({"audio"}, {"text"}),
+        "diarize": ({"audio"}, {"text"}),
         "tts": ({"text"}, {"audio"}),
         "video-generation": ({"text"}, {"video"}),
         "reranking": ({"text"}, {"scores"}),

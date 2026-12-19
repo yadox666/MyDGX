@@ -18032,6 +18032,7 @@ class PrivacyPurgeTests(unittest.TestCase):
             connection.execute("INSERT INTO knowledge_file VALUES ('k', 'kb', 'f2')")
             connection.commit()
         self.write(data / "webui.before-chat-defaults-20261125.db")
+        self.write(data / "webui.before-chat-defaults-20261125.db-wal")
         self.write(data / "cache" / "image" / "generations" / "x.png")
 
     def test_purge_requires_the_confirmation_phrase_and_never_deletes_the_audit_trail(self) -> None:
@@ -18108,9 +18109,9 @@ class PrivacyPurgeTests(unittest.TestCase):
         self.make_webui()
         data = self.webui / "data"
         preview = main_module.purge_preview()["categories"]["openwebui_chats"]
-        self.assertEqual((preview["chats"], preview["items"]), (1, 3))
+        self.assertEqual((preview["chats"], preview["items"]), (1, 4))
         result = main_module.purge_openwebui_chats()
-        self.assertEqual((result["chats"], result["files"]), (1, 2))
+        self.assertEqual((result["chats"], result["files"]), (1, 3))
         with closing(sqlite3.connect(data / "webui.db")) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM chat_message").fetchone()[0], 0)
             self.assertEqual([row[0] for row in connection.execute("SELECT id FROM file")], ["f2"])
@@ -18185,6 +18186,32 @@ class PrivacyPurgeTests(unittest.TestCase):
         self.assertEqual(cleaned["orphan_chat_rows"], 1)
         with closing(sqlite3.connect(data / "webui.db")) as connection:
             self.assertEqual([row[0] for row in connection.execute("SELECT id FROM chat_message")], ["m2"])
+
+    def test_openwebui_orphan_cleanup_drops_chat_copies_kept_by_feedback(self) -> None:
+        self.make_webui()
+        data = self.webui / "data"
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE feedback (id TEXT PRIMARY KEY, data TEXT, meta TEXT, snapshot TEXT);
+                INSERT INTO chat VALUES ('c2', 'vivo');
+                INSERT INTO feedback VALUES ('dead', '{"rating": 1}', '{"chat_id": "c1"}', '{"chat": "copia del chat borrado"}');
+                INSERT INTO feedback VALUES ('live', '{"rating": -1}', '{"chat_id": "c2"}', '{"chat": "copia del chat vivo"}');
+                DELETE FROM chat WHERE id='c1';
+                """
+            )
+            connection.commit()
+        cleaned = main_module.cleanup_openwebui_orphan_uploads(grace_seconds=3600)
+        self.assertEqual(cleaned["feedback_snapshots"], 1)
+        self.assertTrue(cleaned["vacuumed"])
+        with closing(sqlite3.connect(data / "webui.db")) as connection:
+            rows = dict(connection.execute("SELECT id, snapshot FROM feedback").fetchall())
+            ratings = dict(connection.execute("SELECT id, data FROM feedback").fetchall())
+        self.assertIsNone(rows["dead"])
+        self.assertIn("copia del chat vivo", rows["live"])
+        self.assertEqual(ratings["dead"], '{"rating": 1}')
+        raw = b"".join(path.read_bytes() for path in data.glob("webui.db*") if path.is_file())
+        self.assertNotIn("copia del chat borrado".encode(), raw)
 
     def test_comfyui_leftover_sweep_only_removes_old_mydgx_files(self) -> None:
         old = time.time() - main_module.COMFYUI_LEFTOVER_GRACE_SECONDS - 60

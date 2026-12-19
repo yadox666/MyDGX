@@ -36843,8 +36843,11 @@ def purge_generated_directories() -> list[Path]:
 
 def openwebui_chat_backups() -> list[Path]:
     data = OPENWEBUI_ROOT / "data"
+    copies = [*data.glob("webui.before-*.db"), *data.glob("webui.db.bak-*")]
+    # SQLite sidecars of an opened copy can still hold its pages.
+    sidecars = [*data.glob("webui.before-*.db-wal"), *data.glob("webui.before-*.db-shm")]
     return [
-        path for path in [*data.glob("webui.before-*.db"), *data.glob("webui.db.bak-*")]
+        path for path in dict.fromkeys([*copies, *sidecars])
         if path.is_file() and not path.is_symlink()
     ]
 
@@ -37087,6 +37090,7 @@ def purge_openwebui_chats() -> dict[str, Any]:
 
 # Open WebUI deletes the chat row but leaves `file` / `chat_file` rows and uploads/ behind.
 OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS = 3600
+OPENWEBUI_VACUUM_FREE_BYTES = 32 * 1024 * 1024
 
 
 def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS) -> dict[str, Any]:
@@ -37098,12 +37102,18 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
     """
     database = OPENWEBUI_ROOT / "data" / "webui.db"
     uploads = openwebui_uploads_dir()
-    removed = freed = dangling_chat_files = orphan_chat_rows = 0
-    empty = {"files": 0, "bytes": 0, "dangling_chat_files": 0, "orphan_chat_rows": 0}
+    removed = freed = dangling_chat_files = orphan_chat_rows = feedback_snapshots = 0
+    vacuumed = False
+    empty = {
+        "files": 0, "bytes": 0, "dangling_chat_files": 0, "orphan_chat_rows": 0,
+        "feedback_snapshots": 0, "vacuumed": False,
+    }
     if not database.is_file() or database.is_symlink() or not uploads.is_dir() or uploads.is_symlink():
         return empty
     cutoff = int(time.time()) - max(0, int(grace_seconds))
     with closing(sqlite3.connect(database, timeout=30)) as connection:
+        # Rows deleted here are zeroed on disk instead of lingering in free pages.
+        connection.execute("PRAGMA secure_delete=ON")
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"file", "chat_file"} <= tables:
             return empty
@@ -37116,6 +37126,22 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
                 if table in tables and "chat_id" in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
                     orphan_chat_rows += connection.execute(
                         f"DELETE FROM {table} WHERE chat_id NOT IN (SELECT id FROM chat) OR chat_id IS NULL"
+                    ).rowcount
+            # A rating stores a full copy of its chat. The rating stays; the copy goes with the chat.
+            feedback_columns = {
+                row[1]: bool(row[3]) for row in connection.execute("PRAGMA table_info(feedback)")
+            } if "feedback" in tables else {}
+            if {"meta", "snapshot"} <= feedback_columns.keys():
+                cleared = "'{}'" if feedback_columns["snapshot"] else "NULL"
+                with suppress(sqlite3.Error):
+                    feedback_snapshots = connection.execute(
+                        f"""
+                        UPDATE feedback SET snapshot={cleared}
+                        WHERE snapshot IS NOT NULL AND snapshot NOT IN ('', '{{}}', 'null')
+                          AND json_valid(meta)
+                          AND json_extract(meta, '$.chat_id') IS NOT NULL
+                          AND json_extract(meta, '$.chat_id') NOT IN (SELECT id FROM chat)
+                        """
                     ).rowcount
         knowledge = (
             "AND file.id NOT IN (SELECT file_id FROM knowledge_file WHERE file_id IS NOT NULL)"
@@ -37155,10 +37181,18 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             for file_id, path, filename, stamp in orphans
             if int(stamp or 0) <= cutoff
         ]
-        if stale or dangling_chat_files or orphan_chat_rows:
+        if stale or dangling_chat_files or orphan_chat_rows or feedback_snapshots:
             if stale:
                 connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _, _ in stale])
             connection.commit()
+        # Open WebUI's own chat deletes leave the text in free pages until a VACUUM.
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        free_bytes = connection.execute("PRAGMA freelist_count").fetchone()[0] * page_size
+        if feedback_snapshots or free_bytes >= OPENWEBUI_VACUUM_FREE_BYTES:
+            with suppress(sqlite3.Error):
+                connection.execute("VACUUM")
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                vacuumed = True
         referenced: set[str] = set()
         rows = connection.execute(
             f"SELECT id, {path_sql}, {filename_sql} FROM file"
@@ -37187,19 +37221,22 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             freed += path.stat().st_size
             path.unlink()
             removed += 1
-    if removed or dangling_chat_files or orphan_chat_rows:
+    if removed or dangling_chat_files or orphan_chat_rows or feedback_snapshots or vacuumed:
         with suppress(Exception):
             db.audit(
                 "openwebui.orphan_uploads",
                 "cleanup",
                 True,
-                f"{removed} file(s), {dangling_chat_files} dangling chat_file, {orphan_chat_rows} orphan chat row(s)",
+                f"{removed} file(s), {dangling_chat_files} dangling chat_file, {orphan_chat_rows} orphan chat row(s), "
+                f"{feedback_snapshots} feedback snapshot(s), vacuum={'yes' if vacuumed else 'no'}",
             )
     return {
         "files": removed,
         "bytes": freed,
         "dangling_chat_files": dangling_chat_files,
         "orphan_chat_rows": orphan_chat_rows,
+        "feedback_snapshots": feedback_snapshots,
+        "vacuumed": vacuumed,
     }
 
 

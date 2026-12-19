@@ -8,14 +8,20 @@ final class ProfilesPanelState: ObservableObject {
     @Published private(set) var reports: [ComfyUIKind: ComfyUIModelsReport] = [:]
     @Published private(set) var loadedReports = false
     @Published var expandedKinds: Set<ComfyUIKind> = []
+    @Published private(set) var comfyUIService: MemoryModeService?
 
     func reloadReports(_ model: AppModel) async {
+        comfyUIService = await model.comfyUIService()
         for kind in ComfyUIKind.allCases {
             if let report = await model.comfyUIReport(kind) {
                 reports[kind] = report
             }
         }
         loadedReports = true
+    }
+
+    var comfyUIStopped: Bool {
+        comfyUIService?.stoppedByMemoryMode == true
     }
 
     var comfyUIReleasable: Bool {
@@ -200,8 +206,30 @@ struct ProfilesManagerView: View {
                 } label: {
                     Label("Vaciar imagen y vídeo…", systemImage: "photo.stack")
                 }
-                .disabled(!model.canManageProfiles || !state.comfyUIReleasable)
+                .disabled(!model.canManageProfiles || !state.comfyUIReleasable || state.comfyUIStopped)
                 .help(String(localized: "Descarga de la memoria los modelos de imagen y vídeo hasta la próxima generación."))
+                if let service = state.comfyUIService, service.installed {
+                    if service.stoppedByMemoryMode {
+                        Button {
+                            Task {
+                                await model.setComfyUIRunning(true)
+                                await state.reloadReports(model)
+                            }
+                        } label: {
+                            Label("Reanudar ComfyUI", systemImage: "play.circle")
+                        }
+                        .disabled(!model.canManageProfiles)
+                        .help(String(localized: "Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar."))
+                    } else if service.active {
+                        Button {
+                            confirmStopComfyUI(service)
+                        } label: {
+                            Label("Detener ComfyUI…", systemImage: "power")
+                        }
+                        .disabled(!model.canManageProfiles)
+                        .help(String(localized: "Para ComfyUI del todo y libera toda su memoria hasta que lo reanudes."))
+                    }
+                }
                 Spacer()
             }
         }
@@ -395,6 +423,11 @@ struct ProfilesManagerView: View {
             Text("Modelos que el chat (Open WebUI) usa para crear imágenes y vídeos. Se cargan en memoria al generar y puedes vaciarlos cuando necesites sitio.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+            if state.comfyUIStopped {
+                Label("ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar.", systemImage: "pause.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             ForEach(ComfyUIKind.allCases) { kind in
                 mediaSection(kind)
             }
@@ -584,8 +617,21 @@ struct ProfilesManagerView: View {
             String(localized: "ComfyUI sacará sus modelos de la memoria. La próxima imagen o vídeo tardará un poco más en empezar."),
             button: String(localized: "Vaciar")
         ) else { return }
-        Task {
+            Task {
             await model.releaseComfyUI()
+            await state.reloadReports(model)
+        }
+    }
+
+    private func confirmStopComfyUI(_ service: MemoryModeService) {
+        guard confirm(
+            String(localized: "¿Detener ComfyUI?"),
+            String(localized: "Se liberarán unos \(formatMemory(bytes: service.bytes)). La imagen y el vídeo del chat no funcionarán hasta que pulses «Reanudar ComfyUI». Sigue detenido aunque MyDGX se reinicie."),
+            button: String(localized: "Detener"),
+            destructive: true
+        ) else { return }
+        Task {
+            await model.setComfyUIRunning(false)
             await state.reloadReports(model)
         }
     }

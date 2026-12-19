@@ -91,6 +91,19 @@ final class MyDGXClient {
         let _: EmptyResponse = try await request(path: "/api/models/comfyui/release", method: "POST", timeoutInterval: 60)
     }
 
+    func memoryMode() async throws -> MemoryModeStatus {
+        try await request(path: "/api/memory-mode", timeoutInterval: 30)
+    }
+
+    /// Stops ComfyUI as a whole (memory mode) or starts it again. The backend keeps it stopped across restarts.
+    func setComfyUIService(running: Bool) async throws {
+        let action = running ? "start" : "stop"
+        let body = try JSONSerialization.data(withJSONObject: ["action": action, "confirm": "\(action) comfyui"])
+        let _: EmptyResponse = try await request(
+            path: "/api/memory-mode/services/comfyui", method: "POST", body: body, timeoutInterval: 180
+        )
+    }
+
     func comfyUIModels(kind: ComfyUIKind) async throws -> ComfyUIModelsReport {
         try await request(path: "/api/comfyui/\(kind.rawValue)-models", timeoutInterval: 30)
     }

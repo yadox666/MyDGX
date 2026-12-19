@@ -155,8 +155,11 @@
 "Clave desbloqueada en el agente SSH" = "Clave desbloqueada en el agente SSH";
 "Clave privada" = "Clave privada";
 "Clave verificada; identificando hardware…" = "Clave verificada; identificando hardware…";
+"ComfyUI detenido: su memoria está libre" = "ComfyUI detenido: su memoria está libre";
+"ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar." = "ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar.";
 "ComfyUI no disponible" = "ComfyUI no disponible";
 "ComfyUI no está instalado. Puedes instalarlo desde el Dashboard." = "ComfyUI no está instalado. Puedes instalarlo desde el Dashboard.";
+"ComfyUI reanudado" = "ComfyUI reanudado";
 "ComfyUI sacará sus modelos de la memoria. La próxima imagen o vídeo tardará un poco más en empezar." = "ComfyUI sacará sus modelos de la memoria. La próxima imagen o vídeo tardará un poco más en empezar.";
 "Compilando llama.cpp para la GPU GB10 · %lld%%" = "Compilando llama.cpp para la GPU GB10 · %lld%%";
 "Compilar el motor de IA" = "Compilar el motor de IA";
@@ -237,9 +240,11 @@
 "Detectar equipo y sistema operativo" = "Detectar equipo y sistema operativo";
 "Detectar y añadir automáticamente equipos con acceso SSH autorizado" = "Detectar y añadir automáticamente equipos con acceso SSH autorizado";
 "Detener" = "Detener";
+"Detener ComfyUI…" = "Detener ComfyUI…";
 "Detener conexión y túnel" = "Detener conexión y túnel";
 "Detener y arrancar" = "Detener y arrancar";
 "Detener y cerrar" = "Detener y cerrar";
+"Deteniendo ComfyUI…" = "Deteniendo ComfyUI…";
 "Directorio remoto" = "Directorio remoto";
 "Diseño" = "Diseño";
 "Disponibles" = "Disponibles";
@@ -544,6 +549,7 @@
 "Otro perfil en marcha ya publica un modelo con el mismo nombre. Detén ese perfil primero." = "Otro perfil en marcha ya publica un modelo con el mismo nombre. Detén ese perfil primero.";
 "Otros modelos" = "Otros modelos";
 "Para actualizar desde GitHub, indica en Proyecto local un clon git de MyDGX." = "Para actualizar desde GitHub, indica en Proyecto local un clon git de MyDGX.";
+"Para ComfyUI del todo y libera toda su memoria hasta que lo reanudes." = "Para ComfyUI del todo y libera toda su memoria hasta que lo reanudes.";
 "Parar modelos" = "Parar modelos";
 "Parar todos los modelos…" = "Parar todos los modelos…";
 "Paso %lld" = "Paso %lld";
@@ -606,6 +612,8 @@
 "Puertos ocupados: %@." = "Puertos ocupados: %@.";
 "RAM libre: %@ / %@" = "RAM libre: %@ / %@";
 "RAM libre: —" = "RAM libre: —";
+"Reanudando ComfyUI…" = "Reanudando ComfyUI…";
+"Reanudar ComfyUI" = "Reanudar ComfyUI";
 "Reconectando tras reactivar el Mac…" = "Reconectando tras reactivar el Mac…";
 "Recuperando seguimiento · intento %lld/10" = "Recuperando seguimiento · intento %lld/10";
 "Red disponible · reconectando…" = "Red disponible · reconectando…";
@@ -641,6 +649,7 @@
 "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?" = "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?";
 "Se detendrán los perfiles y modelos en marcha para liberar memoria. El modelo del chat y el perfil Default se mantienen, y los servicios (Open WebUI, ComfyUI…) siguen funcionando." = "Se detendrán los perfiles y modelos en marcha para liberar memoria. El modelo del chat y el perfil Default se mantienen, y los servicios (Open WebUI, ComfyUI…) siguen funcionando.";
 "Se guarda en el Llavero de macOS para que el túnel se reconecte solo." = "Se guarda en el Llavero de macOS para que el túnel se reconecte solo.";
+"Se liberarán unos %@. La imagen y el vídeo del chat no funcionarán hasta que pulses «Reanudar ComfyUI». Sigue detenido aunque MyDGX se reinicie." = "Se liberarán unos %@. La imagen y el vídeo del chat no funcionarán hasta que pulses «Reanudar ComfyUI». Sigue detenido aunque MyDGX se reinicie.";
 "Se necesitan %.1f GB adicionales más %.1f GB de reserva; hay %.1f GB libres." = "Se necesitan %.1f GB adicionales más %.1f GB de reserva; hay %.1f GB libres.";
 "Se perdió o detuvo la conexión con %@." = "Se perdió o detuvo la conexión con %@.";
 "Se prueba primero la red local y, si no responde, la dirección pública." = "Se prueba primero la red local y, si no responde, la dirección pública.";
@@ -718,6 +727,7 @@
 "Volver a autorizar este Mac…" = "Volver a autorizar este Mac…";
 "Voz" = "Voz";
 "Voz (TTS)" = "Voz (TTS)";
+"Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar." = "Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar.";
 "Vídeo" = "Vídeo";
 "Workspace habitual" = "Workspace habitual";
 "Ya configurado · SSH actualizado %@ → %@" = "Ya configurado · SSH actualizado %@ → %@";
@@ -739,6 +749,7 @@
 "¿Desplegar MyDGX en %@?" = "¿Desplegar MyDGX en %@?";
 "¿Detener %@ para arrancar %@?" = "¿Detener %@ para arrancar %@?";
 "¿Detener %@?" = "¿Detener %@?";
+"¿Detener ComfyUI?" = "¿Detener ComfyUI?";
 "¿Detener la instalación?" = "¿Detener la instalación?";
 "¿Eliminar %@?" = "¿Eliminar %@?";
 "¿Guardar los cambios de Preferencias?" = "¿Guardar los cambios de Preferencias?";

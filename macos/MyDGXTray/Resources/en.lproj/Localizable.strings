@@ -155,8 +155,11 @@
 "Clave desbloqueada en el agente SSH" = "Key unlocked in the SSH agent";
 "Clave privada" = "Private key";
 "Clave verificada; identificando hardware…" = "Key verified; identifying hardware…";
+"ComfyUI detenido: su memoria está libre" = "ComfyUI stopped: its memory is free";
+"ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar." = "ComfyUI is stopped to free memory. Click «Resume ComfyUI» under Memory to generate again.";
 "ComfyUI no disponible" = "ComfyUI unavailable";
 "ComfyUI no está instalado. Puedes instalarlo desde el Dashboard." = "ComfyUI isn't installed. You can install it from the Dashboard.";
+"ComfyUI reanudado" = "ComfyUI resumed";
 "ComfyUI sacará sus modelos de la memoria. La próxima imagen o vídeo tardará un poco más en empezar." = "ComfyUI will unload its models from memory. The next image or video will take a little longer to start.";
 "Compilando llama.cpp para la GPU GB10 · %lld%%" = "Building llama.cpp for the GB10 GPU · %lld%%";
 "Compilar el motor de IA" = "Build the AI engine";
@@ -237,9 +240,11 @@
 "Detectar equipo y sistema operativo" = "Detect device and operating system";
 "Detectar y añadir automáticamente equipos con acceso SSH autorizado" = "Automatically find and add devices with authorized SSH access";
 "Detener" = "Stop";
+"Detener ComfyUI…" = "Stop ComfyUI…";
 "Detener conexión y túnel" = "Stop connection and tunnel";
 "Detener y arrancar" = "Stop and start";
 "Detener y cerrar" = "Stop and close";
+"Deteniendo ComfyUI…" = "Stopping ComfyUI…";
 "Directorio remoto" = "Remote directory";
 "Diseño" = "Design";
 "Disponibles" = "Available";
@@ -544,6 +549,7 @@
 "Otro perfil en marcha ya publica un modelo con el mismo nombre. Detén ese perfil primero." = "Another running profile already publishes a model with the same name. Stop that profile first.";
 "Otros modelos" = "Other models";
 "Para actualizar desde GitHub, indica en Proyecto local un clon git de MyDGX." = "To update from GitHub, set Local project to a git clone of MyDGX.";
+"Para ComfyUI del todo y libera toda su memoria hasta que lo reanudes." = "Stops ComfyUI completely and frees all its memory until you resume it.";
 "Parar modelos" = "Stop models";
 "Parar todos los modelos…" = "Stop all models…";
 "Paso %lld" = "Step %lld";
@@ -606,6 +612,8 @@
 "Puertos ocupados: %@." = "Ports in use: %@.";
 "RAM libre: %@ / %@" = "Free RAM: %@ / %@";
 "RAM libre: —" = "Free RAM: —";
+"Reanudando ComfyUI…" = "Resuming ComfyUI…";
+"Reanudar ComfyUI" = "Resume ComfyUI";
 "Reconectando tras reactivar el Mac…" = "Reconnecting after the Mac woke up…";
 "Recuperando seguimiento · intento %lld/10" = "Resuming tracking · attempt %lld/10";
 "Red disponible · reconectando…" = "Network available · reconnecting…";
@@ -641,6 +649,7 @@
 "Se detendrán los modelos y servicios del equipo. La aplicación comprobará después que el apagado se haya completado. ¿Está seguro de que desea continuar?" = "The device's models and services will be stopped. The app will then check that the shutdown has completed. Are you sure you want to continue?";
 "Se detendrán los perfiles y modelos en marcha para liberar memoria. El modelo del chat y el perfil Default se mantienen, y los servicios (Open WebUI, ComfyUI…) siguen funcionando." = "Running profiles and models will be stopped to free memory. The chat model and the Default profile stay, and the services (Open WebUI, ComfyUI…) keep working.";
 "Se guarda en el Llavero de macOS para que el túnel se reconecte solo." = "Saved in the macOS Keychain so the tunnel can reconnect automatically.";
+"Se liberarán unos %@. La imagen y el vídeo del chat no funcionarán hasta que pulses «Reanudar ComfyUI». Sigue detenido aunque MyDGX se reinicie." = "About %@ will be freed. Image and video in the chat won't work until you click «Resume ComfyUI». It stays stopped even if MyDGX restarts.";
 "Se necesitan %.1f GB adicionales más %.1f GB de reserva; hay %.1f GB libres." = "%.1f GB more is needed plus %.1f GB of headroom; %.1f GB is free.";
 "Se perdió o detuvo la conexión con %@." = "The connection to %@ was lost or stopped.";
 "Se prueba primero la red local y, si no responde, la dirección pública." = "The local network is tried first and, if it doesn't respond, the public address.";
@@ -718,6 +727,7 @@
 "Volver a autorizar este Mac…" = "Authorize this Mac again…";
 "Voz" = "Voice";
 "Voz (TTS)" = "Speech (TTS)";
+"Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar." = "Starts ComfyUI again: image and video in the chat work again.";
 "Vídeo" = "Video";
 "Workspace habitual" = "Usual workspace";
 "Ya configurado · SSH actualizado %@ → %@" = "Already configured · SSH updated %@ → %@";
@@ -739,6 +749,7 @@
 "¿Desplegar MyDGX en %@?" = "Deploy MyDGX to %@?";
 "¿Detener %@ para arrancar %@?" = "Stop %@ to start %@?";
 "¿Detener %@?" = "Stop %@?";
+"¿Detener ComfyUI?" = "Stop ComfyUI?";
 "¿Detener la instalación?" = "Stop the installation?";
 "¿Eliminar %@?" = "Delete %@?";
 "¿Guardar los cambios de Preferencias?" = "Save your changes to Settings?";

@@ -175,6 +175,16 @@ export class MyDGXClient {
         return this._request('POST', '/api/models/comfyui/release', {});
     }
 
+    memoryMode() {
+        return this._request('GET', '/api/memory-mode');
+    }
+
+    /** Stops ComfyUI as a whole (memory mode) or starts it again. The backend keeps it stopped across restarts. */
+    setComfyUIService(running) {
+        const action = running ? 'start' : 'stop';
+        return this._request('POST', '/api/memory-mode/services/comfyui', {action, confirm: `${action} comfyui`});
+    }
+
     comfyUIModels(kind) {
         return this._request('GET', `/api/comfyui/${checkComfyUIKind(kind)}-models`);
     }

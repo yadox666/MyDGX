@@ -2267,6 +2267,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func comfyUIService() async -> MemoryModeService? {
+        guard canUseAPI else { return nil }
+        return try? await MyDGXClient(configuration: configuration).memoryMode().services.first { $0.id == "comfyui" }
+    }
+
+    func setComfyUIRunning(_ running: Bool) async {
+        guard !operationInProgress else { return }
+        operationInProgress = true
+        defer { operationInProgress = false }
+        machineActivity = running ? String(localized: "Reanudando ComfyUI…") : String(localized: "Deteniendo ComfyUI…")
+        await perform {
+            try await MyDGXClient(configuration: self.configuration).setComfyUIService(running: running)
+            self.machineActivity = running
+                ? String(localized: "ComfyUI reanudado")
+                : String(localized: "ComfyUI detenido: su memoria está libre")
+        }
+    }
+
     func comfyUIReport(_ kind: ComfyUIKind) async -> ComfyUIModelsReport? {
         guard canUseAPI else { return nil }
         return try? await MyDGXClient(configuration: configuration).comfyUIModels(kind: kind)

@@ -379,6 +379,33 @@ struct StopAllModelsResponse: Decodable {
     }
 }
 
+/// One optional service of `/api/memory-mode` (ComfyUI, Whisper, TTS…).
+struct MemoryModeService: Decodable, Equatable {
+    let id: String
+    let installed: Bool
+    let active: Bool
+    let bytes: Int64
+    let stoppedByMemoryMode: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, installed, active, bytes
+        case stoppedByMemoryMode = "stopped_by_memory_mode"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        installed = (try? values.decodeIfPresent(Bool.self, forKey: .installed)) ?? false
+        active = (try? values.decodeIfPresent(Bool.self, forKey: .active)) ?? false
+        bytes = (try? values.decodeIfPresent(Int64.self, forKey: .bytes)) ?? 0
+        stoppedByMemoryMode = (try? values.decodeIfPresent(Bool.self, forKey: .stoppedByMemoryMode)) ?? false
+    }
+}
+
+struct MemoryModeStatus: Decodable {
+    let services: [MemoryModeService]
+}
+
 /// The image or video models ComfyUI can serve (`/api/comfyui/{image,video}-models`).
 struct ComfyUIModelsReport: Decodable {
     let enabled: Bool

@@ -269,8 +269,11 @@ class ProfilesWindow {
         this._releaseButton = new Gtk.Button({label: _('Vaciar imagen y vídeo…'),
             tooltip_text: _('Descarga de la memoria los modelos de imagen y vídeo hasta la próxima generación.')});
         this._releaseButton.connect('clicked', () => this._confirmReleaseComfyUI());
+        this._comfyServiceButton = new Gtk.Button({visible: false});
+        this._comfyServiceButton.connect('clicked', () => this._toggleComfyUIService());
         actions.append(this._stopAllButton);
         actions.append(this._releaseButton);
+        actions.append(this._comfyServiceButton);
         card.append(actions);
         box.append(card);
         return box;
@@ -365,6 +368,12 @@ class ProfilesWindow {
     async _loadReports() {
         if (!this._client || !this._overview)
             return;
+        try {
+            const status = await this._client.memoryMode();
+            this._comfyService = (status.services ?? []).find(service => service.id === 'comfyui') ?? null;
+        } catch {
+            // Keeps the last state; the backend may be restarting.
+        }
         for (const kind of ['image', 'video']) {
             try {
                 this._reports[kind] = await this._client.comfyUIModels(kind);
@@ -442,8 +451,17 @@ class ProfilesWindow {
             item.append(new Gtk.Label({label: formatBytes(segment.bytes), css_classes: ['caption', 'dim-label', 'mydgx-size']}));
             this._legend.append(item);
         }
+        const comfy = this._comfyService;
+        const comfyStopped = Boolean(comfy?.stopped_by_memory_mode);
         this._stopAllButton.sensitive = this._canAct;
-        this._releaseButton.sensitive = this._canAct && Object.values(this._reports).some(report => report?.releasable);
+        this._releaseButton.sensitive = this._canAct && !comfyStopped
+            && Object.values(this._reports).some(report => report?.releasable);
+        this._comfyServiceButton.visible = Boolean(comfy?.installed && (comfyStopped || comfy.active));
+        this._comfyServiceButton.label = comfyStopped ? _('Reanudar ComfyUI') : _('Detener ComfyUI…');
+        this._comfyServiceButton.tooltip_text = comfyStopped
+            ? _('Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar.')
+            : _('Para ComfyUI del todo y libera toda su memoria hasta que lo reanudes.');
+        this._comfyServiceButton.sensitive = this._canAct;
     }
 
     _segmentColor(segment) {
@@ -638,6 +656,8 @@ class ProfilesWindow {
                 list.append(messageRow(this._reportsLoaded ? _('No disponible') : _('Cargando…')));
                 continue;
             }
+            if (this._comfyService?.stopped_by_memory_mode)
+                list.append(messageRow(_('ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar.')));
             const selectedIDs = new Set(report.selected_ids ?? []);
             const installed = (report.models ?? []).filter(model => model.installed);
             const isSelected = model => selectedIDs.has(model.id) || model.in_use;
@@ -872,6 +892,22 @@ class ProfilesWindow {
         await this._run(async () => {
             await this._client.releaseComfyUI();
             this._toast(_('Memoria de imagen y vídeo liberada'));
+        });
+    }
+
+    async _toggleComfyUIService() {
+        const comfy = this._comfyService;
+        if (!comfy)
+            return;
+        const resume = Boolean(comfy.stopped_by_memory_mode);
+        if (!resume && !await this._confirm(_('¿Detener ComfyUI?'),
+            fmt(_('Se liberarán unos %s. La imagen y el vídeo del chat no funcionarán hasta que pulses «Reanudar ComfyUI». Sigue detenido aunque MyDGX se reinicie.'),
+                formatBytes(comfy.bytes ?? 0)),
+            _('Detener'), true))
+            return;
+        await this._run(async () => {
+            await this._client.setComfyUIService(resume);
+            this._toast(resume ? _('ComfyUI reanudado') : _('ComfyUI detenido: su memoria está libre'));
         });
     }
 

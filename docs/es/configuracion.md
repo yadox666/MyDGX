@@ -60,6 +60,17 @@ El techo de la GPU tiene dos opciones:
 Cambiar de opción con el límite activo pide confirmación y lo vuelve a aplicar
 al momento.
 
+Debajo, **CPU a tope solo cuando la GPU trabaja** cambia el gobernador de
+cpufreq según la actividad de la GPU. En cuanto la GPU pasa del 5 % de uso o de
+22 W, todas las CPU pasan a `performance` y no frenan entre token y token. Tras
+30 s en reposo vuelven a `schedutil` (u `ondemand` si el kernel no lo tiene),
+que deja el SoC varios grados más frío. Si el punto caliente del SoC llega a
+88 °C se queda en `schedutil`. No toca los techos de frecuencia, así que se
+combina con el límite de arriba. Al apagarlo devuelve el gobernador que había, y
+si MyDGX se detiene deja la CPU en `schedutil`. El programa
+`mydgx-cpu-governor` se copia al instalar los servicios systemd (deploy con
+`--repair`); hasta entonces el interruptor no cambia nada.
+
 ### Memoria reservada para la pantalla por el firmware
 
 El firmware aparta parte de la memoria unificada para la pantalla: 2 GB por
@@ -80,6 +91,16 @@ ajustes del firmware.
 la GPU marca 60-70 °C. MyDGX lee el máximo de `/sys/class/thermal` en cada
 muestra y lo muestra como **Punto caliente del SoC** en el panel, en Telemetría
 y en Salud. Salud avisa a partir de 88 °C y marca crítico a partir de 93 °C.
+Cuando el firmware da el nombre ACPI de cada zona (`TSOC`, `TGPU`, `TS0P`…),
+el panel lo usa, y al pasar el ratón muestra todas las zonas.
+
+Cada muestra lee también los motivos de recorte de reloj de la GPU
+(`clocks_event_reasons` de `nvidia-smi`). El panel los muestra mientras haya
+alguno, y Salud avisa si en dos muestras de los últimos 2 minutos aparece un
+freno por hardware: térmico (0x40), de potencia (0x80) o genérico (0x8). Es el
+último paso antes del corte por protección. Los benchmarks guardan el reloj, el
+pico del SoC y el porcentaje del run con recortes, para que dos resultados se
+comparen sabiendo si uno midió la refrigeración en vez del modelo.
 
 Si sube, mejora la ventilación y aplica antes el límite de reloj del GB10: baja
 los Cortex-X925 a 3000 MHz y suele bastar. Si no basta, el

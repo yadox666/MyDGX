@@ -160,6 +160,20 @@ type ModelTask = "chat" | "vision" | "embeddings" | "image-generation" | "asr" |
 type InputModality = "text" | "image" | "audio" | "video";
 type OutputModality = "text" | "image" | "audio" | "video" | "embedding" | "scores";
 
+type GpuThrottleReason = "sw_power_cap" | "hw_slowdown" | "sw_thermal" | "hw_thermal" | "hw_power_brake";
+
+const GPU_HW_THROTTLE_REASONS = new Set<GpuThrottleReason>(["hw_slowdown", "hw_thermal", "hw_power_brake"]);
+
+function gpuThrottleLabel(reason: GpuThrottleReason): string {
+  switch (reason) {
+    case "sw_power_cap": return t("límite de potencia del driver");
+    case "hw_slowdown": return t("recorte por hardware");
+    case "sw_thermal": return t("límite térmico del driver");
+    case "hw_thermal": return t("freno térmico por hardware");
+    case "hw_power_brake": return t("freno de potencia por hardware");
+  }
+}
+
 type Metrics = {
   created_at: string;
   cpu_percent: number;
@@ -174,6 +188,9 @@ type Metrics = {
   gpu_power_limit_watts: number | null;
   soc_temperature?: number | null;
   soc_thermal_zone?: string | null;
+  thermal_zones?: { zone: string; celsius: number }[];
+  gpu_throttle_mask?: number | null;
+  gpu_throttle_reasons?: GpuThrottleReason[];
   disk_percent: number;
   disk_used: number;
   disk_total: number;
@@ -1909,8 +1926,12 @@ type BenchmarkSummary = {
     max_memory_bytes?: number | null;
     max_gpu_temperature_c?: number | null;
     average_gpu_utilization?: number | null;
+    average_gpu_clock_mhz?: number | null;
+    min_gpu_clock_mhz?: number | null;
+    max_soc_temperature_c?: number | null;
     joules_per_output_token?: number | null;
   };
+  throttling?: { observed_samples: number; throttled_percent: number; hardware_percent: number; reasons: GpuThrottleReason[] } | null;
   speculative?: { drafted_tokens: number; accepted_tokens: number; acceptance_rate: number } | null;
   cases?: Record<string, {
     samples: number;
@@ -4731,10 +4752,20 @@ function Dashboard({
             <div className="quick-resource-copy"><small>{t("Temperatura GPU")}</small><strong>{m.gpu_temperature == null ? "—" : `${m.gpu_temperature} °C`}</strong></div>
             {m.gpu_temperature != null && <QuickScale value={m.gpu_temperature} min={30} max={100} />}
           </div>
-          {m.soc_temperature != null && <div className="quick-resource-row" title={t("Zona térmica más caliente ({zone}). El DGX Spark puede apagarse sin logs hacia 95 °C aunque la GPU parezca fría.", { zone: m.soc_thermal_zone ?? "thermal_zone" })}>
+          {m.soc_temperature != null && <div className="quick-resource-row" title={[
+            t("Zona térmica más caliente ({zone}). El DGX Spark puede apagarse sin logs hacia 95 °C aunque la GPU parezca fría.", { zone: m.soc_thermal_zone ?? "thermal_zone" }),
+            (m.thermal_zones ?? []).map((item) => `${item.zone} ${item.celsius.toFixed(0)} °C`).join(" · "),
+          ].filter(Boolean).join("\n")}>
             <div className="quick-icon"><Thermometer /></div>
-            <div className="quick-resource-copy"><small>{t("Punto caliente del SoC")}</small><strong>{`${m.soc_temperature.toFixed(0)} °C`}</strong></div>
+            <div className="quick-resource-copy"><small>{t("Punto caliente del SoC")}</small><strong>{`${m.soc_temperature.toFixed(0)} °C`}{m.soc_thermal_zone ? <b>{m.soc_thermal_zone}</b> : null}</strong></div>
             <QuickScale value={m.soc_temperature} min={30} max={100} />
+          </div>}
+          {m.gpu_throttle_reasons && m.gpu_throttle_reasons.length > 0 && <div
+            className={`quick-resource-row throttle${m.gpu_throttle_reasons.some((reason) => GPU_HW_THROTTLE_REASONS.has(reason)) ? " is-warning" : ""}`}
+            title={t("Motivos por los que la GPU va ahora por debajo del reloj que pide. Los frenos por hardware son el último aviso antes de un apagado por protección.")}
+          >
+            <div className="quick-icon"><Gauge /></div>
+            <div className="quick-resource-copy"><small>{t("Recorte de reloj GPU")}</small><strong>{m.gpu_throttle_reasons.map(gpuThrottleLabel).join(", ")}</strong></div>
           </div>}
           <div className="quick-resource-row traffic">
             <div className="quick-icon"><Plug /></div>
@@ -11538,6 +11569,8 @@ function BenchmarkDetailOverlay({ detail, modality, related = [], selecting = fa
               const peakMemory = detail.summary.resources?.max_memory_bytes;
               const drafter = detail.runtime?.speculative as { spec_type?: string; draft_filename?: string } | undefined;
               const acceptance = detail.summary.speculative;
+              const resources = detail.summary.resources;
+              const throttling = detail.summary.throttling;
               const facts = [
                 [t("Tarea"), MODALITY_LABELS[modality] ?? modality],
                 [t("Autor"), info?.author],
@@ -11551,6 +11584,15 @@ function BenchmarkDetailOverlay({ detail, modality, related = [], selecting = fa
                   : ""],
                 [t("Especulativa"), drafter?.spec_type
                   ? `${SPEC_LABELS[drafter.spec_type] ?? drafter.spec_type}${drafter.draft_filename ? ` · ${drafter.draft_filename}` : ` · ${t("integrado")}`}${acceptance ? t(" · aceptación {round}%", { round: Math.round(acceptance.acceptance_rate * 100) }) : t(" · sin datos de aceptación")}`
+                  : ""],
+                [t("Reloj GPU"), resources?.average_gpu_clock_mhz != null
+                  ? t("{avg} MHz de media · mínimo {min} MHz", { avg: Math.round(resources.average_gpu_clock_mhz), min: Math.round(resources.min_gpu_clock_mhz ?? resources.average_gpu_clock_mhz) })
+                  : ""],
+                [t("Pico del SoC"), resources?.max_soc_temperature_c != null ? `${resources.max_soc_temperature_c.toFixed(0)} °C` : ""],
+                [t("Recorte de reloj"), throttling
+                  ? throttling.throttled_percent > 0
+                    ? t("{percent}% del run ({reasons})", { percent: throttling.throttled_percent, reasons: throttling.reasons.map(gpuThrottleLabel).join(", ") })
+                    : t("Sin recortes")
                   : ""],
                 [t("Entrada → salida"), info?.input_modalities.length ? `${info.input_modalities.join(", ")} → ${info.output_modalities.join(", ") || "—"}` : ""],
                 [t("Licencia"), info?.license],
@@ -15437,8 +15479,78 @@ function ClockCapCard({ notify }: { notify: (message: string, error?: boolean) =
           aria-label={t("Mantener el límite de reloj del GB10")}
         />
       </label>
+      <CpuGovernorSetting notify={notify} />
     </div>
   </Card>;
+}
+
+type CpuGovernorStatus = {
+  available: boolean;
+  installed: boolean;
+  supported: boolean;
+  ready: boolean;
+  enabled: boolean;
+  mode: "performance" | "schedutil" | null;
+  current: string[];
+  idle_seconds: number;
+  error: string;
+  detail: string;
+};
+
+function CpuGovernorSetting({ notify }: { notify: (message: string, error?: boolean) => void }) {
+  const [status, setStatus] = useState<CpuGovernorStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    api<CpuGovernorStatus>("/api/system/cpu-governor")
+      .then(setStatus)
+      .catch(() => setStatus(null));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  async function toggle(enabled: boolean) {
+    if (!status?.ready || busy) return;
+    setBusy(true);
+    try {
+      const next = await api<CpuGovernorStatus>("/api/system/cpu-governor", { method: "PUT", body: JSON.stringify({ enabled }) });
+      setStatus(next);
+      notify(enabled
+        ? t("La CPU irá a tope solo mientras la GPU trabaje.")
+        : t("El gobernador de la CPU vuelve a quedar en manos del kernel."));
+    } catch (error) {
+      notify((error as Error).message, true);
+      load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!status?.available) return null;
+  const state = !status.installed
+    ? t("El programa aún no está instalado. Vuelve a instalar los servicios de MyDGX (deploy con --repair). Hasta entonces este interruptor no cambia nada.")
+    : !status.supported
+      ? t("El kernel no ofrece los gobernadores performance y schedutil en todas las CPU.")
+      : status.enabled && status.error
+        ? t("No se pudo cambiar el gobernador: {error}", { error: status.error })
+        : status.enabled
+          ? status.mode === "performance"
+            ? t("Encendido · ahora en performance: la GPU está trabajando.")
+            : t("Encendido · ahora en schedutil: la GPU está en reposo.")
+          : t("Apagado · gobernador actual: {current}.", { current: status.current.join(", ") || "—" });
+  return <label className="server-setting is-toggle">
+    <span>
+      <strong>{t("CPU a tope solo cuando la GPU trabaja")}</strong>
+      <small>{t("Mientras la GPU atiende una petición, la CPU usa el gobernador performance y no frena entre token y token. Tras {seconds} s sin trabajo vuelve a schedutil, que en reposo deja el SoC varios grados más frío. Si el SoC pasa de 88 °C se queda en schedutil. No toca el límite de frecuencia.", { seconds: status.idle_seconds })}</small>
+      <small>{state}</small>
+    </span>
+    <input
+      type="checkbox"
+      role="switch"
+      checked={status.enabled}
+      disabled={!status.ready || busy}
+      onChange={(event) => { void toggle(event.target.checked); }}
+      aria-label={t("CPU a tope solo cuando la GPU trabaja")}
+    />
+  </label>;
 }
 
 type GroundingConfig = { enabled: boolean; text: string; custom: boolean; default_text: string };

@@ -1518,6 +1518,7 @@ class Database:
                     gpu_power_limit_watts REAL,
                     gpu_clock_mhz REAL,
                     soc_temperature REAL,
+                    gpu_throttle_mask INTEGER,
                     disk_percent REAL NOT NULL,
                     disk_used INTEGER NOT NULL,
                     disk_total INTEGER NOT NULL,
@@ -1832,6 +1833,9 @@ class Database:
                     gpu_memory_used INTEGER,
                     gpu_temperature REAL,
                     gpu_power_watts REAL,
+                    gpu_clock_mhz REAL,
+                    soc_temperature REAL,
+                    gpu_throttle_mask INTEGER,
                     FOREIGN KEY(run_id) REFERENCES benchmark_runs(id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_benchmark_telemetry_run
@@ -1944,6 +1948,7 @@ class Database:
                 "gpu_power_limit_watts": "REAL",
                 "gpu_clock_mhz": "REAL",
                 "soc_temperature": "REAL",
+                "gpu_throttle_mask": "INTEGER",
                 "disk_read_bytes": "INTEGER NOT NULL DEFAULT 0",
                 "disk_write_bytes": "INTEGER NOT NULL DEFAULT 0",
             }
@@ -1951,6 +1956,19 @@ class Database:
                 if column not in metric_columns:
                     connection.execute(
                         f"ALTER TABLE metric_samples ADD COLUMN {column} {definition}"
+                    )
+            telemetry_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(benchmark_telemetry)").fetchall()
+            }
+            for column, definition in {
+                "gpu_clock_mhz": "REAL",
+                "soc_temperature": "REAL",
+                "gpu_throttle_mask": "INTEGER",
+            }.items():
+                if column not in telemetry_columns:
+                    connection.execute(
+                        f"ALTER TABLE benchmark_telemetry ADD COLUMN {column} {definition}"
                     )
             health_columns = {
                 row["name"]
@@ -3163,8 +3181,31 @@ def run_command(
     return subprocess.CompletedProcess(args, process.returncode, stdout or "", stderr or "")
 
 
-def nvidia_metrics() -> dict[str, float | int | None]:
-    defaults = {
+# NVML clock event reasons that mean the GPU is being held below the clock it asked for.
+# Idle (0x1), application clocks (0x2) and sync boost (0x10) are normal and left out.
+GPU_THROTTLE_REASONS: dict[int, str] = {
+    0x4: "sw_power_cap",
+    0x8: "hw_slowdown",
+    0x20: "sw_thermal",
+    0x40: "hw_thermal",
+    0x80: "hw_power_brake",
+}
+GPU_THROTTLE_MASK = sum(GPU_THROTTLE_REASONS)
+# Raised by the board itself (thermal trip or power brake), not by the driver's power policy.
+GPU_HW_THROTTLE_MASK = 0x8 | 0x40 | 0x80
+GPU_METRIC_FIELDS = "utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics"
+_gpu_event_reasons_supported = True
+
+
+def gpu_throttle_reasons(mask: int | None) -> list[str]:
+    if not mask:
+        return []
+    return [name for bit, name in GPU_THROTTLE_REASONS.items() if mask & bit]
+
+
+def nvidia_metrics() -> dict[str, Any]:
+    global _gpu_event_reasons_supported
+    defaults: dict[str, Any] = {
         "gpu_utilization": None,
         "gpu_memory_used": None,
         "gpu_memory_total": None,
@@ -3172,30 +3213,39 @@ def nvidia_metrics() -> dict[str, float | int | None]:
         "gpu_power_watts": None,
         "gpu_power_limit_watts": None,
         "gpu_clock_mhz": None,
+        "gpu_throttle_mask": None,
+        "gpu_throttle_reasons": [],
     }
     if not shutil.which("nvidia-smi"):
         return defaults
     try:
-        result = run_command(
-            [
-                "nvidia-smi",
-                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics",
-                "--format=csv,noheader,nounits",
-            ]
-        )
+        def query(fields: str) -> subprocess.CompletedProcess[str]:
+            return run_command(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+
+        result = query(f"{GPU_METRIC_FIELDS},clocks_event_reasons.active" if _gpu_event_reasons_supported else GPU_METRIC_FIELDS)
+        if result.returncode != 0 and _gpu_event_reasons_supported:
+            # Drivers older than the clocks_event_reasons rename reject the whole query.
+            result = query(GPU_METRIC_FIELDS)
+            if result.returncode == 0:
+                _gpu_event_reasons_supported = False
         if result.returncode != 0 or not result.stdout.strip():
             return defaults
         rows: list[list[float | None]] = []
+        masks: list[int] = []
         for line in result.stdout.strip().splitlines():
             values: list[float | None] = []
-            for raw_value in line.split(","):
-                value = raw_value.strip()
+            raw_values = [raw_value.strip() for raw_value in line.split(",")]
+            if len(raw_values) not in {7, 8}:
+                continue
+            for value in raw_values[:7]:
                 if value.lower() in {"n/a", "[n/a]", "not supported", "[not supported]"}:
                     values.append(None)
                 else:
                     values.append(float(value))
-            if len(values) == 7:
-                rows.append(values)
+            if len(raw_values) == 8:
+                with suppress(ValueError):
+                    masks.append(int(raw_values[7], 16))
+            rows.append(values)
         if not rows:
             return defaults
 
@@ -3209,7 +3259,14 @@ def nvidia_metrics() -> dict[str, float | int | None]:
         power_draw = available(4)
         power_limit = available(5)
         clock = available(6)
+        throttle_mask = None
+        if masks:
+            throttle_mask = 0
+            for mask in masks:
+                throttle_mask |= mask & GPU_THROTTLE_MASK
         return {
+            "gpu_throttle_mask": throttle_mask,
+            "gpu_throttle_reasons": gpu_throttle_reasons(throttle_mask),
             "gpu_utilization": round(sum(utilization) / len(utilization), 1) if utilization else None,
             "gpu_memory_used": int(sum(memory_used) * 1024 * 1024) if memory_used else None,
             "gpu_memory_total": int(sum(memory_total) * 1024 * 1024) if memory_total else None,
@@ -3245,26 +3302,37 @@ def memory_pressure_metrics() -> dict[str, float | None]:
 THERMAL_SYSFS_ROOT = Path("/sys/class/thermal")
 
 
+def thermal_zone_label(zone: Path) -> str:
+    """ACPI name of the zone (TSOC, TGPU, TS0P…) when firmware exposes it; on GB10 every
+    zone's type is just "acpitz"."""
+    with suppress(OSError):
+        acpi_path = (zone / "device" / "path").read_text(encoding="utf-8").strip()
+        name = acpi_path.rsplit(".", 1)[-1].strip("\\_ ")
+        if re.fullmatch(r"[A-Za-z0-9]{1,8}", name):
+            return name
+    with suppress(OSError):
+        kind = (zone / "type").read_text(encoding="utf-8").strip()[:40]
+        if kind:
+            return kind
+    return zone.name
+
+
 def soc_thermal_metrics() -> dict[str, Any]:
-    """Hottest thermal zone (°C). On GB10 the acpitz zones can pass 95 °C and trip a
-    shutdown while nvidia-smi still reports a cool GPU."""
-    hottest: tuple[float, str] | None = None
-    for zone in sorted(THERMAL_SYSFS_ROOT.glob("thermal_zone*")):
+    """Hottest thermal zone (°C) plus every zone by name. On GB10 the ACPI zones can pass
+    95 °C and trip a shutdown while nvidia-smi still reports a cool GPU."""
+    zones: list[dict[str, Any]] = []
+    for zone in sorted(THERMAL_SYSFS_ROOT.glob("thermal_zone*"), key=lambda path: (len(path.name), path.name)):
         try:
             celsius = int((zone / "temp").read_text().strip()) / 1000
         except (OSError, ValueError):
             continue
         if not 0 < celsius < 150:
             continue
-        if hottest is None or celsius > hottest[0]:
-            try:
-                kind = (zone / "type").read_text().strip()[:40]
-            except OSError:
-                kind = ""
-            hottest = (celsius, kind or zone.name)
-    if hottest is None:
-        return {"soc_temperature": None, "soc_thermal_zone": None}
-    return {"soc_temperature": round(hottest[0], 1), "soc_thermal_zone": hottest[1]}
+        zones.append({"zone": thermal_zone_label(zone), "celsius": round(celsius, 1)})
+    if not zones:
+        return {"soc_temperature": None, "soc_thermal_zone": None, "thermal_zones": []}
+    hottest = max(zones, key=lambda item: item["celsius"])
+    return {"soc_temperature": hottest["celsius"], "soc_thermal_zone": hottest["zone"], "thermal_zones": zones}
 
 
 def collect_metrics() -> dict[str, Any]:
@@ -3449,15 +3517,15 @@ def persist_metrics(sample: dict[str, Any]) -> None:
         INSERT INTO metric_samples(
             created_at,cpu_percent,memory_percent,memory_used,memory_total,
             gpu_utilization,gpu_memory_used,gpu_memory_total,gpu_temperature,
-            gpu_power_watts,gpu_power_limit_watts,gpu_clock_mhz,soc_temperature,
+            gpu_power_watts,gpu_power_limit_watts,gpu_clock_mhz,soc_temperature,gpu_throttle_mask,
             disk_percent,disk_used,disk_total,disk_read_bytes,disk_write_bytes,
             network_sent,network_received
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
-        tuple(sample.get(key) if key == "soc_temperature" else sample[key] for key in (
+        tuple(sample.get(key) if key in {"soc_temperature", "gpu_throttle_mask"} else sample[key] for key in (
             "created_at", "cpu_percent", "memory_percent", "memory_used", "memory_total",
             "gpu_utilization", "gpu_memory_used", "gpu_memory_total", "gpu_temperature",
-            "gpu_power_watts", "gpu_power_limit_watts", "gpu_clock_mhz", "soc_temperature",
+            "gpu_power_watts", "gpu_power_limit_watts", "gpu_clock_mhz", "soc_temperature", "gpu_throttle_mask",
             "disk_percent", "disk_used", "disk_total", "disk_read_bytes", "disk_write_bytes",
             "network_sent", "network_received",
         )),
@@ -3739,6 +3807,53 @@ def low_power_health_findings() -> tuple[list[dict[str, str]], set[str]]:
         if confirmed else "Mantén una carga GPU estable y vuelve a evaluar; no reinicies basándote en muestras incompletas.",
         confidence="high" if confirmed else "low" if any(clock is None for clock in clocks) else "medium",
         source_note="Utilización, potencia y reloj de nvidia-smi; requiere al menos tres muestras consecutivas.",
+    )
+    return [finding], {finding_id}
+
+
+GPU_THROTTLE_WINDOW = timedelta(minutes=2)
+GPU_THROTTLE_LABELS = {
+    "sw_power_cap": "límite de potencia del driver",
+    "hw_slowdown": "recorte por hardware",
+    "sw_thermal": "límite térmico del driver",
+    "hw_thermal": "freno térmico por hardware",
+    "hw_power_brake": "freno de potencia por hardware",
+}
+
+
+def gpu_throttle_text(mask: int | None) -> str:
+    return ", ".join(GPU_THROTTLE_LABELS[name] for name in gpu_throttle_reasons(mask)) or "ninguno"
+
+
+def gpu_throttle_health_findings() -> tuple[list[dict[str, str]], set[str]]:
+    """The board's own thermal trip or power brake, seen in at least two recent samples. On GB10
+    this usually comes just before an unexplained power-off."""
+    finding_id = "gpu-hw-throttle"
+    rows = db.rows(
+        "SELECT created_at,gpu_throttle_mask,gpu_power_watts,gpu_clock_mhz FROM metric_samples "
+        "WHERE created_at >= ? AND gpu_throttle_mask IS NOT NULL ORDER BY id DESC LIMIT 60",
+        ((datetime.now(timezone.utc) - GPU_THROTTLE_WINDOW).isoformat(),),
+    )
+    hits = [row for row in rows if int(row["gpu_throttle_mask"]) & GPU_HW_THROTTLE_MASK]
+    if len(hits) < 2:
+        return [], {finding_id}
+    combined = 0
+    for row in hits:
+        combined |= int(row["gpu_throttle_mask"])
+    power = [row["gpu_power_watts"] for row in hits if isinstance(row.get("gpu_power_watts"), (int, float))]
+    clocks = [row["gpu_clock_mhz"] for row in hits if isinstance(row.get("gpu_clock_mhz"), (int, float))]
+    evidence = f"{len(hits)} de {len(rows)} muestras en los últimos 2 min: {gpu_throttle_text(combined)}"
+    if power:
+        evidence += f" · hasta {max(power):.1f} W"
+    if clocks:
+        evidence += f" · reloj mínimo {min(clocks):.0f} MHz"
+    finding = health_finding(
+        finding_id, "warning", "Térmica", "La GPU está frenando el reloj por hardware",
+        "La propia placa está bajando el reloj de la GPU por temperatura o por consumo. Es el último paso antes del corte por protección, que en el DGX Spark apaga el equipo de golpe.",
+        evidence,
+        "Aplica el límite de reloj del GB10 en Configuración (Eficiente si ya usas Equilibrado), mejora la ventilación y reduce el paralelismo del trabajo en curso.",
+        confidence="high",
+        source_note="clocks_event_reasons de nvidia-smi: HW Slowdown (0x8), HW Thermal Slowdown (0x40) o HW Power Brake (0x80).",
     )
     return [finding], {finding_id}
 
@@ -4391,6 +4506,15 @@ def health_checks(
         " · ".join(part for part in power_parts if part) or "—",
         "baja potencia: ≥80 % de uso con ≤25 W sostenido",
     ))
+    throttle_mask = sample.get("gpu_throttle_mask")
+    if isinstance(throttle_mask, int):
+        checks.append(health_check(
+            "gpu-throttle", "gpu", "Recorte de reloj GPU",
+            finding_level("gpu-hw-throttle")
+            or ("warning" if throttle_mask & GPU_HW_THROTTLE_MASK else "ok"),
+            gpu_throttle_text(throttle_mask),
+            "aviso: freno térmico o de potencia por hardware en dos muestras",
+        ))
 
     available = _number(sample.get("memory_available"))
     total = _number(sample.get("memory_total"))
@@ -4803,10 +4927,12 @@ async def metrics_sampler() -> None:
             metric_findings, metric_ids = metric_health_findings(sample)
             model_findings, model_ids = model_run_health_findings()
             power_findings, power_ids = low_power_health_findings()
+            throttle_findings, throttle_ids = gpu_throttle_health_findings()
             sync_health_findings(
-                [*metric_findings, *model_findings, *power_findings],
-                metric_ids | model_ids | power_ids,
+                [*metric_findings, *model_findings, *power_findings, *throttle_findings],
+                metric_ids | model_ids | power_ids | throttle_ids,
             )
+            await cpu_governor_tick(sample)
             model_samples = await collect_model_metrics()
             persist_model_metrics(model_samples)
             cutoff = time.time() - settings.metrics_retention_hours * 3600
@@ -9050,6 +9176,7 @@ async def lifespan(_: FastAPI):
         await sampler
     except asyncio.CancelledError:
         pass
+    await release_cpu_governor_on_stop()
     try:
         await description_task
     except asyncio.CancelledError:
@@ -14643,6 +14770,7 @@ async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str
 
     Returns the outcome and whether it is worth trying again later (only when memory is short).
     """
+    global _comfyui_preload_finished_at
     name = str(choice.get("name") or choice["id"])
     choice_id = str(choice["id"])
     identity = comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes))
@@ -14664,11 +14792,14 @@ async def preload_comfyui_choice(kind: str, choice: dict[str, Any]) -> tuple[str
     alias = comfyui_choice_tool_alias(kind, choice_id)
     model = managed_comfyui_choice_model(kind, choice, alias=alias)
     task, inputs = COMFYUI_PRELOAD_INPUTS[kind]
-    await execute_managed_comfyui(
-        task, "MyDGX warm-up", COMFYUI_PRELOAD_TIMEOUT_SECONDS,
-        model_endpoint(model) or settings.comfyui_url,
-        check_memory=False, seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
-    )
+    try:
+        await execute_managed_comfyui(
+            task, "MyDGX warm-up", COMFYUI_PRELOAD_TIMEOUT_SECONDS,
+            model_endpoint(model) or settings.comfyui_url,
+            check_memory=False, seed=0, persist_output=False, spec=model.get("comfyui"), fresh_execution=True, **inputs,
+        )
+    finally:
+        _comfyui_preload_finished_at = time.monotonic()
     remember_comfyui_preloaded_choice(identity, kind, choice_id)
     return f"{name}: cargado en memoria", False
 
@@ -14688,16 +14819,19 @@ async def preload_comfyui_model(kind: str) -> tuple[str, bool]:
 _comfyui_preload_waiting: set[str] = set()
 _comfyui_preload_last_log: dict[str, str] = {}
 _comfyui_preload_identity = ""
+_comfyui_preload_current: str | None = None
+_comfyui_preload_finished_at: float | None = None
 
 
 async def preload_comfyui_defaults(reason: str) -> bool:
     """Preload preferred image and video models; False while one still waits for memory."""
-    global _comfyui_preload_lock
+    global _comfyui_preload_lock, _comfyui_preload_current
     _comfyui_preload_lock = _comfyui_preload_lock or asyncio.Lock()
     settled = True
     async with _comfyui_preload_lock:
         for kind in COMFYUI_PRELOAD_INPUTS:
             label = COMFYUI_PRELOAD_KIND_NAMES[kind]
+            _comfyui_preload_current = kind
             try:
                 result, retry = await preload_comfyui_model(kind)
                 level, action, message = "info", "comfyui.preload", f"Precarga de {label} ({reason}): {result}"
@@ -14715,6 +14849,7 @@ async def preload_comfyui_defaults(reason: str) -> bool:
                 _comfyui_preload_waiting.add(kind)
             else:
                 _comfyui_preload_waiting.discard(kind)
+        _comfyui_preload_current = None
     return settled
 
 
@@ -22662,14 +22797,57 @@ def comfyui_spec_weight_bytes(spec: dict[str, Any] | None) -> int:
     return total
 
 
+COMFYUI_PRELOAD_WAIT_SECONDS = 300.0
+# PSI avg10 keeps reporting a finished warm-up for a while, and loading weights is what stalls.
+COMFYUI_PRELOAD_SETTLE_SECONDS = 60.0
+COMFYUI_PRELOAD_POLL_SECONDS = 2.0
+
+
+def comfyui_preload_running() -> bool:
+    return bool(_comfyui_preload_lock and _comfyui_preload_lock.locked())
+
+
+def comfyui_preload_label() -> str:
+    kind = _comfyui_preload_current if comfyui_preload_running() else None
+    return f"el modelo de {COMFYUI_PRELOAD_KIND_NAMES[kind]}" if kind in COMFYUI_PRELOAD_KIND_NAMES else "sus modelos"
+
+
+async def wait_for_comfyui_preload(noun: str) -> bool:
+    """Hold a job while the warm-up after a restart loads weights; True when it had to wait."""
+    if not comfyui_preload_running():
+        return False
+    message = f"ComfyUI está precargando {comfyui_preload_label()}; {noun} empieza en cuanto termine."
+    publish_comfyui_status(message)
+    db.log("info", "comfyui", "comfyui.admission_waiting_preload", message)
+    deadline = time.monotonic() + COMFYUI_PRELOAD_WAIT_SECONDS
+    while comfyui_preload_running() and time.monotonic() < deadline:
+        await asyncio.sleep(COMFYUI_PRELOAD_POLL_SECONDS)
+    return True
+
+
+async def comfyui_pressure_after_preload(pressure: float | None, waited: bool) -> float | None:
+    """Give memory pressure a minute to fall when the stall comes from a warm-up that just ended."""
+    finished = _comfyui_preload_finished_at
+    recent = finished is not None and time.monotonic() - finished < COMFYUI_PRELOAD_SETTLE_SECONDS
+    if not (waited or recent) or comfyui_preload_running():
+        return pressure
+    deadline = time.monotonic() + COMFYUI_PRELOAD_SETTLE_SECONDS
+    while pressure is not None and pressure >= MEMORY_PRESSURE_THRESHOLD and time.monotonic() < deadline:
+        await asyncio.sleep(COMFYUI_PRELOAD_POLL_SECONDS)
+        pressure = await asyncio.to_thread(memory_pressure_full_avg10)
+    return pressure
+
+
 async def comfyui_memory_admission(task: str, spec: dict[str, Any] | None) -> None:
     """Refuse a job whose weights do not fit, instead of letting the driver run out of memory mid-load.
 
     What ComfyUI already holds counts as usable: it drops its other models to load new ones.
+    A warm-up in progress is waited for, since its stall ends on its own.
     """
     noun = COMFYUI_TASK_NOUNS.get(task)
     if not settings.comfyui_memory_admission or noun is None:
         return
+    waited = await wait_for_comfyui_preload(noun)
     weights = await asyncio.to_thread(comfyui_spec_weight_bytes, spec)
     available = (await asyncio.to_thread(meminfo_bytes)).get("MemAvailable", 0)
     if not weights or not available:
@@ -22684,6 +22862,8 @@ async def comfyui_memory_admission(task: str, spec: dict[str, Any] | None) -> No
     usable = available + comfyui_resident
     required = int(weights * COMFYUI_ADMISSION_MARGIN) + COMFYUI_ADMISSION_RESERVE_BYTES
     pressure = await asyncio.to_thread(memory_pressure_full_avg10)
+    if usable >= required:
+        pressure = await comfyui_pressure_after_preload(pressure, waited)
     saturated = pressure is not None and pressure >= MEMORY_PRESSURE_THRESHOLD
     if usable >= required and not saturated:
         return
@@ -22692,10 +22872,16 @@ async def comfyui_memory_admission(task: str, spec: dict[str, Any] | None) -> No
         reason = f"el DGX ya pasa el {pressure:.0f} % del tiempo esperando memoria"
     else:
         reason = f"necesita ~{required / GIB:.0f} GiB y hay {usable / GIB:.0f} GiB disponibles"
-    message = (
-        f"No se ha lanzado {noun}: {reason}. Mayor consumo: {consumers}. "
-        "Para un modelo en Perfiles y vuelve a intentarlo."
-    )
+    if comfyui_preload_running():
+        message = (
+            f"No se ha lanzado {noun}: ComfyUI sigue precargando {comfyui_preload_label()} y {reason}. "
+            "Es temporal: vuelve a intentarlo en unos minutos."
+        )
+    else:
+        message = (
+            f"No se ha lanzado {noun}: {reason}. Mayor consumo: {consumers}. "
+            "Para un modelo en Perfiles y vuelve a intentarlo."
+        )
     db.log(
         "warning", "comfyui", "comfyui.memory_rejected", message,
         detail={
@@ -25212,11 +25398,25 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
         """
         SELECT AVG(gpu_power_watts) AS avg_power,MAX(gpu_power_watts) AS max_power,
             MAX(gpu_memory_used) AS max_gpu_memory,MAX(memory_used) AS max_memory,
-            MAX(gpu_temperature) AS max_temperature,AVG(gpu_utilization) AS avg_gpu_utilization
+            MAX(gpu_temperature) AS max_temperature,AVG(gpu_utilization) AS avg_gpu_utilization,
+            AVG(gpu_clock_mhz) AS avg_clock,MIN(gpu_clock_mhz) AS min_clock,
+            MAX(soc_temperature) AS max_soc_temperature,
+            COUNT(gpu_throttle_mask) AS throttle_observed,
+            SUM(CASE WHEN gpu_throttle_mask > 0 THEN 1 ELSE 0 END) AS throttled_samples,
+            SUM(CASE WHEN gpu_throttle_mask & ? > 0 THEN 1 ELSE 0 END) AS hw_throttled_samples
         FROM benchmark_telemetry WHERE run_id=?
         """,
-        (run_id,),
+        (GPU_HW_THROTTLE_MASK, run_id),
     )[0]
+    throttle_reasons = sorted({
+        name
+        for row in db.rows(
+            "SELECT DISTINCT gpu_throttle_mask FROM benchmark_telemetry WHERE run_id=? AND gpu_throttle_mask > 0",
+            (run_id,),
+        )
+        for name in gpu_throttle_reasons(int(row["gpu_throttle_mask"]))
+    })
+    throttle_observed = int(telemetry.get("throttle_observed") or 0)
     output_tokens = sum(int(sample["output_tokens"] or 0) for sample in valid)
     measured_seconds = sum(float(sample["total_ms"]) for sample in valid) / 1000
     average_power = telemetry.get("avg_power")
@@ -25263,9 +25463,19 @@ def benchmark_summary(run_id: str) -> dict[str, Any]:
             "max_memory_bytes": telemetry.get("max_memory"),
             "max_gpu_temperature_c": telemetry.get("max_temperature"),
             "average_gpu_utilization": telemetry.get("avg_gpu_utilization"),
+            "average_gpu_clock_mhz": round(telemetry["avg_clock"], 1) if telemetry.get("avg_clock") is not None else None,
+            "min_gpu_clock_mhz": telemetry.get("min_clock"),
+            "max_soc_temperature_c": telemetry.get("max_soc_temperature"),
             "joules_per_output_token": round(joules_per_token, 4) if joules_per_token else None,
             "energy_method": "potencia GPU media del run × tiempo medido",
         },
+        # Lets two runs be compared fairly: a throttled run measured the cooling, not only the model.
+        "throttling": {
+            "observed_samples": throttle_observed,
+            "throttled_percent": round(100 * int(telemetry.get("throttled_samples") or 0) / throttle_observed, 1),
+            "hardware_percent": round(100 * int(telemetry.get("hw_throttled_samples") or 0) / throttle_observed, 1),
+            "reasons": throttle_reasons,
+        } if throttle_observed else None,
         "speculative": {
             "drafted_tokens": drafted,
             "accepted_tokens": accepted,
@@ -27360,8 +27570,9 @@ async def collect_benchmark_telemetry(run_id: str, stop: asyncio.Event) -> None:
                 """
                 INSERT INTO benchmark_telemetry(
                     run_id,created_at,cpu_percent,memory_used,gpu_utilization,
-                    gpu_memory_used,gpu_temperature,gpu_power_watts
-                ) VALUES(?,?,?,?,?,?,?,?)
+                    gpu_memory_used,gpu_temperature,gpu_power_watts,
+                    gpu_clock_mhz,soc_temperature,gpu_throttle_mask
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     run_id,
@@ -27372,6 +27583,9 @@ async def collect_benchmark_telemetry(run_id: str, stop: asyncio.Event) -> None:
                     sample["gpu_memory_used"],
                     sample["gpu_temperature"],
                     sample["gpu_power_watts"],
+                    sample.get("gpu_clock_mhz"),
+                    sample.get("soc_temperature"),
+                    sample.get("gpu_throttle_mask"),
                 ),
             )
         except Exception:
@@ -32644,14 +32858,19 @@ async def import_benchmark_run(payload: BenchmarkImportRequest) -> dict[str, Any
                     """
                     INSERT INTO benchmark_telemetry(
                         run_id,created_at,cpu_percent,memory_used,gpu_utilization,
-                        gpu_memory_used,gpu_temperature,gpu_power_watts
-                    ) VALUES(?,?,?,?,?,?,?,?)
+                        gpu_memory_used,gpu_temperature,gpu_power_watts,
+                        gpu_clock_mhz,soc_temperature,gpu_throttle_mask
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         run_id, str(point.get("created_at") or now),
                         point.get("cpu_percent"), point.get("memory_used"),
                         point.get("gpu_utilization"), point.get("gpu_memory_used"),
                         point.get("gpu_temperature"), point.get("gpu_power_watts"),
+                        _number(point.get("gpu_clock_mhz")), _number(point.get("soc_temperature")),
+                        point["gpu_throttle_mask"] & GPU_THROTTLE_MASK
+                        if isinstance(point.get("gpu_throttle_mask"), int) and not isinstance(point.get("gpu_throttle_mask"), bool)
+                        else None,
                     ),
                 )
             connection.commit()
@@ -36288,17 +36507,18 @@ async def system_health_center(refresh: bool = False) -> dict[str, Any]:
     metric_findings, metric_ids = metric_health_findings(sample)
     model_findings, model_ids = model_run_health_findings()
     power_findings, power_ids = low_power_health_findings()
+    throttle_findings, throttle_ids = gpu_throttle_health_findings()
     display_findings, display_ids, display_status = display_reserve_health_findings()
     kernel_findings, kernel_ids, kernel_status = kernel_result
     runtime_findings, runtime_ids, runtime_status = runtime_result
     managed_findings, managed_ids = service_health_findings(service_values, systemd_available)
     current_findings = [
-        *metric_findings, *model_findings, *power_findings, *display_findings,
+        *metric_findings, *model_findings, *power_findings, *throttle_findings, *display_findings,
         *kernel_findings, *runtime_findings, *managed_findings,
     ]
     sync_health_findings(
         current_findings,
-        metric_ids | model_ids | power_ids | display_ids | kernel_ids | runtime_ids | managed_ids,
+        metric_ids | model_ids | power_ids | throttle_ids | display_ids | kernel_ids | runtime_ids | managed_ids,
     )
     identity = device_identity()
     gpu_observed = any(sample.get(key) is not None for key in (
@@ -37451,6 +37671,202 @@ async def set_clock_cap(payload: ClockCapPayload) -> dict[str, Any]:
                 level="warning",
             )
         return await asyncio.to_thread(clock_cap_status)
+
+
+CPU_GOVERNOR_SCRIPT = Path("/usr/local/libexec/mydgx-cpu-governor")
+CPU_GOVERNOR_STATE_FILE = Path(settings.database_path).expanduser().resolve().parent / "cpu-governor.json"
+CPU_GOVERNOR_MODES = ("performance", "schedutil")
+# GB10 idles at roughly 10-15 W with models loaded; above these the GPU is serving a request.
+CPU_GOVERNOR_ACTIVE_UTILIZATION = 5.0
+CPU_GOVERNOR_ACTIVE_WATTS = 22.0
+CPU_GOVERNOR_IDLE_SECONDS = 30.0
+CPU_GOVERNOR_RETRY_SECONDS = 300.0
+_cpu_governor: dict[str, Any] = {"applied": None, "idle_since": None, "failed_at": None, "last_error": ""}
+_cpu_governor_lock = asyncio.Lock()
+
+
+def cpu_governor_state() -> dict[str, Any]:
+    try:
+        state = json.loads(CPU_GOVERNOR_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"enabled": False, "original": None}
+    original = state.get("original")
+    return {
+        "enabled": state.get("enabled") is True,
+        "original": original if original in CPU_GOVERNOR_MODES else None,
+    }
+
+
+def save_cpu_governor_state(enabled: bool, original: str | None) -> None:
+    if not enabled:
+        CPU_GOVERNOR_STATE_FILE.unlink(missing_ok=True)
+        return
+    CPU_GOVERNOR_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = CPU_GOVERNOR_STATE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"enabled": True, "original": original, "since": utc_now()}), encoding="utf-8")
+    temporary.replace(CPU_GOVERNOR_STATE_FILE)
+
+
+def cpu_governor_installed() -> bool:
+    return CPU_GOVERNOR_SCRIPT.is_file() and not CPU_GOVERNOR_SCRIPT.is_symlink()
+
+
+def cpu_governor_observation(root: Path | None = None) -> dict[str, Any]:
+    """Governors currently set and those every policy accepts. Empty when cpufreq is unreadable."""
+    base = root or CPUFREQ_ROOT
+    current: set[str] = set()
+    accepted: set[str] | None = None
+    try:
+        policies = sorted(base.iterdir()) if base.is_dir() else []
+    except OSError:
+        policies = []
+    for policy in policies:
+        if not re.fullmatch(r"policy\d+", policy.name):
+            continue
+        try:
+            governor = (policy / "scaling_governor").read_text(encoding="utf-8").strip()
+            available = set((policy / "scaling_available_governors").read_text(encoding="utf-8").split())
+        except OSError:
+            continue
+        current.add(governor)
+        accepted = available if accepted is None else accepted & available
+    return {"current": sorted(current), "available": sorted(accepted or set())}
+
+
+def cpu_governor_target(
+    sample: dict[str, Any], applied: str | None, idle_since: float | None, now: float,
+) -> tuple[str, float | None]:
+    """performance as soon as the GPU works; schedutil after a quiet spell or when the SoC runs hot."""
+    soc = _number(sample.get("soc_temperature"))
+    if soc is not None and soc >= SOC_TEMPERATURE_WARNING_C:
+        return "schedutil", idle_since if idle_since is not None else now
+    utilization = _number(sample.get("gpu_utilization"))
+    power = _number(sample.get("gpu_power_watts"))
+    if (utilization is not None and utilization > CPU_GOVERNOR_ACTIVE_UTILIZATION) or (
+        power is not None and power > CPU_GOVERNOR_ACTIVE_WATTS
+    ):
+        return "performance", None
+    idle_since = idle_since if idle_since is not None else now
+    if applied == "performance" and now - idle_since < CPU_GOVERNOR_IDLE_SECONDS:
+        return "performance", idle_since
+    return "schedutil", idle_since
+
+
+async def apply_cpu_governor(mode: str) -> bool:
+    if mode not in CPU_GOVERNOR_MODES:
+        raise ValueError(mode)
+    result = await asyncio.to_thread(run_command, ["sudo", "-n", str(CPU_GOVERNOR_SCRIPT), mode], 20)
+    if result.returncode == 0:
+        _cpu_governor.update(applied=mode, failed_at=None, last_error="")
+        return True
+    reason = redact_log_text((result.stderr or result.stdout or "").strip(), 300)
+    _cpu_governor.update(failed_at=time.monotonic(), last_error=reason)
+    db.audit("cpu_governor.apply", mode, False, reason)
+    return False
+
+
+async def cpu_governor_tick(sample: dict[str, Any]) -> None:
+    if not cpu_governor_state()["enabled"] or not cpu_governor_installed():
+        return
+    now = time.monotonic()
+    failed_at = _cpu_governor["failed_at"]
+    if failed_at is not None and now - failed_at < CPU_GOVERNOR_RETRY_SECONDS:
+        return
+    async with _cpu_governor_lock:
+        if not cpu_governor_state()["enabled"]:
+            return
+        target, idle_since = cpu_governor_target(sample, _cpu_governor["applied"], _cpu_governor["idle_since"], now)
+        _cpu_governor["idle_since"] = idle_since
+        if target != _cpu_governor["applied"]:
+            await apply_cpu_governor(target)
+
+
+async def release_cpu_governor_on_stop() -> None:
+    """Never leave the CPU pinned at performance while MyDGX is down."""
+    if _cpu_governor["applied"] != "performance" or not cpu_governor_installed():
+        return
+    with suppress(Exception):
+        await apply_cpu_governor("schedutil")
+
+
+def cpu_governor_status() -> dict[str, Any]:
+    available = bool(device_identity().get("is_dgx_spark"))
+    installed = cpu_governor_installed()
+    state = cpu_governor_state()
+    observed = cpu_governor_observation()
+    supported = "performance" in observed["available"] and bool({"schedutil", "ondemand"} & set(observed["available"]))
+    enabled = state["enabled"] and available
+    if not available:
+        detail = "Este ajuste solo se aplica en un NVIDIA GB10"
+    elif not installed:
+        detail = "Falta el programa del gobernador de CPU. Vuelve a instalar los servicios de MyDGX (deploy con --repair); hasta entonces no se cambia nada"
+    elif not supported:
+        detail = "El kernel no ofrece los gobernadores performance y schedutil en todas las CPU"
+    elif enabled and _cpu_governor["last_error"]:
+        detail = f"No se pudo cambiar el gobernador: {_cpu_governor['last_error']}"
+    elif enabled:
+        detail = "Activo: CPU a tope mientras la GPU trabaja y ahorro tras 30 s en reposo"
+    else:
+        detail = "Apagado: el kernel decide el gobernador de la CPU"
+    return {
+        "available": available,
+        "installed": installed,
+        "supported": supported,
+        "ready": available and installed and supported,
+        "enabled": enabled,
+        "mode": _cpu_governor["applied"] if enabled else None,
+        "current": observed["current"],
+        "original": state["original"],
+        "idle_seconds": int(CPU_GOVERNOR_IDLE_SECONDS),
+        "active_utilization": CPU_GOVERNOR_ACTIVE_UTILIZATION,
+        "active_watts": CPU_GOVERNOR_ACTIVE_WATTS,
+        "error": _cpu_governor["last_error"] if enabled else "",
+        "detail": detail,
+    }
+
+
+class CpuGovernorPayload(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/system/cpu-governor", dependencies=secure)
+async def get_cpu_governor() -> dict[str, Any]:
+    return await asyncio.to_thread(cpu_governor_status)
+
+
+@app.put("/api/system/cpu-governor", dependencies=secure)
+async def set_cpu_governor(payload: CpuGovernorPayload) -> dict[str, Any]:
+    """Follow the GPU with the CPU governor, or hand it back to the kernel as it was before."""
+    status = await asyncio.to_thread(cpu_governor_status)
+    if not status["available"]:
+        raise HTTPException(status_code=400, detail="Este ajuste solo se aplica en un NVIDIA GB10")
+    if not status["installed"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Falta el programa del gobernador de CPU. Vuelve a instalar los servicios de MyDGX (deploy con --repair); hasta entonces no se cambia nada",
+        )
+    if payload.enabled and not status["supported"]:
+        raise HTTPException(status_code=409, detail="El kernel no ofrece los gobernadores performance y schedutil en todas las CPU")
+    async with _cpu_governor_lock:
+        state = cpu_governor_state()
+        if payload.enabled == state["enabled"]:
+            return await asyncio.to_thread(cpu_governor_status)
+        if payload.enabled:
+            current = status["current"]
+            original = current[0] if len(current) == 1 and current[0] in CPU_GOVERNOR_MODES else None
+            if not await apply_cpu_governor("schedutil"):
+                raise HTTPException(status_code=502, detail=f"No se pudo cambiar el gobernador de la CPU: {_cpu_governor['last_error']}")
+            save_cpu_governor_state(True, original)
+            _cpu_governor["idle_since"] = time.monotonic()
+        else:
+            save_cpu_governor_state(False, None)
+            restore = state["original"] or "schedutil"
+            restored = await apply_cpu_governor(restore)
+            _cpu_governor.update(applied=None, idle_since=None)
+            if not restored:
+                raise HTTPException(status_code=502, detail=f"El ajuste queda apagado, pero no se pudo devolver el gobernador {restore}: {_cpu_governor['last_error']}")
+        db.audit("cpu_governor.enabled" if payload.enabled else "cpu_governor.disabled", "cpu", True, "")
+    return await asyncio.to_thread(cpu_governor_status)
 
 
 @app.post("/api/services/action", dependencies=secure)

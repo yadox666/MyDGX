@@ -48,6 +48,7 @@ COMFYUI_ROOT="$SERVICE_HOME/.local/share/mydgx/comfyui"
 NVME_SMART_READER="$ROOT/scripts/nvme-smart-reader.sh"
 DUCKDNS_UPDATER="$ROOT/scripts/duckdns-update.sh"
 CLOCK_CAP="$ROOT/scripts/gb10-clock-cap.sh"
+CPU_GOVERNOR="$ROOT/scripts/cpu-governor.sh"
 SOCKET_OWNERS="$ROOT/scripts/socket-owners.sh"
 COMPONENT_INSTALLER="$ROOT/scripts/component-installer.sh"
 SERVERIZE_OS="$ROOT/scripts/serverize-os.sh"
@@ -64,6 +65,8 @@ for root_file in "$COMPONENT_INSTALLER" "$SERVERIZE_OS" "$SERVERIZE_DESKTOP" "${
 done
 [[ -f "$CLOCK_CAP" && ! -L "$CLOCK_CAP" ]] ||
   fail "No se encontró el límite de reloj del GB10." "The GB10 clock cap program was not found."
+[[ -f "$CPU_GOVERNOR" && ! -L "$CPU_GOVERNOR" ]] ||
+  fail "No se encontró el gobernador de CPU." "The CPU governor program was not found."
 [[ -f "$SOCKET_OWNERS" && ! -L "$SOCKET_OWNERS" ]] ||
   fail "No se encontró el lector de puertos seguro." "The safe port reader was not found."
 [[ -f "$NVME_SMART_READER" && ! -L "$NVME_SMART_READER" ]] ||
@@ -98,6 +101,7 @@ systemd_fingerprint="$(
       "$NVME_SMART_READER" \
       "$DUCKDNS_UPDATER" \
       "$CLOCK_CAP" \
+      "$CPU_GOVERNOR" \
       "$SOCKET_OWNERS" \
       "$COMPONENT_INSTALLER" \
       "$SERVERIZE_OS" \
@@ -159,6 +163,7 @@ install -o root -g root -m 0755 "$ROOT/scripts/system-repair.sh" /usr/local/libe
 install -o root -g root -m 0755 "$NVME_SMART_READER" /usr/local/libexec/mydgx-nvme-smart
 install -o root -g root -m 0755 "$DUCKDNS_UPDATER" /usr/local/libexec/mydgx-duckdns-update
 install -o root -g root -m 0755 "$CLOCK_CAP" /usr/local/libexec/mydgx-gb10-clock-cap
+install -o root -g root -m 0755 "$CPU_GOVERNOR" /usr/local/libexec/mydgx-cpu-governor
 install -o root -g root -m 0755 "$SOCKET_OWNERS" /usr/local/libexec/mydgx-socket-owners
 install -o root -g root -m 0755 "$COMPONENT_INSTALLER" /usr/local/libexec/mydgx-components
 install -o root -g root -m 0755 "$SERVERIZE_OS" /usr/local/libexec/mydgx-serverize-os
@@ -194,11 +199,12 @@ Cmnd_Alias MYDGX_REPAIR = /usr/local/libexec/mydgx-system-repair --repair, /usr/
 Cmnd_Alias MYDGX_SERVICES = $systemctl_bin start mydgx, $systemctl_bin stop mydgx, $systemctl_bin restart mydgx, $systemctl_bin start mydgx-gateway, $systemctl_bin stop mydgx-gateway, $systemctl_bin restart mydgx-gateway, $systemctl_bin start mydgx-repair, $systemctl_bin stop mydgx-repair, $systemctl_bin restart mydgx-repair, $systemctl_bin start mydgx-searxng, $systemctl_bin stop mydgx-searxng, $systemctl_bin restart mydgx-searxng, $systemctl_bin enable --now mydgx-searxng, $systemctl_bin disable --now mydgx-searxng, $systemctl_bin start mydgx-comfyui, $systemctl_bin stop mydgx-comfyui, $systemctl_bin restart mydgx-comfyui, $systemctl_bin enable --now mydgx-comfyui, $systemctl_bin disable --now mydgx-comfyui, $systemctl_bin start mydgx-whisper, $systemctl_bin stop mydgx-whisper, $systemctl_bin restart mydgx-whisper, $systemctl_bin enable --now mydgx-whisper, $systemctl_bin disable --now mydgx-whisper, $systemctl_bin start mydgx-tts, $systemctl_bin stop mydgx-tts, $systemctl_bin start open-webui, $systemctl_bin stop open-webui, $systemctl_bin restart open-webui, $systemctl_bin start ollama, $systemctl_bin stop ollama, $systemctl_bin restart ollama, $systemctl_bin start docker, $systemctl_bin stop docker, $systemctl_bin restart docker
 Cmnd_Alias MYDGX_POWER = /usr/sbin/shutdown -h now, /usr/sbin/shutdown -r now
 Cmnd_Alias MYDGX_CLOCK_CAP = /usr/local/libexec/mydgx-gb10-clock-cap apply, /usr/local/libexec/mydgx-gb10-clock-cap apply-efficient, /usr/local/libexec/mydgx-gb10-clock-cap clear
+Cmnd_Alias MYDGX_CPU_GOVERNOR = /usr/local/libexec/mydgx-cpu-governor performance, /usr/local/libexec/mydgx-cpu-governor schedutil
 Cmnd_Alias MYDGX_SOCKETS = /usr/local/libexec/mydgx-socket-owners ""
 Cmnd_Alias MYDGX_COMPONENTS = /usr/local/libexec/mydgx-components whisper, /usr/local/libexec/mydgx-components tts, /usr/local/libexec/mydgx-components units
 Cmnd_Alias MYDGX_SERVERIZE = /usr/local/libexec/mydgx-serverize-desktop disable, /usr/local/libexec/mydgx-serverize-desktop enable
 $firmware_alias
-$SERVICE_USER ALL=(root) NOPASSWD: MYDGX_APT, MYDGX_REPAIR, MYDGX_SERVICES, MYDGX_POWER, MYDGX_CLOCK_CAP, MYDGX_SOCKETS, MYDGX_COMPONENTS, MYDGX_SERVERIZE$firmware_grant
+$SERVICE_USER ALL=(root) NOPASSWD: MYDGX_APT, MYDGX_REPAIR, MYDGX_SERVICES, MYDGX_POWER, MYDGX_CLOCK_CAP, MYDGX_CPU_GOVERNOR, MYDGX_SOCKETS, MYDGX_COMPONENTS, MYDGX_SERVERIZE$firmware_grant
 EOF
 chmod 0440 /etc/sudoers.d/mydgx
 visudo -cf /etc/sudoers.d/mydgx >/dev/null || {

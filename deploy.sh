@@ -2198,6 +2198,7 @@ if [[ -d /run/systemd/system ]] &&
           "$app_root/scripts/nvme-smart-reader.sh" \
           "$app_root/scripts/duckdns-update.sh" \
           "$app_root/scripts/gb10-clock-cap.sh" \
+          "$app_root/scripts/cpu-governor.sh" \
           "$app_root/scripts/socket-owners.sh" \
           "$app_root/scripts/component-installer.sh" \
           "$app_root/scripts/serverize-os.sh" \

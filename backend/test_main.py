@@ -335,6 +335,8 @@ class DatabaseTests(unittest.TestCase):
                 patch("backend.main.memory_pressure_full_avg10", return_value=pressure),
                 patch("backend.main.safe_memory_breakdown", new=AsyncMock(return_value=breakdown)),
                 patch.object(main_module.settings, "comfyui_memory_admission", enabled),
+                patch.object(main_module, "_comfyui_preload_lock", None),
+                patch.object(main_module, "_comfyui_preload_finished_at", None),
                 patch("backend.main.notify_safely") as notified,
                 patch("backend.main.db.log") as logged,
             ):
@@ -359,6 +361,88 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as saturated:
             admit(80 * gib, pressure=61.0, task="image-generation")
         self.assertIn("No se ha lanzado la imagen: el DGX ya pasa el 61 %", saturated.exception.detail)
+
+    def test_comfyui_admission_waits_for_a_warm_up_and_its_stall(self) -> None:
+        gib = 1024**3
+        lock = asyncio.Lock()
+        clock = [1000.0]
+        readings: list[float] = []
+        notes: list[str] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            clock[0] += seconds
+            # The video warm-up finishes after ~10 s of waiting.
+            if lock.locked() and clock[0] >= 1010:
+                lock.release()
+                main_module._comfyui_preload_finished_at = clock[0]
+
+        def pressure() -> float:
+            value = 70.0 if clock[0] < 1030 else 4.0
+            readings.append(value)
+            return value
+
+        async def run() -> None:
+            await lock.acquire()
+            await main_module.comfyui_memory_admission("image-generation", {"files": [{}]})
+
+        token = main_module.comfyui_status_sink.set(notes.append)
+        try:
+            with (
+                patch.object(main_module, "_comfyui_preload_lock", lock),
+                patch.object(main_module, "_comfyui_preload_current", "video"),
+                patch.object(main_module, "_comfyui_preload_finished_at", None),
+                patch.object(main_module.settings, "comfyui_memory_admission", True),
+                patch("backend.main.asyncio.sleep", new=fake_sleep),
+                patch("backend.main.time.monotonic", side_effect=lambda: clock[0]),
+                patch("backend.main.comfyui_spec_weight_bytes", return_value=10 * gib),
+                patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 60 * gib}),
+                patch("backend.main.memory_runtime_processes", return_value=[]),
+                patch("backend.main.memory_pressure_full_avg10", side_effect=pressure),
+                patch("backend.main.notify_safely") as notified,
+                patch("backend.main.db.log"),
+            ):
+                asyncio.run(run())
+        finally:
+            main_module.comfyui_status_sink.reset(token)
+        notified.assert_not_called()
+        self.assertEqual(notes, ["ComfyUI está precargando el modelo de vídeo; la imagen empieza en cuanto termine."])
+        self.assertEqual(readings[-1], 4.0)
+        self.assertGreaterEqual(clock[0], 1030)
+
+    def test_comfyui_admission_explains_a_warm_up_that_outlasts_the_wait(self) -> None:
+        gib = 1024**3
+        lock = asyncio.Lock()
+        clock = [0.0]
+
+        async def fake_sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        async def run() -> None:
+            await lock.acquire()
+            await main_module.comfyui_memory_admission("image-generation", {"files": [{}]})
+
+        with (
+            patch.object(main_module, "_comfyui_preload_lock", lock),
+            patch.object(main_module, "_comfyui_preload_current", "video"),
+            patch.object(main_module.settings, "comfyui_memory_admission", True),
+            patch("backend.main.asyncio.sleep", new=fake_sleep),
+            patch("backend.main.time.monotonic", side_effect=lambda: clock[0]),
+            patch("backend.main.comfyui_spec_weight_bytes", return_value=10 * gib),
+            patch("backend.main.meminfo_bytes", return_value={"MemAvailable": 60 * gib}),
+            patch("backend.main.memory_runtime_processes", return_value=[]),
+            patch("backend.main.memory_pressure_full_avg10", return_value=58.0),
+            patch("backend.main.safe_memory_breakdown", new=AsyncMock(return_value={"runtimes": []})),
+            patch("backend.main.notify_safely"),
+            patch("backend.main.db.log"),
+            self.assertRaises(HTTPException) as refused,
+        ):
+            asyncio.run(run())
+        self.assertGreaterEqual(clock[0], main_module.COMFYUI_PRELOAD_WAIT_SECONDS)
+        self.assertEqual(
+            refused.exception.detail,
+            "No se ha lanzado la imagen: ComfyUI sigue precargando el modelo de vídeo y el DGX ya pasa el 58 % "
+            "del tiempo esperando memoria. Es temporal: vuelve a intentarlo en unos minutos.",
+        )
 
     def test_comfyui_stall_watch_warns_then_cancels_and_resets_on_recovery(self) -> None:
         now = [0.0]
@@ -555,9 +639,16 @@ class DatabaseTests(unittest.TestCase):
                 (root / name / "type").write_text(f"{kind}\n")
                 (root / name / "temp").write_text(f"{value}\n")
             with patch.object(main_module, "THERMAL_SYSFS_ROOT", root):
-                self.assertEqual(main_module.soc_thermal_metrics(), {"soc_temperature": 95.2, "soc_thermal_zone": "acpitz"})
+                self.assertEqual(main_module.soc_thermal_metrics(), {
+                    "soc_temperature": 95.2, "soc_thermal_zone": "acpitz",
+                    "thermal_zones": [{"zone": "acpitz", "celsius": 95.2}, {"zone": "gpu-thermal", "celsius": 61.0}],
+                })
+                # GB10 firmware names each acpitz zone through its ACPI path.
+                (root / "thermal_zone0" / "device").mkdir()
+                (root / "thermal_zone0" / "device" / "path").write_text("\\_TZ_.TSOC\n")
+                self.assertEqual(main_module.soc_thermal_metrics()["soc_thermal_zone"], "TSOC")
             with patch.object(main_module, "THERMAL_SYSFS_ROOT", root / "missing"):
-                self.assertEqual(main_module.soc_thermal_metrics(), {"soc_temperature": None, "soc_thermal_zone": None})
+                self.assertEqual(main_module.soc_thermal_metrics(), {"soc_temperature": None, "soc_thermal_zone": None, "thermal_zones": []})
 
     def test_soc_hot_spot_warns_before_the_documented_shutdown_range(self) -> None:
         critical, evaluated = main_module.metric_health_findings({"soc_temperature": 94.0, "soc_thermal_zone": "acpitz"})
@@ -2312,6 +2403,31 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(metrics["gpu_clock_mhz"], 1500.0)
         self.assertIsNone(metrics["gpu_memory_used"])
         self.assertIsNone(metrics["gpu_memory_total"])
+        self.assertIsNone(metrics["gpu_throttle_mask"])
+        self.assertEqual(metrics["gpu_throttle_reasons"], [])
+
+    def test_nvidia_metrics_reads_clock_event_reasons_and_falls_back_on_old_drivers(self) -> None:
+        with_reasons = SimpleNamespace(returncode=0, stdout="95, 1000, 2000, 70, 88.0, 100, 1950, 0x0000000000000045\n", stderr="")
+        rejected = SimpleNamespace(returncode=2, stdout='Field "clocks_event_reasons.active" is not a valid field to query.\n', stderr="")
+        plain = SimpleNamespace(returncode=0, stdout="95, 1000, 2000, 70, 88.0, 100, 1950\n", stderr="")
+        which = patch("backend.main.shutil.which", return_value="/usr/bin/nvidia-smi")
+        with which, patch.object(main_module, "_gpu_event_reasons_supported", True):
+            with patch("backend.main.run_command", return_value=with_reasons):
+                metrics = nvidia_metrics()
+            # GpuIdle (0x1) is normal and dropped; SwPowerCap (0x4) and HwThermalSlowdown (0x40) stay.
+            self.assertEqual(metrics["gpu_throttle_mask"], 0x44)
+            self.assertEqual(metrics["gpu_throttle_reasons"], ["sw_power_cap", "hw_thermal"])
+            self.assertEqual(metrics["gpu_clock_mhz"], 1950.0)
+            with patch("backend.main.run_command", side_effect=[rejected, plain]) as command:
+                metrics = nvidia_metrics()
+            self.assertEqual(command.call_count, 2)
+            self.assertNotIn("clocks_event_reasons", command.call_args_list[1].args[0][1])
+            self.assertEqual(metrics["gpu_power_watts"], 88.0)
+            self.assertIsNone(metrics["gpu_throttle_mask"])
+            self.assertFalse(main_module._gpu_event_reasons_supported)
+            with patch("backend.main.run_command", return_value=plain) as command:
+                nvidia_metrics()
+            self.assertEqual(command.call_count, 1)
 
     def test_collect_metrics_has_expected_ranges(self) -> None:
         sample = collect_metrics()
@@ -2781,6 +2897,111 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(findings, [])
         finally:
             db.path = original_path
+
+    def test_hardware_throttle_needs_two_recent_samples(self) -> None:
+        original_path = db.path
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "throttle-health.db"
+                db.initialize()
+                base = datetime.now(timezone.utc)
+
+                def sample(offset: int, mask: int) -> None:
+                    db.execute(
+                        """
+                        INSERT INTO metric_samples(
+                            created_at,cpu_percent,memory_percent,memory_used,memory_total,
+                            gpu_power_watts,gpu_clock_mhz,gpu_throttle_mask,
+                            disk_percent,disk_used,disk_total,network_sent,network_received
+                        ) VALUES(?,10,20,1,10,?,?,?,10,1,10,0,0)
+                        """,
+                        ((base - timedelta(seconds=offset)).isoformat(), 85.0 + offset, 2400 - offset * 10, mask),
+                    )
+
+                self.assertEqual(main_module.gpu_throttle_health_findings(), ([], {"gpu-hw-throttle"}))
+                sample(20, 0x4)
+                sample(15, 0x80)
+                findings, evaluated = main_module.gpu_throttle_health_findings()
+                self.assertEqual((findings, evaluated), ([], {"gpu-hw-throttle"}))
+                sample(10, 0x40)
+                sample(600, 0x40)
+                findings, _ = main_module.gpu_throttle_health_findings()
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0]["severity"], "warning")
+                self.assertIn("2 de 3 muestras", findings[0]["evidence"])
+                self.assertIn("freno térmico por hardware", findings[0]["evidence"])
+                self.assertIn("freno de potencia por hardware", findings[0]["evidence"])
+                self.assertIn("reloj mínimo 2250 MHz", findings[0]["evidence"])
+        finally:
+            db.path = original_path
+
+    def test_cpu_governor_follows_the_gpu_with_an_idle_grace(self) -> None:
+        target = main_module.cpu_governor_target
+        busy = {"gpu_utilization": 60.0, "gpu_power_watts": 70.0, "soc_temperature": 70.0}
+        quiet = {"gpu_utilization": 0.0, "gpu_power_watts": 12.0, "soc_temperature": 60.0}
+        self.assertEqual(target(busy, None, None, 100.0), ("performance", None))
+        self.assertEqual(target({"gpu_utilization": None, "gpu_power_watts": 30.0}, "schedutil", 5.0, 100.0), ("performance", None))
+        self.assertEqual(target(quiet, "performance", None, 100.0), ("performance", 100.0))
+        self.assertEqual(target(quiet, "performance", 100.0, 129.0), ("performance", 100.0))
+        self.assertEqual(target(quiet, "performance", 100.0, 130.0), ("schedutil", 100.0))
+        self.assertEqual(target(quiet, None, None, 100.0), ("schedutil", 100.0))
+        self.assertEqual(target({**busy, "soc_temperature": 89.0}, "performance", None, 100.0), ("schedutil", 100.0))
+        self.assertEqual(target({}, "schedutil", None, 100.0), ("schedutil", 100.0))
+
+    def test_cpu_governor_observation_reads_every_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index, governor, available in (
+                (0, "schedutil", "conservative ondemand userspace powersave performance schedutil"),
+                (5, "performance", "ondemand performance schedutil"),
+            ):
+                (root / f"policy{index}").mkdir()
+                (root / f"policy{index}" / "scaling_governor").write_text(f"{governor}\n")
+                (root / f"policy{index}" / "scaling_available_governors").write_text(f"{available}\n")
+            (root / "boost").write_text("1\n")
+            self.assertEqual(main_module.cpu_governor_observation(root), {
+                "current": ["performance", "schedutil"],
+                "available": ["ondemand", "performance", "schedutil"],
+            })
+        self.assertEqual(main_module.cpu_governor_observation(Path("/nonexistent/cpufreq")), {"current": [], "available": []})
+
+    def test_cpu_governor_tick_only_calls_sudo_on_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_file = Path(directory) / "cpu-governor.json"
+            ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+            denied = SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required")
+            busy = {"gpu_utilization": 60.0, "gpu_power_watts": 70.0}
+            fresh = {"applied": None, "idle_since": None, "failed_at": None, "last_error": ""}
+            with (
+                patch.object(main_module, "CPU_GOVERNOR_STATE_FILE", state_file),
+                patch.object(main_module, "_cpu_governor", dict(fresh)),
+                patch.object(main_module, "cpu_governor_installed", return_value=True),
+                patch.object(main_module.db, "audit"),
+                patch("backend.main.run_command", return_value=ok) as command,
+            ):
+                asyncio.run(main_module.cpu_governor_tick(busy))
+                command.assert_not_called()
+                main_module.save_cpu_governor_state(True, "schedutil")
+                self.assertEqual(main_module.cpu_governor_state(), {"enabled": True, "original": "schedutil"})
+                asyncio.run(main_module.cpu_governor_tick(busy))
+                asyncio.run(main_module.cpu_governor_tick(busy))
+                self.assertEqual(command.call_count, 1)
+                self.assertEqual(command.call_args.args[0], ["sudo", "-n", str(main_module.CPU_GOVERNOR_SCRIPT), "performance"])
+                self.assertEqual(main_module._cpu_governor["applied"], "performance")
+
+                command.return_value = denied
+                asyncio.run(main_module.cpu_governor_tick({"soc_temperature": 92.0}))
+                self.assertEqual(command.call_count, 2)
+                self.assertIn("password", main_module._cpu_governor["last_error"])
+                asyncio.run(main_module.cpu_governor_tick({"soc_temperature": 92.0}))
+                self.assertEqual(command.call_count, 2)
+
+                main_module._cpu_governor.update(failed_at=None)
+                command.return_value = ok
+                asyncio.run(main_module.release_cpu_governor_on_stop())
+                self.assertEqual(command.call_args.args[0][-1], "schedutil")
+                main_module.save_cpu_governor_state(False, None)
+                self.assertFalse(state_file.exists())
 
     def test_runtime_health_flags_cpu_only_torch_in_isolated_environment(self) -> None:
         original_path = db.path
@@ -4052,7 +4273,33 @@ class BenchmarkTests(unittest.TestCase):
             )
             self.assertGreater(summary["score"], 0)
             self.assertEqual(summary["resources"]["joules_per_output_token"], 2.5)
+            self.assertIsNone(summary["throttling"])
         db.path = original_path
+
+    def test_benchmark_summary_reports_clock_throttling(self) -> None:
+        original_path = db.path
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                db.path = Path(directory) / "throttle.db"
+                db.initialize()
+                self.seed_benchmark_run(db)
+                db.execute("DELETE FROM benchmark_telemetry")
+                for clock, soc, mask in ((2500, 70.0, 0), (2400, 82.5, 0x4), (1900, 91.0, 0x44), (2450, 80.0, 0)):
+                    db.execute(
+                        "INSERT INTO benchmark_telemetry(run_id,created_at,gpu_power_watts,gpu_clock_mhz,soc_temperature,gpu_throttle_mask) "
+                        "VALUES('run-test',?,50,?,?,?)",
+                        (main_module.utc_now(), clock, soc, mask),
+                    )
+                summary = main_module.benchmark_summary("run-test")
+        finally:
+            db.path = original_path
+        self.assertEqual(summary["resources"]["min_gpu_clock_mhz"], 1900)
+        self.assertEqual(summary["resources"]["average_gpu_clock_mhz"], 2312.5)
+        self.assertEqual(summary["resources"]["max_soc_temperature_c"], 91.0)
+        self.assertEqual(summary["throttling"], {
+            "observed_samples": 4, "throttled_percent": 50.0, "hardware_percent": 25.0,
+            "reasons": ["hw_thermal", "sw_power_cap"],
+        })
 
     def test_ollama_stream_benchmark_measures_first_token_and_native_tps(self) -> None:
         class FakeResponse:

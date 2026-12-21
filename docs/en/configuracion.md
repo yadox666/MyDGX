@@ -58,6 +58,17 @@ The GPU ceiling has two options:
 Changing the option while the limit is on asks for confirmation and applies it
 again right away.
 
+Below it, **Full CPU speed only while the GPU works** switches the cpufreq
+governor with GPU activity. As soon as the GPU goes above 5% use or 22 W, every
+CPU moves to `performance` and does not slow down between tokens. After 30 s
+idle it returns to `schedutil` (or `ondemand` when the kernel lacks it), which
+keeps the SoC several degrees cooler. If the SoC hot spot reaches 88 °C it stays
+on `schedutil`. Frequency ceilings are left alone, so it combines with the cap
+above. Turning it off restores the previous governor, and if MyDGX stops it
+leaves the CPU on `schedutil`. The `mydgx-cpu-governor` program is copied when
+the systemd services are installed (deploy with `--repair`); until then the
+switch does nothing.
+
 ### Display memory reserved by the firmware
 
 The firmware sets aside part of unified memory for the display: 2 GB by default.
@@ -77,7 +88,17 @@ firmware settings.
 `acpitz` zones reach 95-97 °C and the machine powers off without logs while the
 GPU reads 60-70 °C. MyDGX reads the maximum of `/sys/class/thermal` on every
 sample and shows it as **SoC hot spot** on the dashboard, in Telemetry and in
-Health. Health warns from 88 °C and turns critical from 93 °C.
+Health. Health warns from 88 °C and turns critical from 93 °C. When the
+firmware gives each zone its ACPI name (`TSOC`, `TGPU`, `TS0P`…), the dashboard
+uses it, and hovering shows every zone.
+
+Each sample also reads the GPU clock event reasons (`nvidia-smi`
+`clocks_event_reasons`). The dashboard shows them while any is active, and
+Health warns when two samples in the last 2 minutes show a hardware brake:
+thermal (0x40), power (0x80) or generic (0x8). It is the last step before the
+protective cutoff. Benchmarks store the clock, the SoC peak and the share of
+the run that was throttled, so two results can be compared knowing whether one
+measured the cooling rather than the model.
 
 If it climbs, improve ventilation and apply the GB10 clock cap first: it brings
 the Cortex-X925 cores down to 3000 MHz and is usually enough. If it is not,

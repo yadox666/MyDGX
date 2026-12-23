@@ -77,6 +77,7 @@ from backend import mydgx_release
 from backend import qwen_image_continuity
 from backend import scene_continuity
 from backend import visual_chat_commands
+from backend import web_reader
 from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
 from backend.i18n import (
@@ -6353,13 +6354,15 @@ def llama_supports_flag(binary: str | None, flag: str) -> bool:
 
 
 @lru_cache(maxsize=128)
-def _llama_knows_architecture(binary: str, mtime_ns: int, architecture: str) -> bool | None:
-    """llama.cpp keeps architecture names as C strings; one missing from the binary and its libraries is unsupported."""
+def _llama_knows_architecture(
+    binary: str, mtime_ns: int, architecture: str, library: str = "libllama",
+) -> bool | None:
+    """Look for a GGUF runtime type in the executable or the relevant shared library."""
     needle = b"\0" + architecture.encode() + b"\0"
     root = Path(binary).resolve()
     candidates = [root]
     for folder in (root.parent, root.parent.parent / "lib"):
-        candidates += [*folder.glob("libllama*.so*"), *folder.glob("libllama*.dylib")]
+        candidates += [*folder.glob(f"{library}*.so*"), *folder.glob(f"{library}*.dylib")]
     searched = False
     for path in candidates:
         try:
@@ -6379,6 +6382,17 @@ def llama_knows_architecture(architecture: str, model: dict[str, Any] | None = N
         return None
     try:
         return _llama_knows_architecture(binary, Path(binary).stat().st_mtime_ns, architecture)
+    except OSError:
+        return None
+
+
+def llama_knows_projector(projector: str, binary: str | None) -> bool | None:
+    # Check the literal type we have verified across the old and new builds.
+    # Other projectors can have aliases; let mtmd report on them at startup.
+    if projector != "muse-glimmer-1.5" or not binary:
+        return None
+    try:
+        return _llama_knows_architecture(binary, Path(binary).stat().st_mtime_ns, projector, "libmtmd")
     except OSError:
         return None
 
@@ -8156,6 +8170,14 @@ async def health_center_watchdog() -> None:
                     "error", "privacy", "comfyui.leftovers.error",
                     f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}",
                 )
+        try:
+            await asyncio.to_thread(prune_mydgx_db_snapshots)
+        except Exception as exc:
+            with suppress(Exception):
+                db.log(
+                    "error", "privacy", "mydgx.db_snapshots.error",
+                    f"{type(exc).__name__}: {redact_log_text(str(exc), 300)}",
+                )
 
 
 async def memory_pressure_watchdog() -> None:
@@ -8326,19 +8348,32 @@ async def wait_for_memory_recovery(seconds: int = 12) -> None:
         await asyncio.sleep(0.5)
 
 
-def startup_log_detail(path: Path) -> tuple[str, bool]:
+def startup_log_tail(path: Path, start_offset: int = 0) -> str:
     try:
-        text = path.read_bytes()[-65536:].decode("utf-8", errors="replace")
+        with path.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            stream.seek(max(start_offset, end - 65536))
+            return stream.read(65536).decode("utf-8", errors="replace")
     except OSError:
-        return "llama-server no produjo un diagnóstico", False
-    oom = bool(re.search(
-        r"out of memory|cuda.*(?:alloc|memory)|failed to allocate|std::bad_alloc|ggml.*alloc",
-        text,
-        re.IGNORECASE,
-    ))
+        return ""
+
+
+def startup_log_detail(text: str) -> tuple[str, bool]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    detail = lines[-1][:500] if lines else "llama-server terminó sin diagnóstico"
-    return detail, oom
+    # Prefer the cause to the wrapper errors and final "exiting due to model loading error".
+    for predicate, oom in (
+        (llama_binary_outdated_match, False),
+        (LLAMA_OOM_PATTERN.search, True),
+        (benchmark_failure_blames_model, False),
+    ):
+        if detail := next((line for line in reversed(lines) if predicate(line)), ""):
+            return detail[:500], oom
+    errors = [line for line in lines if re.search(r"\sE\s|\berror[: ]|\bfailed\b", line, re.I)]
+    actionable = [line for line in errors if not re.search(
+        r"exiting due to model loading error|failed to load (?:multimodal )?model(?:\s*[,']|\s*$)"
+        r"|failed to get memory usage of mmproj", line, re.I
+    )]
+    return (actionable[-1] if actionable else lines[-1] if lines else "llama-server terminó sin diagnóstico")[:500], False
 
 
 class ExternalRuntimeUnavailable(RuntimeError):
@@ -8549,12 +8584,24 @@ async def launch_profile_model(
     model_file = resolve_profile_model_file(model)
     cpus = engine_cpu_affinity(model)
     effective = {**model, "context_size": context}
+    args = build_llama_args(binary, model_file, effective)
+    if "--mmproj" in args:
+        projector_path = Path(args[args.index("--mmproj") + 1])
+        projector = str(gguf_metadata(projector_path).get("clip.projector_type") or "")
+        if llama_knows_projector(projector, binary) is False:
+            reason = f"llama.cpp: unknown projector type: {projector} ({projector_path.name})"
+            await asyncio.to_thread(
+                record_llama_binary_outdated,
+                reason=reason, repo_id=str(model.get("model_repo") or ""),
+                filename=str(model.get("model_filename") or model_file.name),
+            )
+            raise RuntimeError(reason)
     estimate = await asyncio.to_thread(estimate_model_memory_mb, effective)
     await prepare_memory_for_model(model["name"], int(estimate["estimated_memory_mb"]) * 1024 * 1024)
-    args = build_llama_args(binary, model_file, effective)
     log_path = ROOT / "logs" / f"profile-{profile['id']}-{model_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = log_path.open("ab", buffering=0)
+    log_start = log.tell()
     _profile_logs[model_id] = log
     process_env = os.environ.copy()
     process_env["CUDA_VISIBLE_DEVICES"] = "0"
@@ -8581,15 +8628,15 @@ async def launch_profile_model(
     async with httpx.AsyncClient(timeout=2) as client:
         while time.monotonic() < deadline:
             if process.returncode is not None:
-                detail, oom = startup_log_detail(log_path)
+                log_text = startup_log_tail(log_path, log_start)
+                detail, oom = startup_log_detail(log_text)
                 await stop_model_process(model_id)
                 prefix = "OOM: " if oom else ""
                 if not oom:
-                    log_text = log_tail(log_path)
-                    if llama_binary_outdated_match(detail) or llama_binary_outdated_match(log_text):
+                    if llama_binary_outdated_match(detail):
                         await asyncio.to_thread(
                             record_llama_binary_outdated,
-                            reason=detail if llama_binary_outdated_match(detail) else log_text,
+                            reason=detail,
                             repo_id=str(model.get("model_repo") or model.get("model_ref") or ""),
                             filename=str(model.get("model_filename") or model.get("model_ref") or ""),
                         )
@@ -8618,7 +8665,7 @@ async def launch_profile_model(
         "model.load_failed", "Error cargando modelo",
         f"{model['name']}: llama-server agotó el tiempo de arranque ({settings.profile_start_timeout_seconds} s)",
         target=str(model.get("model_repo") or model.get("model_ref") or model["name"]),
-        log=log_tail(log_path),
+        log=startup_log_tail(log_path, log_start),
     )
     raise RuntimeError("llama-server agotó el tiempo de arranque")
 
@@ -12550,26 +12597,30 @@ def save_huggingface_favorites(models: list[dict[str, Any]]) -> None:
 MODEL_HEALTH_KEY = "models.health"
 LLAMA_BINARY_OUTDATED_KEY = "llama.binary_outdated"
 # Keep in sync with scripts/system-repair.sh LLAMA_UPDATE_REF / pinned commits.
-LLAMA_CPP_TARGET_REF = "b13034"
+LLAMA_CPP_TARGET_REF = "b13565"
 LLAMA_CPP_PINNED_COMMITS = {
+    "b13565": "223a76a1f31bb95728a96ea5278a11c5f469a9c3",
     "b13034": "04a0341f21138bd25e19bc04ecfd4df38dd0866f",
     "b12669": "30ec35ae2e27f1eca486af02b9d3d53fa7a26950",
     "v1.0.0": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
     "b10679": "50f068ffffc3e0e4c9c2e4139281c6075224f429",
 }
-MODEL_LOAD_FAILURE_PATTERN = re.compile(
-    r"(?i)model loading error|failed to load model|error loading model|llama_model_load|"
-    r"unknown model architecture|unknown architecture|invalid (?:model )?file|gguf_init|"
-    r"not within the file bounds|end of file|failed to read|truncated|corrupt|missing tensor"
+LLAMA_OOM_PATTERN = re.compile(
+    r"(?i)\bout of memory\b|\bfailed to allocate\b|\bstd::bad_alloc\b|\bCUDA_ERROR_OUT_OF_MEMORY\b"
 )
 LLAMA_BINARY_OUTDATED_PATTERN = re.compile(
     r"(?i)unknown pre-tokenizer type:\s*'([^']+)'"
     r"|unknown tokenizer:\s*'([^']+)'"
     r"|unknown model architecture:\s*'([^']+)'"
     r"|unknown architecture:\s*'([^']+)'"
+    r"|unknown projector type:\s*['\"]?([a-z0-9._-]+)"
 )
 MODEL_TRUNCATION_PATTERN = re.compile(
-    r"(?i)not within the file bounds|end of file|failed to read|truncated|missing tensor|split"
+    r"(?i)not within the file bounds|unexpected end of file|unexpected EOF|"
+    r"failed to read (?:the )?tensor data|truncated (?:GGUF|file|tensor)|missing (?:GGUF )?shards?"
+)
+MODEL_CORRUPTION_PATTERN = re.compile(
+    r"(?i)\b(?:invalid|bad) (?:GGUF )?magic\b|\b(?:GGUF|model file|weights) (?:is |are )?corrupt(?:ed)?\b"
 )
 
 
@@ -12704,8 +12755,8 @@ def llama_cpp_outdated_health_findings() -> tuple[list[dict[str, str]], set[str]
         "Runtime",
         "llama.cpp necesita una actualización",
         "Hay modelos GGUF en este equipo que el motor actual no sabe cargar "
-        "(por ejemplo un tokenizador o arquitectura más nuevos). El archivo del modelo "
-        "no está defectuoso: hace falta una versión más reciente de llama.cpp.",
+        "(por ejemplo por su tokenizador, arquitectura o proyector). El error es de "
+        "compatibilidad con llama.cpp, no una prueba de corrupción en la descarga.",
         " · ".join(part for part in evidence_parts if part),
         "Abre Sistema → Motor llama.cpp y pulsa Actualizar. Requiere activar el "
         "mantenimiento del sistema en Configuración. La compilación puede tardar varios minutos.",
@@ -12719,7 +12770,15 @@ def model_health_marks() -> dict[str, dict[str, Any]]:
         values = json.loads(preference_value(MODEL_HEALTH_KEY) or "{}")
     except (json.JSONDecodeError, TypeError):
         return {}
-    return {str(key): dict(value) for key, value in values.items() if isinstance(value, dict)} if isinstance(values, dict) else {}
+    if not isinstance(values, dict):
+        return {}
+    return {
+        str(key): dict(value)
+        for key, value in values.items()
+        if isinstance(value, dict)
+        # Older versions recorded any failed startup as DEFECTUOSO, even without evidence.
+        and (value.get("status") != "defective" or benchmark_failure_blames_model(str(value.get("reason") or "")))
+    }
 
 
 def save_model_health_marks(marks: dict[str, dict[str, Any]]) -> None:
@@ -12835,7 +12894,7 @@ def hf_repo_lacks_complete_files(repo_id: str) -> bool:
 
 
 def mark_model_health_from_benchmark(model: dict[str, Any], reason: str, job_id: str) -> str:
-    """Flag a downloaded GGUF whose benchmark failed: INCOMPLETO when files are missing or truncated, otherwise DEFECTUOSO."""
+    """Distinguish a bad selection or corrupt weights from a runtime failure."""
     repo_id = str(model.get("model_repo") or "")
     if not repo_id:
         return ""
@@ -12846,6 +12905,8 @@ def mark_model_health_from_benchmark(model: dict[str, Any], reason: str, job_id:
         return ""
     # Engram / drafter / mmproj selected as "the model" is a selection error → INCOMPLETO, not DEFECTUOSO.
     role = gguf_file_role(filename, {}) if filename else "main"
+    if role == "main" and not benchmark_should_mark_model_health(reason):
+        return ""
     incomplete = (
         bool(MODEL_TRUNCATION_PATTERN.search(reason))
         or hf_repo_lacks_complete_files(repo_id)
@@ -12874,14 +12935,16 @@ def mark_model_health_from_benchmark(model: dict[str, Any], reason: str, job_id:
     return status
 
 
-def benchmark_failure_blames_model(message: str, launching: bool) -> bool:
-    """True only when the GGUF/weights look broken — not for slow/weak models or suite timeouts."""
-    if MODEL_LOAD_FAILURE_PATTERN.search(message):
-        return True
-    return launching and not re.search(r"(?i)memoria|memory|puerto|port|cancel|aislamiento|isolation", message)
+def benchmark_failure_blames_model(message: str) -> bool:
+    """A benchmark may incriminate the main GGUF only with explicit file evidence."""
+    if llama_binary_outdated_match(message) or LLAMA_OOM_PATTERN.search(message):
+        return False
+    if re.search(r"(?i)\bmmproj\b|\bmtmd_\w+|\bprojector\b|\bdrafter\b", message):
+        return False
+    return bool(MODEL_TRUNCATION_PATTERN.search(message) or MODEL_CORRUPTION_PATTERN.search(message))
 
 
-def benchmark_should_mark_model_health(reason: str, *, launching: bool = False) -> bool:
+def benchmark_should_mark_model_health(reason: str) -> bool:
     """Gate DEFECTUOSO/INCOMPLETO marks: load/corruption only, never protocol or capability noise."""
     text = reason or ""
     if "Contaminación" in text:
@@ -12894,7 +12957,7 @@ def benchmark_should_mark_model_health(reason: str, *, launching: bool = False) 
         text,
     ):
         return False
-    return benchmark_failure_blames_model(text, launching)
+    return benchmark_failure_blames_model(text)
 
 
 def hf_is_uncensored(repo_id: str, tags: list[str]) -> bool:
@@ -13139,17 +13202,16 @@ GGUF_FILE_TYPES = {
 }
 
 
-def hf_gguf_groups(siblings: list[Any], auxiliary: bool = False) -> list[dict[str, Any]]:
+def hf_gguf_groups(siblings: list[Any], auxiliary: bool = False, *, projectors: bool = False) -> list[dict[str, Any]]:
     """GGUF weights grouped by shard set; shared Engram files can supply a specially named final shard."""
     groups: dict[str, dict[str, Any]] = {}
     shared_engrams: list[tuple[str, int]] = []
     for sibling in siblings:
         filename = str(getattr(sibling, "rfilename", "") or "")
-        if (
-            not filename.lower().endswith(".gguf")
-            or "mmproj" in filename.casefold()
-            or bool(GGUF_AUXILIARY_PATTERN.search(filename)) != auxiliary
-        ):
+        is_projector = "mmproj" in filename.casefold()
+        if not filename.lower().endswith(".gguf") or is_projector != projectors:
+            continue
+        if not projectors and bool(GGUF_AUXILIARY_PATTERN.search(filename)) != auxiliary:
             continue
         size = integer_value(getattr(sibling, "size", None)) or 0
         shard = GGUF_SHARD_PATTERN.match(filename)
@@ -18119,8 +18181,13 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
         raise HTTPException(status_code=404, detail=f"Archivo no encontrado en Hugging Face: {missing[0]}")
     selected = [by_name[name] for name in dict.fromkeys(filenames)]
     commit = str(getattr(info, "sha", "") or revision)
-    groups = [*hf_gguf_groups(selected), *hf_gguf_groups(selected, auxiliary=True)]
-    groups.sort(key=lambda item: item["size"], reverse=True)
+    primary = sorted(hf_gguf_groups(selected), key=lambda item: item["size"], reverse=True)
+    # Projectors were listed elsewhere in the dialog but skipped by the header scan.
+    # Read them before any additional quants or drafters consume the scan budget.
+    groups = [
+        *primary[:1], *hf_gguf_groups(selected, projectors=True), *primary[1:],
+        *hf_gguf_groups(selected, auxiliary=True),
+    ]
     warnings: list[str] = []
     headers: dict[str, dict[str, Any]] = {}
     templates: list[tuple[str, str]] = []
@@ -18142,16 +18209,18 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
             f"Solo se revisaron las cabeceras de {PREFLIGHT_MAX_HEADERS} de {len(groups)} GGUF seleccionados; "
             "el resto se revisa al terminar la descarga"
         ))
-    main_metadata = headers.get(groups[0]["name"], {}) if groups else {}
-    if groups and main_metadata:
-        hidden_data.extend(safe_base_template_warnings(repo_id, commit, Path(groups[0]["files"][0]).name, main_metadata))
+    main_metadata = headers.get(primary[0]["name"], {}) if primary else {}
+    if main_metadata:
+        hidden_data.extend(safe_base_template_warnings(repo_id, commit, Path(primary[0]["files"][0]).name, main_metadata))
     budgets = spark_memory_budgets()
     capacity_mb = budgets["budget_mb"]
     files = []
+    binary = llama_binary()
     for group in groups:
         metadata = headers.get(group["name"], {})
         architecture = str(metadata.get("general.architecture") or "")
         role = gguf_file_role(group["files"][0], metadata, None if metadata is main_metadata else main_metadata)
+        projector = str(metadata.get("clip.projector_type") or "") if role == "mmproj" else ""
         native = int(gguf_arch_value(metadata, "context_length") or 0)
         file_type = metadata.get("general.file_type")
         quantization = group["quantization"] if group["quantization"] != "GGUF" else GGUF_FILE_TYPES.get(file_type, "GGUF")
@@ -18163,11 +18232,15 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
             "resident_size": group["resident_size"],
             "role": role,
             "architecture": architecture,
+            "projector_type": projector,
             "quantization": quantization,
             "native_context": native,
             "tensors": gguf_tensor_count(metadata),
             "embedded_mtp": bool(gguf_arch_value(metadata, "nextn_predict_layers")),
-            "runtime_supported": llama_knows_architecture(architecture) if architecture and role == "main" else None,
+            "runtime_supported": (
+                llama_knows_architecture(architecture) if role == "main"
+                else llama_knows_projector(projector, binary)
+            ),
             "header_read": bool(metadata),
             "vocab_compatible": (
                 not drafter_vocab_mismatch(main_metadata, metadata)
@@ -18185,7 +18258,11 @@ def hf_download_preflight(repo_id: str, revision: str, filenames: list[str]) -> 
         if entry["shards"] != entry["expected_shards"]:
             warnings.append(f"{name}: faltan shards ({entry['shards']} de {entry['expected_shards']} seleccionados)")
         if entry["runtime_supported"] is False:
-            warnings.append(f"{name}: el llama.cpp instalado no reconoce la arquitectura «{architecture}»")
+            warnings.append(
+                f"{name}: el llama.cpp instalado no reconoce el proyector «{projector}». "
+                f"Actualiza a {LLAMA_CPP_TARGET_REF} para usar visión o selecciona solo el GGUF principal."
+                if projector else f"{name}: el llama.cpp instalado no reconoce la arquitectura «{architecture}»"
+            )
         if entry.get("memory_mb", 0) > capacity_mb:
             warnings.append(f"{name}: necesita ~{entry['memory_mb'] // 1024} GB con {entry['memory_context'] // 1024}K; supera la capacidad segura")
         elif entry.get("memory_mb", 0) > budgets["available_budget_mb"]:
@@ -30058,7 +30135,6 @@ async def run_benchmark_job(
     gguf_runtime_key = ""
     outcome = "failed"
     model: dict[str, Any] = {}
-    launching = False
     downloaded_gguf = request.target.startswith("gguf:")
     engine_snapshot: dict[str, Any] = {}
     owns_engine_snapshot = parent_job_id is None
@@ -30153,13 +30229,11 @@ async def run_benchmark_job(
             if request.target.startswith("gguf:") and suite_progress is None:
                 db.update_job(job_id, "running", 3, f"Arrancando {model['name']}")
                 gguf_runtime_key = f"benchmark-run:{job_id}"
-                launching = True
                 slots = cyber_benchmark_runtime(request.protocol_id, model)
                 await launch_profile_model(
                     BENCHMARK_GGUF_PROFILE, {**model, **slots},
                     int(slots.get("context_size") or model["_benchmark_context"]), gguf_runtime_key,
                 )
-                launching = False
             runtime["isolation"] = {
                 "strict": request.strict_isolation,
                 "automatic": automatic,
@@ -30346,7 +30420,7 @@ async def run_benchmark_job(
                 db.execute("DELETE FROM benchmark_runs WHERE id=?", (run_id,))
                 await asyncio.to_thread(discard_benchmark_outputs, run_id)
                 marked = ""
-                if downloaded_gguf and benchmark_should_mark_model_health(invalid_reason, launching=False):
+                if downloaded_gguf and benchmark_should_mark_model_health(invalid_reason):
                     marked = await asyncio.to_thread(mark_model_health_from_benchmark, model, invalid_reason, job_id)
                 if not marked:
                     notify_safely(
@@ -30467,7 +30541,7 @@ async def run_benchmark_job(
                     (message, utc_now(), run_id),
                 )
             status = ""
-            if downloaded_gguf and model and not retry and benchmark_should_mark_model_health(message, launching=launching):
+            if downloaded_gguf and model and not retry and benchmark_should_mark_model_health(message):
                 status = await asyncio.to_thread(mark_model_health_from_benchmark, model, message, job_id)
                 if status:
                     message = f"{'INCOMPLETO' if status == 'incomplete' else 'DEFECTUOSO'} · {message}"
@@ -31109,7 +31183,7 @@ async def load_benchmark_suite_item(item: dict[str, Any]) -> str:
             )
         except Exception as exc:
             message = redact_log_text(f"{type(exc).__name__}: {exc}", 500)
-            if benchmark_failure_blames_model(message, True):
+            if benchmark_should_mark_model_health(message):
                 await asyncio.to_thread(mark_model_health_from_benchmark, model, message, str(item.get("suite_id") or ""))
             raise
         return item["target"]
@@ -35027,7 +35101,7 @@ async def discover_serving_engines() -> list[dict[str, Any]]:
             "package": None,
             "endpoint": SEARXNG_URL,
             "probe": "/healthz",
-            "capabilities": ["web-search", "chat", "open-webui"],
+            "capabilities": ["web-search", "chat", "open-webui"] + (["web-read"] if web_reader.installed() else []),
             "managed": True,
             "controllable": True,
             "essential": False,
@@ -37311,6 +37385,9 @@ def purge_openwebui_chats() -> dict[str, Any]:
 # Open WebUI deletes the chat row but leaves `file` / `chat_file` rows and uploads/ behind.
 OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS = 3600
 OPENWEBUI_VACUUM_FREE_BYTES = 32 * 1024 * 1024
+# None until the first pass: chats deleted while MyDGX was down are unknown, so that pass wipes too.
+_openwebui_chat_ids: set[str] | None = None
+_openwebui_wipe_pending = False
 
 
 def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UPLOAD_GRACE_SECONDS) -> dict[str, Any]:
@@ -37320,6 +37397,7 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
     bytes as `uploads/{id}_{filename}` even when `file.path` is empty. Treat a file as
     live only when a chat_file row still points at an existing chat.
     """
+    global _openwebui_chat_ids, _openwebui_wipe_pending
     database = OPENWEBUI_ROOT / "data" / "webui.db"
     uploads = openwebui_uploads_dir()
     removed = freed = dangling_chat_files = orphan_chat_rows = feedback_snapshots = 0
@@ -37338,6 +37416,10 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
         if not {"file", "chat_file"} <= tables:
             return empty
         if "chat" in tables:
+            chat_ids = {str(row[0]) for row in connection.execute("SELECT id FROM chat")}
+            if _openwebui_chat_ids is None or _openwebui_chat_ids - chat_ids:
+                _openwebui_wipe_pending = True
+            _openwebui_chat_ids = chat_ids
             dangling_chat_files = connection.execute(
                 "DELETE FROM chat_file WHERE chat_id NOT IN (SELECT id FROM chat) OR chat_id IS NULL"
             ).rowcount
@@ -37401,18 +37483,23 @@ def cleanup_openwebui_orphan_uploads(*, grace_seconds: int = OPENWEBUI_ORPHAN_UP
             for file_id, path, filename, stamp in orphans
             if int(stamp or 0) <= cutoff
         ]
-        if stale or dangling_chat_files or orphan_chat_rows or feedback_snapshots:
-            if stale:
-                connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _, _ in stale])
-            connection.commit()
-        # Open WebUI's own chat deletes leave the text in free pages until a VACUUM.
+        if stale:
+            connection.executemany("DELETE FROM file WHERE id=?", [(file_id,) for file_id, _, _ in stale])
+        # The DELETEs above open a transaction even when they match nothing, and VACUUM refuses to run inside one.
+        connection.commit()
+        # Open WebUI's own chat deletes leave the text in free pages and in the WAL until a
+        # VACUUM plus a full checkpoint; a busy checkpoint keeps the wipe pending for the next pass.
         page_size = connection.execute("PRAGMA page_size").fetchone()[0]
         free_bytes = connection.execute("PRAGMA freelist_count").fetchone()[0] * page_size
-        if feedback_snapshots or free_bytes >= OPENWEBUI_VACUUM_FREE_BYTES:
-            with suppress(sqlite3.Error):
+        if _openwebui_wipe_pending or feedback_snapshots or free_bytes >= OPENWEBUI_VACUUM_FREE_BYTES:
+            try:
                 connection.execute("VACUUM")
-                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                busy = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            except sqlite3.Error:
+                _openwebui_wipe_pending = True
+            else:
                 vacuumed = True
+                _openwebui_wipe_pending = bool(busy)
         referenced: set[str] = set()
         rows = connection.execute(
             f"SELECT id, {path_sql}, {filename_sql} FROM file"
@@ -37483,6 +37570,32 @@ def cleanup_managed_comfyui_leftovers(*, grace_seconds: int = COMFYUI_LEFTOVER_G
     if removed:
         with suppress(Exception):
             db.audit("comfyui.leftovers", "cleanup", True, f"{removed} file(s)")
+    return {"files": removed, "bytes": freed}
+
+
+# Snapshots taken by hand before a migration (`mydgx.before-<motivo>-<fecha>.db`); each is a full DB copy.
+MYDGX_DB_SNAPSHOTS_KEPT = 2
+
+
+def prune_mydgx_db_snapshots(*, keep: int = MYDGX_DB_SNAPSHOTS_KEPT) -> dict[str, int]:
+    data = Path(settings.database_path).expanduser().resolve().parent
+    snapshots = [
+        path for path in data.glob("mydgx.before-*.db")
+        if path.is_file() and not path.is_symlink()
+    ]
+    snapshots.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    removed = freed = 0
+    for snapshot in snapshots[max(0, int(keep)):]:
+        for path in (snapshot, snapshot.with_name(f"{snapshot.name}-wal"), snapshot.with_name(f"{snapshot.name}-shm")):
+            with suppress(OSError):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                freed += path.stat().st_size
+                path.unlink()
+                removed += 1
+    if removed:
+        with suppress(Exception):
+            db.audit("mydgx.db_snapshots", "cleanup", True, f"{removed} file(s), kept {keep}")
     return {"files": removed, "bytes": freed}
 
 
@@ -38332,6 +38445,7 @@ DESKTOP_UI_DISPLAY_UNITS = ("display-manager.service", "gdm.service", "gdm3.serv
 COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "openwebui": {"name": "Open WebUI", "category": "chat", "needs": ()},
     "searxng": {"name": "SearXNG", "category": "search", "needs": ()},
+    "rustxng": {"name": "RustXNG · Lector web", "category": "search", "needs": ("systemd", "helper")},
     "docling": {"name": "Docling", "category": "ocr", "needs": ("docker",)},
     "comfyui": {"name": "ComfyUI", "category": "image", "needs": ()},
     "whisper": {"name": "Whisper", "category": "transcription", "needs": ("docker", "systemd", "helper")},
@@ -38467,6 +38581,12 @@ def component_versions(component_id: str, pins: dict[str, str]) -> tuple[bool, s
         pinned = pins.get("searxng_image", "")
         installed = all((data / "searxng" / name).is_file() for name in ("enabled", "settings.yml", "image"))
         return installed, image, pinned, image == pinned
+    if component_id == "rustxng":
+        current = data / "rustxng" / "current"
+        version = component_marker(current / "VERSION")
+        pinned = pins.get("rustxng_version", "")
+        installed = bool(version) and (current / "rustxng").is_file()
+        return installed, version, pinned, version == pinned
     if component_id == "docling":
         image = docling_image()
         pinned = pins.get("docling_image", "")
@@ -38607,6 +38727,7 @@ def components_report() -> dict[str, Any]:
             "pinned_version": pinned,
             "version_checked": current is not None,
             "unmet": missing,
+            **({"reader_running": web_reader.ready()} if component_id == "rustxng" and installed else {}),
         })
     job = active_component_job() or active_desktop_ui_job()
     return {"components": components, "requirements": requirements, "job": job}
@@ -38969,6 +39090,19 @@ async def apply_updates(payload: UpdateRequest, background: BackgroundTasks) -> 
 @app.get("/api/components", dependencies=secure)
 async def list_components() -> dict[str, Any]:
     return await asyncio.to_thread(components_report)
+
+
+@app.post("/api/components/rustxng/check", dependencies=secure)
+async def check_web_reader() -> dict[str, Any]:
+    if not web_reader.installed():
+        raise HTTPException(status_code=409, detail="El lector web no está instalado")
+    try:
+        page = await web_reader.extract(web_reader.CHECK_URL, 1_000)
+    except web_reader.ReaderUnavailable:
+        raise HTTPException(status_code=503, detail="El lector web no responde; comprueba el interruptor de SearXNG") from None
+    except web_reader.PageUnavailable:
+        raise HTTPException(status_code=502, detail="El lector web no pudo extraer la página de prueba") from None
+    return {"ok": True, "url": page["url"], "chars": len(page["markdown"])}
 
 
 @app.post("/api/components/{component_id}/install", dependencies=secure)

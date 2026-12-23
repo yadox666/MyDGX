@@ -968,6 +968,7 @@ type PreflightFile = {
   size: number;
   role: string;
   architecture: string;
+  projector_type?: string;
   quantization: string;
   native_context: number;
   embedded_mtp: boolean;
@@ -1053,7 +1054,7 @@ function DownloadPreflightDialog({ pending, onCancel, onConfirm }: {
             <span className="badge">{roleLabel(file.role)}</span>
             <span className="preflight-name"><strong>{file.filename}</strong><small>
               {[
-                file.architecture || (file.header_read ? "" : t("cabecera no leída")),
+                file.projector_type || file.architecture || (file.header_read ? "" : t("cabecera no leída")),
                 file.quantization,
                 file.shards > 1 || file.expected_shards > 1 ? `${file.shards}/${file.expected_shards} shards` : "",
                 bytes(file.size),
@@ -8915,7 +8916,10 @@ function EnginesView({ notify }: { notify: (message: string, error?: boolean) =>
     return () => window.clearTimeout(timer);
   }, [load]);
   async function action(engine: ServingEngine, operation: "start" | "stop") {
-    if (operation === "stop" && !await confirmDialog(t("¿Detener {name}? Los modelos que dependen de este motor dejarán de estar disponibles.", { name: engine.name }), { tone: "danger", confirmLabel: t("Detener") })) return;
+    const stopMessage = engine.id === "searxng" && engine.capabilities.includes("web-read")
+      ? t("¿Detener SearXNG y el lector RustXNG? Se liberará su memoria y no estarán disponibles la búsqueda ni la lectura web.")
+      : t("¿Detener {name}? Los modelos que dependen de este motor dejarán de estar disponibles.", { name: engine.name });
+    if (operation === "stop" && !await confirmDialog(stopMessage, { tone: "danger", confirmLabel: t("Detener") })) return;
     setBusy(engine.id);
     try {
       await api(`/api/engines/${encodeURIComponent(engine.id)}/action`, {
@@ -8940,6 +8944,7 @@ function EnginesView({ notify }: { notify: (message: string, error?: boolean) =>
         <small>{engine.endpoint || engine.binary || t("Sin endpoint configurado")} · {engine.managed ? t("Gestionado por MyDGX") : t("Solo descubrimiento")}</small>
         {engine.essential && <small className="engine-protection"><ShieldCheck size={12} />{" "}{t("Protegido: necesario para MyDGX, el gateway, perfiles o chatbot.")}</small>}
         {engine.controllable && <div className="engine-actions">
+          {engine.id === "searxng" && engine.capabilities.includes("web-read") && <small>{t("Este interruptor también arranca y detiene el lector web RustXNG.")}</small>}
           <small>{engine.starts_on_boot === false
             ? t("Bajo demanda · no arranca con el DGX; arráncalo aquí o en Modelos cuando lo necesites y detenlo para liberar memoria.")
             : engine.running
@@ -12975,6 +12980,7 @@ type InstallableComponent = {
   version_checked: boolean;
   unmet: ComponentRequirement[];
   default_target?: string;
+  reader_running?: boolean;
 };
 type ComponentsReport = {
   components: InstallableComponent[];
@@ -13004,6 +13010,7 @@ function shortComponentVersion(value: string): string {
 
 function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: string, error?: boolean) => void }) {
   const [report, setReport] = useState<ComponentsReport | null>(null);
+  const [checkingReader, setCheckingReader] = useState(false);
   const load = useCallback(() => {
     api<ComponentsReport>("/api/components")
       .then(setReport)
@@ -13023,6 +13030,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
   const descriptions: Record<string, string> = {
     openwebui: t("Chat web multiusuario conectado al gateway de MyDGX; usa la búsqueda, el OCR y la generación de imágenes que estén instalados."),
     searxng: t("Búsqueda web privada y local para Open WebUI y el asistente de MyDGX."),
+    rustxng: t("Extrae en Markdown las páginas encontradas por SearXNG. Se activa y detiene con el mismo interruptor en Motores."),
     docling: t("OCR de PDF escaneados, imágenes y documentos de Office para Open WebUI, con EasyOCR (es, en) en CUDA. Arranca bajo demanda."),
     comfyui: t("Generación de imagen y vídeo con FLUX.1 Schnell y Wan 2.1 para Open WebUI y el Laboratorio IA."),
     whisper: t("Transcripción de voz a texto en la GPU para Open WebUI, el chat y el Laboratorio IA."),
@@ -13076,6 +13084,19 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
       load();
     } catch (error) {
       notify((error as Error).message, true);
+    }
+  }
+
+  async function checkReader() {
+    setCheckingReader(true);
+    try {
+      const result = await api<{ chars: number }>("/api/components/rustxng/check", { method: "POST" });
+      notify(t("Lectura web verificada: {count} caracteres de Markdown.", { count: result.chars }));
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setCheckingReader(false);
+      load();
     }
   }
 
@@ -13151,6 +13172,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
           )}
           {blocked && <small className="component-blocked"><TriangleAlert size={13} /> {t("Requiere {items}", { items: component.unmet.map((item) => requirementLabels[item]).join(", ") })}</small>}
           {!isToggle && component.status === "installed" && component.version_checked ? <small className="component-current"><CheckCircle2 size={13} /> {t("Coincide con la versión fijada")}</small> : null}
+          {component.reader_running !== undefined && <small>{component.reader_running ? t("Lector web activo") : t("Lector web detenido o no disponible")}</small>}
           {isToggle ? (
             <button
               className={`button ${component.status === "disabled" ? "primary" : "secondary"}`}
@@ -13169,6 +13191,13 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
               {busy ? <RefreshCw className="spin" size={15} /> : <Download size={15} />}{" "}{component.status === "missing" ? t("Instalar") : t("Actualizar")}
             </button>
           ) : null}
+          {component.id === "rustxng" && component.status !== "missing" && <button
+            className="button secondary"
+            disabled={checkingReader || Boolean(activeJob) || maintenanceActive}
+            onClick={() => void checkReader()}
+          >
+            {checkingReader ? <RefreshCw className="spin" size={15} /> : <Search size={15} />}{" "}{t("Probar lectura web")}
+          </button>}
         </Card>;
       })}
     </div>
@@ -14011,7 +14040,7 @@ function SystemView({ config, jobs, overview, notify, onOpenLab, initialTab = "o
 
   async function updateLlamaCpp() {
     if (llamaUpdateLock) return;
-    const target = llamaCpp?.target_ref || "b13034";
+    const target = llamaCpp?.target_ref || "b13565";
     if (!await confirmDialog(
       t("Se descargará y compilará llama.cpp {ref}. Los modelos GGUF en marcha se detendrán al reiniciar el motor. Puede tardar varios minutos.", { ref: target }),
       { confirmLabel: t("Actualizar") },

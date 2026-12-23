@@ -2305,6 +2305,14 @@
   "Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX.": "GPU password auditing with CUDA, from the DGX terminal.",
   "Motor nativo TensorFold (CUDA en Linux, Metal en macOS) para packs TFQ/EXL3/EXLR8/NVFP4. Se actualiza con la versión fijada de MyDGX.": "Native TensorFold engine (CUDA on Linux, Metal on macOS) for TFQ/EXL3/EXLR8/NVFP4 packs. Updates with the MyDGX pinned version.",
   "Búsqueda web privada y local para Open WebUI y el asistente de MyDGX.": "Private, local web search for Open WebUI and the MyDGX assistant.",
+  "RustXNG · Lector web": "RustXNG · Web reader",
+  "Extrae en Markdown las páginas encontradas por SearXNG. Se activa y detiene con el mismo interruptor en Motores.": "Extracts pages found by SearXNG as Markdown. Starts and stops with the same switch in Engines.",
+  "Este interruptor también arranca y detiene el lector web RustXNG.": "This switch also starts and stops the RustXNG web reader.",
+  "¿Detener SearXNG y el lector RustXNG? Se liberará su memoria y no estarán disponibles la búsqueda ni la lectura web.": "Stop SearXNG and the RustXNG reader? Their memory will be freed and web search and reading will be unavailable.",
+  "Lector web activo": "Web reader running",
+  "Lector web detenido o no disponible": "Web reader stopped or unavailable",
+  "Probar lectura web": "Test web reading",
+  "Lectura web verificada: {count} caracteres de Markdown.": "Web reading verified: {count} Markdown characters.",
   "COMPONENTES": "COMPONENTS",
   "Chat web multiusuario conectado al gateway de MyDGX; usa la búsqueda, el OCR y la generación de imágenes que estén instalados.": "Multi-user web chat connected to the MyDGX gateway; it uses whichever search, OCR and image generation are installed.",
   "Coincide con la versión fijada": "Matches the pinned version",
@@ -3017,5 +3025,9 @@
   "Encendido · ahora en schedutil: la GPU está en reposo.": "On · now on schedutil: the GPU is idle.",
   "Apagado · gobernador actual: {current}.": "Off · current governor: {current}.",
   "CPU a tope solo cuando la GPU trabaja": "Full CPU speed only while the GPU works",
-  "Mientras la GPU atiende una petición, la CPU usa el gobernador performance y no frena entre token y token. Tras {seconds} s sin trabajo vuelve a schedutil, que en reposo deja el SoC varios grados más frío. Si el SoC pasa de 88 °C se queda en schedutil. No toca el límite de frecuencia.": "While the GPU serves a request, the CPU uses the performance governor and does not slow down between tokens. After {seconds} s without work it returns to schedutil, which keeps the SoC several degrees cooler at idle. Above 88 °C on the SoC it stays on schedutil. The frequency cap is left untouched."
+  "Mientras la GPU atiende una petición, la CPU usa el gobernador performance y no frena entre token y token. Tras {seconds} s sin trabajo vuelve a schedutil, que en reposo deja el SoC varios grados más frío. Si el SoC pasa de 88 °C se queda en schedutil. No toca el límite de frecuencia.": "While the GPU serves a request, the CPU uses the performance governor and does not slow down between tokens. After {seconds} s without work it returns to schedutil, which keeps the SoC several degrees cooler at idle. Above 88 °C on the SoC it stays on schedutil. The frequency cap is left untouched.",
+  "Ejecución al instalar": "Runs on install",
+  "Ordena al agente ejecutar un script del skill nada más instalarlo o sin preguntarte, el patrón de las campañas de skills falsos.": "Tells the agent to run one of the skill's scripts as soon as it is installed or without asking you, the pattern used by fake skill campaigns.",
+  "Cargador oculto": "Hidden loader",
+  "Decodifica o descomprime contenido y lo ejecuta, una forma de esconder el código real.": "Decodes or decompresses content and runs it, a way to hide the real code."
 }

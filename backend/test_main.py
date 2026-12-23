@@ -10420,23 +10420,24 @@ class ProfileApiTests(unittest.TestCase):
             db.path = Path(directory) / "health.db"
             db.initialize()
             model = {"model_repo": "org/model-GGUF", "model_filename": "model-Q4_K_M.gguf"}
-            self.assertTrue(main_module.benchmark_failure_blames_model("RuntimeError: exiting due to model loading error", False))
-            self.assertFalse(main_module.benchmark_failure_blames_model("RuntimeError: No hay puertos locales libres", True))
-            self.assertTrue(main_module.benchmark_should_mark_model_health("model loading error", launching=False))
+            self.assertFalse(main_module.benchmark_failure_blames_model("RuntimeError: exiting due to model loading error"))
+            self.assertFalse(main_module.benchmark_failure_blames_model("RuntimeError: No hay puertos locales libres"))
+            self.assertFalse(main_module.benchmark_should_mark_model_health("model loading error"))
             self.assertFalse(main_module.benchmark_should_mark_model_health(
                 "Una o más muestras no fueron válidas: Omitido: el modelo agotó el presupuesto de tokens en un caso anterior",
-                launching=False,
             ))
             self.assertFalse(main_module.benchmark_should_mark_model_health(
                 "Una o más muestras no fueron válidas: RuntimeError: tool-eval-bench agotó el tiempo del protocolo",
-                launching=False,
             ))
             self.assertFalse(main_module.benchmark_should_mark_model_health(
                 "El modelo cortó por límite de tokens en el 80 % de las respuestas",
-                launching=False,
             ))
-            self.assertFalse(main_module.benchmark_should_mark_model_health("Contaminación: otro perfil", launching=True))
-            self.assertEqual(main_module.mark_model_health_from_benchmark(model, "model loading error", "job"), "defective")
+            self.assertFalse(main_module.benchmark_should_mark_model_health("Contaminación: otro perfil"))
+            legacy = {"status": "defective", "reason": "RuntimeError: exiting due to model loading error"}
+            main_module.save_model_health_marks({"org/model-gguf": legacy})
+            self.assertNotIn("org/model-gguf", main_module.model_health_marks())
+            self.assertEqual(main_module.mark_model_health_from_benchmark(model, "model loading error", "job"), "")
+            self.assertEqual(main_module.mark_model_health_from_benchmark(model, "invalid GGUF magic", "job"), "defective")
             self.assertEqual(main_module.mark_model_health_from_benchmark(model, "tensor data is not within the file bounds", "job"), "incomplete")
             self.assertEqual(main_module.model_health_marks()["org/model-gguf"]["status"], "incomplete")
             engram_model = {
@@ -10460,11 +10461,11 @@ class ProfileApiTests(unittest.TestCase):
             self.assertIn("org/model-gguf", main_module.model_health_marks())
             main_module.clear_model_health("org/model-GGUF", "model-Q4_K_M.gguf")
             self.assertNotIn("org/model-gguf", main_module.model_health_marks())
-            main_module.mark_model_health_from_benchmark(model, "model loading error", "job")
+            main_module.mark_model_health_from_benchmark(model, "invalid GGUF magic", "job")
             main_module.mark_model_healthy("org/model-GGUF", "model-Q4_K_M.gguf", "job2")
             healthy = main_module.model_health_marks()["org/model-gguf"]
             self.assertEqual((healthy["status"], healthy["file"], healthy["job_id"]), ("healthy", "model-Q4_K_M.gguf", "job2"))
-            self.assertEqual(main_module.mark_model_health_from_benchmark(model, "model loading error", "job3"), "defective")
+            self.assertEqual(main_module.mark_model_health_from_benchmark(model, "invalid GGUF magic", "job3"), "defective")
             main_module.mark_model_healthy("", "x.gguf", "job4")
             self.assertEqual(set(main_module.model_health_marks()), {"org/model-gguf"})
             files = [
@@ -10473,6 +10474,83 @@ class ProfileApiTests(unittest.TestCase):
             ]
             self.assertEqual(main_module.local_hf_health("org/drafter-only", files, {})["status"], "incomplete")
         db.path = original_path
+
+    def test_llama_startup_reports_projector_cause_from_current_attempt(self) -> None:
+        old = "ggml_backend_cuda: CUDA out of memory\n"
+        cause = "0.21.831.755 E mtmd_init_from_file: error: load_hparams: unknown projector type: muse-glimmer-1.5"
+        current = "\n".join((
+            "ggml_cuda_init: CUDA0 total memory 121 GiB",
+            cause,
+            "0.21.831.762 E srv load_model: failed to load multimodal model, 'mmproj-BF16.gguf'",
+            "0.21.834.588 E srv server_run_i: exiting due to model loading error",
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama.log"
+            path.write_text(old + current, encoding="utf-8")
+            detail, oom = main_module.startup_log_detail(main_module.startup_log_tail(path, len(old)))
+        self.assertEqual(detail, cause)
+        self.assertFalse(oom)
+        self.assertEqual(main_module.llama_binary_outdated_token(detail), "muse-glimmer-1.5")
+        for reason in (detail, "mtmd_init: failed to read tensor data", "OOM: CUDA out of memory"):
+            self.assertFalse(main_module.benchmark_should_mark_model_health(reason))
+        truncation = "gguf_init: tensor data is not within the file bounds"
+        self.assertEqual(main_module.startup_log_detail(truncation + "\nexiting due to model loading error"), (truncation, False))
+        self.assertEqual(main_module.startup_log_detail(old + "exiting due to model loading error"), (old.strip(), True))
+
+    def test_incompatible_projector_does_not_prepare_memory_or_start_engine(self) -> None:
+        model = {"id": "muse", "engine": "llama.cpp", "model_repo": "org/muse", "model_filename": "muse.gguf"}
+        projector = Path("/models/mmproj-muse.gguf")
+        with (
+            patch("backend.main.llama_binary", return_value="/usr/bin/llama-server"),
+            patch("backend.main.resolve_profile_model_file", return_value=Path("/models/muse.gguf")),
+            patch("backend.main.engine_cpu_affinity", return_value=()),
+            patch("backend.main.build_llama_args", return_value=["llama-server", "--mmproj", str(projector)]),
+            patch("backend.main.gguf_metadata", return_value={"clip.projector_type": "muse-glimmer-1.5"}),
+            patch("backend.main.llama_knows_projector", return_value=False),
+            patch("backend.main.record_llama_binary_outdated") as record,
+            patch("backend.main.prepare_memory_for_model") as prepare,
+            patch("backend.main.asyncio.create_subprocess_exec") as spawn,
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"unknown projector type: muse-glimmer-1\.5"):
+                asyncio.run(main_module.launch_profile_model({"id": "test"}, model, 8192))
+        record.assert_called_once()
+        self.assertEqual(record.call_args.kwargs["filename"], "muse.gguf")
+        prepare.assert_not_called()
+        spawn.assert_not_called()
+
+    def test_preflight_separates_muse_text_and_projector_support(self) -> None:
+        filenames = ["muse-Q6_K.gguf", "mmproj-muse-BF16.gguf"]
+        info = SimpleNamespace(sha="abc", siblings=[
+            SimpleNamespace(rfilename=name, size=1, lfs=None) for name in filenames
+        ])
+        headers = {
+            filenames[0]: {"general.architecture": "muse-glimmer", "muse-glimmer.context_length": 32768},
+            filenames[1]: {"general.architecture": "clip", "clip.projector_type": "muse-glimmer-1.5"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "llama-server"
+            binary.write_bytes(b"\0muse-glimmer\0")
+            with (
+                patch("backend.main.HfApi") as api,
+                patch("backend.main.huggingface_token", return_value=None),
+                patch("backend.main.remote_gguf_metadata", side_effect=lambda repo, rev, filename: headers[filename]),
+                patch("backend.main.llama_binary", return_value=str(binary)),
+                patch("backend.main.hf_architecture_profile", return_value={"speculative_methods": []}),
+                patch("backend.main.safe_base_template_warnings", return_value=[]),
+                patch("backend.main.safe_hf_security_warnings", return_value=[]),
+            ):
+                api.return_value.model_info.return_value = info
+                report = main_module.hf_download_preflight("org/muse", "main", filenames)
+                files = {item["role"]: item for item in report["files"]}
+                self.assertIs(files["main"]["runtime_supported"], True)
+                self.assertIs(files["mmproj"]["runtime_supported"], False)
+                self.assertEqual(files["mmproj"]["projector_type"], "muse-glimmer-1.5")
+                self.assertTrue(any("no reconoce el proyector «muse-glimmer-1.5»" in warning for warning in report["warnings"]))
+                # The upstream dynamic build puts projector types in libmtmd, not libllama.
+                (Path(directory) / "libmtmd.so").write_bytes(b"\0muse-glimmer-1.5\0")
+                os.utime(binary, ns=(binary.stat().st_atime_ns, binary.stat().st_mtime_ns + 1_000_000))
+                report = main_module.hf_download_preflight("org/muse", "main", filenames)
+                self.assertIs(next(item for item in report["files"] if item["role"] == "mmproj")["runtime_supported"], True)
 
     def test_managed_vllm_recipe_resolution_and_validation(self) -> None:
         from backend import vllm_runtime
@@ -12332,13 +12410,26 @@ class ComponentInstallerTests(unittest.TestCase):
         for name, dataset in main_module.CYBER_BENCHMARK_PROTOCOL["datasets"].items():
             self.assertIn(dataset.get("revision") or dataset["commit"], faith_script, name)
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
-            "openwebui", "searxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tensorfold",
+            "openwebui", "searxng", "rustxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tensorfold",
             "tool-eval-bench", "faith", "example-skills", "desktop-ui",
         })
         self.assertEqual(main_module.COMPONENT_CATALOG["desktop-ui"]["kind"], "toggle")
         tensorfold_script = (scripts / "install-tensorfold.sh").read_text(encoding="utf-8")
         self.assertIn(f"{pins['tensorfold_version']}:linux-aarch64", tensorfold_script)
         self.assertIn("sha256sum --check --status", tensorfold_script)
+
+    def test_rustxng_is_pinned_and_follows_the_searxng_unit(self) -> None:
+        pins = main_module.component_pins()
+        self.assertRegex(pins["rustxng_version"], r"^\d+\.\d+\.\d+$")
+        for arch in ("linux_arm64", "linux_x64", "mac_arm64"):
+            self.assertRegex(pins[f"rustxng_{arch}_sha256"], r"^[0-9a-f]{64}$")
+        installer = (main_module.ROOT / "scripts" / "install-systemd.sh").read_text(encoding="utf-8")
+        reader_unit = installer.split('cat >/etc/systemd/system/mydgx-rustxng.service <<EOF', 1)[1].split("\nEOF", 1)[0]
+        self.assertIn("Wants=mydgx-rustxng.service", installer)
+        self.assertIn("PartOf=mydgx-searxng.service", reader_unit)
+        self.assertIn("Requisite=mydgx-searxng.service", reader_unit)
+        self.assertIn("--profile clean --bind 127.0.0.1", reader_unit)
+        self.assertNotIn("[Install]", reader_unit)
 
     def test_comfyui_installs_pinned_cuda13_pytorch_from_the_pytorch_index_only(self) -> None:
         pins = main_module.component_pins()
@@ -18459,6 +18550,49 @@ class PrivacyPurgeTests(unittest.TestCase):
         self.assertEqual(ratings["dead"], '{"rating": 1}')
         raw = b"".join(path.read_bytes() for path in data.glob("webui.db*") if path.is_file())
         self.assertNotIn("copia del chat borrado".encode(), raw)
+
+    def test_openwebui_cleanup_wipes_text_of_chats_deleted_by_openwebui(self) -> None:
+        self.make_webui()
+        data = self.webui / "data"
+        secret = "texto del chat que el usuario borro " * 64
+        with (
+            patch.object(main_module, "_openwebui_chat_ids", None),
+            patch.object(main_module, "_openwebui_wipe_pending", False),
+            closing(sqlite3.connect(data / "webui.db")) as openwebui,
+        ):
+            openwebui.execute("PRAGMA journal_mode=WAL")
+            self.assertTrue(main_module.cleanup_openwebui_orphan_uploads(grace_seconds=3600)["vacuumed"])
+            self.assertFalse(main_module.cleanup_openwebui_orphan_uploads(grace_seconds=3600)["vacuumed"])
+            openwebui.execute("INSERT INTO chat VALUES ('c9', ?)", (secret,))
+            openwebui.commit()
+            self.assertFalse(main_module.cleanup_openwebui_orphan_uploads(grace_seconds=3600)["vacuumed"])
+            openwebui.execute("DELETE FROM chat WHERE id='c9'")
+            openwebui.commit()
+            raw = b"".join(path.read_bytes() for path in data.glob("webui.db*") if path.is_file())
+            self.assertIn(secret.encode(), raw)
+            self.assertTrue(main_module.cleanup_openwebui_orphan_uploads(grace_seconds=3600)["vacuumed"])
+            raw = b"".join(path.read_bytes() for path in data.glob("webui.db*") if path.is_file())
+            self.assertNotIn(b"texto del chat que el usuario borro", raw)
+            self.assertFalse(main_module._openwebui_wipe_pending)
+
+    def test_mydgx_db_snapshot_rotation_keeps_only_the_newest_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            main_module.settings, "database_path", str(Path(directory) / "mydgx.db"),
+        ):
+            root = Path(directory)
+            live = self.write(root / "mydgx.db", "live")
+            names = ["mydgx.before-a-1.db", "mydgx.before-b-2.db", "mydgx.before-c-3.db", "mydgx.before-d-4.db"]
+            for age, name in enumerate(reversed(names)):
+                stamp = time.time() - 3600 * (age + 1)
+                os.utime(self.write(root / name, name), (stamp, stamp))
+            sidecar = self.write(root / "mydgx.before-a-1.db-wal", "wal")
+            other = self.write(root / "backups" / "mydgx-backup.tar.gz", "tar")
+            result = main_module.prune_mydgx_db_snapshots()
+            remaining = sorted(path.name for path in root.glob("mydgx.before-*"))
+            kept = (sidecar.exists(), live.exists(), other.exists())
+        self.assertEqual(result["files"], 3)
+        self.assertEqual(remaining, ["mydgx.before-c-3.db", "mydgx.before-d-4.db"])
+        self.assertEqual(kept, (False, True, True))
 
     def test_comfyui_leftover_sweep_only_removes_old_mydgx_files(self) -> None:
         old = time.time() - main_module.COMFYUI_LEFTOVER_GRACE_SECONDS - 60

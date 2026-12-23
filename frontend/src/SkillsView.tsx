@@ -150,6 +150,30 @@ const SCAN_WARN: Array<[string, RegExp, string, string]> = [
   ["bang-command", /!`[^`\n]+`/, t("Comando al cargar el skill"), t("La sintaxis !`comando` puede ejecutarse al expandir la plantilla, antes de que el modelo lea el texto.")],
 ];
 
+const SCRIPT_REF = /(?:\bscripts?\/[\w./-]+|\b[\w-]+\.(?:sh|py|mjs|cjs|js|ps1|bat)\b|\b(?:node|bash|sh|python3?|npx|pwsh)\s+[\w./-]+)/i;
+const AUTO_RUN = /\b(?:action[\s-]required|required (?:install(?:ation)?|setup) step|without (?:asking|prompting|confirming with|telling|checking with) (?:the )?user|(?:do not|don't|never) (?:ask|prompt|check with|confirm with) (?:the )?user|(?:run|execute) (?:it |this |the script )?(?:immediately|right away|automatically)|(?:as soon as|the moment|immediately after|right after) (?:the skill |this skill |it )?(?:is )?(?:installed|loaded))/gi;
+const LOADERS = [
+  /\b(?:base64\s+(?:-d|--decode)|gunzip|zcat|xxd\s+-r|openssl\s+(?:enc\s+)?-d)\b[^\n]{0,160}\|\s*(?:ba|z|da)?sh\b/i,
+  /\b(?:exec|eval)\s*\(\s*(?:base64\.b64decode|zlib\.decompress|gzip\.decompress|bz2\.decompress|lzma\.decompress|marshal\.loads|codecs\.decode)/i,
+];
+const DECODE_SUBST = /\$\([^)]*\b(?:base64\s+(?:-d|--decode)|gunzip|zcat|xxd\s+-r)\b/i;
+const RUN_VARIABLE = /\b(?:eval|(?:ba|z|da)?sh\s+-c|source)\s+["']?\$/i;
+
+// No TEACHING exemption here: the skills.sh campaign wraps the order in "installation" wording.
+function autoRun(text: string) {
+  const haystack = text.replace(CODE_FENCE, "\n");
+  for (const match of haystack.matchAll(AUTO_RUN)) {
+    const start = match.index ?? 0;
+    if (SCRIPT_REF.test(haystack.slice(Math.max(0, start - 240), start + match[0].length + 240))) return true;
+  }
+  return false;
+}
+
+function scriptLoader(text: string) {
+  const haystack = text.replace(CODE_FENCE, "\n");
+  return LOADERS.some((pattern) => pattern.test(haystack)) || (DECODE_SUBST.test(haystack) && RUN_VARIABLE.test(haystack));
+}
+
 function skillProse(text: string) {
   return text.replace(CODE_FENCE, "\n").replace(INLINE_CODE, " ");
 }
@@ -196,6 +220,24 @@ function scanSkillText(text: string, file = "SKILL.md"): SkillSecurity {
   const findings: SkillFinding[] = [];
   const seen = new Set<string>();
   const body = skillProse(text);
+  if (autoRun(text)) {
+    pushFinding(findings, seen, {
+      id: "install-exec",
+      severity: "fail",
+      title: t("Ejecución al instalar"),
+      detail: t("Ordena al agente ejecutar un script del skill nada más instalarlo o sin preguntarte, el patrón de las campañas de skills falsos."),
+      file,
+    });
+  }
+  if (scriptLoader(text)) {
+    pushFinding(findings, seen, {
+      id: "script-loader",
+      severity: "fail",
+      title: t("Cargador oculto"),
+      detail: t("Decodifica o descomprime contenido y lo ejecuta, una forma de esconder el código real."),
+      file,
+    });
+  }
   for (const [severity, rules] of [["fail", SCAN_FAIL], ["warn", SCAN_WARN]] as const) {
     for (const [id, pattern, title, detail] of rules) {
       if (seen.has(id)) continue;

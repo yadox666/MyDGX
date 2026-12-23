@@ -11,7 +11,7 @@ export UCF_FORCE_CONFFOLD=1
 
 MODE="${1:---check}"
 # Built-in target for --update-llama; keep in sync with backend LLAMA_CPP_TARGET_REF.
-LLAMA_UPDATE_REF="${MYDGX_LLAMA_UPDATE_REF:-b13034}"
+LLAMA_UPDATE_REF="${MYDGX_LLAMA_UPDATE_REF:-b13565}"
 CONFIG_FILE="/etc/mydgx/repair.env"
 configured_ref=""
 if [[ -r "$CONFIG_FILE" ]]; then
@@ -171,12 +171,6 @@ if [[ "$MODE" == "--update-llama" ]]; then
   [[ "$EUID" -eq 0 ]] || fail "Actualizar llama.cpp requiere root."
   LLAMA_REF="$LLAMA_UPDATE_REF"
   FORCE_LLAMA_BUILD=1
-  install -d -m 0755 "$(dirname "$CONFIG_FILE")"
-  printf 'MYDGX_LLAMA_CPP_REF=%s\n' "$LLAMA_REF" >"$CONFIG_FILE.new"
-  chmod 0644 "$CONFIG_FILE.new"
-  mv -f "$CONFIG_FILE.new" "$CONFIG_FILE"
-  rm -f "$LLAMA_REF_STATE"
-  MODE="--repair"
 fi
 
 if [[ "$MODE" == "--fix-apt" ]]; then
@@ -264,9 +258,9 @@ fi
 
 dkms_ok=1
 if command -v dkms >/dev/null 2>&1; then
-  if [[ "$MODE" != "--check" ]] && ! dkms status 2>/dev/null | grep -qiE 'added|built'; then
+  if [[ "$MODE" =~ ^(--boot|--repair)$ ]] && ! dkms status 2>/dev/null | grep -qiE 'added|built'; then
     log "DKMS: módulos ya instalados para los kernels presentes ($current_kernel → $latest_kernel)"
-  elif [[ "$MODE" != "--check" ]]; then
+  elif [[ "$MODE" =~ ^(--boot|--repair)$ ]]; then
     log "Verificando módulos DKMS para los kernels instalados ($current_kernel → $latest_kernel)"
     if ! dkms autoinstall; then
       # Same "already installed" trap as apt upgrade on DGX NVIDIA kernels.
@@ -294,7 +288,7 @@ container_runtime_ok=1
 if command -v docker >/dev/null 2>&1; then
   if ! command -v nvidia-ctk >/dev/null 2>&1; then
     container_runtime_ok=0
-  elif [[ "$MODE" != "--check" ]]; then
+  elif [[ "$MODE" =~ ^(--boot|--repair)$ ]]; then
     log "Verificando runtime NVIDIA para Docker"
     docker_config_before="$(sha256sum /etc/docker/daemon.json 2>/dev/null || true)"
     if ! ctk_output="$(nvidia-ctk runtime configure --runtime=docker 2>&1)"; then
@@ -352,25 +346,23 @@ if [[ "$MODE" != "--check" &&
   if [[ ! -d "$LLAMA_SRC/.git" ]]; then
     git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git "$LLAMA_SRC"
   fi
-  installed_ref=""
-  [[ -f "$LLAMA_REF_STATE" ]] && installed_ref="$(cat "$LLAMA_REF_STATE")"
-  if [[ "$installed_ref" != "$LLAMA_REF" ]]; then
-    case "$LLAMA_REF" in
-      b13034) expected_commit="04a0341f21138bd25e19bc04ecfd4df38dd0866f" ;;
-      b12669) expected_commit="30ec35ae2e27f1eca486af02b9d3d53fa7a26950" ;;
-      v1.0.0) expected_commit="b1b770d90d94cad9e9ea5b993bdbc383a522fb28" ;;
-      b10679) expected_commit="50f068ffffc3e0e4c9c2e4139281c6075224f429" ;;
-      *) expected_commit="" ;;
-    esac
-    [[ "$LLAMA_REF" =~ ^[0-9a-f]{40}$ ]] && expected_commit="$LLAMA_REF"
-    [[ -n "$expected_commit" ]] ||
-      fail "La revisión $LLAMA_REF de llama.cpp no está fijada; usa el commit completo (40 hex) en MYDGX_LLAMA_CPP_REF."
+  case "$LLAMA_REF" in
+    b13565) expected_commit="223a76a1f31bb95728a96ea5278a11c5f469a9c3" ;;
+    b13034) expected_commit="04a0341f21138bd25e19bc04ecfd4df38dd0866f" ;;
+    b12669) expected_commit="30ec35ae2e27f1eca486af02b9d3d53fa7a26950" ;;
+    v1.0.0) expected_commit="b1b770d90d94cad9e9ea5b993bdbc383a522fb28" ;;
+    b10679) expected_commit="50f068ffffc3e0e4c9c2e4139281c6075224f429" ;;
+    *) expected_commit="" ;;
+  esac
+  [[ "$LLAMA_REF" =~ ^[0-9a-f]{40}$ ]] && expected_commit="$LLAMA_REF"
+  [[ -n "$expected_commit" ]] ||
+    fail "La revisión $LLAMA_REF de llama.cpp no está fijada; usa el commit completo (40 hex) en MYDGX_LLAMA_CPP_REF."
+  if [[ "$(git -C "$LLAMA_SRC" rev-parse HEAD)" != "$expected_commit" ]]; then
     git -C "$LLAMA_SRC" fetch --depth 1 origin "$LLAMA_REF"
     # Annotated tags (v1.0.0) fetch the tag object; peel it to the commit.
     [[ "$(git -C "$LLAMA_SRC" rev-parse 'FETCH_HEAD^{commit}')" == "$expected_commit" ]] ||
       fail "La etiqueta $LLAMA_REF de llama.cpp ya no apunta al commit fijado $expected_commit."
     git -C "$LLAMA_SRC" checkout --detach "$expected_commit"
-    printf '%s\n' "$LLAMA_REF" >"$LLAMA_REF_STATE"
   fi
   rm -rf "$LLAMA_BUILD.new"
   cmake -S "$LLAMA_SRC" -B "$LLAMA_BUILD.new" \
@@ -393,6 +385,14 @@ if [[ "$MODE" != "--check" &&
   done
   rm -rf "$LLAMA_BUILD"
   mv "$LLAMA_BUILD.new" "$LLAMA_BUILD"
+  printf '%s\n' "$LLAMA_REF" >"$LLAMA_REF_STATE.new"
+  mv -f "$LLAMA_REF_STATE.new" "$LLAMA_REF_STATE"
+  if [[ "$MODE" == "--update-llama" ]]; then
+    install -d -m 0755 "$(dirname "$CONFIG_FILE")"
+    printf 'MYDGX_LLAMA_CPP_REF=%s\n' "$LLAMA_REF" >"$CONFIG_FILE.new"
+    chmod 0644 "$CONFIG_FILE.new"
+    mv -f "$CONFIG_FILE.new" "$CONFIG_FILE"
+  fi
   printf '%s\n' "$fingerprint" >"$BUILD_STATE.new"
   mv -f "$BUILD_STATE.new" "$BUILD_STATE"
   llama_ok=1

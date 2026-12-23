@@ -137,6 +137,14 @@
   "Busca modelos generales en Hugging Face y devuelve popularidad, tendencia, tareas y modalidades.": "Searches general models on Hugging Face and returns popularity, trends, tasks, and modalities.",
   "Busca y ordena modelos de Hugging Face para este equipo usando memoria, compatibilidad, rendimiento y Score comunidad HF.": "Search and rank Hugging Face models for this system using memory, compatibility, performance, and HF community Score.",
   "Búsqueda web desactivada en el gateway": "Web search is disabled in the gateway",
+  "Lectura web desactivada en el gateway": "Web reading is disabled in the gateway",
+  "La lectura requiere un identificador de búsqueda": "Reading requires a search result ID",
+  "El lector web no está instalado": "The web reader is not installed",
+  "El resultado caducó o no está disponible; vuelve a buscar": "The result expired or is unavailable; search again",
+  "El lector web no está disponible": "The web reader is unavailable",
+  "No se pudo leer el contenido público de la página": "The public content of the page could not be read",
+  "El lector web no responde; comprueba el interruptor de SearXNG": "The web reader is not responding; check the SearXNG switch",
+  "El lector web no pudo extraer la página de prueba": "The web reader could not extract the test page",
   "CHECK(engine IN ('llama.cpp', 'ollama'))": "CHECK(engine IN ('llama.cpp', 'ollama'))",
   "CHECK(engine IN ('llama.cpp','ollama','vllm','sglang','tensorrt-llm','openai-compatible','comfyui','diffusers','whisper','riva','nvidia-nim'))": "CHECK(engine IN ('llama.cpp','ollama','vllm','sglang','tensorrt-llm','openai-compatible','comfyui','diffusers','whisper','riva','nvidia-nim'))",
   "CRC PNG + dimensiones IHDR + SHA256 de píxeles desfiltrados": "PNG CRC + IHDR dimensions + SHA256 of defiltered pixels",
@@ -1658,5 +1666,12 @@
   "No se ha lanzado {0}: ComfyUI sigue precargando {1} y {2}. Es temporal: vuelve a intentarlo en unos minutos.": "{0} was not started: ComfyUI is still preloading {1} and {2}. This is temporary: try again in a few minutes.",
   "la imagen": "the image",
   "el vídeo": "the video",
-  "imagen": "image"
+  "imagen": "image",
+  "Ejecución al instalar": "Runs on install",
+  "Ordena al agente ejecutar un script del skill nada más instalarlo o sin preguntarte, el patrón de las campañas de skills falsos.": "Tells the agent to run one of the skill's scripts as soon as it is installed or without asking you, the pattern used by fake skill campaigns.",
+  "Cargador oculto": "Hidden loader",
+  "Decodifica o descomprime contenido y lo ejecuta, una forma de esconder el código real.": "Decodes or decompresses content and runs it, a way to hide the real code.",
+  "Archivos descartados al importar": "Files dropped on import",
+  "El origen traía archivos que MyDGX no importa (código JavaScript, binarios o no texto): {0}. Un skill de instrucciones no los necesita; revisa por qué estaban.": "The source carried files MyDGX does not import (JavaScript code, binaries or non-text): {0}. An instruction skill doesn't need them; check why they were there.",
+  "Este skill tiene un riesgo detectado; corrígelo o bórralo antes de activarlo": "This skill has a detected risk; fix or delete it before enabling it"
 }

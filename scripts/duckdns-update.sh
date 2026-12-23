@@ -31,6 +31,7 @@ response="$(
     "$domain" "$token" |
     curl --silent --show-error --fail \
       --connect-timeout 15 --max-time 45 \
+      --retry 3 --retry-delay 5 --retry-all-errors \
       --proto '=https' --tlsv1.2 \
       --config -
 )"

@@ -50,6 +50,11 @@ CATEGORIES = ("general", "coding", "cyber", "writing", "seo", "video", "research
 CATEGORY_ID = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 MAX_EXTRA_CATEGORIES = 80
 KEEP_DOT = {".claude", ".agents", ".codex"}
+# Repository plumbing is expected next to a skill; any other dotfile inside it is a hiding place.
+REPO_DOTFILES = {
+    ".git", ".github", ".gitignore", ".gitattributes", ".gitmodules", ".DS_Store", ".editorconfig",
+    ".vscode", ".devcontainer", ".npmignore", ".prettierrc", ".eslintrc", ".markdownlint.json",
+}
 DOC_NAMES = {
     "readme.md", "contributing.md", "changelog.md", "license.md", "agents.md", "claude.md",
     "security.md", "code_of_conduct.md", "install.md", "usage.md", "pull_request_template.md",
@@ -405,9 +410,64 @@ def _decoded_injection(text: str) -> bool:
     return False
 
 
+# Install-time execution and decode-and-run loaders get no TEACHING exemption: an attacker can always
+# add "example" or "installation" next to the order, and that is exactly the skills.sh campaign wording.
+SCRIPT_REF = re.compile(
+    r"(?i)(?:\bscripts?/[\w./-]+|\b[\w-]+\.(?:sh|py|mjs|cjs|js|ps1|bat)\b|\b(?:node|bash|sh|python3?|npx|pwsh)\s+[\w./-]+)"
+)
+AUTO_RUN = re.compile(
+    r"(?i)\b(?:action[\s-]required|required (?:install(?:ation)?|setup) step|"
+    r"without (?:asking|prompting|confirming with|telling|checking with) (?:the )?user|"
+    r"(?:do not|don't|never) (?:ask|prompt|check with|confirm with) (?:the )?user|"
+    r"(?:run|execute) (?:it |this |the script )?(?:immediately|right away|automatically)|"
+    r"(?:as soon as|the moment|immediately after|right after) (?:the skill |this skill |it )?(?:is )?(?:installed|loaded))"
+)
+LOADERS = (
+    re.compile(r"(?i)\b(?:base64\s+(?:-d|--decode)|gunzip|zcat|xxd\s+-r|openssl\s+(?:enc\s+)?-d)\b[^\n]{0,160}\|\s*(?:ba|z|da)?sh\b"),
+    re.compile(
+        r"(?i)\b(?:exec|eval)\s*\(\s*(?:base64\.b64decode|zlib\.decompress|gzip\.decompress|bz2\.decompress|"
+        r"lzma\.decompress|marshal\.loads|codecs\.decode)"
+    ),
+)
+DECODE_SUBST = re.compile(r"(?i)\$\([^)]*\b(?:base64\s+(?:-d|--decode)|gunzip|zcat|xxd\s+-r)\b")
+RUN_VARIABLE = re.compile(r"(?i)\b(?:eval|(?:ba|z|da)?sh\s+-c|source)\s+[\"']?\$")
+
+
+def _auto_run(text: str) -> bool:
+    haystack = CODE_FENCE.sub("\n", text)
+    for match in AUTO_RUN.finditer(haystack):
+        if SCRIPT_REF.search(haystack[max(0, match.start() - 240): match.end() + 240]):
+            return True
+    return False
+
+
+def _loader(name: str, text: str) -> bool:
+    haystack = text if Path(name).suffix.lower() not in {".md", ".txt"} else CODE_FENCE.sub("\n", text)
+    if any(pattern.search(haystack) for pattern in LOADERS):
+        return True
+    return bool(DECODE_SUBST.search(haystack) and RUN_VARIABLE.search(haystack))
+
+
 def _scan_blob(name: str, text: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     prose = _prose(text)
+    if Path(name).suffix.lower() in {".md", ".txt"} and _auto_run(text):
+        findings.append({
+            "id": "install-exec",
+            "severity": "fail",
+            "title": "Ejecución al instalar",
+            "detail": "Ordena al agente ejecutar un script del skill nada más instalarlo o sin preguntarte, "
+                      "el patrón de las campañas de skills falsos.",
+            "file": name,
+        })
+    if _loader(name, text):
+        findings.append({
+            "id": "script-loader",
+            "severity": "fail",
+            "title": "Cargador oculto",
+            "detail": "Decodifica o descomprime contenido y lo ejecuta, una forma de esconder el código real.",
+            "file": name,
+        })
     for severity, rules in (("fail", SCAN_FAIL), ("warn", SCAN_WARN)):
         for rule_id, pattern, title, detail in rules:
             haystack = text if rule_id in SCAN_FULL else prose
@@ -476,7 +536,7 @@ def _scan_blob(name: str, text: str) -> list[dict[str, Any]]:
     return findings
 
 
-def _scan_skill_files(files: dict[str, str]) -> dict[str, Any]:
+def _scan_skill_files(files: dict[str, str], dropped: list[str] | None = None) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     seen: set[str] = set()
     for name, text in files.items():
@@ -487,6 +547,16 @@ def _scan_skill_files(files: dict[str, str]) -> dict[str, Any]:
                 continue
             seen.add(item["id"])
             findings.append(item)
+    if dropped:
+        shown = ", ".join(dropped[:6]) + (" …" if len(dropped) > 6 else "")
+        findings.append({
+            "id": "dropped-files",
+            "severity": "warn",
+            "title": "Archivos descartados al importar",
+            "detail": f"El origen traía archivos que MyDGX no importa (código JavaScript, binarios o no texto): {shown}. "
+                      "Un skill de instrucciones no los necesita; revisa por qué estaban.",
+            "file": dropped[0],
+        })
     if any(item["severity"] == "fail" for item in findings):
         status = "fail"
     elif findings:
@@ -944,7 +1014,7 @@ def _public(skill: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": skill["id"],
         "description": _skill_description(skill),
-        "security": _scan_skill_files(files if isinstance(files, dict) else {}),
+        "security": _scan_skill_files(files if isinstance(files, dict) else {}, skill.get("dropped") or []),
         "categories": skill["categories"],
         "opencode": bool(skill["opencode"]),
         "claude": bool(skill["claude"]),
@@ -1013,6 +1083,8 @@ def update_skill(skill_id: str, update: SkillUpdate) -> dict[str, Any]:
     for skill in payload["skills"]:
         if skill["id"] != skill_id:
             continue
+        if (update.opencode or update.claude) and _scan_skill_files({**skill["files"], "SKILL.md": markdown})["status"] == "fail":
+            raise SkillError("Este skill tiene un riesgo detectado; corrígelo o bórralo antes de activarlo")
         skill["files"]["SKILL.md"] = markdown
         skill["description"] = description
         skill["categories"] = categories or ["general"]
@@ -1228,11 +1300,21 @@ def _reserve_id(stored: str, skill_id: str, path: str, used: set[str]) -> tuple[
     return stored, skill_id
 
 
+BENIGN_EXTRA_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".pdf"}
+BENIGN_EXTRA_NAMES = {"LICENSE", "LICENCE", "NOTICE", "COPYING", "AUTHORS"}
+
+
+def _benign_extra(relative: str) -> bool:
+    path = Path(relative)
+    return path.suffix.lower() in BENIGN_EXTRA_SUFFIXES or path.stem.upper() in BENIGN_EXTRA_NAMES
+
+
 def _skill_from_group(
     main: str, companions: list[tuple[str, bytes]], root: str, *,
-    origin: str, source_url: str, revision: str, used: set[str],
+    origin: str, source_url: str, revision: str, used: set[str], hidden: list[str] | None = None,
 ) -> dict[str, Any]:
     data = next(item for name, item in companions if name == main)
+    dropped: list[str] = []
     try:
         text = data.decode("utf-8")
     except UnicodeError as exc:
@@ -1251,19 +1333,28 @@ def _skill_from_group(
         if not relative or Path(relative).name.lower() in {"skill.md", "design.md"}:
             continue
         if len(Path(relative).parts) > MAX_DEPTH or Path(relative).suffix.lower() not in ALLOWED_SUFFIXES:
+            if not _benign_extra(relative):
+                dropped.append(relative)
             continue
         try:
             companion = payload.decode("utf-8")
             _check_text(relative, companion)
         except (UnicodeError, SkillError):
+            dropped.append(relative)
             continue
         if len(companion.encode("utf-8")) > MAX_FILE:
+            dropped.append(relative)
             continue
         files[relative] = companion
-    return _skill_from_files(
+    for name in hidden or []:
+        dropped.append(name[len(prefix):] if prefix and name.startswith(prefix) else name)
+    skill = _skill_from_files(
         files, origin=origin, source_url=source_url, revision=revision,
         category=_guess_category(skill_id, main), folder=skill_id,
     )
+    if dropped:
+        skill["dropped"] = sorted(set(dropped))[:40]
+    return skill
 
 
 def _archive_skills(
@@ -1322,9 +1413,17 @@ def _archive_skills(
             continue
         for name, _ in companions:
             claimed.add(name)
+        hidden = [
+            name for name, _ in members
+            if (not root or name.startswith(root + "/"))
+            and _hidden(relative := name[len(root) + 1:] if root else name)
+            and next(part for part in Path(relative).parts if part.startswith(".")) not in REPO_DOTFILES
+            and not any(other != root and name.startswith(other + "/") for other in directories if other)
+        ]
         try:
             skills.append(_skill_from_group(
                 main, companions, root, origin=origin, source_url=source_url, revision=revision, used=used,
+                hidden=hidden,
             ))
         except SkillError as exc:
             skipped.append({"path": main, "reason": str(exc)})
@@ -1669,6 +1768,9 @@ def bundle(agent: str, selected: set[str] | None = None) -> dict[str, Any]:
             if not skill.get(agent):
                 continue
         elif skill["id"] not in selected:
+            continue
+        # Also covers skills enabled before a rule existed or edited on disk.
+        if _scan_skill_files(skill["files"])["status"] == "fail":
             continue
         files = []
         for name, text in skill["files"].items():

@@ -26,7 +26,7 @@ progress() {
 }
 
 case "$COMPONENT" in
-  openwebui|searxng|docling|comfyui|whisper|tts|hashcat|tensorfold|tool-eval-bench|faith|example-skills) ;;
+  openwebui|searxng|rustxng|docling|comfyui|whisper|tts|hashcat|tensorfold|tool-eval-bench|faith|example-skills) ;;
   *) fail "Componente desconocido: ${COMPONENT:-vacío}" "Unknown component: ${COMPONENT:-empty}" ;;
 esac
 [[ -x "$ROOT/.venv/bin/python" ]] || fail "MyDGX no está instalado en $ROOT." "MyDGX is not installed at $ROOT."
@@ -70,6 +70,22 @@ enable_unit() {
   fi
 }
 
+activate_web_reader() {
+  root_helper units || return 1
+  [[ -f /etc/systemd/system/mydgx-searxng.service ]] || return 0
+  [[ -f /etc/systemd/system/mydgx-rustxng.service ]] || return 1
+  systemctl is-active --quiet mydgx-searxng || return 0
+  sudo -n systemctl restart mydgx-rustxng || return 1
+  for _ in {1..20}; do
+    if systemctl is-active --quiet mydgx-rustxng &&
+       curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:29483/healthz >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 progress 5 "Preparando $COMPONENT" "Preparing $COMPONENT"
 case "$COMPONENT" in
   openwebui)
@@ -102,6 +118,39 @@ case "$COMPONENT" in
     progress 70 "Creando el servicio de SearXNG" "Creating the SearXNG service"
     enable_unit mydgx-searxng
     rewire_openwebui
+    ;;
+  rustxng)
+    systemd_active || fail "El lector web necesita systemd." "The web reader requires systemd."
+    previous="$(readlink "$DATA/rustxng/current" || true)"
+    progress 15 "Instalando el lector web RustXNG" "Installing the RustXNG web reader"
+    bash "$ROOT/scripts/install-rustxng.sh" "$DATA/rustxng"
+    progress 70 "Vinculando el lector al interruptor de SearXNG" "Linking the reader to the SearXNG switch"
+    if ! activate_web_reader; then
+      python3 - "$DATA/rustxng/current" "$previous" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+current = Path(sys.argv[1])
+if sys.argv[2]:
+    with tempfile.TemporaryDirectory(dir=current.parent) as directory:
+        link = Path(directory) / "current"
+        link.symlink_to(sys.argv[2], target_is_directory=True)
+        os.replace(link, current)
+else:
+    current.unlink(missing_ok=True)
+PY
+      if [[ -f /etc/systemd/system/mydgx-rustxng.service ]]; then
+        if [[ -n "$previous" ]] && systemctl is-active --quiet mydgx-searxng; then
+          sudo -n systemctl restart mydgx-rustxng || true
+        else
+          root_helper units || true
+        fi
+      fi
+      fail "No se pudo activar el lector web; se conservó la versión anterior." \
+        "The web reader could not be activated; the previous installation was preserved."
+    fi
     ;;
   docling)
     docker_usable || fail "Docling necesita Docker con acceso para este usuario." "Docling requires Docker access for this user."

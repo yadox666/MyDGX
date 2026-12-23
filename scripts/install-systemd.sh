@@ -18,7 +18,7 @@ if [[ "${1:-}" == "--units-only" ]]; then
 fi
 ROOT="${1:-}"
 SERVICE_USER="${2:-}"
-LLAMA_REF="${3:-b13034}"
+LLAMA_REF="${3:-b13565}"
 ENABLE_SEARXNG="${4:-1}"
 ENABLE_COMFYUI="${5:-1}"
 ENABLE_DUCKDNS="${6:-0}"
@@ -44,6 +44,8 @@ SERVICE_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)"
 OPENWEBUI_ROOT="$SERVICE_HOME/.local/share/mydgx/open-webui"
 SEARXNG_ROOT="$SERVICE_HOME/.local/share/mydgx/searxng"
 SEARXNG_RUNNER="$ROOT/scripts/searxng-container.sh"
+RUSTXNG_ROOT="$SERVICE_HOME/.local/share/mydgx/rustxng"
+RUSTXNG_BINARY="$RUSTXNG_ROOT/current/rustxng"
 COMFYUI_ROOT="$SERVICE_HOME/.local/share/mydgx/comfyui"
 NVME_SMART_READER="$ROOT/scripts/nvme-smart-reader.sh"
 DUCKDNS_UPDATER="$ROOT/scripts/duckdns-update.sh"
@@ -118,6 +120,7 @@ systemd_fingerprint="$(
 installed_fingerprint=""
 [[ -r "$SYSTEMD_STATE" ]] && installed_fingerprint="$(cat "$SYSTEMD_STATE")"
 core_units_present=1
+[[ -f /etc/sudoers.d/mydgx-web-reader ]] || core_units_present=0
 for unit in \
   /etc/systemd/system/mydgx.service \
   /etc/systemd/system/mydgx-gateway.service \
@@ -134,6 +137,10 @@ if [[ "$ENABLE_SEARXNG" == "1" &&
       -x "$SEARXNG_RUNNER" &&
       -f "$SEARXNG_ROOT/enabled" &&
       ! -f /etc/systemd/system/mydgx-searxng.service ]]; then
+  core_units_present=0
+fi
+if [[ "$ENABLE_SEARXNG" == "1" && -f "$SEARXNG_ROOT/enabled" &&
+      -x "$RUSTXNG_BINARY" && ! -f /etc/systemd/system/mydgx-rustxng.service ]]; then
   core_units_present=0
 fi
 if [[ "$ENABLE_COMFYUI" == "1" &&
@@ -211,6 +218,14 @@ visudo -cf /etc/sudoers.d/mydgx >/dev/null || {
   rm -f /etc/sudoers.d/mydgx
   fail "La regla sudoers generada no es válida." "The generated sudoers rule is not valid."
 }
+web_reader_rule="$(mktemp /etc/sudoers.d/.mydgx-web-reader.XXXXXXXX)"
+printf '%s ALL=(root) NOPASSWD: %s restart mydgx-rustxng\n' "$SERVICE_USER" "$systemctl_bin" >"$web_reader_rule"
+chmod 0440 "$web_reader_rule"
+visudo -cf "$web_reader_rule" >/dev/null || {
+  rm -f "$web_reader_rule"
+  fail "La regla sudoers del lector web no es válida." "The web reader sudoers rule is not valid."
+}
+mv -f "$web_reader_rule" /etc/sudoers.d/mydgx-web-reader
 
 cat >/etc/systemd/system/mydgx-repair.service <<EOF
 [Unit]
@@ -333,6 +348,39 @@ SupplementaryGroups=docker"
     searxng_dependencies="After=network-online.target"
     searxng_user="User=$SERVICE_USER"
   fi
+  if [[ -x "$RUSTXNG_BINARY" ]]; then
+    searxng_dependencies+=$'\nWants=mydgx-rustxng.service'
+    cat >/etc/systemd/system/mydgx-rustxng.service <<EOF
+[Unit]
+Description=MyDGX RustXNG web reader (follows SearXNG)
+After=mydgx-searxng.service
+Requisite=mydgx-searxng.service
+PartOf=mydgx-searxng.service
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+StateDirectory=mydgx-rustxng
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mydgx-rustxng
+Environment=HOME=/var/lib/mydgx-rustxng
+ExecStart="$RUSTXNG_BINARY" --profile clean --bind 127.0.0.1 --port 29483
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths="$RUSTXNG_ROOT"
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+UMask=0077
+EOF
+  fi
   cat >/etc/systemd/system/mydgx-searxng.service <<EOF
 [Unit]
 Description=Private SearXNG search for Open WebUI
@@ -358,6 +406,12 @@ EOF
 else
   systemctl disable --now mydgx-searxng.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/mydgx-searxng.service
+fi
+if [[ ! -x "$RUSTXNG_BINARY" || ! -f /etc/systemd/system/mydgx-searxng.service ]]; then
+  if [[ -f /etc/systemd/system/mydgx-rustxng.service ]]; then
+    systemctl stop mydgx-rustxng.service
+    rm -f /etc/systemd/system/mydgx-rustxng.service
+  fi
 fi
 
 if [[ "$ENABLE_COMFYUI" == "1" &&
@@ -465,13 +519,14 @@ EOF
 
 cat >/etc/systemd/system/mydgx-duckdns.timer <<EOF
 [Unit]
-Description=Update MyDGX DuckDNS address hourly
+Description=Keep MyDGX DuckDNS address current
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=1h
+OnBootSec=15s
+OnUnitActiveSec=2min
+AccuracySec=15s
 Persistent=true
-RandomizedDelaySec=2min
+RandomizedDelaySec=15s
 Unit=mydgx-duckdns.service
 
 [Install]

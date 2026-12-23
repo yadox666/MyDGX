@@ -243,6 +243,13 @@ consulta SearXNG en `127.0.0.1:8888`. `webfetch` y el `websearch` nativo
 permanecen desactivados. La clave sigue referenciada como
 `{env:MYDGX_GATEWAY_API_KEY}` y no se copia al JSON.
 
+Si instalas **RustXNG · Lector web** desde **Sistema → Componentes**, el MCP
+de MyDGX (OpenCode y Claude Code) ofrece `web_read` para los resultados de
+`web_search` que incluyan `read_id`. SearXNG busca y el lector devuelve Markdown
+acotado; la extracción no recibe la clave del gateway. Ambos procesos se
+arrancan y detienen con el interruptor de **SearXNG en Motores**. El servicio
+RustXNG escucha solo en loopback y su instalación no modifica Open WebUI.
+
 Si el gateway no es localhost, exporta `MYDGX_GATEWAY_URL` y
 `MYDGX_GATEWAY_API_KEY` antes del comando. La clave se referencia desde el
 entorno y no se copia a `opencode.json`.

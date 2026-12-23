@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 
-from backend import media_scripts, qwen_image_continuity, scene_continuity, visual_chat_commands
+from backend import media_scripts, qwen_image_continuity, scene_continuity, visual_chat_commands, web_reader
 from backend.gateway_observability import (
     NO_TOKEN_ACCOUNTING,
     UsageSniffer,
@@ -3652,7 +3652,7 @@ async def translate_error_messages(request: Request, call_next: Any) -> Any:
 
 
 METRIC_ENDPOINTS = frozenset({
-    *ENDPOINT_TASKS, "/v1/messages", "/v1/messages/count_tokens", "/v1/search",
+    *ENDPOINT_TASKS, "/v1/messages", "/v1/messages/count_tokens", "/v1/search", "/v1/web/read",
 })
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
@@ -3812,6 +3812,7 @@ async def health() -> dict[str, Any]:
         "gateway": "MyDGX",
         "protocol_adapter": "ready" if adapter_binary.is_file() else "unavailable",
         "web_search": bool(config.get("web_search", True)),
+        "web_read": bool(config.get("web_search", True)) and web_reader.installed(),
         "prompter": bool(config["prompter_enabled"]),
     }
 
@@ -4058,7 +4059,46 @@ async def web_search(request: Request) -> JSONResponse:
         body = response.json()
     except json.JSONDecodeError:
         return openai_error("SearXNG no está disponible", 503, "search_unavailable")
-    return JSONResponse({"results": search_result_items(body, limit)})
+    results = search_result_items(body, limit)
+    if payload.get("include_read_ids") is True and web_reader.installed():
+        host = request.client.host if request.client else ""
+        for item in results:
+            if reference := web_reader.grant(item["url"], host):
+                item["read_id"] = reference
+    return JSONResponse({"results": results})
+
+
+@app.post("/v1/web/read", dependencies=gateway_auth)
+async def web_read(request: Request) -> JSONResponse:
+    """Read only a page returned by this gateway, never a caller-supplied URL."""
+    if not gateway_runtime_config().get("web_search", True):
+        return openai_error("Lectura web desactivada en el gateway", 403, "web_read_disabled")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > web_reader.MAX_REQUEST:
+            return openai_error("Solicitud demasiado grande", 413, "request_too_large")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict) or payload.keys() - {"read_id", "max_chars"}:
+        return openai_error("La lectura requiere un identificador de búsqueda", 400, "invalid_read_id")
+    reference = payload.get("read_id")
+    if not isinstance(reference, str) or not web_reader.READ_ID.fullmatch(reference):
+        return openai_error("La lectura requiere un identificador de búsqueda", 400, "invalid_read_id")
+    if not web_reader.installed():
+        return openai_error("El lector web no está instalado", 503, "web_reader_unavailable")
+    url = web_reader.resolve(reference, request.client.host if request.client else "")
+    if url is None:
+        return openai_error("El resultado caducó o no está disponible; vuelve a buscar", 404, "read_id_not_found")
+    try:
+        result = await web_reader.extract(url, web_reader.char_limit(payload.get("max_chars")))
+    except web_reader.ReaderUnavailable:
+        return openai_error("El lector web no está disponible", 503, "web_reader_unavailable")
+    except web_reader.PageUnavailable:
+        return openai_error("No se pudo leer el contenido público de la página", 502, "page_unavailable")
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 def model_capabilities(model: dict[str, Any]) -> dict[str, bool]:

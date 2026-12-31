@@ -290,7 +290,7 @@ modelos con su tamaño, tiempo por imagen o clip y licencia:
   y, si aplica, *Referencia* (dos fotos) o *Imagen→vídeo*.
 - **Descargar** baja los archivos fijados de un modelo del catálogo.
 - **Liberar memoria** descarga de ComfyUI todos sus modelos.
-- **Añadir modelo** abre el diálogo para traer un modelo de Hugging Face. También
+- **Añadir modelo o LoRA** abre el diálogo para traer un modelo de Hugging Face. También
   se abre desde *Modelos*, en la ficha de un repositorio de imagen o vídeo
   (**Añadir a perfil de imagen o vídeo**) o con el botón de lista de un modelo
   de imagen o vídeo ya descargado. Se elige:
@@ -312,6 +312,15 @@ modelos con su tamaño, tiempo por imagen o clip y licencia:
   se borra su enlace en ComfyUI y la copia sigue en *Modelos*. Ollama no genera
   imágenes ni vídeo en Linux, así que estos modelos solo llegan desde Hugging
   Face.
+- **Añadir modelo o LoRA** también instala LoRA. En **Tipo** elige *LoRA*, el
+  **modelo base** sobre el que se aplica y la **fuerza** (1 es la normal; bájala
+  si deforma la imagen). Sirven como base los modelos del catálogo con un único
+  modelo de difusión, incluidos los que ya llevan un LoRA propio: en ese caso se
+  aplican los dos. El LoRA debe estar hecho para esa familia; si no, no tendrá
+  efecto o dará malos resultados. Cada LoRA aparece como un modelo más del
+  perfil, con su alias y las etiquetas *Añadido* y *LoRA*.
+- Los modelos y LoRA que añades son tuyos: se guardan solo en la base de datos de
+  tu DGX, no forman parte del repositorio de MyDGX y se conservan al actualizar.
 
 ### Recetas
 

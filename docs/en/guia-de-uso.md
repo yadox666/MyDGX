@@ -288,7 +288,7 @@ models with their size, time per image or clip and license:
   when the workflow accepts them, *Reference* (two photos) or *Image→video*.
 - **Download** fetches the pinned files of a catalog model.
 - **Free memory** unloads all of ComfyUI's models.
-- **Add model** opens the dialog to bring a model from Hugging Face. It also
+- **Add model or LoRA** opens the dialog to bring a model from Hugging Face. It also
   opens from *Models*, on the details of an image or video repository (**Add to
   image or video profile**) or with the list button of an image or video model
   that is already downloaded. You choose:
@@ -310,6 +310,15 @@ models with their size, time per image or clip and license:
   use: their ComfyUI link is deleted and the copy stays in *Models*. Ollama
   cannot generate images or video on Linux, so these models only come from
   Hugging Face.
+- **Add model or LoRA** also installs LoRAs. Under **Type** choose *LoRA*, the
+  **base model** it is applied over and the **strength** (1 is normal; lower it
+  if it distorts the image). Any catalog model with a single diffusion model can
+  be the base, including those that already carry their own LoRA: both are then
+  applied. The LoRA must be made for that family; otherwise it has no effect or
+  gives poor results. Each LoRA shows up as one more model of the profile, with
+  its alias and the *Added* and *LoRA* tags.
+- The models and LoRAs you add are yours: they are stored only in your DGX's
+  database, are not part of the MyDGX repository and are kept when you update.
 
 ### Recipes
 

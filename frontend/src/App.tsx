@@ -9056,6 +9056,7 @@ type ComfyUIModel = {
   base?: string;
   repo?: string;
   steps?: number | null;
+  lora_strength?: number | null;
   alias?: string;
   image_to_video?: boolean;
   reference?: boolean;
@@ -9127,9 +9128,12 @@ type ComfyUICandidates = {
   files: Array<{ name: string; size: number; sha256: string }>;
   security_warnings: string[];
   bases: Record<ComfyUIKind, ComfyUIBase[]>;
+  lora?: boolean;
+  lora_bases?: Record<ComfyUIKind, ComfyUIBase[]>;
 };
 
-const COMFYUI_AUXILIARY_FILE = /(vae|text[_-]?encoder|clip|t5|umt5|lora|upscal|controlnet|ip[_-]?adapter|mmproj)/i;
+const COMFYUI_LORA_FILE = /lora/i;
+const COMFYUI_AUXILIARY_FILE = /(vae|text[_-]?encoder|clip|t5|umt5|upscal|controlnet|ip[_-]?adapter|mmproj)/i;
 
 function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", notify, onClose, onAdded }: {
   kind?: ComfyUIKind;
@@ -9149,6 +9153,9 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
   const [name, setName] = useState("");
   const [uncensored, setUncensored] = useState(false);
   const [steps, setSteps] = useState("");
+  const [isLora, setIsLora] = useState(false);
+  const [strength, setStrength] = useState("1");
+  const auxiliary = (file: string, lora: boolean) => COMFYUI_AUXILIARY_FILE.test(file) || (!lora && COMFYUI_LORA_FILE.test(file));
 
   const inspect = useCallback(async (target: string) => {
     const repoId = target.trim();
@@ -9161,7 +9168,8 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
     try {
       const result = await api<ComfyUICandidates>(`/api/comfyui/model-candidates/${repoId}`);
       const chosenKind = initialKind ?? (result.kind || "image");
-      const weights = result.files.find((file) => !COMFYUI_AUXILIARY_FILE.test(file.name)) ?? result.files[0];
+      const lora = Boolean(result.lora && result.lora_bases);
+      const weights = result.files.find((file) => !COMFYUI_AUXILIARY_FILE.test(file.name) && (lora || !COMFYUI_LORA_FILE.test(file.name))) ?? result.files[0];
       setCandidates(result);
       setKind(chosenKind);
       setFilename(weights?.name ?? "");
@@ -9169,6 +9177,8 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
       setName(huggingFaceModelName(repoId).slice(0, 80));
       setUncensored(result.uncensored);
       setSteps("");
+      setIsLora(lora);
+      setStrength("1");
     } catch (error) {
       notify((error as Error).message, true);
     } finally {
@@ -9188,7 +9198,15 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
     setSteps("");
   }
 
-  const bases = candidates?.bases[kind] ?? [];
+  function changeType(lora: boolean) {
+    setIsLora(lora);
+    setBase(candidates?.suggested_base[kind] || "");
+    setSteps("");
+  }
+
+  const bases = (isLora ? candidates?.lora_bases?.[kind] : candidates?.bases[kind]) ?? [];
+  const strengthValue = Number(strength);
+  const strengthValid = !isLora || (strength.trim() !== "" && Number.isFinite(strengthValue) && Math.abs(strengthValue) <= 4);
   const chosenBase = bases.find((item) => item.id === base);
   const blocked = Boolean(candidates?.gated && (candidates.access === "no_token" || candidates.access === "denied"));
 
@@ -9206,6 +9224,7 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
           name: name.trim(),
           uncensored,
           ...(steps && chosenBase?.steps != null ? { steps: Number(steps) } : {}),
+          ...(isLora ? { lora_strength: strengthValue } : {}),
         }),
       });
       notify(t("{name} añadido al {profile}; la descarga está en cola", { name: name.trim(), profile: comfyUIModelsCopy(kind).title.toLocaleLowerCase(locale) }));
@@ -9221,7 +9240,7 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
   return <div className="model-help-overlay" role="dialog" aria-modal="true" aria-label={t("Añadir modelo de imagen o vídeo")} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <Card className="model-help-dialog add-to-profile-dialog comfyui-add-dialog">
       <SectionHeading eyebrow={t("AÑADIR A PERFIL DE IMAGEN O VÍDEO")} title={candidates?.repo_id || t("Modelo de Hugging Face")} action={<button className="icon-button" onClick={onClose} aria-label={t("Cerrar")}><X size={16} /></button>} />
-      <p className="preflight-intro">{t("MyDGX usa el workflow de la familia base y solo cambia el modelo de difusión; el codificador de texto y el VAE son los de la base. Elige la familia del modelo original (base_model en Hugging Face): si no coincide, ComfyUI fallará al cargarlo. Ollama no genera imágenes ni vídeo en Linux, por eso solo se añaden desde Hugging Face.")}</p>
+      <p className="preflight-intro">{t("MyDGX usa el workflow de la familia base y solo cambia el modelo de difusión; el codificador de texto y el VAE son los de la base. Elige la familia del modelo original (base_model en Hugging Face): si no coincide, ComfyUI fallará al cargarlo. Ollama no genera imágenes ni vídeo en Linux, por eso solo se añaden desde Hugging Face.")}{" "}{t("Un LoRA se aplica encima del modelo base sin sustituirlo. Lo que añades queda solo en la base de datos de este DGX: no se publica ni se pierde al actualizar MyDGX.")}</p>
       <form className="comfyui-add-repo" onSubmit={(event) => { event.preventDefault(); void inspect(repo); }}>
         <input value={repo} onChange={(event) => setRepo(event.target.value)} placeholder={t("organización/modelo")} aria-label={t("Repositorio Hugging Face")} />
         <button className="button secondary" type="submit" disabled={loading || !repo.trim()}><Search className={loading ? "spin" : ""} size={14} />{" "}{loading ? t("Consultando…") : t("Analizar")}</button>
@@ -9237,26 +9256,28 @@ function ComfyUIAddModelDialog({ kind: initialKind, repo: initialRepo = "", noti
         <SecurityWarnings warnings={candidates.security_warnings} />
         {candidates.files.length === 0
           ? <div className="profile-warning"><TriangleAlert size={15} />{t("El repositorio no tiene un archivo safetensors único con SHA-256 publicado. Los modelos en varios archivos o en formato diffusers no se pueden añadir.")}</div>
-          : <div className="add-to-profile-list" role="radiogroup" aria-label={t("Archivo del modelo de difusión")}>
+          : <div className="add-to-profile-list" role="radiogroup" aria-label={isLora ? t("Archivo del LoRA") : t("Archivo del modelo de difusión")}>
             {candidates.files.map((file) => <label key={file.name} className={filename === file.name ? "selected" : ""}>
               <input type="radio" name="comfyui-weights" value={file.name} checked={filename === file.name} onChange={() => setFilename(file.name)} />
-              <span><strong>{file.name}</strong><small>{bytes(file.size)} · SHA256 {file.sha256.slice(0, 12)}…{COMFYUI_AUXILIARY_FILE.test(file.name) ? ` · ${t("parece un archivo auxiliar")}` : ""}</small></span>
+              <span><strong>{file.name}</strong><small>{bytes(file.size)} · SHA256 {file.sha256.slice(0, 12)}…{auxiliary(file.name, isLora) ? ` · ${t("parece un archivo auxiliar")}` : ""}</small></span>
             </label>)}
           </div>}
         <div className="comfyui-add-fields">
           <label>{t("Perfil")}<select value={kind} disabled={Boolean(initialKind)} onChange={(event) => changeKind(event.target.value as ComfyUIKind)}><option value="image">{t("Perfil de imagen")}</option><option value="video">{t("Perfil de vídeo")}</option></select></label>
-          <label>{t("Familia base")}<select value={base} onChange={(event) => { setBase(event.target.value); setSteps(""); }}>
+          {candidates.lora_bases && <label>{t("Tipo")}<select value={isLora ? "lora" : "model"} onChange={(event) => changeType(event.target.value === "lora")}><option value="model">{t("Modelo completo")}</option><option value="lora">LoRA</option></select></label>}
+          <label>{isLora ? t("Modelo base") : t("Familia base")}<select value={base} onChange={(event) => { setBase(event.target.value); setSteps(""); }}>
             <option value="">{t("Elige la familia")}</option>
             {bases.map((item) => <option value={item.id} key={item.id}>{item.name}{candidates.suggested_base[kind] === item.id ? ` · ${t("sugerida")}` : ""}</option>)}
           </select></label>
           <label>{t("Nombre")}<input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} /></label>
           {chosenBase?.steps != null && <label title={t("Los modelos turbo usan pocos pasos; uno sin destilar suele necesitar 20-30")}>{t("Pasos")}<input type="number" min={1} max={100} value={steps} placeholder={t("{steps} (los de la base)", { steps: chosenBase.steps })} onChange={(event) => setSteps(event.target.value)} /></label>}
+          {isLora && <label title={t("1 es la fuerza normal; bájala si el LoRA deforma la imagen")}>{t("Fuerza")}<input type="number" min={-4} max={4} step={0.05} value={strength} onChange={(event) => setStrength(event.target.value)} /></label>}
           <label className="comfyui-add-check"><input type="checkbox" checked={uncensored} onChange={(event) => setUncensored(event.target.checked)} />{" "}{t("Sin censura (NSFW)")}</label>
         </div>
       </>}
       <div className="add-to-profile-actions">
         <button className="button secondary" onClick={onClose}>{t("Cancelar")}</button>
-        <button className="button primary" disabled={busy || !candidates || !filename || !base || name.trim().length < 2 || blocked} onClick={() => void submit()}>
+        <button className="button primary" disabled={busy || !candidates || !filename || !base || name.trim().length < 2 || !strengthValid || blocked} onClick={() => void submit()}>
           <Plus size={14} /> {busy ? t("Añadiendo…") : t("Añadir y descargar")}
         </button>
       </div>
@@ -9488,6 +9509,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
     if (model.seconds) specs.push({ label: t("Tiempo"), value: copy.seconds(model.seconds) });
     if (model.license) specs.push({ label: t("Licencia"), value: model.license.length > 28 ? `${model.license.slice(0, 26)}…` : model.license, title: model.license });
     if (model.user && model.base) specs.push({ label: t("Base"), value: baseName(model.base) });
+    if (model.lora_strength != null) specs.push({ label: t("Fuerza"), value: model.lora_strength.toLocaleString(locale) });
     if (model.steps) specs.push({ label: t("Pasos"), value: String(model.steps) });
     const needsAccess = model.requires_gated_access ?? model.gated;
     if (needsAccess) specs.push({ label: t("Acceso"), value: t("requiere HF_TOKEN") });
@@ -9504,6 +9526,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
           {inUse && !isPrimary && <span className="badge running">{t("En uso")}</span>}
           {model.loaded && <span className="badge live" title={t("ComfyUI tiene sus pesos cargados y responde sin esperar a la carga")}>{t("En memoria")}</span>}
           {model.user && <span className="badge" title={model.repo}>{t("Añadido")}</span>}
+          {model.lora_strength != null && <span className="badge">LoRA</span>}
           {model.reference && <span className="badge live" title={kind === "image" ? t("Adjunta una imagen de referencia para editarla o transformarla") : t("Adjunta la foto del personaje y, si quieres, una del lugar")}>{t("Referencia")}</span>}
           {!model.reference && model.image_to_video && <span className="badge" title={t("Adjunta una imagen para animarla")}>{t("Imagen→vídeo")}</span>}
         </div>
@@ -9560,7 +9583,7 @@ function ComfyUIProfileCard({ kind, jobs, search, refreshKey, notify, onAdd }: {
       </details>}
     </div>
     <div className="profile-actions">
-      <button onClick={() => onAdd(kind)} title={t("Añadir un modelo de Hugging Face de una familia compatible")}><Plus size={14} />{" "}{t("Añadir modelo")}</button>
+      <button onClick={() => onAdd(kind)} title={t("Añadir un modelo o un LoRA de Hugging Face de una familia compatible")}><Plus size={14} />{" "}{t("Añadir modelo o LoRA")}</button>
       {canRelease && <button disabled={busy !== null} onClick={() => void release()} title={t("ComfyUI solo puede liberar todos sus modelos a la vez")}><Square size={13} />{" "}{busy === "release" ? t("Procesando…") : t("Liberar memoria")}</button>}
       <button onClick={() => void load()}><RefreshCw size={14} />{" "}{t("Comprobar estado")}</button>
       <small className="profile-readonly-hint">{t("Se mantiene tras reiniciar")}</small>

@@ -14697,8 +14697,9 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
             "downloadable": bool(choice.get("files")),
             "user": bool(choice.get("user")),
             "base": str(choice.get("base") or ""),
-            "repo": str((comfyui_diffusion_file(choice) or {}).get("repo") or ""),
+            "repo": str((comfyui_user_file(choice) or {}).get("repo") or ""),
             "steps": choice.get("steps"),
+            "lora_strength": choice.get("lora_strength"),
             "alias": comfyui_choice_tool_alias(kind, str(choice["id"])) if installed else "",
             "image_to_video": kind == "video" and bool(choice.get("image_workflow")),
             "reference": (
@@ -14742,6 +14743,10 @@ def comfyui_models_report(kind: str) -> dict[str, Any]:
         "bases": [
             {"id": choice["id"], "name": choice.get("name") or choice["id"], "steps": comfyui_base_steps(choice)}
             for choice in comfyui_base_choices(kind)
+        ],
+        "lora_bases": [
+            {"id": choice["id"], "name": choice.get("name") or choice["id"], "steps": comfyui_base_steps(choice)}
+            for choice in comfyui_lora_base_choices(kind)
         ],
     }
 
@@ -15144,6 +15149,10 @@ async def download_comfyui_video_model(choice_id: str, background: BackgroundTas
 
 
 HF_REPO_PATTERN = r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+# Many LoRA authors publish names with spaces or brackets; a part never starts with a dot, so no "..".
+HF_SAFETENSORS_PATTERN = (
+    r"^[A-Za-z0-9_-][A-Za-z0-9 ._()\[\]+,&'-]*(/[A-Za-z0-9_-][A-Za-z0-9 ._()\[\]+,&'-]*)*\.safetensors$"
+)
 HF_PIPELINE_KINDS = {
     "text-to-image": "image", "image-to-image": "image",
     "text-to-video": "video", "image-to-video": "video",
@@ -15167,6 +15176,12 @@ def hf_card_base_models(info: Any) -> list[str]:
     return [str(item) for item in (base if isinstance(base, list) else [base]) if item]
 
 
+def hf_is_lora(repo_id: str, tags: list[str]) -> bool:
+    return any(tag.casefold() == "lora" or tag.startswith("base_model:adapter:") for tag in tags) or bool(
+        re.search(r"lora", repo_id, re.IGNORECASE)
+    )
+
+
 def hf_safetensors_files(info: Any) -> list[dict[str, Any]]:
     """Single-file safetensors weights with the SHA-256 Hugging Face publishes, largest first."""
     files = []
@@ -15178,7 +15193,7 @@ def hf_safetensors_files(info: Any) -> list[dict[str, Any]]:
             name.endswith(".safetensors")
             and sha256
             and not re.search(r"-\d{5}-of-\d{5}\.safetensors$", name)
-            and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\.safetensors", name)
+            and re.fullmatch(HF_SAFETENSORS_PATTERN, name)
         ):
             files.append({"name": name, "size": int(getattr(sibling, "size", 0) or 0), "sha256": str(sha256)})
     return sorted(files, key=lambda item: -item["size"])
@@ -15234,6 +15249,7 @@ async def comfyui_model_candidates(repo_id: str, revision: str = Query(default="
             "kind": kind,
             "suggested_base": suggestions,
             "uncensored": hf_is_uncensored(repo_id, tags),
+            "lora": hf_is_lora(repo_id, tags),
             "files": files,
             "security_warnings": safe_hf_security_warnings(repo_id, resolved, info),
         }
@@ -15242,7 +15258,9 @@ async def comfyui_model_candidates(repo_id: str, revision: str = Query(default="
         result = await asyncio.to_thread(inspect)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"No se pudo consultar Hugging Face: {type(exc).__name__}") from exc
-    result["bases"] = {kind: comfyui_models_report(kind)["bases"] for kind in COMFYUI_MODEL_KINDS}
+    reports = {kind: comfyui_models_report(kind) for kind in COMFYUI_MODEL_KINDS}
+    result["bases"] = {kind: report["bases"] for kind, report in reports.items()}
+    result["lora_bases"] = {kind: report["lora_bases"] for kind, report in reports.items()}
     return result
 
 
@@ -15251,24 +15269,29 @@ class ComfyUIUserModelPayload(BaseModel):
     revision: str = Field(default="main", min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._-]+$")
     filename: str = Field(
         min_length=1, max_length=300,
-        pattern=r"^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\.safetensors$",
+        pattern=HF_SAFETENSORS_PATTERN,
     )
     base: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
     name: str = Field(min_length=2, max_length=80, pattern=r"^[A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ ·._+-]+$")
     uncensored: bool = False
     steps: int | None = Field(default=None, ge=1, le=100)
+    # Set for a LoRA: it is applied over the base's own diffusion model instead of replacing it.
+    lora_strength: float | None = Field(default=None, ge=-4, le=4)
 
 
 def add_comfyui_user_model(kind: str, payload: ComfyUIUserModelPayload, background: BackgroundTasks) -> dict[str, Any]:
     if not managed_comfyui_enabled():
         raise HTTPException(status_code=409, detail="ComfyUI no está instalado en MyDGX")
-    base = next((item for item in comfyui_base_choices(kind) if item["id"] == payload.base), None)
+    is_lora = payload.lora_strength is not None
+    bases = comfyui_lora_base_choices(kind) if is_lora else comfyui_base_choices(kind)
+    base = next((item for item in bases if item["id"] == payload.base), None)
     if not base:
         raise HTTPException(status_code=400, detail="Elige como base un modelo del catálogo con un único modelo de difusión")
     entries = comfyui_user_models(kind)
     if len(entries) >= COMFYUI_USER_MODEL_LIMIT:
         raise HTTPException(status_code=409, detail=f"Ya hay {COMFYUI_USER_MODEL_LIMIT} modelos añadidos; quita alguno antes")
-    if any(item.get("repo", "").casefold() == payload.repo.casefold() and item.get("filename") == payload.filename for item in entries):
+    if any(item.get("repo", "").casefold() == payload.repo.casefold() and item.get("filename") == payload.filename
+           and (not is_lora or item.get("base") == payload.base) for item in entries):
         raise HTTPException(status_code=409, detail="Ese archivo ya está en el perfil")
     try:
         info = HfApi(token=huggingface_token()).model_info(payload.repo, revision=payload.revision, files_metadata=True)
@@ -15287,7 +15310,7 @@ def add_comfyui_user_model(kind: str, payload: ComfyUIUserModelPayload, backgrou
             for item in choice.get("files") or []:
                 if Path(str(item.get("filename") or "")).name == basename and item.get("sha256") != weights["sha256"]:
                     raise HTTPException(status_code=409, detail=f"ComfyUI ya tiene otro archivo llamado {basename}")
-    shared = [item for item in base["files"] if item is not comfyui_diffusion_file(base)]
+    shared = [item for item in base["files"] if is_lora or item is not comfyui_diffusion_file(base)]
     try:
         card = info.card_data.to_dict() if hasattr(info.card_data, "to_dict") else dict(info.card_data or {})
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -15306,6 +15329,7 @@ def add_comfyui_user_model(kind: str, payload: ComfyUIUserModelPayload, backgrou
         "uncensored": payload.uncensored,
         "size_gb": round((weights["size"] + comfyui_shared_size_bytes(shared)) / 1024**3, 1),
         "steps": payload.steps if comfyui_base_steps(base) is not None else None,
+        **({"lora_strength": payload.lora_strength, "size_bytes": weights["size"]} if is_lora else {}),
         "added_at": utc_now(),
     }
     with _comfyui_user_models_lock:
@@ -15337,7 +15361,7 @@ async def remove_comfyui_user_model(kind: str, choice_id: str) -> dict[str, Any]
     if choice_id in preferred:
         save_preference(key, format_comfyui_selected_ids([item for item in preferred if item != choice_id]))
     refresh_openwebui_model_picker()
-    weights = comfyui_diffusion_file(choice) if choice else None
+    weights = comfyui_user_file(choice) if choice else None
     still_used = weights and any(
         Path(str(item.get("filename") or "")).name == Path(str(weights["filename"])).name
         for other_kind in COMFYUI_MODEL_KINDS
@@ -19315,7 +19339,7 @@ class ComfyUIFilePayload(BaseModel):
     revision: str = Field(default="main", min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._-]+$")
     filename: str = Field(
         min_length=1, max_length=300,
-        pattern=r"^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\.safetensors$",
+        pattern=HF_SAFETENSORS_PATTERN,
     )
     folder: Literal[COMFYUI_MODEL_FOLDERS]
     sha256: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")
@@ -21891,6 +21915,21 @@ def comfyui_diffusion_file(choice: dict[str, Any]) -> dict[str, Any] | None:
     return files[0] if len(files) == 1 else None
 
 
+def comfyui_user_file(choice: dict[str, Any]) -> dict[str, Any] | None:
+    """The file that sets a user entry apart from its base: its LoRA, or its diffusion model."""
+    if choice.get("lora_strength") is not None:
+        return next((item for item in choice.get("files") or [] if item.get("folder") == "loras"), None)
+    return comfyui_diffusion_file(choice)
+
+
+def comfyui_lora_base_choices(kind: str) -> list[dict[str, Any]]:
+    """Catalog models a user LoRA can run over, including the ones that already carry a LoRA of their own."""
+    return [
+        choice for choice in comfyui_model_catalog(kind)["models"]
+        if choice.get("workflow") and not choice.get("user") and comfyui_diffusion_file(choice)
+    ]
+
+
 def comfyui_base_choices(kind: str) -> list[dict[str, Any]]:
     return [
         choice for choice in comfyui_model_catalog(kind)["models"]
@@ -21916,7 +21955,10 @@ def comfyui_base_steps(choice: dict[str, Any]) -> int | None:
 
 
 def comfyui_user_choice(entry: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """A user model runs its base's workflow with only the diffusion model swapped; encoders and VAEs stay shared."""
+    """A user model runs its base's workflow with the diffusion model swapped, or with a LoRA over it.
+
+    Encoders and VAEs stay shared. Entries live in the database of this DGX, never in the repository.
+    """
     base = next((item for item in catalog if item["id"] == entry.get("base") and not item.get("user")), None)
     replaced = comfyui_diffusion_file(base) if base and base.get("workflow") else None
     if not base or not replaced:
@@ -21925,9 +21967,13 @@ def comfyui_user_choice(entry: dict[str, Any], catalog: list[dict[str, Any]]) ->
         "repo": str(entry.get("repo") or ""),
         "revision": str(entry.get("revision") or ""),
         "filename": str(entry.get("filename") or ""),
-        "folder": "diffusion_models",
+        "folder": "loras" if entry.get("lora_strength") is not None else "diffusion_models",
         "sha256": str(entry.get("sha256") or ""),
     }
+    is_lora = weights["folder"] == "loras"
+    if is_lora and entry.get("size_bytes"):
+        weights["size_bytes"] = int(entry["size_bytes"])
+    base_files = base.get("files") or []
     base_name = str(base.get("name") or base["id"])
     return {
         **{key: base[key] for key in ("seconds", "output") if key in base},
@@ -21940,13 +21986,18 @@ def comfyui_user_choice(entry: dict[str, Any], catalog: list[dict[str, Any]]) ->
         "uncensored": bool(entry.get("uncensored")),
         "size_gb": float(entry.get("size_gb") or 0),
         "description": {
+            "es": f"LoRA de Hugging Face ({weights['repo']}) sobre {base_name}, con fuerza {float(entry['lora_strength']):g}.",
+            "en": f"LoRA from Hugging Face ({weights['repo']}) over {base_name}, at strength {float(entry['lora_strength']):g}.",
+        } if is_lora else {
             "es": f"Añadido desde Hugging Face ({weights['repo']}). Usa el workflow, el codificador de texto y el VAE de {base_name}.",
             "en": f"Added from Hugging Face ({weights['repo']}). It uses the workflow, text encoder and VAE of {base_name}.",
         },
-        "files": [weights if item is replaced else item for item in base.get("files") or []],
+        # The LoRA goes first so it is the one comfyui_user_file finds when the base has its own.
+        "files": [weights, *base_files] if is_lora else [weights if item is replaced else item for item in base_files],
         "user": True,
         "base": base["id"],
         "steps": entry.get("steps"),
+        **({"lora_strength": float(entry["lora_strength"])} if is_lora else {}),
         "added_at": entry.get("added_at"),
     }
 
@@ -21960,10 +22011,19 @@ def comfyui_user_workflow(filename: str) -> dict[str, Any] | None:
         if not choice:
             continue
         base = comfyui_model_choice(kind, choice["base"])
+        source = base["image_workflow"] if filename == choice.get("image_workflow") else base["workflow"]
+        workflow = json.loads(comfyui_workflow_bytes(str(source)))
+        if choice.get("lora_strength") is not None:
+            comfyui_add_model_lora(
+                workflow, str(source), Path(str(comfyui_user_file(choice)["filename"])).name,
+                choice["lora_strength"], choice["name"],
+            )
+            for node in workflow.values():
+                if choice.get("steps") and node.get("class_type") in COMFYUI_STEP_NODES and "steps" in node["inputs"]:
+                    node["inputs"]["steps"] = int(choice["steps"])
+            return workflow
         old = Path(str(comfyui_diffusion_file(base)["filename"])).name
         new = Path(str(comfyui_diffusion_file(choice)["filename"])).name
-        source = base["image_workflow"] if filename == choice.get("image_workflow") else base["workflow"]
-        workflow = json.loads((COMFYUI_WORKFLOW_DIR / str(source)).read_text(encoding="utf-8"))
         swapped = 0
         for node in workflow.values():
             inputs = node.get("inputs") if isinstance(node, dict) else None

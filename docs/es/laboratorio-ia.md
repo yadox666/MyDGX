@@ -72,7 +72,7 @@ administrado:
   personaje y la segunda el lugar), Wan 2.2 T2V A14B y Wan 2.1 T2V 1.3B. LTX-2.5 y MiniMax H3 también
   animan una imagen: campo `image` (data URL PNG, JPEG o WebP) en
   `/v1/videos/generations`, o una imagen adjunta en el chat de Open WebUI;
-- modelos añadidos por el usuario: **Añadir modelo** en esos perfiles, o
+- modelos y LoRA añadidos por el usuario: **Añadir modelo o LoRA** en esos perfiles, o
   **Añadir a perfil de imagen o vídeo** en la ficha de Hugging Face de
   *Modelos*. Se elige un archivo safetensors del repositorio y la familia base
   (Z-Image, Qwen-Image, MOSS-Image, FLUX 3, LTX-2.5 o MiniMax H3); MyDGX usa el

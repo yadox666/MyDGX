@@ -13837,6 +13837,95 @@ class ComfyUIImageModelTests(unittest.TestCase):
         self.assertFalse(main_module.comfyui_file_target(choice["files"][0]).exists())
         self.assertTrue(main_module.comfyui_file_target(base["files"][1]).exists())
 
+    def test_a_user_lora_runs_over_any_single_model_base_and_stays_in_the_database(self) -> None:
+        sha = "a" * 64
+        filename = "My LoRA - Slow Pan (v1.5).safetensors"
+        info = SimpleNamespace(
+            sha="c" * 40, tags=["lora"], pipeline_tag="text-to-video",
+            card_data={"base_model": "MiniMaxAI/MiniMax-H3"}, gated=False,
+            siblings=[SimpleNamespace(rfilename=filename, size=3, lfs={"sha256": sha})],
+        )
+        hf = MagicMock()
+        hf.model_info.return_value = info
+        hf.get_paths_info.return_value = []
+        client = TestClient(main_module.app)
+        payload = {
+            "repo": "someone/h3-slow-pan", "filename": filename, "base": "minimax-h3-extreme-realism",
+            "name": "Slow Pan", "lora_strength": 0.85,
+        }
+        with patch("backend.main.HfApi", return_value=hf), \
+                patch("backend.main.safe_hf_security_warnings", return_value=[]), \
+                patch("backend.main.download_recipe_files", new=AsyncMock()) as download:
+            candidates = client.get("/api/comfyui/model-candidates/someone/h3-slow-pan").json()
+            added = client.post("/api/comfyui/video-models", json=payload)
+            again = client.post("/api/comfyui/video-models", json=payload)
+            other_base = client.post("/api/comfyui/video-models", json={**payload, "base": "minimax-h3-10eros", "name": "Slow Pan Turbo"})
+            two_unets = client.post("/api/comfyui/video-models", json={**payload, "base": "wan2.2-t2v-a14b"})
+            as_model = client.post("/api/comfyui/video-models", json={
+                key: value for key, value in payload.items() if key != "lora_strength"
+            })
+            traversal = client.post("/api/comfyui/video-models", json={**payload, "filename": "../x.safetensors"})
+            too_strong = client.post("/api/comfyui/video-models", json={**payload, "lora_strength": 9})
+        self.assertTrue(candidates["lora"])
+        self.assertEqual([item["name"] for item in candidates["files"]], [filename])
+        self.assertIn("minimax-h3-extreme-realism", {item["id"] for item in candidates["lora_bases"]["video"]})
+        self.assertNotIn("minimax-h3-extreme-realism", {item["id"] for item in candidates["bases"]["video"]})
+        self.assertNotIn("wan2.2-t2v-a14b", {item["id"] for item in candidates["lora_bases"]["video"]})
+        self.assertEqual(added.status_code, 200, added.text)
+        self.assertEqual(other_base.status_code, 200, other_base.text)
+        self.assertEqual(
+            [again.status_code, two_unets.status_code, as_model.status_code, traversal.status_code, too_strong.status_code],
+            [409, 400, 400, 422, 422],
+        )
+
+        choice_id = added.json()["id"]
+        choice = main_module.comfyui_model_choice("video", choice_id)
+        base = main_module.comfyui_model_choice("video", "minimax-h3-extreme-realism")
+        self.assertEqual(choice["files"][0], {
+            "repo": "someone/h3-slow-pan", "revision": "c" * 40, "filename": filename,
+            "folder": "loras", "sha256": sha, "size_bytes": 3,
+        })
+        self.assertEqual(choice["files"][1:], base["files"])
+        self.assertEqual(download.await_args_list[0].args[1]["comfyui"]["files"], choice["files"])
+        for key, image in (("workflow", False), ("image_workflow", True)):
+            with self.subTest(workflow=key):
+                graph = main_module.load_comfyui_spec_workflow(choice[key], image=image)
+                loras = {node["inputs"]["lora_name"]: node["inputs"] for node in graph.values() if node["class_type"] == "LoraLoaderModelOnly"}
+                self.assertEqual(set(loras), {filename, main_module.MINIMAX_H3_EXTREME_REALISM_LORA})
+                self.assertEqual((loras[filename]["model"], loras[filename]["strength_model"]), (["1", 0], 0.85))
+                chained = loras[main_module.MINIMAX_H3_EXTREME_REALISM_LORA]["model"][0]
+                self.assertEqual(graph[chained]["inputs"]["lora_name"], filename)
+                self.assertEqual(graph["10"]["inputs"]["steps"], 18)
+        entry = next(item for item in main_module.comfyui_models_report("video")["models"] if item["id"] == choice_id)
+        self.assertEqual((entry["user"], entry["repo"], entry["lora_strength"]), (True, "someone/h3-slow-pan", 0.85))
+        self.assertIsNotNone(entry["generation"])
+
+        self.install_video(choice_id)
+        lora_path = main_module.comfyui_file_target(choice["files"][0])
+        lora_path.write_bytes(b"abc")
+        self.assertTrue(main_module.comfyui_model_choice_installed("video", choice))
+        self.assertEqual(client.delete(f"/api/comfyui/video-models/{choice_id}").status_code, 200)
+        self.assertTrue(lora_path.exists(), "the other entry still uses the file")
+        self.assertEqual(client.delete(f"/api/comfyui/video-models/{other_base.json()['id']}").status_code, 200)
+        self.assertFalse(lora_path.exists())
+        self.assertTrue(main_module.comfyui_file_target(base["files"][0]).exists())
+
+    def test_every_lora_base_accepts_a_user_lora(self) -> None:
+        for kind in ("image", "video"):
+            for base in main_module.comfyui_lora_base_choices(kind):
+                with self.subTest(kind=kind, base=base["id"]):
+                    choice_id = "user-any-12345678"
+                    main_module.save_preference(main_module.COMFYUI_USER_MODELS_KEY.format(kind=kind), json.dumps([{
+                        "id": choice_id, "name": "Any", "base": base["id"], "repo": "a/b", "revision": "e" * 40,
+                        "filename": "any.safetensors", "sha256": "f" * 64, "lora_strength": 1.0,
+                    }]))
+                    choice = main_module.comfyui_model_choice(kind, choice_id)
+                    for name in filter(None, (choice["workflow"], choice.get("image_workflow"))):
+                        graph = json.loads(main_module.comfyui_workflow_bytes(name))
+                        lora_id = next(key for key, node in graph.items() if (node["inputs"].get("lora_name")) == "any.safetensors")
+                        self.assertTrue(any(node["inputs"].get("model") == [lora_id, 0] for node in graph.values()))
+            main_module.save_preference(main_module.COMFYUI_USER_MODELS_KEY.format(kind=kind), "")
+
     def test_a_base_with_fixed_sigmas_keeps_its_schedule(self) -> None:
         main_module.save_preference(main_module.COMFYUI_USER_MODELS_KEY.format(kind="video"), json.dumps([{
             "id": "user-ltx-fine-12345678", "name": "LTX Fine", "base": "ltx-2.5", "repo": "a/b",

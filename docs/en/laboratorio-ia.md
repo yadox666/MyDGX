@@ -72,7 +72,7 @@ ComfyUI:
   the person and the second is the place), Wan 2.2 T2V A14B and Wan 2.1 T2V 1.3B. LTX-2.5 and MiniMax H3
   can also animate an image: the `image` field (PNG, JPEG or WebP data URL) on
   `/v1/videos/generations`, or an image attached in the Open WebUI chat;
-- models added by users: **Add model** in those profiles, or **Add to image or
+- models and LoRAs added by users: **Add model or LoRA** in those profiles, or **Add to image or
   video profile** on a Hugging Face model's details in *Models*. You pick a
   safetensors file from the repository and the base family (Z-Image,
   Qwen-Image, MOSS-Image, FLUX 3, LTX-2.5 or MiniMax H3); MyDGX uses that

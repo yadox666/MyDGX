@@ -66,11 +66,17 @@ struct MyDGXTrayApp: App {
         MenuBarExtra {
             MenuContentView(model: model)
         } label: {
-            HStack(spacing: 4) {
-                Image(nsImage: model.menuBarIcon)
-                    .resizable()
-                    .frame(width: 18, height: 18)
-                Text(model.menuBarLabel)
+            Group {
+                if let metrics = model.menuBarMetricsImage {
+                    Image(nsImage: metrics)
+                } else {
+                    HStack(spacing: 4) {
+                        Image(nsImage: model.menuBarIcon)
+                            .resizable()
+                            .frame(width: 18, height: 18)
+                        Text(model.menuBarLabel)
+                    }
+                }
             }
             .accessibilityLabel("\(model.menuBarIdentity), \(model.menuBarLabel)")
         }

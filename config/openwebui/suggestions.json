@@ -11,6 +11,10 @@
     {
       "es": ["Animar o continuar", "LTX para una foto; H3 Continuar escena para un clip", "Ayúdame a escribir una acción de cinco segundos, con un solo movimiento de cámara y sin cortes."],
       "en": ["Animate or continue", "LTX for a still; H3 Continue Scene for a clip", "Help me write a five-second action with one camera move and no cuts."]
+    },
+    {
+      "es": ["Crear un prompt · /build-prompt", "Describe la tarea; Open WebUI te ayuda a redactar el prompt", "/build-prompt"],
+      "en": ["Build a prompt · /build-prompt", "Describe the task; Open WebUI helps you write the prompt", "/build-prompt"]
     }
   ],
   "commands": [

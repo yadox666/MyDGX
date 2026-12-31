@@ -63,6 +63,10 @@ RUN /opt/engines/cosyvoice/bin/pip install --no-build-isolation -c /opt/constrai
       '    raise RuntimeError("pyworld is not installed")' \
       > /opt/engines/cosyvoice/lib/python3.12/site-packages/pyworld.py
 
+# Meta MMS-TTS (VITS) for languages the other engines lack, such as Tibetan.
+COPY engines/mms.* /opt/engine-requirements/
+RUN sh /opt/install-engine.sh mms
+
 RUN python3 -m venv /opt/server \
     && /opt/server/bin/pip install fastapi==0.124.4 "uvicorn[standard]==0.33.0" httpx==0.28.1
 

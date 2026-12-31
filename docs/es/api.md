@@ -192,6 +192,9 @@ ver [Guía de uso](guia-de-uso.md#app-del-perfil)).
 | GET | `/api/tts/voices` | Voces clonadas disponibles para TTS e idioma de la instalación. |
 | POST | `/api/tts/voices` | Añade una voz para clonar. Cuerpo: `name`, `language`, `reference_text`, `data_url` (audio), `consent: true`. |
 | DELETE | `/api/tts/voices/{voice_id}` | Borra una voz clonada y su audio de referencia. |
+| GET | `/api/tts/languages` | Idiomas de las voces Meta MMS-TTS (1140, uno por modelo): `id`, `repo`, nombre en `es` y `en`, `installed`, `job_id` de la descarga en curso y `recommended`; además `license` (CC-BY-NC-4.0), `endpoint` y `max_selection`. |
+| POST | `/api/tts/languages` | Descarga varios idiomas a la vez. Cuerpo: `languages` (de 1 a 50 `id`). Devuelve en `jobs`, por idioma, el `job_id`, `installed: true` si ya estaba o `error`. `400` si algún `id` no existe. |
+| DELETE | `/api/tts/languages/{language_id}` | Borra la voz de un idioma. `409` si algún perfil la usa. |
 | POST | `/api/openwebui/tools/speech` | Lee un texto en voz alta desde un chat de Open WebUI. Cuerpo: `text`, `voice`, `language`. Devuelve un reproductor incrustado. |
 | GET | `/api/openwebui/tools/openapi.json` | Especificación OpenAPI que Open WebUI importa como servidor de herramientas. |
 | GET | `/api/openwebui/tools/capabilities` | Capacidades expuestas a Open WebUI. |
@@ -199,6 +202,10 @@ ver [Guía de uso](guia-de-uso.md#app-del-perfil)).
 | POST | `/api/openwebui/tools/video/jobs` | Lanza un vídeo desde Open WebUI. Cuerpo: `model`, `prompt`. |
 | GET | `/api/openwebui/tools/jobs/{job_id}` | Estado de un trabajo lanzado desde Open WebUI. |
 | GET | `/api/openwebui/tools/jobs/{job_id}/result` | Resultado de ese trabajo. |
+| POST | `/api/openwebui/tools/prompts/search` | Busca borradores en la biblioteca local de prompts. Cuerpo: `query`, `limit`, `tag`, `language`. |
+| POST | `/api/openwebui/tools/prompts/get` | Obtiene un prompt local. Cuerpo: `id`, `language`, `variables`. |
+| POST | `/api/openwebui/tools/prompts/remote/search` | Busca prompts públicos en prompts.chat. Solo responde si `MYDGX_PROMPTS_CHAT_REMOTE=true`. |
+| POST | `/api/openwebui/tools/prompts/remote/get` | Obtiene un prompt público de prompts.chat. Solo responde si `MYDGX_PROMPTS_CHAT_REMOTE=true`. |
 
 Detalle de tareas y formatos en [Laboratorio IA](laboratorio-ia.md).
 
@@ -289,7 +296,7 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | POST | `/api/updates/apply` | Aplica actualizaciones APT. Requiere `ENABLE_SYSTEM_UPDATES=true`, 5 GB libres. Cuerpo: `confirm` = `"ACTUALIZAR MYDGX"`. Devuelve `job_id`. |
 | GET | `/api/updates/firmware` | Firmware pendiente según fwupd (dispositivo, versión actual y nueva, notas, si requiere reinicio), reinicio pendiente y estado de la ConnectX-7. Caché de 10 minutos; `?refresh=true` fuerza la consulta. |
 | POST | `/api/updates/firmware/apply` | Instala el firmware pendiente con `fwupdmgr update`, sin reiniciar. Requiere `ENABLE_FIRMWARE_UPDATES=true` y que no haya trabajos en curso. Cuerpo: `confirm` = `"ACTUALIZAR FIRMWARE"`. Devuelve `job_id`. |
-| GET | `/api/components` | Componentes opcionales de esta versión de MyDGX (Open WebUI, SearXNG, RustXNG, Docling, ComfyUI, Whisper, TTS, Hashcat, TensorFold, tool-eval-bench, FAITH, skills de ejemplo): `status` (`missing`, `outdated`, `installed`), versión instalada y fijada (de `config/components.env`; los skills de ejemplo se comparan con los archivos incluidos), requisitos que faltan (`docker`, `systemd`, `helper`) y el trabajo `component.install` en curso. RustXNG indica también `reader_running` cuando está instalado. |
+| GET | `/api/components` | Componentes opcionales de esta versión de MyDGX (Open WebUI, SearXNG, RustXNG, Docling, ComfyUI, Whisper, TTS, Hashcat, TensorFold, tool-eval-bench, FAITH, skills de ejemplo): `status` (`missing`, `outdated`, `installed`), versión instalada y fijada (de `config/components.env`; los skills de ejemplo se comparan con los archivos incluidos), requisitos que faltan (`docker`, `systemd`, `helper`) y el trabajo `component.install` en curso. RustXNG indica también `reader_running` cuando está instalado. La tarjeta `tts-languages` (`kind: languages`) no se instala con `/api/components/{id}/install`: lista en `languages` los idiomas MMS descargados y se gestiona con `/api/tts/languages`. |
 | POST | `/api/components/{component_id}/install` | Instala o actualiza un componente a su versión fijada como trabajo `component.install`. Cuerpo: `confirm` = `"INSTALAR <ID>"` (por ejemplo `"INSTALAR WHISPER"`). Un trabajo cada vez; se rechaza durante el mantenimiento del sistema o si faltan requisitos (409). Devuelve `job_id`. |
 | POST | `/api/components/rustxng/check` | Prueba el lector contra una página pública fija; no admite URL del cliente. Devuelve `ok`, `url` y `chars`. RustXNG comparte el interruptor de SearXNG en Motores. |
 | POST | `/api/system/repair` | Repara runtime NVIDIA, DKMS y llama.cpp. Requiere `ENABLE_SYSTEM_UPDATES=true`. Cuerpo: `confirm` = `"REPARAR MYDGX"`. Devuelve `job_id`. |
@@ -307,6 +314,7 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | GET | `/health` | Salud del gateway. Incluye `web_search`. |
 | GET | `/metrics` | Métricas Prometheus: peticiones, latencia y tiempo hasta el primer byte por endpoint y alias, tokens de los bloques `usage`, peticiones en curso y `mydgx_gateway_model_up`. Misma autenticación que el resto del gateway. |
 | GET | `/running` | Modelos publicados con su salud, perfil y último uso en el gateway, más `alias_conflicts` (alias ocultos porque otra fuente ya los publica). Cargar y descargar sigue siendo cosa de MyDGX. |
+| GET | `/activity` | Peticiones en curso por modelo: fase (`waiting`, `thinking`, `tool`, `writing`), segundos y tiempo sin datos. Con llama.cpp añade los `slots` ocupados: prompt leído, tokens de caché y generados, también sin streaming; `prompt_tokens` es nulo hasta que termina de leer. `last` resume la última petición terminada. Solo números, nunca textos ni nombres de herramientas. |
 | GET | `/logs/stream/access` | Log de acceso en directo, una línea JSON por petición (endpoint, alias, estado, duraciones, tokens, `local` o `remote`). Nunca prompts, respuestas, cabeceras ni IPs. `?no-history` omite las líneas guardadas. También se escribe en `logs/gateway-access.log` (rota a 5 MB, 3 copias). Administración: con `GATEWAY_API_KEY` configurada se exige incluso desde loopback; sin ella, solo desde loopback. |
 | GET | `/logs/stream/models/{alias}` | Log en directo de un modelo publicado que lanzó MyDGX (llama.cpp, Privacy Filter), con secretos censurados. `404` para motores externos. `?no-history` omite los últimos 16 KB. Administración. |
 | GET | `/upstream/{alias}/{path}` | Acceso directo al servidor propio del modelo (por ejemplo `/upstream/chat/slots` o `/upstream/chat/props`) para depurar. Reenvía la query, `content-type` y `accept`; ninguna otra cabecera. Administración. |
@@ -329,7 +337,7 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | POST | `/v1/images/edits` | Edición img2img o inpainting mediante ComfyUI. Acepta JSON con data URLs o multipart; no descarga imágenes remotas. |
 | POST | `/v1/audio/transcriptions` | Transcripción (Whisper). |
 | POST | `/v1/audio/translations` | Traducción de audio al inglés (Whisper). |
-| POST | `/v1/audio/speech` | Síntesis de voz (TTS). |
+| POST | `/v1/audio/speech` | Síntesis de voz (TTS). `speed` (de 0,25 a 4) cambia la velocidad en los motores que la admiten. |
 | GET | `/v1/audio/voices` | Voces de un modelo TTS: `?model=ALIAS`, o `mydgx-tts` si se omite. Se reenvía al `/v1/audio/voices` del propio motor y devuelve su código de estado tal cual. El servicio TTS residente no tiene lista de voces y responde con su voz de referencia como `default`. |
 | POST | `/infill` | Relleno en medio (fill-in-the-middle) de llama.cpp para plugins de editor (llama.vim, Continue). Mismo cuerpo que `/infill` de llama-server más `model`. `400` con otros motores. |
 | POST | `/v1/videos/generations` | Generación de vídeo síncrona. Con `image` (data URL) anima esa imagen en LTX-2.5 y MiniMax H3. |

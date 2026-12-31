@@ -48,7 +48,9 @@ Caché de prompt: en Chat Completions, un identificador de sesión en
 slot de llama.cpp que ya tiene su prompt. Solo se aplica a modelos con más de un
 slot en paralelo. Si ese slot está ocupado, el gateway no fija la petición y
 llama.cpp elige un slot libre, así que ninguna petición espera a su slot
-anterior.
+anterior. Claude Code (`/v1/messages`) lo usa sin configurar nada, mediante su
+cabecera `X-Claude-Code-Session-Id`; sus peticiones auxiliares, como los títulos,
+no se fijan para no borrar la caché de la conversación.
 
 ## Open WebUI
 

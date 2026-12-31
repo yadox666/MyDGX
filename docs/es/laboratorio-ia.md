@@ -104,8 +104,9 @@ El frontend utiliza:
 
 Open WebUI recibe además un servidor de herramientas OpenAPI limitado a
 `/api/openwebui/tools/*`. Este permite descubrir capacidades, ejecutar tareas
-sin adjuntos y crear o consultar trabajos de vídeo. No publica operaciones de
-sistema, actualización, perfiles ni borrado.
+sin adjuntos, crear o consultar trabajos de vídeo y buscar borradores en la
+biblioteca local de prompts. No publica operaciones de sistema, actualización,
+perfiles ni borrado.
 
 Ejemplo de petición de embeddings:
 

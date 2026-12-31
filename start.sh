@@ -62,11 +62,21 @@ setup() {
     say "MYDGX_FORCE_SETUP debe valer 0 o 1." "MYDGX_FORCE_SETUP must be 0 or 1." >&2
     exit 2
   }
-  command -v python3 >/dev/null 2>&1 || {
+  # macOS trae Python 3.9 como python3: se usa el primero que sea 3.10 o posterior.
+  local setup_python="" candidate_python
+  for candidate_python in python3 python3.12 python3.13 python3.11 python3.10; do
+    if command -v "$candidate_python" >/dev/null 2>&1 &&
+       "$candidate_python" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' 2>/dev/null; then
+      setup_python="$(command -v "$candidate_python")"
+      break
+    fi
+  done
+  setup_python="${setup_python:-python3}"
+  command -v "$setup_python" >/dev/null 2>&1 || {
     say "MyDGX necesita Python 3.10 o posterior." "MyDGX requires Python 3.10 or later." >&2
     exit 1
   }
-  python3 - <<'PY'
+  "$setup_python" - <<'PY'
 import os
 import sys
 
@@ -165,7 +175,7 @@ PY
 
   local fingerprint current_fingerprint candidate previous rebuild
   fingerprint="$(
-    python3 - "$ROOT/backend/requirements.txt" <<'PY'
+    "$setup_python" - "$ROOT/backend/requirements.txt" <<'PY'
 import hashlib
 import pathlib
 import sys
@@ -195,7 +205,7 @@ PY
     candidate="$ROOT/.venv.new"
     previous="$ROOT/.venv.previous"
     rm -rf -- "$candidate"
-    python3 -m venv "$candidate"
+    "$setup_python" -m venv "$candidate"
     "$candidate/bin/python" -m pip install --upgrade pip
     "$candidate/bin/python" -m pip install -r "$ROOT/backend/requirements.txt"
     "$candidate/bin/python" -m pip check
@@ -230,6 +240,18 @@ for path in bin_dir.iterdir():
         temporary.write_bytes(first.replace(old, new, 1) + separator + rest)
         temporary.chmod(path.stat().st_mode)
         temporary.replace(path)
+PY
+  "$PYTHON" - "$ROOT" <<'PY'
+import pathlib
+import sys
+import sysconfig
+
+root = pathlib.Path(sys.argv[1]).resolve()
+site = pathlib.Path(sysconfig.get_path("purelib"))
+(site / "mydgx_psutil_guard.pth").write_text(
+    f"{root}\nimport backend.interface_addrs as _guard; _guard.install_psutil_guard()\n",
+    encoding="utf-8",
+)
 PY
   if [[ "${MYDGX_USE_PREBUILT_FRONTEND:-0}" != "1" && "$frontend_rebuild" == "1" ]]; then
     rm -rf -- "$ROOT/frontend/dist.previous"

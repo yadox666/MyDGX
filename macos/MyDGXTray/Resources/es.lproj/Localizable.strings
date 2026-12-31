@@ -79,6 +79,7 @@
 "Actualizar y reiniciar" = "Actualizar y reiniciar";
 "Agentes de código" = "Agentes de código";
 "Agentes de código · sin modelo adecuado" = "Agentes de código · sin modelo adecuado";
+"Al apagarlo se detiene lo que esté generando, se libera su memoria y no se vuelve a cargar hasta que lo enciendas." = "Al apagarlo se detiene lo que esté generando, se libera su memoria y no se vuelve a cargar hasta que lo enciendas.";
 "Al pulsar Buscar, macOS preguntará si «MyDGX Tray» puede encontrar dispositivos en tu red local. Pulsa **Permitir**: sin ese permiso la app no puede encontrar el Spark ni conectarse a él. Solo se pregunta una vez." = "Al pulsar Buscar, macOS preguntará si «MyDGX Tray» puede encontrar dispositivos en tu red local. Pulsa **Permitir**: sin ese permiso la app no puede encontrar el Spark ni conectarse a él. Solo se pregunta una vez.";
 "Alias" = "Alias";
 "Alias del proyecto" = "Alias del proyecto";
@@ -88,6 +89,7 @@
 "Apagado" = "Apagado";
 "Apagado no confirmado" = "Apagado no confirmado";
 "Apagado solicitado" = "Apagado solicitado";
+"Apagado: no ocupa memoria y el chat no puede generar hasta que lo enciendas." = "Apagado: no ocupa memoria y el chat no puede generar hasta que lo enciendas.";
 "Apagando…" = "Apagando…";
 "Apagar" = "Apagar";
 "Apagar equipo" = "Apagar equipo";
@@ -140,6 +142,8 @@
 "Cambiar equipo" = "Cambiar equipo";
 "Cambiar la selección vacía la memoria de imagen y vídeo; el modelo nuevo se carga solo." = "Cambiar la selección vacía la memoria de imagen y vídeo; el modelo nuevo se carga solo.";
 "Cancelar" = "Cancelar";
+"Cancelar generación" = "Cancelar generación";
+"Cancelar generación…" = "Cancelar generación…";
 "Cargando modelo" = "Cargando modelo";
 "Cargando…" = "Cargando…";
 "Cerrar" = "Cerrar";
@@ -155,6 +159,7 @@
 "Clave desbloqueada en el agente SSH" = "Clave desbloqueada en el agente SSH";
 "Clave privada" = "Clave privada";
 "Clave verificada; identificando hardware…" = "Clave verificada; identificando hardware…";
+"ComfyUI dejará el clip o la imagen actual. Si no responde, prueba de nuevo o vacía la memoria de imagen y vídeo." = "ComfyUI dejará el clip o la imagen actual. Si no responde, prueba de nuevo o vacía la memoria de imagen y vídeo.";
 "ComfyUI detenido: su memoria está libre" = "ComfyUI detenido: su memoria está libre";
 "ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar." = "ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar.";
 "ComfyUI no disponible" = "ComfyUI no disponible";
@@ -299,6 +304,7 @@
 "En el chat" = "En el chat";
 "En marcha" = "En marcha";
 "En memoria" = "En memoria";
+"Encendiendo…" = "Encendiendo…";
 "Enciende el Spark y conéctalo a la misma red que este Mac, por cable o Wi-Fi. MyDGX lo busca solo y detecta la marca, el modelo y el puerto de acceso." = "Enciende el Spark y conéctalo a la misma red que este Mac, por cable o Wi-Fi. MyDGX lo busca solo y detecta la marca, el modelo y el puerto de acceso.";
 "Enfriando GPU antes de reiniciar…" = "Enfriando GPU antes de reiniciar…";
 "Entrar sin contraseña" = "Entrar sin contraseña";
@@ -318,6 +324,7 @@
 "Error de conexión" = "Error de conexión";
 "Error de despliegue" = "Error de despliegue";
 "Es demasiado grande para la memoria de este equipo." = "Es demasiado grande para la memoria de este equipo.";
+"Es el único en el chat: activa otro antes de quitarlo." = "Es el único en el chat: activa otro antes de quitarlo.";
 "Es el único perfil: se sustituirá por uno vacío que puedes configurar a mano o con el asistente." = "Es el único perfil: se sustituirá por uno vacío que puedes configurar a mano o con el asistente.";
 "Es normal en un alquiler nuevo (AxForge) o en un equipo reinstalado. Si no es tu caso, cancela: alguien podría estar interceptando la conexión.\n\nGuardada: %@\nActual: %@\n\nCompara la actual con la que muestra la consola del proveedor o del equipo antes de sustituirla." = "Es normal en un alquiler nuevo (AxForge) o en un equipo reinstalado. Si no es tu caso, cancela: alguien podría estar interceptando la conexión.\n\nGuardada: %@\nActual: %@\n\nCompara la actual con la que muestra la consola del proveedor o del equipo antes de sustituirla.";
 "Escribe el usuario que creaste al encender el Spark por primera vez." = "Escribe el usuario que creaste al encender el Spark por primera vez.";
@@ -350,6 +357,7 @@
 "Frase de paso de tu clave" = "Frase de paso de tu clave";
 "Funcionando" = "Funcionando";
 "Genera primero el par de claves SSH." = "Genera primero el par de claves SSH.";
+"Generación de imagen o vídeo cancelada" = "Generación de imagen o vídeo cancelada";
 "General" = "General";
 "GPU" = "GPU";
 "Guarda MyDGX y los datos de Open WebUI en ~/.MyDGX/backups." = "Guarda MyDGX y los datos de Open WebUI en ~/.MyDGX/backups.";
@@ -377,6 +385,8 @@
 "Idioma del Spark" = "Idioma del Spark";
 "Idioma por defecto del panel, esta app, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel." = "Idioma por defecto del panel, esta app, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel.";
 "Imagen" = "Imagen";
+"Imagen apagada: su memoria se está liberando" = "Imagen apagada: su memoria se está liberando";
+"Imagen encendida" = "Imagen encendida";
 "Imagen y vídeo" = "Imagen y vídeo";
 "Imagen y vídeo (ComfyUI)" = "Imagen y vídeo (ComfyUI)";
 "Imagen y vídeo con FLUX.1 y Wan 2.1" = "Imagen y vídeo con FLUX.1 y Wan 2.1";
@@ -399,6 +409,7 @@
 "Instalar MyDGX" = "Instalar MyDGX";
 "Instancia AxForge" = "Instancia AxForge";
 "Internet" = "Internet";
+"Interrumpe el clip o la imagen que ComfyUI está generando ahora." = "Interrumpe el clip o la imagen que ComfyUI está generando ahora.";
 "Investigación" = "Investigación";
 "IP o hostname de red local" = "IP o hostname de red local";
 "IP o hostname público (opcional)" = "IP o hostname público (opcional)";
@@ -441,6 +452,7 @@
 "Las contraseñas del panel no coinciden." = "Las contraseñas del panel no coinciden.";
 "Las versiones se descargan de GitHub (%@) y se verifican con SHA-256 y codesign." = "Las versiones se descargan de GitHub (%@) y se verifican con SHA-256 y codesign.";
 "Libera memoria sin tocar el modelo del chat ni el perfil Default." = "Libera memoria sin tocar el modelo del chat ni el perfil Default.";
+"Liberando memoria…" = "Liberando memoria…";
 "Libre" = "Libre";
 "Listo" = "Listo";
 "Listo para arrancar" = "Listo para arrancar";
@@ -478,6 +490,7 @@
 "MyDGX devolvió una respuesta no válida." = "MyDGX devolvió una respuesta no válida.";
 "MyDGX está disponible, pero MyDGXTray necesita una clave API en ~/.MyDGX/credentials." = "MyDGX está disponible, pero MyDGXTray necesita una clave API en ~/.MyDGX/credentials.";
 "MyDGX está instalado, pero este Mac aún no logra conectarse. Pulsa Reintentar en unos segundos." = "MyDGX está instalado, pero este Mac aún no logra conectarse. Pulsa Reintentar en unos segundos.";
+"MyDGX está ocupado; puedes cancelar la generación visual sin esperar." = "MyDGX está ocupado; puedes cancelar la generación visual sin esperar.";
 "MyDGX está preparado en %@." = "MyDGX está preparado en %@.";
 "MyDGX no desplegado" = "MyDGX no desplegado";
 "MyDGX no está conectado." = "MyDGX no está conectado.";
@@ -729,6 +742,8 @@
 "Voz (TTS)" = "Voz (TTS)";
 "Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar." = "Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar.";
 "Vídeo" = "Vídeo";
+"Vídeo apagado: su memoria se está liberando" = "Vídeo apagado: su memoria se está liberando";
+"Vídeo encendido" = "Vídeo encendido";
 "Workspace habitual" = "Workspace habitual";
 "Ya configurado · SSH actualizado %@ → %@" = "Ya configurado · SSH actualizado %@ → %@";
 "Ya está configurado · puerto anunciado sin verificar" = "Ya está configurado · puerto anunciado sin verificar";
@@ -746,6 +761,7 @@
 "¿Actualizar MyDGXTray a %@?" = "¿Actualizar MyDGXTray a %@?";
 "¿Apagar %@?" = "¿Apagar %@?";
 "¿Arrancar %@?" = "¿Arrancar %@?";
+"¿Cancelar la generación en curso?" = "¿Cancelar la generación en curso?";
 "¿Desplegar MyDGX en %@?" = "¿Desplegar MyDGX en %@?";
 "¿Detener %@ para arrancar %@?" = "¿Detener %@ para arrancar %@?";
 "¿Detener %@?" = "¿Detener %@?";

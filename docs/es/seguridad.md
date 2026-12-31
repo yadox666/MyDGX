@@ -21,6 +21,7 @@ administra.
 | API del dashboard | La cookie web anterior o la cabecera `X-MyDGX-Key: YOUR_API_KEY` para scripts cuando `MYDGX_API_KEY` está definida. |
 | Gateway | `Authorization: Bearer YOUR_GATEWAY_API_KEY` o `x-api-key` para clientes que no estén en loopback. |
 | Herramientas de Open WebUI | Clave propia `OPENWEBUI_TOOL_API_KEY`, generada por el despliegue. |
+| Biblioteca de prompts | Búsqueda local por defecto. `MYDGX_PROMPTS_CHAT_REMOTE=true` envía solo la consulta a prompts.chat; no hay herramientas de escritura remota. |
 
 Las claves y contraseñas se comparan en tiempo constante (`hmac.compare_digest`).
 El login limita los intentos fallidos por cliente. Los secretos se definen en el

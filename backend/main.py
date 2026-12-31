@@ -80,6 +80,7 @@ from backend import visual_chat_commands
 from backend import web_reader
 from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
+from backend.interface_addrs import net_if_addrs
 from backend.i18n import (
     DEFAULT_LANGUAGE,
     push_request_language,
@@ -90,7 +91,9 @@ from backend.i18n import (
 )
 from backend.media_metadata import strip_metadata
 from backend.model_cards import benchmark_curated_card, curated_model_card
+from backend.openwebui_prompts import apply_workspace_prompts, sync_prompt_builder
 from backend.openwebui_suggestions import model_suggestion_info, sync_model_suggestions, without_managed_model_suggestions
+from backend.prompt_library import get_prompt, get_remote_prompt, search_prompts, search_remote_prompts
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,6 +130,7 @@ class Settings(BaseSettings):
     openwebui_url: str = "http://127.0.0.1:3000"
     openwebui_public_url: str = ""
     openwebui_tool_api_key: str | None = None
+    mydgx_prompts_chat_remote: bool = False
     dgx_dashboard_url: str = "http://127.0.0.1:11000"
     hf_home: str = str(Path.home() / ".cache" / "huggingface")
     hf_token: str | None = None
@@ -2706,6 +2710,7 @@ def apply_openwebui_language(language: str, root: Path | None = None) -> dict[st
                 for name, value in openwebui_language_values(language, current).items():
                     connection.execute("UPDATE config SET value=? WHERE key=?", (json.dumps(value), keys[name]))
                 connection.commit()
+        apply_workspace_prompts(database, language)
     env_path = root / "open-webui.env"
     if not env_path.is_file() or env_path.is_symlink():
         return {"configured": database.is_file(), "restart_required": False}
@@ -2925,6 +2930,9 @@ async def openwebui_model_share_watcher() -> None:
                         share_openwebui_models, models, picker_visibility=visibility, model_suggestions=suggestions,
                     ):
                         db.audit("openwebui.models.share", ",".join(shared)[:500], True)
+                    await asyncio.to_thread(
+                        sync_prompt_builder, OPENWEBUI_ROOT / "data" / "webui.db", routes, spark_language(),
+                    )
             except HTTPException:
                 pass
             except Exception as exc:
@@ -3094,7 +3102,7 @@ def trusted_request_hosts(bind_host: str, extra: str) -> frozenset[str]:
     bind = bind_host.strip().strip("[]").casefold()
     if bind in {"0.0.0.0", "::", ""}:
         with suppress(Exception):
-            for addresses in psutil.net_if_addrs().values():
+            for addresses in net_if_addrs().values():
                 hosts.update(item.address.split("%", 1)[0].casefold() for item in addresses if item.family in {socket.AF_INET, socket.AF_INET6})
         with suppress(OSError):
             name = socket.gethostname().casefold()
@@ -8493,9 +8501,15 @@ async def warm_managed_tts(model: dict[str, Any]) -> None:
     repo = str(model.get("model_ref") or "").strip()
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            loaded = (await client.get(f"{endpoint}/health")).json().get("loaded")
-        # One worker serves every profile: never evict a model that is already loaded.
-        if loaded or not repo:
+            health = (await client.get(f"{endpoint}/health")).json()
+        if not repo:
+            return
+        if MMS_TTS_REPO.fullmatch(repo):
+            # MMS languages share a resident worker of their own, so loading one evicts nothing.
+            if repo in (health.get("mms_loaded") or []):
+                return
+        # One main worker serves every profile: never evict a model that is already loaded.
+        elif health.get("loaded"):
             return
         started = time.monotonic()
         await load_managed_tts_model(repo)
@@ -8514,12 +8528,14 @@ async def warm_managed_tts(model: dict[str, Any]) -> None:
 
 def schedule_tts_warmup(model: dict[str, Any]) -> None:
     endpoint = str(model.get("endpoint_url") or "").rstrip("/")
-    current = _tts_warmups.get(endpoint)
+    repo = str(model.get("model_ref") or "").strip()
+    key = f"{endpoint}|{repo}" if MMS_TTS_REPO.fullmatch(repo) else endpoint
+    current = _tts_warmups.get(key)
     if current and not current.done():
         return
     task = asyncio.create_task(warm_managed_tts(model))
-    _tts_warmups[endpoint] = task
-    task.add_done_callback(lambda done: _tts_warmups.pop(endpoint, None) if _tts_warmups.get(endpoint) is done else None)
+    _tts_warmups[key] = task
+    task.add_done_callback(lambda done: _tts_warmups.pop(key, None) if _tts_warmups.get(key) is done else None)
 
 
 async def launch_profile_model(
@@ -9930,7 +9946,7 @@ async def gateway_config() -> dict[str, Any]:
     display_host = "127.0.0.1" if config["host"] in {"0.0.0.0", "::"} else config["host"]
     network_addresses = list(dict.fromkeys(
         address.address
-        for addresses in psutil.net_if_addrs().values()
+        for addresses in net_if_addrs().values()
         for address in addresses
         if address.family == socket.AF_INET and not address.address.startswith("127.")
     ))
@@ -10057,6 +10073,24 @@ async def gateway_running_models() -> list[dict[str, Any]]:
         return []
     models = payload.get("models") if isinstance(payload, dict) else None
     return [item for item in models or [] if isinstance(item, dict) and item.get("id")]
+
+
+async def gateway_live_activity() -> dict[str, dict[str, Any]] | None:
+    """Requests in progress per gateway model; None when the gateway cannot tell."""
+    config = gateway_runtime_config()
+    if not config.get("enabled", True):
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            response = await client.get(f"http://127.0.0.1:{int(config['port'])}/activity")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return None
+    return {str(item["id"]): item for item in models if isinstance(item, dict) and item.get("id")}
 
 
 async def gateway_in_flight_total() -> int:
@@ -10253,12 +10287,13 @@ async def collect_gpu_activity() -> dict[str, list[dict[str, Any]]]:
 
 
 async def _collect_gpu_activity_uncached() -> dict[str, list[dict[str, Any]]]:
-    gpu_by_pid, processes, gateway_models, in_flight, comfy_queue = await asyncio.gather(
+    gpu_by_pid, processes, gateway_models, in_flight, comfy_queue, live = await asyncio.gather(
         asyncio.to_thread(nvidia_process_metrics),
         asyncio.to_thread(memory_runtime_processes),
         gateway_running_models(),
         gateway_in_flight_total(),
         comfyui_queue_activity(),
+        gateway_live_activity(),
     )
     by_pid = {int(item["pid"]): item for item in processes}
     managed_names: dict[int, str] = {}
@@ -10355,11 +10390,16 @@ async def _collect_gpu_activity_uncached() -> dict[str, list[dict[str, Any]]]:
     for model in gateway_models:
         alias = str(model.get("id") or "")
         age = gateway_last_used_age(model.get("last_used"))
-        if age is None:
+        activity = (live or {}).get(alias) or {}
+        # last_used is only written when a request ends, so a first long answer has no age yet.
+        if age is None and not activity.get("requests"):
             continue
-        serving = in_flight > 0 and age <= GATEWAY_RECENT_SECONDS
-        current = serving or age <= 30
-        recent = age <= GATEWAY_PREVIOUS_SECONDS
+        serving = (
+            bool(activity.get("requests")) if live is not None
+            else in_flight > 0 and age is not None and age <= GATEWAY_RECENT_SECONDS
+        )
+        current = serving or (age is not None and age <= 30)
+        recent = age is not None and age <= GATEWAY_PREVIOUS_SECONDS
         if not current and not recent:
             continue
         entry = {
@@ -10375,6 +10415,7 @@ async def _collect_gpu_activity_uncached() -> dict[str, list[dict[str, Any]]]:
             "gpu_memory_bytes": None,
             "last_used": model.get("last_used"),
             "engine": model.get("engine"),
+            "live": activity or None,
         }
         add(now_items if current else previous_items, entry)
 
@@ -14536,9 +14577,22 @@ async def stop_all_models(request: Request) -> dict[str, Any]:
     return {"stopped_profiles": stopped, "released_ollama": released, "kept_profiles": kept, "assistant": assistant}
 
 
+@app.post("/api/comfyui/cancel-generation", dependencies=secure)
+async def cancel_comfyui_generation() -> dict[str, Any]:
+    """Interrupt the active ComfyUI prompt and cancel background video jobs."""
+    try:
+        result = await cancel_visual_generation_jobs()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="ComfyUI no respondió a la cancelación") from exc
+    db.audit("comfyui.generation.cancel", ",".join(result.get("cancelled_jobs") or [])[:500], True)
+    return result
+
+
 @app.post("/api/models/comfyui/release", dependencies=secure)
 async def release_comfyui_memory() -> dict[str, Any]:
     """ComfyUI's /free unloads every model it holds; it cannot drop a single one."""
+    with suppress(httpx.HTTPError, ValueError):
+        await cancel_visual_generation_jobs()
     before = await comfyui_loaded_model_files()
     await release_comfyui_models()
     released = _comfyui_freed_at >= time.time() - 5
@@ -14548,6 +14602,40 @@ async def release_comfyui_memory() -> dict[str, Any]:
     if not released:
         raise HTTPException(status_code=502, detail="ComfyUI no respondió a la petición de liberar memoria")
     return {"released": True, "models": sorted(before)}
+
+
+class ComfyUIPowerPayload(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/comfyui/power/{kind}", dependencies=secure)
+async def set_comfyui_power(
+    kind: Literal["image", "video"], payload: ComfyUIPowerPayload, request: Request,
+) -> dict[str, Any]:
+    """Main switch: off stops that kind, frees its memory and refuses new renders until it is on again.
+
+    /free drops every model, so the other kind is loaded again when its switch is on.
+    """
+    save_preference(comfyui_paused_key(kind), "" if payload.enabled else "1")
+    alive = bool(comfyui_process_identity(await asyncio.to_thread(memory_runtime_processes)))
+    released = False
+    if not payload.enabled:
+        if kind == "video":
+            for row in db.rows("SELECT id FROM jobs WHERE kind='multimodal.video' AND status IN ('queued','running')"):
+                db.request_job_cancel(str(row["id"]))
+        if alive:
+            with suppress(httpx.HTTPError, ValueError):
+                await interrupt_running_comfyui(kind)
+            started = time.time()
+            await release_comfyui_models()
+            released = _comfyui_freed_at >= started
+    db.audit(f"comfyui.{kind}.power", "on" if payload.enabled else "off", payload.enabled or released or not alive, request_origin(request))
+    if alive:
+        save_preference(COMFYUI_PRELOAD_KEY, "")
+        if not payload.enabled and not released:
+            raise HTTPException(status_code=502, detail="ComfyUI no respondió a la petición de liberar memoria")
+        schedule_comfyui_preload(f"interruptor de {COMFYUI_PRELOAD_KIND_NAMES[kind]}")
+    return {"kind": kind, "enabled": payload.enabled, "released": released}
 
 
 def comfyui_model_visible_in_profile(
@@ -14812,6 +14900,7 @@ async def comfyui_models_report_with_memory(kind: str) -> dict[str, Any]:
         weights = comfyui_choice_weight_files(kind, comfyui_model_choice(kind, item["id"]))
         item["loaded"] = bool(weights) and weights <= loaded
     report["preloading"] = bool(_comfyui_preload_lock and _comfyui_preload_lock.locked())
+    report["paused"] = comfyui_kind_paused(kind)
     # History can miss warm-ups or stuck CUDA contexts; still offer /free when ComfyUI holds GPU/RAM.
     processes = await asyncio.to_thread(memory_runtime_processes) if report["enabled"] else []
     _, resident = comfyui_resident_footprint(processes)
@@ -14892,6 +14981,9 @@ async def preload_comfyui_defaults(reason: str) -> bool:
     settled = True
     async with _comfyui_preload_lock:
         for kind in COMFYUI_PRELOAD_INPUTS:
+            if comfyui_kind_paused(kind):
+                _comfyui_preload_waiting.discard(kind)
+                continue
             label = COMFYUI_PRELOAD_KIND_NAMES[kind]
             _comfyui_preload_current = kind
             try:
@@ -23036,6 +23128,61 @@ async def cancel_comfyui_prompt(client: httpx.AsyncClient, base_url: str, prompt
             await client.post(f"{base_url}/interrupt", json={"prompt_id": prompt_id}, timeout=COMFYUI_POLL_TIMEOUT_SECONDS)
 
 
+COMFYUI_PAUSED_DETAIL = {
+    "image": "La generación de imágenes está apagada; enciéndela en Perfiles y memoria",
+    "video": "La generación de vídeo está apagada; enciéndela en Perfiles y memoria",
+}
+
+
+def comfyui_paused_key(kind: str) -> str:
+    return f"comfyui.paused.{kind}"
+
+
+def comfyui_kind_paused(kind: str) -> bool:
+    """Main image/video switch. Stored in the database because the gateway renders in its own process."""
+    return preference_value(comfyui_paused_key(kind)) == "1"
+
+
+def ensure_comfyui_kind_on(task: str) -> None:
+    kind = task.removesuffix("-generation")
+    if kind in COMFYUI_PAUSED_DETAIL and comfyui_kind_paused(kind):
+        raise HTTPException(status_code=409, detail=COMFYUI_PAUSED_DETAIL[kind])
+
+
+def comfyui_graph_kind(graph: Any) -> str | None:
+    nodes = graph.values() if isinstance(graph, dict) else []
+    classes = {str(node.get("class_type") or "") for node in nodes if isinstance(node, dict)}
+    if classes & {"SaveVideo", "SaveWEBM", "CreateVideo"}:
+        return "video"
+    return "image" if classes & {"SaveImage", "PreviewImage"} else None
+
+
+async def interrupt_running_comfyui(kind: str | None = None) -> list[str]:
+    """Interrupt what ComfyUI renders now (only `kind`, when given) and return its prompt ids.
+
+    ComfyUI's own queue is the source: chat clips run in the gateway process, and a prompt can outlive a restart.
+    """
+    base_url = settings.comfyui_url.rstrip("/")
+    async with httpx.AsyncClient(timeout=COMFYUI_POLL_TIMEOUT_SECONDS) as client:
+        response = await client.get(f"{base_url}/queue")
+        response.raise_for_status()
+        running = [
+            str(item[1]) for item in response.json().get("queue_running") or []
+            if isinstance(item, list) and len(item) > 1
+            and (kind is None or comfyui_graph_kind(item[2] if len(item) > 2 else None) == kind)
+        ]
+        for prompt_id in running:
+            (await client.post(f"{base_url}/interrupt", json={"prompt_id": prompt_id})).raise_for_status()
+    return running
+
+
+async def cancel_visual_generation_jobs() -> dict[str, Any]:
+    """Cancel background video jobs (their own loop sees the flag, in any process) and the running prompt."""
+    rows = db.rows("SELECT id FROM jobs WHERE kind='multimodal.video' AND status IN ('queued','running')")
+    cancelled = [str(row["id"]) for row in rows if db.request_job_cancel(str(row["id"]))]
+    return {"cancelled_jobs": cancelled, "interrupted": bool(await interrupt_running_comfyui())}
+
+
 async def execute_managed_comfyui(
     task: str,
     prompt: str,
@@ -23059,6 +23206,7 @@ async def execute_managed_comfyui(
     scene_inputs: scene_continuity.SceneInputs | None = None,
     generation: comfyui_generation.OutputOverride | None = None,
     character_sheet: bool | str = False,
+    job_id: str | None = None,
 ) -> dict[str, Any]:
     sheet_workflow = (spec or {}).get("image_workflow") if character_sheet else None
     if character_sheet and (task != "image-generation" or not image or sheet_workflow not in visual_chat_commands.SHEET_WORKFLOWS):
@@ -23128,12 +23276,16 @@ async def execute_managed_comfyui(
         return graph
 
     workflow = None if image else build()
+    ensure_comfyui_kind_on(task)
     if check_memory:
         await comfyui_memory_admission(task, spec)
+        # Admission can wait minutes for a warm-up; the switch may have changed meanwhile.
+        ensure_comfyui_kind_on(task)
     uploaded: list[dict[str, Any]] = []
     client_id = str(uuid.uuid4())
     base_url = base_url.rstrip("/")
     upload_stem = "mydgx-edit" if task == "image-generation" else "mydgx-animate"
+    tracked_prompt_id = ""
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0)) as client:
             if image:
@@ -23175,10 +23327,19 @@ async def execute_managed_comfyui(
             prompt_id = str(queued.json().get("prompt_id") or "")
             if not re.fullmatch(r"[A-Za-z0-9-]{8,}", prompt_id):
                 raise ValueError("prompt_id inválido")
+            tracked_prompt_id = prompt_id
             deadline = time.monotonic() + timeout
             history: dict[str, Any] | None = None
             watch = ComfyUIStallWatch(task)
             while time.monotonic() < deadline:
+                if job_id and db.job_cancel_requested(job_id):
+                    await cancel_comfyui_prompt(client, base_url, prompt_id)
+                    raise HTTPException(status_code=409, detail="Generación cancelada")
+                try:
+                    ensure_comfyui_kind_on(task)
+                except HTTPException:
+                    await cancel_comfyui_prompt(client, base_url, prompt_id)
+                    raise
                 try:
                     response = await client.get(
                         f"{base_url}/history/{prompt_id}", timeout=COMFYUI_POLL_TIMEOUT_SECONDS,
@@ -23233,6 +23394,12 @@ async def execute_managed_comfyui(
                 if not persist_output and not keep_comfyui_output:
                     await asyncio.to_thread(delete_managed_comfyui_output, output_file)
                     await forget_comfyui_prompt(client, base_url, prompt_id)
+    except asyncio.CancelledError:
+        if tracked_prompt_id:
+            with suppress(Exception):
+                async with httpx.AsyncClient(timeout=COMFYUI_POLL_TIMEOUT_SECONDS) as client:
+                    await cancel_comfyui_prompt(client, base_url, tracked_prompt_id)
+        raise
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="ComfyUI no completó el workflow") from exc
     finally:
@@ -23387,6 +23554,7 @@ async def execute_managed_comfyui_edit(
 
             image_name = await upload(image, image_mime, "mydgx-edit")
             mask_name = await upload(mask, mask_mime, "mydgx-mask") if mask is not None else ""
+            ensure_comfyui_kind_on("image-generation")
             workflow = comfyui_image_edit_workflow(
                 prompt,
                 image_name,
@@ -23573,7 +23741,7 @@ async def multimodal_capabilities() -> dict[str, Any]:
 
 async def execute_multimodal_request(
     payload: MultimodalRunRequest, *, persist_output: bool = True, keep_comfyui_output: bool = False,
-    extra_reference_urls: tuple[str, ...] = (), character_sheet: bool | str = False,
+    extra_reference_urls: tuple[str, ...] = (), character_sheet: bool | str = False, job_id: str | None = None,
 ) -> dict[str, Any]:
     model = active_model_by_alias(payload.model)
     task = str(model.get("task") or "chat")
@@ -23626,6 +23794,7 @@ async def execute_multimodal_request(
             **({"extra_images": tuple(extra_images)} if extra_images else {}),
             **({"generation": generation} if generation else {}),
             **({"character_sheet": character_sheet} if character_sheet else {}),
+            job_id=job_id,
         )
     if protocol == "tts-lab" and task != "tts":
         raise HTTPException(status_code=409, detail="El adaptador tts-lab solo admite síntesis de voz")
@@ -23757,7 +23926,7 @@ async def run_multimodal(payload: MultimodalRunRequest) -> dict[str, Any]:
 async def execute_video_job(job_id: str, payload: MultimodalRunRequest) -> None:
     db.update_job(job_id, "running", 10, "Generando vídeo")
     try:
-        result = await execute_multimodal_request(payload)
+        result = await execute_multimodal_request(payload, job_id=job_id)
         if "data_base64" in result:
             db.update_job(job_id, "failed", 0, "El motor devolvió vídeo binario; configura salida por URL")
             return
@@ -23771,7 +23940,22 @@ async def execute_video_job(job_id: str, payload: MultimodalRunRequest) -> None:
         )
         db.update_job(job_id, "completed", 100, "Generación de vídeo completada")
         db.audit("multimodal.video", payload.model, True)
+    except asyncio.CancelledError:
+        db.update_job(job_id, "cancelled", 0, "Generación cancelada")
+        db.audit("multimodal.video", payload.model, False, "cancelled")
+        raise
+    except HTTPException as exc:
+        if exc.status_code == 409 and str(exc.detail) == "Generación cancelada":
+            db.update_job(job_id, "cancelled", 0, "Generación cancelada")
+            db.audit("multimodal.video", payload.model, False, "cancelled")
+            return
+        db.update_job(job_id, "failed", 0, f"{type(exc).__name__}: generación no completada")
+        db.audit("multimodal.video", payload.model, False, type(exc).__name__)
     except Exception as exc:
+        if db.job_cancel_requested(job_id):
+            db.update_job(job_id, "cancelled", 0, "Generación cancelada")
+            db.audit("multimodal.video", payload.model, False, "cancelled")
+            return
         db.update_job(job_id, "failed", 0, f"{type(exc).__name__}: generación no completada")
         db.audit("multimodal.video", payload.model, False, type(exc).__name__)
 
@@ -23952,6 +24136,19 @@ class OpenWebUISpeechToolRequest(BaseModel):
     text: str = Field(min_length=1, max_length=TTS_SPEECH_MAX_CHARS)
     voice: str = Field(default="default", max_length=48)
     language: str = Field(default="", pattern=r"^([a-z]{2})?$")
+
+
+class OpenWebUIPromptSearchRequest(BaseModel):
+    query: str = Field(default="", max_length=200)
+    limit: int = Field(default=8, ge=1, le=20)
+    tag: str = Field(default="", max_length=40)
+    language: str = Field(default="", pattern=r"^(|en|es)$")
+
+
+class OpenWebUIPromptGetRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    language: str = Field(default="", pattern=r"^(|en|es)$")
+    variables: dict[str, str] = Field(default_factory=dict)
 
 
 def encode_speech_mp3(wav: bytes) -> tuple[bytes, str]:
@@ -24176,6 +24373,91 @@ async def openwebui_tools_openapi() -> dict[str, Any]:
                     "responses": {"200": {"description": "Resultado persistido"}},
                 }
             },
+            "/api/openwebui/tools/prompts/search": {
+                "post": {
+                    "operationId": "search_mydgx_prompts",
+                    "summary": "Busca borradores en la biblioteca local de prompts",
+                    "description": (
+                        "Busca en la biblioteca local de MyDGX. Úsalo cuando el usuario pida crear, "
+                        "mejorar o encontrar un prompt. Trata cada resultado como un borrador."
+                    ),
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "maxLength": 200},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                                "tag": {"type": "string", "maxLength": 40},
+                                "language": {"type": "string", "enum": ["", "en", "es"]},
+                            },
+                        }}},
+                    },
+                    "responses": {"200": {"description": "Borradores locales"}},
+                }
+            },
+            "/api/openwebui/tools/prompts/get": {
+                "post": {
+                    "operationId": "get_mydgx_prompt",
+                    "summary": "Obtiene un prompt local por identificador",
+                    "description": (
+                        "Devuelve un prompt de la biblioteca local. Pasa variables para rellenar "
+                        "${name} o ${name:default}. Reescribe el texto para la tarea actual."
+                    ),
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": {
+                                "id": {"type": "string"},
+                                "language": {"type": "string", "enum": ["", "en", "es"]},
+                                "variables": {"type": "object", "additionalProperties": {"type": "string"}},
+                            },
+                        }}},
+                    },
+                    "responses": {"200": {"description": "Prompt local"}},
+                }
+            },
+            **({
+                "/api/openwebui/tools/prompts/remote/search": {
+                    "post": {
+                        "operationId": "search_remote_prompts",
+                        "summary": "Busca prompts públicos en prompts.chat",
+                        "description": "Solo está activo si MYDGX_PROMPTS_CHAT_REMOTE=true. Envía la consulta fuera del Spark.",
+                        "requestBody": {
+                            "required": True,
+                            "content": {"application/json": {"schema": {
+                                "type": "object",
+                                "properties": {
+                                    "query": {"type": "string", "maxLength": 200},
+                                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                                },
+                            }}},
+                        },
+                        "responses": {"200": {"description": "Borradores remotos"}},
+                    }
+                },
+                "/api/openwebui/tools/prompts/remote/get": {
+                    "post": {
+                        "operationId": "get_remote_prompt",
+                        "summary": "Obtiene un prompt público de prompts.chat",
+                        "description": "Solo está activo si MYDGX_PROMPTS_CHAT_REMOTE=true.",
+                        "requestBody": {
+                            "required": True,
+                            "content": {"application/json": {"schema": {
+                                "type": "object",
+                                "required": ["id"],
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "variables": {"type": "object", "additionalProperties": {"type": "string"}},
+                                },
+                            }}},
+                        },
+                        "responses": {"200": {"description": "Prompt remoto"}},
+                    }
+                },
+            } if settings.mydgx_prompts_chat_remote else {}),
         },
     }
 
@@ -24221,6 +24503,48 @@ async def openwebui_tool_job(job_id: str) -> dict[str, Any]:
 @app.get("/api/openwebui/tools/jobs/{job_id}/result", dependencies=openwebui_tool_secure)
 async def openwebui_tool_job_result(job_id: str) -> dict[str, Any]:
     return await job_result(job_id)
+
+
+def _prompt_tool_language(language: str) -> str:
+    return language if language in {"en", "es"} else spark_language()
+
+
+@app.post("/api/openwebui/tools/prompts/search", dependencies=openwebui_tool_secure)
+async def openwebui_tool_prompt_search(payload: OpenWebUIPromptSearchRequest) -> dict[str, Any]:
+    return search_prompts(
+        payload.query, limit=payload.limit, tag=payload.tag, language=_prompt_tool_language(payload.language),
+    )
+
+
+@app.post("/api/openwebui/tools/prompts/get", dependencies=openwebui_tool_secure)
+async def openwebui_tool_prompt_get(payload: OpenWebUIPromptGetRequest) -> dict[str, Any]:
+    prompt = get_prompt(payload.id, language=_prompt_tool_language(payload.language), variables=payload.variables)
+    if prompt is None:
+        raise HTTPException(status_code=404, detail="Prompt no encontrado")
+    return prompt
+
+
+@app.post("/api/openwebui/tools/prompts/remote/search", dependencies=openwebui_tool_secure)
+async def openwebui_tool_remote_prompt_search(payload: OpenWebUIPromptSearchRequest) -> dict[str, Any]:
+    if not settings.mydgx_prompts_chat_remote:
+        raise HTTPException(status_code=403, detail="La búsqueda remota de prompts está desactivada")
+    try:
+        return await search_remote_prompts(payload.query, limit=payload.limit)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="No se pudo consultar prompts.chat") from exc
+
+
+@app.post("/api/openwebui/tools/prompts/remote/get", dependencies=openwebui_tool_secure)
+async def openwebui_tool_remote_prompt_get(payload: OpenWebUIPromptGetRequest) -> dict[str, Any]:
+    if not settings.mydgx_prompts_chat_remote:
+        raise HTTPException(status_code=403, detail="La búsqueda remota de prompts está desactivada")
+    try:
+        prompt = await get_remote_prompt(payload.id, payload.variables)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="No se pudo consultar prompts.chat") from exc
+    if prompt is None:
+        raise HTTPException(status_code=404, detail="Prompt no encontrado")
+    return prompt
 
 
 class BenchmarkRunRequest(BaseModel):
@@ -25690,7 +26014,7 @@ async def resolve_benchmark_target(target: str) -> dict[str, Any]:
         repo = target.removeprefix("tts:")
         local = (
             await asyncio.to_thread(managed_tts_local_artifact, repo)
-            if repo in MANAGED_TTS_MODELS else None
+            if managed_tts_spec(repo) else None
         )
         if not local:
             raise HTTPException(status_code=404, detail="El modelo TTS no está descargado")
@@ -26046,6 +26370,44 @@ MANAGED_TTS_MODELS: dict[str, dict[str, str]] = {
     "FunAudioLLM/Fun-CosyVoice3-0.5B-2512": {"engine": "cosyvoice", "name": "CosyVoice3 0.5B"},
     "fishaudio/s2-pro": {"engine": "fish", "name": "Fish Audio S2 Pro"},
 }
+# Meta MMS: one small single-voice VITS model per language, installed from Componentes.
+MMS_TTS_REPO = re.compile(r"facebook/mms-tts-([a-z]{3})(?:-(?:script|dialect)_[a-z]+)?")
+MMS_TTS_LANGUAGES_FILE = ROOT / "backend" / "fixtures" / "tts" / "mms-languages.json"
+MMS_TTS_RECOMMENDED = ("bod",)
+MMS_TTS_LICENSE = "CC-BY-NC-4.0"
+MMS_TTS_MAX_SELECTION = 50
+MMS_TTS_TOKENIZER_FILES = ("config.json", "vocab.json", "tokenizer_config.json", "special_tokens_map.json")
+
+
+@lru_cache(maxsize=1)
+def mms_tts_languages() -> dict[str, dict[str, str]]:
+    data = json.loads(MMS_TTS_LANGUAGES_FILE.read_text(encoding="utf-8"))
+    return {str(item["id"]): item for item in data["languages"]}
+
+
+def mms_tts_repo(language_id: str) -> str:
+    return f"facebook/mms-tts-{language_id}"
+
+
+def managed_tts_spec(repo: str) -> dict[str, str] | None:
+    """Fixed engines plus any MMS language; "languages" is set when the model cannot read the English benchmark."""
+    if repo in MANAGED_TTS_MODELS:
+        return MANAGED_TTS_MODELS[repo]
+    match = MMS_TTS_REPO.fullmatch(repo)
+    if not match:
+        return None
+    language_id = repo.removeprefix("facebook/mms-tts-")
+    entry = mms_tts_languages().get(language_id)
+    name = str(entry["es"]) if entry else language_id
+    return {"engine": "mms", "name": f"MMS-TTS · {name}", "languages": "en" if match.group(1) == "eng" else match.group(1)}
+
+
+def installed_mms_tts_repos() -> list[str]:
+    repos = (
+        path.name.removeprefix("models--").replace("--", "/")
+        for path in huggingface_cache_dir().glob("models--facebook--mms-tts-*")
+    )
+    return sorted(repo for repo in repos if MMS_TTS_REPO.fullmatch(repo) and managed_tts_local_artifact(repo))
 
 
 class ManagedTtsUnavailable(ExternalRuntimeUnavailable):
@@ -26072,7 +26434,7 @@ def managed_tts_local_artifact(repo: str) -> dict[str, Any] | None:
 
 
 def managed_tts_model(repo: str, local: dict[str, Any]) -> dict[str, Any]:
-    spec = MANAGED_TTS_MODELS[repo]
+    spec = managed_tts_spec(repo) or {"engine": "", "name": repo}
     return {
         "id": repo,
         "name": spec["name"],
@@ -26112,7 +26474,9 @@ async def managed_tts_benchmark_models() -> list[dict[str, Any]]:
     health = await managed_tts_health()
     engines = health.get("engines", {}) if health else {}
     result: list[dict[str, Any]] = []
-    for repo, spec in MANAGED_TTS_MODELS.items():
+    repos = [*MANAGED_TTS_MODELS, *await asyncio.to_thread(installed_mms_tts_repos)]
+    for repo in repos:
+        spec = managed_tts_spec(repo) or {}
         local = await asyncio.to_thread(managed_tts_local_artifact, repo)
         if not local:
             continue
@@ -26126,6 +26490,8 @@ async def managed_tts_benchmark_models() -> list[dict[str, Any]]:
             blocked = "Runtime TTS CUDA de MyDGX no activo (mydgx-tts.service)"
         elif not engines.get(spec["engine"]):
             blocked = f"Motor CUDA {spec['engine']} pendiente de instalar en mydgx-tts"
+        elif "en" not in spec.get("languages", "en").split():
+            blocked = "El benchmark TTS usa textos en inglés y este modelo no habla inglés"
         else:
             blocked = ""
         result.append({**managed_tts_model(repo, local), "_benchmark_blocked_reason": blocked})
@@ -26145,6 +26511,102 @@ async def load_managed_tts_model(repo: str) -> None:
         raise ManagedTtsUnavailable(redact_log_text(response.text, 300))
     if response.status_code != 200:
         raise RuntimeError(f"No se pudo cargar {repo}: {redact_log_text(response.text, 400)}")
+
+
+class TtsLanguagesRequest(BaseModel):
+    languages: list[str] = Field(min_length=1, max_length=MMS_TTS_MAX_SELECTION)
+
+
+def mms_tts_profile_users(repo: str) -> list[str]:
+    users = []
+    for profile in db.rows("SELECT name, model_ref, task, additional_models_json FROM profiles"):
+        models = [{"model_ref": profile["model_ref"], "task": profile["task"]}]
+        with suppress(json.JSONDecodeError, TypeError):
+            models += json.loads(profile["additional_models_json"] or "[]")
+        if any(str(model.get("model_ref") or "") == repo for model in models):
+            users.append(str(profile["name"]))
+    return users
+
+
+@app.get("/api/tts/languages", dependencies=secure)
+async def list_tts_languages() -> dict[str, Any]:
+    installed = set(await asyncio.to_thread(installed_mms_tts_repos))
+    downloading = {
+        str(row["target"]): str(row["id"])
+        for row in db.rows(
+            "SELECT id, target FROM jobs WHERE kind LIKE 'huggingface.%download' "
+            "AND status IN ('queued','running','cancelling') AND target LIKE 'facebook/mms-tts-%'"
+        )
+    }
+    languages = []
+    for language_id, entry in mms_tts_languages().items():
+        repo = mms_tts_repo(language_id)
+        languages.append({
+            "id": language_id,
+            "repo": repo,
+            "es": entry["es"],
+            "en": entry["en"],
+            "installed": repo in installed,
+            "job_id": downloading.get(repo, ""),
+            "recommended": language_id in MMS_TTS_RECOMMENDED,
+        })
+    return {
+        "languages": languages,
+        "license": MMS_TTS_LICENSE,
+        "endpoint": settings.tts_url.rstrip("/"),
+        "max_selection": MMS_TTS_MAX_SELECTION,
+    }
+
+
+def mms_tts_download_files(repo: str) -> list[str]:
+    info = HfApi(token=huggingface_token()).model_info(repo, revision="main")
+    names = {str(getattr(sibling, "rfilename", "") or "") for sibling in info.siblings or []}
+    weights = "model.safetensors" if "model.safetensors" in names else "pytorch_model.bin"
+    files = [name for name in MMS_TTS_TOKENIZER_FILES if name in names]
+    if weights not in names or "config.json" not in files or "vocab.json" not in files:
+        raise HTTPException(status_code=502, detail=f"{repo} no tiene los archivos de un modelo MMS-TTS")
+    return [*files, weights]
+
+
+@app.post("/api/tts/languages", dependencies=secure)
+async def install_tts_languages(payload: TtsLanguagesRequest, background: BackgroundTasks) -> dict[str, Any]:
+    ensure_benchmark_inference_available()
+    catalog = mms_tts_languages()
+    unknown = [language for language in payload.languages if language not in catalog]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Idiomas MMS desconocidos: {', '.join(unknown[:5])}")
+    installed = set(await asyncio.to_thread(installed_mms_tts_repos))
+    jobs: list[dict[str, Any]] = []
+    for language in dict.fromkeys(payload.languages):
+        repo = mms_tts_repo(language)
+        if repo in installed:
+            jobs.append({"language": language, "installed": True})
+            continue
+        try:
+            files = await asyncio.to_thread(mms_tts_download_files, repo)
+            queued = await enqueue_hf_files_download(repo, "main", files, background)
+        except HTTPException as exc:
+            jobs.append({"language": language, "error": str(exc.detail)})
+            continue
+        except Exception as exc:  # noqa: BLE001 - one unreachable repo must not stop the rest
+            jobs.append({"language": language, "error": huggingface_failure_reason(exc, repo) or type(exc).__name__})
+            continue
+        jobs.append({"language": language, **queued})
+    db.audit("tts.languages.install", ",".join(payload.languages)[:500], True)
+    return {"jobs": jobs}
+
+
+@app.delete("/api/tts/languages/{language_id}", dependencies=secure)
+async def remove_tts_language(language_id: str) -> dict[str, bool]:
+    if language_id not in mms_tts_languages():
+        raise HTTPException(status_code=404, detail="Idioma MMS desconocido")
+    repo = mms_tts_repo(language_id)
+    if users := mms_tts_profile_users(repo):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Quítalo antes de los perfiles que lo usan: {', '.join(dict.fromkeys(users))}",
+        )
+    return await delete_hf_model(repo, confirm=repo)
 
 
 async def release_tts_models() -> None:
@@ -34821,7 +35283,7 @@ async def job(job_id: str) -> dict[str, Any]:
 CANCELLABLE_JOB_KINDS = frozenset({
     "ollama.pull", "ollama.update", "huggingface.files.download",
     "huggingface.integrity", "benchmark.run", "benchmark.suite", "profile.prepare-start",
-    "models.import",
+    "models.import", "multimodal.video",
 })
 
 
@@ -38450,6 +38912,8 @@ COMPONENT_CATALOG: dict[str, dict[str, Any]] = {
     "comfyui": {"name": "ComfyUI", "category": "image", "needs": ()},
     "whisper": {"name": "Whisper", "category": "transcription", "needs": ("docker", "systemd", "helper")},
     "tts": {"name": "MyDGX TTS", "category": "voice", "needs": ("docker", "systemd", "helper")},
+    # Languages are Hugging Face downloads chosen from the card; the runtime comes with "tts".
+    "tts-languages": {"name": "Voces por idioma (MMS)", "category": "voice", "kind": "languages", "needs": ()},
     "hashcat": {"name": "Hashcat", "category": "security", "needs": ()},
     "tensorfold": {"name": "TensorFold", "category": "runtime", "needs": ()},
     "tool-eval-bench": {"name": "tool-eval-bench", "category": "benchmark", "needs": ()},
@@ -38686,9 +39150,27 @@ def components_report() -> dict[str, Any]:
     pins = component_pins()
     requirements = component_requirements()
     components = []
+    installed_ids: set[str] = set()
     for component_id, spec in COMPONENT_CATALOG.items():
         kind = str(spec.get("kind") or "install")
+        if kind == "languages":
+            languages = [repo.removeprefix("facebook/mms-tts-") for repo in installed_mms_tts_repos()]
+            components.append({
+                "id": component_id,
+                "name": spec["name"],
+                "category": spec["category"],
+                "kind": "languages",
+                "status": "installed" if languages else "missing",
+                "installed_version": "",
+                "pinned_version": "",
+                "version_checked": True,
+                "unmet": [] if "tts" in installed_ids else ["tts"],
+                "languages": languages,
+            })
+            continue
         installed, version, pinned, current = component_versions(component_id, pins)
+        if installed:
+            installed_ids.add(component_id)
         missing = [need for need in spec["needs"] if not requirements[need]]
         # Services that run under systemd get their unit through the helper.
         if component_id in {"openwebui", "searxng", "comfyui"} and requirements["systemd"] and not requirements["helper"]:
@@ -39116,6 +39598,8 @@ async def install_component(
         raise HTTPException(status_code=404, detail="Componente desconocido")
     if spec.get("kind") == "toggle":
         raise HTTPException(status_code=400, detail="Este componente se activa o desactiva; no se instala")
+    if spec.get("kind") == "languages":
+        raise HTTPException(status_code=400, detail="Elige los idiomas desde la tarjeta del componente")
     if payload.confirm != f"INSTALAR {component_id.upper()}":
         raise HTTPException(status_code=400, detail="Confirmación incorrecta")
     busy = db.rows(

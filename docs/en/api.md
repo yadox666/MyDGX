@@ -192,6 +192,9 @@ see [Usage guide](guia-de-uso.md#profile-app)).
 | GET | `/api/tts/voices` | Cloned voices available for TTS and the install language. |
 | POST | `/api/tts/voices` | Adds a voice to clone. Body: `name`, `language`, `reference_text`, `data_url` (audio), `consent: true`. |
 | DELETE | `/api/tts/voices/{voice_id}` | Deletes a cloned voice and its reference audio. |
+| GET | `/api/tts/languages` | Languages of the Meta MMS-TTS voices (1140, one per model): `id`, `repo`, name in `es` and `en`, `installed`, `job_id` of the running download and `recommended`; plus `license` (CC-BY-NC-4.0), `endpoint` and `max_selection`. |
+| POST | `/api/tts/languages` | Downloads several languages at once. Body: `languages` (1 to 50 `id`s). Returns `jobs` with, per language, the `job_id`, `installed: true` if it was already there, or `error`. `400` if an `id` does not exist. |
+| DELETE | `/api/tts/languages/{language_id}` | Deletes one language's voice. `409` if a profile uses it. |
 | POST | `/api/openwebui/tools/speech` | Reads text aloud from an Open WebUI chat. Body: `text`, `voice`, `language`. Returns an embedded player. |
 | GET | `/api/openwebui/tools/openapi.json` | OpenAPI specification that Open WebUI imports as a tool server. |
 | GET | `/api/openwebui/tools/capabilities` | Capabilities exposed to Open WebUI. |
@@ -199,6 +202,10 @@ see [Usage guide](guia-de-uso.md#profile-app)).
 | POST | `/api/openwebui/tools/video/jobs` | Launches a video from Open WebUI. Body: `model`, `prompt`. |
 | GET | `/api/openwebui/tools/jobs/{job_id}` | Status of a job launched from Open WebUI. |
 | GET | `/api/openwebui/tools/jobs/{job_id}/result` | Result of that job. |
+| POST | `/api/openwebui/tools/prompts/search` | Searches drafts in the local prompt library. Body: `query`, `limit`, `tag`, `language`. |
+| POST | `/api/openwebui/tools/prompts/get` | Returns a local prompt. Body: `id`, `language`, `variables`. |
+| POST | `/api/openwebui/tools/prompts/remote/search` | Searches public prompts on prompts.chat. Answers only if `MYDGX_PROMPTS_CHAT_REMOTE=true`. |
+| POST | `/api/openwebui/tools/prompts/remote/get` | Returns a public prompts.chat prompt. Answers only if `MYDGX_PROMPTS_CHAT_REMOTE=true`. |
 
 Task and format details in [AI Lab](laboratorio-ia.md).
 
@@ -289,7 +296,7 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | POST | `/api/updates/apply` | Applies APT updates. Requires `ENABLE_SYSTEM_UPDATES=true` and 5 GB free. Body: `confirm` = `"ACTUALIZAR MYDGX"`. Returns `job_id`. |
 | GET | `/api/updates/firmware` | Pending firmware according to fwupd (device, current and new version, notes, whether it needs a restart), pending restart, and ConnectX-7 status. Cached for 10 minutes; `?refresh=true` forces a new check. |
 | POST | `/api/updates/firmware/apply` | Installs pending firmware with `fwupdmgr update`, without restarting. Requires `ENABLE_FIRMWARE_UPDATES=true` and no running jobs. Body: `confirm` = `"ACTUALIZAR FIRMWARE"`. Returns `job_id`. |
-| GET | `/api/components` | Optional components of this MyDGX version (Open WebUI, SearXNG, RustXNG, Docling, ComfyUI, Whisper, TTS, Hashcat, TensorFold, tool-eval-bench, FAITH, example skills): `status` (`missing`, `outdated`, `installed`), installed and pinned versions (from `config/components.env`; example skills are compared with the bundled files), unmet requirements (`docker`, `systemd`, `helper`) and the running `component.install` job. RustXNG also reports `reader_running` when installed. |
+| GET | `/api/components` | Optional components of this MyDGX version (Open WebUI, SearXNG, RustXNG, Docling, ComfyUI, Whisper, TTS, Hashcat, TensorFold, tool-eval-bench, FAITH, example skills): `status` (`missing`, `outdated`, `installed`), installed and pinned versions (from `config/components.env`; example skills are compared with the bundled files), unmet requirements (`docker`, `systemd`, `helper`) and the running `component.install` job. RustXNG also reports `reader_running` when installed. The `tts-languages` card (`kind: languages`) is not installed through `/api/components/{id}/install`: `languages` lists the downloaded MMS languages, managed with `/api/tts/languages`. |
 | POST | `/api/components/{component_id}/install` | Installs or updates one component to its pinned version as a `component.install` job. Body: `confirm` = `"INSTALAR <ID>"` (for example `"INSTALAR WHISPER"`). One job at a time; refused during system maintenance or with unmet requirements (409). Returns `job_id`. |
 | POST | `/api/components/rustxng/check` | Tests the reader against a fixed public page; does not accept a URL. Returns `ok`, `url` and `chars`. RustXNG follows the SearXNG toggle in Engines. |
 | POST | `/api/system/repair` | Repairs the NVIDIA runtime, DKMS and llama.cpp. Requires `ENABLE_SYSTEM_UPDATES=true`. Body: `confirm` = `"REPARAR MYDGX"`. Returns `job_id`. |
@@ -307,6 +314,7 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | GET | `/health` | Gateway health. Includes `web_search`. |
 | GET | `/metrics` | Prometheus metrics: requests, latency and time to first byte per endpoint and alias, tokens from usage blocks, in-flight requests, and `mydgx_gateway_model_up`. Same authentication as the rest of the gateway. |
 | GET | `/running` | Published models with health, profile and last gateway use, plus `alias_conflicts` (aliases hidden because another source already publishes them). Loading and unloading stay in MyDGX. |
+| GET | `/activity` | Requests in progress per model: phase (`waiting`, `thinking`, `tool`, `writing`), seconds and time without data. With llama.cpp it adds the busy `slots`: prompt read, cached and generated tokens, also without streaming; `prompt_tokens` is null until reading ends. `last` sums up the last finished request. Numbers only, never text or tool names. |
 | GET | `/logs/stream/access` | Live access log, one JSON line per request (endpoint, alias, status, durations, token counts, `local` or `remote`). Never prompts, answers, headers or IPs. `?no-history` skips the buffered lines. Also written to `logs/gateway-access.log` (rotated at 5 MB, 3 copies). Admin: once `GATEWAY_API_KEY` is set it is required even from loopback; without it, only loopback callers. |
 | GET | `/logs/stream/models/{alias}` | Live log of a published model that MyDGX launched (llama.cpp, Privacy Filter), with secrets redacted. `404` for external engines. `?no-history` skips the last 16 KB. Admin. |
 | GET | `/upstream/{alias}/{path}` | Raw passthrough to the model's own server (for example `/upstream/chat/slots` or `/upstream/chat/props`), for debugging. Query string, `content-type` and `accept` are forwarded; no other headers. Admin. |
@@ -329,7 +337,7 @@ Details in [MyDGX Assistant](asistente-mydgx.md).
 | POST | `/v1/images/edits` | ComfyUI img2img or inpainting. Accepts JSON data URLs or multipart; remote images are not fetched. |
 | POST | `/v1/audio/transcriptions` | Transcription (Whisper). |
 | POST | `/v1/audio/translations` | Audio translation into English (Whisper). |
-| POST | `/v1/audio/speech` | Speech synthesis (TTS). |
+| POST | `/v1/audio/speech` | Speech synthesis (TTS). `speed` (0.25 to 4) changes the pace on engines that support it. |
 | GET | `/v1/audio/voices` | Voices of a TTS model: `?model=ALIAS`, `mydgx-tts` when omitted. Forwarded to the engine's own `/v1/audio/voices`; its status code comes back unchanged. The resident TTS service has no voice list and answers with its reference voice as `default`. |
 | POST | `/infill` | llama.cpp fill-in-the-middle for editor plugins (llama.vim, Continue). Same body as llama-server's `/infill` plus `model`. `400` for other engines. |
 | POST | `/v1/videos/generations` | Synchronous video generation. With `image` (data URL) it animates that image on LTX-2.5 and MiniMax H3. |

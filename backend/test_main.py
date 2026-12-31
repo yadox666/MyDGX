@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import base64
 import collections
@@ -28,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
-from unittest.mock import AsyncMock, MagicMock, mock_open, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, mock_open, patch
 
 import httpx
 from fastapi import HTTPException
@@ -516,6 +517,61 @@ class DatabaseTests(unittest.TestCase):
             ("POST", "/interrupt", {"prompt_id": "ours-1234"}),
         ])
         self.assertEqual(run("someone-else")[1:], [("POST", "/queue", {"delete": ["ours-1234"]})])
+
+    def test_cancel_generation_interrupts_what_comfyui_reports_as_running(self) -> None:
+        calls: list[tuple[str, str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+            if request.method == "GET":
+                return httpx.Response(200, json={"queue_running": [[0, "from-gateway", {}, {}, []]], "queue_pending": []})
+            return httpx.Response(200)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with patch.object(main_module.httpx, "AsyncClient", return_value=client):
+            self.assertEqual(asyncio.run(main_module.interrupt_running_comfyui()), ["from-gateway"])
+        self.assertEqual(calls, [("GET", "/queue", None), ("POST", "/interrupt", {"prompt_id": "from-gateway"})])
+
+    def test_video_switch_stops_only_video_and_keeps_it_out_of_memory(self) -> None:
+        interrupted: list[str] = []
+        preferences: dict[str, str] = {}
+        video = {"1": {"class_type": "SaveVideo"}}
+        image = {"1": {"class_type": "SaveImage"}}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/queue":
+                return httpx.Response(200, json={"queue_running": [[0, "clip", video, {}, []], [1, "photo", image, {}, []]]})
+            if request.url.path == "/interrupt":
+                interrupted.append(json.loads(request.content)["prompt_id"])
+            return httpx.Response(200, json={})
+
+        real_client = httpx.AsyncClient
+        preload = AsyncMock(return_value=("cargado", False))
+        request = SimpleNamespace(client=None, headers={})
+        payload = main_module.ComfyUIPowerPayload
+        with (
+            patch.object(main_module, "save_preference", side_effect=preferences.__setitem__),
+            patch.object(main_module, "preference_value", side_effect=preferences.get),
+            patch.object(main_module, "db"),
+            patch.object(main_module.httpx, "AsyncClient", side_effect=lambda **_: real_client(transport=httpx.MockTransport(handler))),
+            patch.object(main_module, "memory_runtime_processes", return_value=[{"kind": "comfyui", "pid": 7, "started_at": 1}]),
+            patch.object(main_module, "request_origin", return_value="test"),
+            patch.object(main_module, "schedule_comfyui_preload") as schedule,
+            patch.object(main_module, "preload_comfyui_model", new=preload),
+            patch.object(main_module, "_comfyui_preload_lock", None),
+        ):
+            result = asyncio.run(main_module.set_comfyui_power("video", payload(enabled=False), request))
+            self.assertTrue(result["released"])
+            self.assertEqual(interrupted, ["clip"])
+            schedule.assert_called_once()
+            self.assertTrue(asyncio.run(main_module.preload_comfyui_defaults("prueba")))
+            self.assertEqual([call.args[0] for call in preload.await_args_list], ["image"])
+            with self.assertRaises(HTTPException) as refused:
+                main_module.ensure_comfyui_kind_on("video-generation")
+            self.assertEqual(refused.exception.status_code, 409)
+            main_module.ensure_comfyui_kind_on("image-generation")
+            asyncio.run(main_module.set_comfyui_power("video", payload(enabled=True), request))
+            main_module.ensure_comfyui_kind_on("video-generation")
 
     def test_overview_answers_with_its_last_snapshot_when_a_new_one_stalls(self) -> None:
         release = asyncio.Event()
@@ -7942,8 +7998,9 @@ class BenchmarkTests(unittest.TestCase):
             self.seed_hf_repo(hub, "Qwen/Qwen3-TTS-12Hz-1.7B-Base", {"model.safetensors": b"q" * 40})
             self.seed_hf_repo(hub, "fishaudio/s2-pro", {"model.pth": b"f" * 30})
             self.seed_hf_repo(hub, "SWivid/F5-TTS", {"F5TTS_v1_Base/model_1250000.safetensors": b"5" * 9})
+            self.seed_hf_repo(hub, "facebook/mms-tts-bod", {"model.safetensors": b"b" * 7})
             self.seed_hf_repo(hub, "mlx-community/unrelated", {"weights.npz": b"m" * 5})
-            healthy = {"engines": {"qwen3": True, "fish": False, "f5": True}}
+            healthy = {"engines": {"qwen3": True, "fish": False, "f5": True, "mms": True}}
             try:
                 with patch("backend.main.managed_tts_health", new=AsyncMock(return_value=healthy)):
                     models = asyncio.run(main_module.managed_tts_benchmark_models())
@@ -7954,11 +8011,16 @@ class BenchmarkTests(unittest.TestCase):
             finally:
                 settings.hf_home = original_hf
         by_repo = {model["model_ref"]: model for model in models}
-        self.assertEqual(set(by_repo), {"Qwen/Qwen3-TTS-12Hz-1.7B-Base", "fishaudio/s2-pro", "SWivid/F5-TTS"})
+        self.assertEqual(
+            set(by_repo),
+            {"Qwen/Qwen3-TTS-12Hz-1.7B-Base", "fishaudio/s2-pro", "SWivid/F5-TTS", "facebook/mms-tts-bod"},
+        )
         self.assertEqual(by_repo["Qwen/Qwen3-TTS-12Hz-1.7B-Base"]["_benchmark_blocked_reason"], "")
         self.assertEqual(by_repo["Qwen/Qwen3-TTS-12Hz-1.7B-Base"]["_benchmark_artifact_size"], 40)
         self.assertIn("fish", by_repo["fishaudio/s2-pro"]["_benchmark_blocked_reason"])
         self.assertIn("charactr/vocos-mel-24khz", by_repo["SWivid/F5-TTS"]["_benchmark_blocked_reason"])
+        # The benchmark texts are English; a Tibetan-only model would score noise.
+        self.assertIn("inglés", by_repo["facebook/mms-tts-bod"]["_benchmark_blocked_reason"])
         f5_ready = next(model for model in with_vocoder if model["model_ref"] == "SWivid/F5-TTS")
         self.assertEqual(f5_ready["_benchmark_blocked_reason"], "")
         self.assertTrue(all("no activo" in model["_benchmark_blocked_reason"] for model in offline))
@@ -7984,6 +8046,161 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(model["api_protocol"], "mydgx-tts")
         self.assertTrue(issubclass(main_module.ManagedTtsUnavailable, main_module.ExternalRuntimeUnavailable))
 
+    def test_managed_tts_catalog_matches_the_tts_service(self) -> None:
+        service = Path(main_module.ROOT) / "services" / "tts"
+        tree = ast.parse((service / "server.py").read_text(encoding="utf-8"))
+        models = next(
+            ast.literal_eval(node.value) for node in tree.body
+            if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "MODELS"
+        )
+        server = (service / "server.py").read_text(encoding="utf-8")
+        worker = (service / "worker.py").read_text(encoding="utf-8")
+        dockerfile = (service / "Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(
+            {repo: spec["engine"] for repo, spec in models.items()},
+            {repo: spec["engine"] for repo, spec in main_module.MANAGED_TTS_MODELS.items()},
+        )
+        for engine in {spec["engine"] for spec in models.values()} | {"mms"}:
+            self.assertIn(f'"{engine}": load_{engine},', worker)
+            self.assertIn(f"engines/{engine}.", dockerfile)
+            self.assertTrue((service / "engines" / f"{engine}.txt").is_file(), engine)
+        # Backend, coordinator and worker must accept exactly the same MMS repos.
+        language_ids = list(main_module.mms_tts_languages())
+        self.assertGreater(len(language_ids), 1000)
+        self.assertIn("bod", language_ids)
+        patterns = [
+            re.search(r'MMS_REPO = re\.compile\(r"([^"]+)"\)', source).group(1)
+            for source in (server, worker)
+        ]
+        for pattern in patterns:
+            for language_id in language_ids:
+                self.assertRegex(f"facebook/mms-tts-{language_id}", f"^{pattern}$")
+            self.assertNotRegex("facebook/mms-tts", f"^{pattern}$")
+            self.assertNotRegex("evil/mms-tts-bod", f"^{pattern}$")
+        self.assertEqual(server.count("MMS_CACHE_SIZE = 8"), 1)
+        self.assertEqual(worker.count("MMS_CACHE_SIZE = 8"), 1)
+
+    def test_mms_languages_are_managed_tts_models_and_only_english_is_benchmarked(self) -> None:
+        self.assertEqual(main_module.managed_tts_spec("facebook/mms-tts-bod")["engine"], "mms")
+        self.assertEqual(main_module.managed_tts_spec("facebook/mms-tts-eng")["languages"], "en")
+        self.assertIn("Tibetano", main_module.managed_tts_spec("facebook/mms-tts-bod")["name"])
+        self.assertIsNone(main_module.managed_tts_spec("facebook/mms-tts"))
+        self.assertIsNone(main_module.managed_tts_spec("someone/mms-tts-bod"))
+        original_hf = settings.hf_home
+        with tempfile.TemporaryDirectory() as directory:
+            settings.hf_home = directory
+            hub = Path(directory) / "hub"
+            self.seed_hf_repo(hub, "facebook/mms-tts-eng", {"model.safetensors": b"e" * 4})
+            self.seed_hf_repo(hub, "facebook/mms-tts-kor", {"model.safetensors": b"k" * 4})
+            self.seed_hf_repo(hub, "facebook/mms-tts-notalanguage-x", {"model.safetensors": b"x" * 4})
+            healthy = {"engines": {"mms": True}}
+            try:
+                with patch("backend.main.managed_tts_health", new=AsyncMock(return_value=healthy)):
+                    models = asyncio.run(main_module.managed_tts_benchmark_models())
+            finally:
+                settings.hf_home = original_hf
+        by_repo = {model["model_ref"]: model for model in models}
+        self.assertEqual(set(by_repo), {"facebook/mms-tts-eng", "facebook/mms-tts-kor"})
+        self.assertEqual(by_repo["facebook/mms-tts-eng"]["_benchmark_blocked_reason"], "")
+        self.assertIn("inglés", by_repo["facebook/mms-tts-kor"]["_benchmark_blocked_reason"])
+
+    def test_tts_languages_install_several_at_once_and_refuse_removal_while_a_profile_uses_one(self) -> None:
+        original_hf = settings.hf_home
+        database = MagicMock()
+        database.rows.return_value = []
+        enqueue = AsyncMock(return_value={"job_id": "job-1", "deduplicated": False})
+        files = ["config.json", "vocab.json", "tokenizer_config.json", "model.safetensors"]
+        with tempfile.TemporaryDirectory() as directory:
+            settings.hf_home = directory
+            self.seed_hf_repo(Path(directory) / "hub", "facebook/mms-tts-bod", {"model.safetensors": b"b" * 4})
+            try:
+                with (
+                    patch.object(main_module, "db", database),
+                    patch.object(main_module, "ensure_benchmark_inference_available"),
+                    patch.object(main_module, "mms_tts_download_files", return_value=files) as listed,
+                    patch.object(main_module, "enqueue_hf_files_download", new=enqueue),
+                ):
+                    report = asyncio.run(main_module.list_tts_languages())
+                    payload = main_module.TtsLanguagesRequest(languages=["bod", "spa", "kor", "spa"])
+                    result = asyncio.run(main_module.install_tts_languages(payload, main_module.BackgroundTasks()))
+                    with self.assertRaises(HTTPException) as unknown:
+                        asyncio.run(main_module.install_tts_languages(
+                            main_module.TtsLanguagesRequest(languages=["xx-evil"]), main_module.BackgroundTasks(),
+                        ))
+            finally:
+                settings.hf_home = original_hf
+        by_id = {item["id"]: item for item in report["languages"]}
+        self.assertTrue(by_id["bod"]["installed"] and by_id["bod"]["recommended"])
+        self.assertFalse(by_id["spa"]["installed"])
+        self.assertEqual(report["license"], "CC-BY-NC-4.0")
+        self.assertEqual(
+            [(item["language"], item.get("installed"), item.get("job_id")) for item in result["jobs"]],
+            [("bod", True, None), ("spa", None, "job-1"), ("kor", None, "job-1")],
+        )
+        self.assertEqual([call.args[0] for call in listed.call_args_list], ["facebook/mms-tts-spa", "facebook/mms-tts-kor"])
+        enqueue.assert_any_await("facebook/mms-tts-spa", "main", files, ANY)
+        self.assertEqual(unknown.exception.status_code, 400)
+        with self.assertRaises(ValueError):
+            main_module.TtsLanguagesRequest(languages=["bod"] * (main_module.MMS_TTS_MAX_SELECTION + 1))
+
+        profiles = MagicMock()
+        profiles.rows.return_value = [{
+            "name": "RAGKit · Paramita", "model_ref": "unsloth/Qwen3.8-27B-GGUF", "task": "chat",
+            "additional_models_json": json.dumps([{"model_ref": "facebook/mms-tts-bod", "task": "tts"}]),
+        }]
+        with patch.object(main_module, "db", profiles), patch.object(main_module, "delete_hf_model", new=AsyncMock()) as delete:
+            with self.assertRaises(HTTPException) as in_use:
+                asyncio.run(main_module.remove_tts_language("bod"))
+            asyncio.run(main_module.remove_tts_language("spa"))
+            with self.assertRaises(HTTPException) as unknown_removal:
+                asyncio.run(main_module.remove_tts_language("../evil"))
+        self.assertEqual(in_use.exception.status_code, 409)
+        self.assertIn("RAGKit · Paramita", in_use.exception.detail)
+        delete.assert_awaited_once_with("facebook/mms-tts-spa", confirm="facebook/mms-tts-spa")
+        self.assertEqual(unknown_removal.exception.status_code, 404)
+
+    def test_mms_download_takes_only_safetensors_and_tokenizer_files(self) -> None:
+        names = ["config.json", "vocab.json", "tokenizer_config.json", "special_tokens_map.json",
+                 "model.safetensors", "pytorch_model.bin", "README.md", ".gitattributes"]
+        info = SimpleNamespace(siblings=[SimpleNamespace(rfilename=name) for name in names])
+        with patch("backend.main.HfApi") as api:
+            api.return_value.model_info.return_value = info
+            self.assertEqual(
+                main_module.mms_tts_download_files("facebook/mms-tts-bod"),
+                ["config.json", "vocab.json", "tokenizer_config.json", "special_tokens_map.json", "model.safetensors"],
+            )
+            api.return_value.model_info.return_value = SimpleNamespace(siblings=[SimpleNamespace(rfilename="README.md")])
+            with self.assertRaises(HTTPException):
+                main_module.mms_tts_download_files("facebook/mms-tts-xyz")
+
+    def test_languages_component_lists_installed_voices_and_needs_the_tts_runtime(self) -> None:
+        def versions(component_id: str, _pins: dict[str, str]) -> tuple[bool, str, str, bool | None]:
+            return component_id == "tts", "1", "1", True
+
+        with (
+            patch.object(main_module, "component_requirements", return_value={"docker": True, "systemd": True, "helper": True}),
+            patch.object(main_module, "component_versions", side_effect=versions),
+            patch.object(main_module, "installed_mms_tts_repos", return_value=["facebook/mms-tts-bod", "facebook/mms-tts-spa"]),
+            patch.object(main_module, "active_component_job", return_value=None),
+            patch.object(main_module, "active_desktop_ui_job", return_value=None),
+            patch.object(main_module, "desktop_ui_runtime_state", return_value={
+                "disabled": False, "helper_ok": True, "default_target": "graphical.target", "label": "on",
+            }),
+            patch.object(main_module.web_reader, "ready", return_value=False),
+        ):
+            report = main_module.components_report()
+            with patch.object(main_module, "component_versions", return_value=(False, "", "", None)):
+                without_tts = main_module.components_report()
+        card = next(item for item in report["components"] if item["id"] == "tts-languages")
+        self.assertEqual((card["kind"], card["status"], card["languages"], card["unmet"]), ("languages", "installed", ["bod", "spa"], []))
+        blocked = next(item for item in without_tts["components"] if item["id"] == "tts-languages")
+        self.assertEqual(blocked["unmet"], ["tts"])
+        with self.assertRaises(HTTPException) as refused:
+            asyncio.run(main_module.install_component(
+                "tts-languages", main_module.ComponentInstallRequest(confirm="INSTALAR TTS-LANGUAGES"), main_module.BackgroundTasks(),
+            ))
+        self.assertEqual(refused.exception.status_code, 400)
+
     def test_profile_tts_warmup_loads_only_an_empty_managed_worker(self) -> None:
         model = {
             "name": "TTS", "task": "tts", "engine": "openai-compatible", "api_protocol": "openai",
@@ -8000,6 +8217,17 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(load.await_count, expected_loads)
             if expected_loads:
                 load.assert_awaited_with("Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+        # MMS languages live in their own resident worker: a loaded main model never blocks them.
+        tibetan = {**model, "model_ref": "facebook/mms-tts-bod"}
+        for mms_loaded, expected_loads in (([], 1), (["facebook/mms-tts-bod"], 0)):
+            health = httpx.Response(
+                200, json={"status": "ok", "loaded": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "mms_loaded": mms_loaded},
+                request=httpx.Request("GET", settings.tts_url),
+            )
+            with patch("httpx.AsyncClient.get", new=AsyncMock(return_value=health)), \
+                    patch("backend.main.load_managed_tts_model", new=AsyncMock()) as load:
+                asyncio.run(main_module.warm_managed_tts(tibetan))
+            self.assertEqual(load.await_count, expected_loads)
 
     def test_profile_maps_external_models_to_resident_services(self) -> None:
         self.assertEqual(
@@ -12410,8 +12638,8 @@ class ComponentInstallerTests(unittest.TestCase):
         for name, dataset in main_module.CYBER_BENCHMARK_PROTOCOL["datasets"].items():
             self.assertIn(dataset.get("revision") or dataset["commit"], faith_script, name)
         self.assertEqual(set(main_module.COMPONENT_CATALOG), {
-            "openwebui", "searxng", "rustxng", "docling", "comfyui", "whisper", "tts", "hashcat", "tensorfold",
-            "tool-eval-bench", "faith", "example-skills", "desktop-ui",
+            "openwebui", "searxng", "rustxng", "docling", "comfyui", "whisper", "tts", "tts-languages", "hashcat",
+            "tensorfold", "tool-eval-bench", "faith", "example-skills", "desktop-ui",
         })
         self.assertEqual(main_module.COMPONENT_CATALOG["desktop-ui"]["kind"], "toggle")
         tensorfold_script = (scripts / "install-tensorfold.sh").read_text(encoding="utf-8")
@@ -13024,6 +13252,24 @@ class ComfyUIImageModelTests(unittest.TestCase):
             idle = asyncio.run(main_module.collect_gpu_activity())
         self.assertEqual(idle["now"], [])
         self.assertTrue(any(item["model"] == "Ideogram 4.6" for item in idle["previous"]))
+
+    def test_gpu_activity_shows_a_first_long_answer_before_it_ends(self) -> None:
+        main_module._gpu_activity_history.clear()
+        main_module.clear_dashboard_snapshots()
+        live = {"rag": {"id": "rag", "requests": [{"phase": "waiting"}], "slots": [], "last": None}}
+        with patch("backend.main.nvidia_process_metrics", return_value={}), \
+                patch("backend.main.memory_runtime_processes", return_value=[]), \
+                patch("backend.main.gateway_running_models", new=AsyncMock(return_value=[
+                    {"id": "rag", "engine": "llama.cpp", "last_used": None},
+                    {"id": "other", "engine": "llama.cpp", "last_used": None},
+                ])), \
+                patch("backend.main.gateway_in_flight_total", new=AsyncMock(return_value=1)), \
+                patch("backend.main.gateway_live_activity", new=AsyncMock(return_value=live)), \
+                patch("backend.main.comfyui_queue_activity", new=AsyncMock(return_value=None)), \
+                patch("backend.main.running_profiles", return_value=[]):
+            activity = asyncio.run(main_module.collect_gpu_activity())
+        self.assertEqual([item["model"] for item in activity["now"]], ["rag"])
+        self.assertEqual(activity["now"][0]["live"], live["rag"])
 
     def test_ssh_login_harvest_records_accepted_ips_once(self) -> None:
         main_module._ssh_login_recent.clear()
@@ -15821,6 +16067,87 @@ class GatewayTests(unittest.TestCase):
                     module.write_config(workspace, "http://127.0.0.1:14000/v1", model, False, False).read_text(encoding="utf-8")
                 )
                 self.assertNotIn("mcp__searxng", disabled["permissions"]["allow"])
+
+                # Memory stays in the project that owns the session, outside its git history.
+                root_memory = Path(config["autoMemoryDirectory"])
+                self.assertEqual(root_memory, workspace.resolve() / ".mydgx" / "memory")
+                self.assertTrue(config["autoMemoryEnabled"])
+                self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", config["env"])
+                self.assertEqual((root_memory / ".gitignore").read_text(encoding="utf-8"), "*\n")
+                nested = workspace / "app" / "src"
+                nested.mkdir(parents=True)
+                (workspace / "app" / ".git").mkdir()
+                other = module.write_config(
+                    workspace, "http://127.0.0.1:14000/v1", model, True, False, project=nested,
+                )
+                self.assertNotEqual(other, settings)
+                self.assertEqual(
+                    json.loads(other.read_text(encoding="utf-8"))["autoMemoryDirectory"],
+                    str(workspace.resolve() / "app" / ".mydgx" / "memory"),
+                )
+                self.assertEqual(module.project_root(workspace.resolve(), Path("/")), workspace.resolve())
+                (workspace / "linked").mkdir()
+                (workspace / "linked" / ".mydgx").symlink_to(workspace / "app")
+                with self.assertRaises(SystemExit):
+                    module.memory_directory(workspace / "linked")
+        finally:
+            if scripts in sys.path:
+                sys.path.remove(scripts)
+
+    def test_active_agents_get_chrome_devtools_with_their_own_profile(self) -> None:
+        import importlib.util
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        scripts = str(root / "scripts")
+        sys.path.insert(0, scripts)
+        try:
+            modules = {}
+            for name in ("opencode_workspace", "claude_code_workspace"):
+                spec = importlib.util.spec_from_file_location(f"{name}_chrome_under_test", root / "scripts" / f"{name}.py")
+                assert spec is not None and spec.loader is not None
+                modules[name] = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(modules[name])
+            opencode, claude = modules["opencode_workspace"], modules["claude_code_workspace"]
+            model = {"id": "model", "context": 65536, "tools": True, "reasoning": False, "vision": False}
+            fake_chrome = "/usr/bin/google-chrome-stable"
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {"MYDGX_CHROME_PROFILE": ""}), \
+                    patch.object(opencode, "chrome_executable", return_value=fake_chrome), \
+                    patch("opencode_workspace.chrome_executable", return_value=fake_chrome):
+                workspace = Path(directory)
+                (workspace / ".opencode").mkdir()
+                config = json.loads(opencode.write_config(
+                    workspace, "http://127.0.0.1:14000/v1", [model], model, True, "1.2.3", False,
+                ).read_text(encoding="utf-8"))
+                server = config["mcp"]["chrome-devtools"]
+                self.assertEqual(server["command"][:3], ["npx", "-y", "chrome-devtools-mcp@1.17.0"])
+                self.assertIn("--headless", server["command"])
+                self.assertIn(f"--userDataDir={workspace / '.opencode' / 'chrome-devtools-profile'}", server["command"])
+                self.assertIn(f"--executablePath={fake_chrome}", server["command"])
+                self.assertIn("--no-usage-statistics", server["command"])
+                self.assertEqual(config["permission"]["chrome-devtools_*"], "allow")
+                plan = json.loads(opencode.write_config(
+                    workspace, "http://127.0.0.1:14000/v1", [model], model, False, "1.2.3", False,
+                ).read_text(encoding="utf-8"))
+                self.assertNotIn("mcp", plan)
+
+                mcp = json.loads(claude.write_mcp(workspace, "http://127.0.0.1:14000/v1", True, False).read_text(encoding="utf-8"))
+                args = mcp["mcpServers"]["chrome-devtools"]["args"]
+                self.assertIn(f"--userDataDir={workspace / '.claude' / 'chrome-devtools-profile'}", args)
+                settings = json.loads(claude.write_config(workspace, "http://127.0.0.1:14000/v1", model, True, False).read_text(encoding="utf-8"))
+                self.assertIn("mcp__chrome-devtools", settings["permissions"]["allow"])
+
+                with patch.dict(os.environ, {"MYDGX_CHROME_PROFILE": "~/.chrome-agente"}):
+                    shared = json.loads(claude.write_mcp(workspace, "http://127.0.0.1:14000/v1", True, False).read_text(encoding="utf-8"))
+                args = shared["mcpServers"]["chrome-devtools"]["args"]
+                self.assertIn(f"--userDataDir={Path('~/.chrome-agente').expanduser()}", args)
+                self.assertNotIn("--headless", args)
+
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch("opencode_workspace.chrome_executable", return_value=""):
+                mcp = json.loads(claude.write_mcp(Path(directory), "http://127.0.0.1:14000/v1", True, False).read_text(encoding="utf-8"))
+                self.assertNotIn("chrome-devtools", mcp["mcpServers"])
         finally:
             if scripts in sys.path:
                 sys.path.remove(scripts)
@@ -16543,6 +16870,56 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(gateway_module.request_session(request, {"prompt_cache_key": " key "}), "key")
         self.assertEqual(gateway_module.request_session(request, {}), "header")
         self.assertEqual(gateway_module.request_session(SimpleNamespace(headers={}), {}), "")
+
+    def test_claude_code_session_skips_side_requests(self) -> None:
+        def session(payload: dict[str, Any], **headers: str) -> str:
+            named = {f"x-claude-code-{key.replace('_', '-')}": value for key, value in headers.items()}
+            return gateway_module.anthropic_session(SimpleNamespace(headers=named), payload)
+
+        tools = {"tools": [{"name": "Read"}]}
+        self.assertEqual(session(tools, session_id="s"), "s")
+        self.assertEqual(session({}, session_id="s"), "")
+        self.assertEqual(session({}, session_id="s", request_class="compaction"), "s")
+        self.assertEqual(session(tools, session_id="s", request_class="auxiliary"), "")
+        self.assertEqual(session(tools, session_id="s", request_class="subagent", agent_id="a"), "s:a")
+        self.assertEqual(session(tools), "")
+
+    def test_claude_code_session_reaches_the_slot_through_litellm(self) -> None:
+        model = {
+            "id": "primary", "name": "Qwen3", "engine": "llama.cpp", "model_ref": "qwen3", "parallel": 2,
+            "model_alias": "thinker", "port": 18080, "task": "chat", "api_protocol": "openai",
+        }
+        routes = ({"id": "profile"}, {"thinker": model})
+        sent: list[httpx.Request] = []
+
+        async def send(_: Any, request: httpx.Request, **__: Any) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}, request=request)
+
+        body = {"model": "thinker", "max_tokens": 5, "tools": [{"name": "Read"}], "messages": []}
+        with patch("backend.gateway.active_routes", return_value=routes), \
+                patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=routes)), \
+                patch.object(gateway_module.litellm_adapter, "ensure", new=AsyncMock(return_value=True)), \
+                patch("backend.gateway.require_gateway_key", return_value=None), \
+                patch.dict(gateway_module.slot_affinity, clear=True), \
+                patch.dict(gateway_module.slot_leases, clear=True), \
+                patch("httpx.AsyncClient.send", new=send):
+            # Without the context manager the lifespan, and its database, never start.
+            gateway = TestClient(gateway_app, client=("127.0.0.1", 50000))
+            gateway_app.dependency_overrides[gateway_module.require_gateway_key] = lambda: None
+            try:
+                gateway.post("/v1/messages", json=body, headers={"x-claude-code-session-id": "s"})
+            finally:
+                gateway_app.dependency_overrides.clear()
+            forwarded = json.loads(sent[-1].content)
+            gateway.post(
+                "/internal/litellm/thinker/v1/chat/completions", json={"model": "qwen3", "messages": []},
+                headers={"Authorization": f"Bearer {INTERNAL_UPSTREAM_TOKEN}", **forwarded["extra_headers"]},
+            )
+            leases = [lease for lease in gateway_module.slot_leases.values() if lease]
+        self.assertEqual(forwarded["extra_headers"], {"x-mydgx-session": "s"})
+        self.assertIn(json.loads(sent[-1].content)["id_slot"], (0, 1))
+        self.assertEqual(leases, [])
 
     def test_reasoning_stream_splits_inline_think_tags_across_chunks(self) -> None:
         stream = ReasoningStream(exclude=False)

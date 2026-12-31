@@ -143,6 +143,9 @@
   "El resultado caducó o no está disponible; vuelve a buscar": "The result expired or is unavailable; search again",
   "El lector web no está disponible": "The web reader is unavailable",
   "No se pudo leer el contenido público de la página": "The public content of the page could not be read",
+  "La generación de imágenes está apagada; enciéndela en Perfiles y memoria": "Image generation is off; turn it on in Profiles and memory",
+  "La generación de vídeo está apagada; enciéndela en Perfiles y memoria": "Video generation is off; turn it on in Profiles and memory",
+  "ComfyUI no respondió a la cancelación": "ComfyUI did not respond to the cancellation",
   "El lector web no responde; comprueba el interruptor de SearXNG": "The web reader is not responding; check the SearXNG switch",
   "El lector web no pudo extraer la página de prueba": "The web reader could not extract the test page",
   "CHECK(engine IN ('llama.cpp', 'ollama'))": "CHECK(engine IN ('llama.cpp', 'ollama'))",
@@ -1673,5 +1676,15 @@
   "Decodifica o descomprime contenido y lo ejecuta, una forma de esconder el código real.": "Decodes or decompresses content and runs it, a way to hide the real code.",
   "Archivos descartados al importar": "Files dropped on import",
   "El origen traía archivos que MyDGX no importa (código JavaScript, binarios o no texto): {0}. Un skill de instrucciones no los necesita; revisa por qué estaban.": "The source carried files MyDGX does not import (JavaScript code, binaries or non-text): {0}. An instruction skill doesn't need them; check why they were there.",
-  "Este skill tiene un riesgo detectado; corrígelo o bórralo antes de activarlo": "This skill has a detected risk; fix or delete it before enabling it"
+  "Este skill tiene un riesgo detectado; corrígelo o bórralo antes de activarlo": "This skill has a detected risk; fix or delete it before enabling it",
+  "El benchmark TTS usa textos en inglés y este modelo no habla inglés": "The TTS benchmark uses English texts and this model does not speak English",
+  "Idiomas MMS desconocidos: {0}": "Unknown MMS languages: {0}",
+  "Idioma MMS desconocido": "Unknown MMS language",
+  "Quítalo antes de los perfiles que lo usan: {0}": "Remove it first from the profiles that use it: {0}",
+  "{0} no tiene los archivos de un modelo MMS-TTS": "{0} does not have the files of an MMS-TTS model",
+  "Elige los idiomas desde la tarjeta del componente": "Choose the languages from the component card",
+  "Voces por idioma (MMS)": "Voices by language (MMS)",
+  "El texto no contiene caracteres que este modelo sepa leer": "The text has no characters this model can read",
+  "{0} no está descargado": "{0} is not downloaded",
+  "Modelo MMS no válido": "Invalid MMS model"
 }

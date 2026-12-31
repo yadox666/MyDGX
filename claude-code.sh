@@ -98,7 +98,7 @@ prepare_gateway() {
 
 write_config() {
   local url="$GATEWAY" output
-  local -a args=(--workspace "$WORKSPACE" --base-url "$url" --model "$MODEL")
+  local -a args=(--workspace "$WORKSPACE" --base-url "$url" --model "$MODEL" --project "$PWD")
   "$ACTIVE" && args+=(--active)
   output="$(python3 "$CONFIG_WRITER" "${args[@]}")" || return $?
   printf '%s\t%s\n' "$url" "$output"

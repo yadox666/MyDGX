@@ -354,9 +354,13 @@ final class AppModel: ObservableObject {
             return String(localized: "Benchmarks \(Int(suite.progress.rounded()))%")
         }
         guard let metrics = overview?.metrics else { return "MyDGX" }
-        let gpu = metrics.gpuUtilization.map { "\(Int($0.rounded()))%" } ?? "—"
-        let memory = Int(metrics.memoryPercent.rounded())
-        return "GPU \(gpu) · RAM \(memory)%"
+        return TrayMetric.columns(metrics).map { "\($0.label) \($0.text)" }.joined(separator: " · ")
+    }
+
+    /// Icon plus coloured figures; nil while there is only text to show (benchmarks, no connection).
+    var menuBarMetricsImage: NSImage? {
+        guard benchmarkSuite == nil, let metrics = overview?.metrics else { return nil }
+        return TrayMetricsImage.render(icon: menuBarIcon, metrics: TrayMetric.columns(metrics))
     }
 
     var menuBarIdentity: String {
@@ -2264,6 +2268,37 @@ final class AppModel: ObservableObject {
         await perform {
             try await MyDGXClient(configuration: self.configuration).releaseComfyUI()
             self.machineActivity = String(localized: "Memoria de imagen y vídeo liberada")
+        }
+    }
+
+    func cancelVisualGeneration() async {
+        guard canUseAPI else { return }
+        let wasBusy = operationInProgress
+        if !wasBusy {
+            operationInProgress = true
+        }
+        defer {
+            if !wasBusy {
+                operationInProgress = false
+            }
+        }
+        await perform {
+            try await MyDGXClient(configuration: self.configuration).cancelComfyUIGeneration()
+            self.machineActivity = String(localized: "Generación de imagen o vídeo cancelada")
+        }
+    }
+
+    /// Works while another operation runs: it is also how a render gets stopped.
+    func setComfyUIPower(_ kind: ComfyUIKind, enabled: Bool) async {
+        guard canUseAPI else { return }
+        await perform {
+            try await MyDGXClient(configuration: self.configuration).setComfyUIPower(kind: kind, enabled: enabled)
+            switch (kind, enabled) {
+            case (.image, true): self.machineActivity = String(localized: "Imagen encendida")
+            case (.image, false): self.machineActivity = String(localized: "Imagen apagada: su memoria se está liberando")
+            case (.video, true): self.machineActivity = String(localized: "Vídeo encendido")
+            case (.video, false): self.machineActivity = String(localized: "Vídeo apagado: su memoria se está liberando")
+            }
         }
     }
 

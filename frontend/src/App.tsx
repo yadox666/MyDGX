@@ -244,6 +244,24 @@ type InstanceIdentity = {
   avatars?: InstanceAvatarInfo[];
 };
 
+type GatewayLive = {
+  requests: Array<{
+    phase: "waiting" | "thinking" | "tool" | "writing" | string;
+    streaming: boolean;
+    seconds: number;
+    quiet_seconds: number;
+  }>;
+  slots: Array<{
+    phase: "reading" | "generating" | string;
+    prompt_tokens: number | null;
+    read_tokens: number;
+    cached_tokens: number;
+    generated_tokens: number;
+    quiet_seconds: number;
+  }>;
+  last?: { prompt_tokens?: number | null; cached_tokens?: number | null; completion_tokens?: number | null; seconds: number } | null;
+};
+
 type ActiveConsumer = {
   id: string;
   kind: string;
@@ -258,6 +276,7 @@ type ActiveConsumer = {
   gpu_memory_bytes?: number | null;
   last_used?: string | null;
   engine?: string | null;
+  live?: GatewayLive | null;
 };
 
 type GpuActivity = {
@@ -4487,6 +4506,47 @@ function consumerSourceLabel(item: ActiveConsumer): string {
   return item.kind || t("Proceso");
 }
 
+const LIVE_STALL_SECONDS = 30;
+
+function cachedShare(cached?: number | null, prompt?: number | null): string | null {
+  if (cached == null || !prompt) return null;
+  return t("caché {percent} % del prompt", { percent: Math.min(100, Math.round((cached / prompt) * 100)) });
+}
+
+/** One line per busy llama.cpp slot, or per request when the engine does not expose slots. */
+function liveLines(live: GatewayLive): Array<{ text: string; stalled: boolean }> {
+  const { requests, slots } = live;
+  const streamPhase = requests.length === 1 && slots.length <= 1 ? requests[0].phase : "waiting";
+  const phaseText = (phase: string, streaming: boolean) =>
+    phase === "thinking" ? t("Pensando")
+      : phase === "tool" ? t("Preparando una herramienta")
+        : phase === "writing" ? t("Escribiendo")
+          : streaming ? t("Esperando el primer texto") : t("Procesando");
+  const stall = (seconds: number) => seconds >= LIVE_STALL_SECONDS
+    ? t("sin avances desde hace {seconds} s", { seconds: Math.round(seconds) }) : null;
+  const line = (parts: Array<string | null>, quiet: number) => ({
+    text: parts.filter(Boolean).join(" · "), stalled: quiet >= LIVE_STALL_SECONDS,
+  });
+  if (!slots.length) {
+    return requests.map((item) => line([
+      phaseText(item.phase, item.streaming), `${Math.round(item.seconds)} s`,
+      item.streaming ? stall(item.quiet_seconds) : null,
+    ], item.streaming ? item.quiet_seconds : 0));
+  }
+  const lines = slots.map((slot) => line([
+    slot.phase === "reading"
+      ? [t("Leyendo el prompt"), slot.read_tokens > 0 ? t("{count} tokens leídos", { count: slot.read_tokens }) : null].filter(Boolean).join(" · ")
+      : `${streamPhase === "waiting" ? t("Generando") : phaseText(streamPhase, true)} · ${t("{count} tokens", { count: slot.generated_tokens })}`,
+    slot.phase === "reading"
+      ? slot.cached_tokens > 0 ? t("{count} de caché", { count: slot.cached_tokens }) : null
+      : cachedShare(slot.cached_tokens, slot.prompt_tokens),
+    stall(slot.quiet_seconds),
+  ], slot.quiet_seconds));
+  const queued = requests.length - slots.length;
+  if (queued > 0) lines.push({ text: t("{count} en cola", { count: queued }), stalled: false });
+  return lines;
+}
+
 function GpuActivityPanel({ activity, fallback }: { activity?: GpuActivity; fallback?: ActiveConsumer[] }) {
   const now = activity?.now ?? (fallback ?? []).filter((item) => item.active);
   const previous = activity?.previous ?? (fallback ?? []).filter((item) => !item.active);
@@ -4510,13 +4570,15 @@ function GpuActivityPanel({ activity, fallback }: { activity?: GpuActivity; fall
                   <span className={`gpu-activity-tag ${item.source}`}>{consumerSourceLabel(item)}</span>
                   <div>
                     <strong title={consumerTitle(item)}>{consumerTitle(item)}</strong>
-                    {(item.detail || item.gpu_utilization != null) && (
+                    {item.live?.requests.length ? liveLines(item.live).map((line, index) => (
+                      <small key={index} className={line.stalled ? "stalled" : undefined}>{line.text}</small>
+                    )) : (item.detail || item.gpu_utilization != null) && (
                       <small>
                         {item.gpu_utilization != null && item.gpu_utilization >= 1
                           ? `${Math.round(item.gpu_utilization)}% GPU`
                           : null}
                         {item.gpu_utilization != null && item.gpu_utilization >= 1 && item.detail ? " · " : null}
-                        {item.detail}
+                        {[item.detail, cachedShare(item.live?.last?.cached_tokens, item.live?.last?.prompt_tokens)].filter(Boolean).join(" · ")}
                       </small>
                     )}
                   </div>
@@ -4536,7 +4598,7 @@ function GpuActivityPanel({ activity, fallback }: { activity?: GpuActivity; fall
                   <span className={`gpu-activity-tag ${item.source}`}>{consumerSourceLabel(item)}</span>
                   <div>
                     <strong title={consumerTitle(item)}>{consumerTitle(item)}</strong>
-                    {item.detail && <small>{item.detail}</small>}
+                    {item.detail && <small>{[item.detail, cachedShare(item.live?.last?.cached_tokens, item.live?.last?.prompt_tokens)].filter(Boolean).join(" · ")}</small>}
                   </div>
                 </li>
               ))}
@@ -12968,12 +13030,13 @@ type ModelVaultStatus = {
 
 const BACKUP_MIN_PASSPHRASE = 12;
 
-type ComponentRequirement = "docker" | "systemd" | "helper";
+type ComponentRequirement = "docker" | "systemd" | "helper" | "tts";
 type InstallableComponent = {
   id: string;
   name: string;
   category: "chat" | "search" | "ocr" | "image" | "transcription" | "voice" | "security" | "runtime" | "benchmark" | "agent" | "system";
-  kind?: "install" | "toggle";
+  kind?: "install" | "toggle" | "languages";
+  languages?: string[];
   status: "missing" | "outdated" | "installed" | "enabled" | "disabled";
   installed_version: string;
   pinned_version: string;
@@ -13008,9 +13071,128 @@ function shortComponentVersion(value: string): string {
   return /^[0-9a-f]{40}$/.test(value) ? value.slice(0, 12) : value;
 }
 
+type TtsLanguage = {
+  id: string;
+  repo: string;
+  es: string;
+  en: string;
+  installed: boolean;
+  job_id: string;
+  recommended: boolean;
+};
+type TtsLanguagesReport = { languages: TtsLanguage[]; license: string; endpoint: string; max_selection: number };
+type TtsLanguagesInstall = { jobs: { language: string; job_id?: string; installed?: boolean; error?: string }[] };
+const TTS_LANGUAGES_SHOWN = 200;
+
+function TtsLanguagesDialog({ notify, onClose }: { notify: (message: string, error?: boolean) => void; onClose: () => void }) {
+  useDialogEscape(onClose);
+  const [report, setReport] = useState<TtsLanguagesReport | null>(null);
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    api<TtsLanguagesReport>("/api/tts/languages")
+      .then(setReport)
+      .catch((error: Error) => notify(error.message, true));
+  }, [notify]);
+  useEffect(load, [load]);
+  const downloading = report?.languages.some((item) => item.job_id) ?? false;
+  useEffect(() => {
+    if (!downloading) return;
+    const timer = window.setInterval(load, 5000);
+    return () => window.clearInterval(timer);
+  }, [downloading, load]);
+
+  const name = (item: TtsLanguage) => language === "es" ? item.es : item.en;
+  const needle = query.trim().toLocaleLowerCase(locale);
+  const matches = (report?.languages ?? [])
+    .filter((item) => !needle || [item.es, item.en, item.id].some((value) => value.toLocaleLowerCase(locale).includes(needle)))
+    .sort((a, b) =>
+      Number(b.recommended) - Number(a.recommended)
+      || Number(b.installed || Boolean(b.job_id)) - Number(a.installed || Boolean(a.job_id))
+      || name(a).localeCompare(name(b), locale)
+    );
+  const installedCount = report?.languages.filter((item) => item.installed).length ?? 0;
+  const limit = report?.max_selection ?? 50;
+
+  function toggle(item: TtsLanguage) {
+    setSelected((current) => current.includes(item.id)
+      ? current.filter((id) => id !== item.id)
+      : current.length >= limit ? current : [...current, item.id]);
+  }
+
+  async function install() {
+    if (!selected.length) return;
+    const message = [
+      t("Se descargarán {count} idiomas de Meta MMS, unos 145 MB cada uno.", { count: selected.length }),
+      t("Licencia {license}: solo uso no comercial.", { license: report?.license ?? "CC-BY-NC-4.0" }),
+    ].join("\n\n");
+    if (!await confirmDialog(message, { confirmLabel: t("Instalar") })) return;
+    setBusy(true);
+    try {
+      const result = await api<TtsLanguagesInstall>("/api/tts/languages", { method: "POST", body: JSON.stringify({ languages: selected }) });
+      const failed = result.jobs.filter((item) => item.error);
+      notify(failed.length
+        ? t("No se pudieron instalar: {items}", { items: failed.map((item) => `${item.language} (${translateServerText(item.error ?? "")})`).join(", ") })
+        : t("Instalación de {count} idiomas iniciada", { count: selected.length }), failed.length > 0);
+      setSelected([]);
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove(item: TtsLanguage) {
+    if (!await confirmDialog(t("Se borrará la voz de {name} ({repo}) del DGX.", { name: name(item), repo: item.repo }), { confirmLabel: t("Quitar"), tone: "danger" })) return;
+    try {
+      await api(`/api/tts/languages/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+      notify(t("Voz de {name} quitada", { name: name(item) }));
+      load();
+    } catch (error) {
+      notify((error as Error).message, true);
+    }
+  }
+
+  return <div className="model-help-overlay" role="dialog" aria-modal="true" aria-label={t("Voces por idioma (MMS)")} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <Card className="model-help-dialog tts-languages-dialog">
+      <SectionHeading eyebrow={t("VOCES POR IDIOMA")} title={t("Elige los idiomas que quieres instalar")} action={<button className="icon-button" onClick={onClose} aria-label={t("Cerrar")}><X size={16} /></button>} />
+      <p className="tts-languages-note">{t("Cada idioma es un modelo VITS de Meta MMS con una sola voz, sin clonación, de unos 145 MB. Licencia {license}: solo uso no comercial. Los idiomas instalados comparten un proceso propio en el servicio TTS, así que no descargan el modelo principal.", { license: report?.license ?? "CC-BY-NC-4.0" })}</p>
+      <div className="tts-languages-toolbar">
+        <label className="tts-languages-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("Buscar idioma o código (tibetano, bod, quechua…)")} autoFocus /></label>
+        <span>{t("{installed} instalados · {selected}/{limit} seleccionados", { installed: installedCount, selected: selected.length, limit })}</span>
+      </div>
+      {!report ? <p className="tts-languages-note"><RefreshCw className="spin" size={14} /> {t("Cargando idiomas…")}</p> : <ul className="tts-languages-list">
+        {matches.slice(0, TTS_LANGUAGES_SHOWN).map((item) => <li key={item.id} className={item.installed ? "installed" : ""}>
+          {item.installed || item.job_id
+            ? <span className="tts-language-state">{item.installed ? <CheckCircle2 size={15} /> : <RefreshCw className="spin" size={15} />}</span>
+            : <input type="checkbox" checked={selected.includes(item.id)} disabled={!selected.includes(item.id) && selected.length >= limit} onChange={() => toggle(item)} aria-label={name(item)} />}
+          <span className="tts-language-name" onClick={() => { if (!item.installed && !item.job_id) toggle(item); }}>
+            <strong>{name(item)}</strong>
+            <code title={t("Identificador para el perfil")}>{item.repo}</code>
+          </span>
+          {item.recommended && <b className="tts-language-tag">{t("Recomendado")}</b>}
+          {item.job_id && <b className="tts-language-tag">{t("Descargando")}</b>}
+          {item.installed && <button className="button secondary compact" onClick={() => void remove(item)}><Trash2 size={13} /> {t("Quitar")}</button>}
+        </li>)}
+      </ul>}
+      {matches.length > TTS_LANGUAGES_SHOWN && <small className="tts-languages-note">{t("Se muestran {shown} de {total}; afina la búsqueda para ver el resto.", { shown: TTS_LANGUAGES_SHOWN, total: matches.length })}</small>}
+      <p className="tts-languages-usage"><Info size={14} /> {t("Para usar un idioma, añádelo a un perfil como modelo de voz (tarea tts) con endpoint externo {endpoint} y el identificador que aparece junto al nombre. En el gateway se usa con el alias que le pongas.", { endpoint: report?.endpoint ?? "http://127.0.0.1:9010" })}</p>
+      <div className="tts-languages-actions">
+        <button className="button secondary" onClick={onClose}>{t("Cerrar")}</button>
+        <button className="button primary" disabled={!selected.length || busy} onClick={() => void install()}>
+          {busy ? <RefreshCw className="spin" size={15} /> : <Download size={15} />} {t("Instalar {count} idiomas", { count: selected.length })}
+        </button>
+      </div>
+    </Card>
+  </div>;
+}
+
 function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: string, error?: boolean) => void }) {
   const [report, setReport] = useState<ComponentsReport | null>(null);
   const [checkingReader, setCheckingReader] = useState(false);
+  const [choosingLanguages, setChoosingLanguages] = useState(false);
   const load = useCallback(() => {
     api<ComponentsReport>("/api/components")
       .then(setReport)
@@ -13035,6 +13217,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     comfyui: t("Generación de imagen y vídeo con FLUX.1 Schnell y Wan 2.1 para Open WebUI y el Laboratorio IA."),
     whisper: t("Transcripción de voz a texto en la GPU para Open WebUI, el chat y el Laboratorio IA."),
     tts: t("Runtime CUDA de síntesis de voz; los motores (F5, Chatterbox, OmniVoice, Qwen3) se añaden desde Modelos."),
+    "tts-languages": t("Voces de Meta MMS para más de 1.100 idiomas, entre ellos el tibetano: un modelo pequeño de una sola voz por idioma, sin clonación. Elige varios a la vez. Licencia CC-BY-NC-4.0, solo uso no comercial."),
     hashcat: t("Auditoría de contraseñas en GPU con CUDA, desde la terminal del DGX."),
     tensorfold: t("Motor nativo TensorFold (CUDA en Linux, Metal en macOS) para packs TFQ/EXL3/EXLR8/NVFP4. Se actualiza con la versión fijada de MyDGX."),
     "tool-eval-bench": t("Benchmark de código y herramientas para modelos de chat locales: elección de herramienta, parámetros, cadenas, vulnerability finding (CWE) y resistencia a inyecciones."),
@@ -13046,6 +13229,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
     docker: t("Docker con acceso para el usuario de MyDGX"),
     systemd: "systemd",
     helper: t("instalador con permisos (un deploy con --repair --interactive)"),
+    tts: t("MyDGX TTS instalado"),
   };
   const counts = (report?.components ?? []).reduce((total, item) => ({ ...total, [item.status]: (total[item.status] ?? 0) + 1 }), {} as Record<string, number>);
 
@@ -13136,6 +13320,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
         const Icon = COMPONENT_ICONS[component.category] ?? Boxes;
         const blocked = component.unmet.length > 0;
         const isToggle = component.kind === "toggle" || component.id === "desktop-ui";
+        const isLanguages = component.kind === "languages";
         const busy = isToggle
           ? Boolean(activeJob && activeJob.kind === "system.desktop_ui")
           : activeJob?.target === component.id;
@@ -13157,7 +13342,12 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
             </div>
           </div>
           <p>{descriptions[component.id]}</p>
-          {isToggle ? (
+          {isLanguages ? (
+            <dl>
+              <dt>{t("Idiomas")}</dt>
+              <dd title={(component.languages ?? []).join(", ")}>{component.languages?.length ? component.languages.join(", ") : "—"}</dd>
+            </dl>
+          ) : isToggle ? (
             <dl>
               <dt>{t("Arranque")}</dt>
               <dd title={component.default_target || component.installed_version}>
@@ -13171,9 +13361,17 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
             </dl>
           )}
           {blocked && <small className="component-blocked"><TriangleAlert size={13} /> {t("Requiere {items}", { items: component.unmet.map((item) => requirementLabels[item]).join(", ") })}</small>}
-          {!isToggle && component.status === "installed" && component.version_checked ? <small className="component-current"><CheckCircle2 size={13} /> {t("Coincide con la versión fijada")}</small> : null}
+          {!isToggle && !isLanguages && component.status === "installed" && component.version_checked ? <small className="component-current"><CheckCircle2 size={13} /> {t("Coincide con la versión fijada")}</small> : null}
           {component.reader_running !== undefined && <small>{component.reader_running ? t("Lector web activo") : t("Lector web detenido o no disponible")}</small>}
-          {isToggle ? (
+          {isLanguages ? (
+            <button
+              className={`button ${component.status === "missing" ? "primary" : "secondary"}`}
+              disabled={blocked}
+              onClick={() => setChoosingLanguages(true)}
+            >
+              <Languages size={15} />{" "}{component.status === "missing" ? t("Elegir idiomas") : t("Gestionar idiomas")}
+            </button>
+          ) : isToggle ? (
             <button
               className={`button ${component.status === "disabled" ? "primary" : "secondary"}`}
               disabled={blocked || Boolean(activeJob) || maintenanceActive}
@@ -13201,6 +13399,7 @@ function ComponentsPanel({ jobs, notify }: { jobs: Job[]; notify: (message: stri
         </Card>;
       })}
     </div>
+    {choosingLanguages && <TtsLanguagesDialog notify={notify} onClose={() => { setChoosingLanguages(false); load(); }} />}
   </div>;
 }
 

@@ -30,11 +30,13 @@ files, and reading the ssh, aws, and MyDGX home directories, is denied.
 ## Modes and tools
 
 The default mode is plan and read-only. Active mode accepts edits, asks
-before Bash, and connects Playwright and NVD. Shodan is connected only when a
+before Bash, and connects Playwright, Chrome DevTools, and NVD. Shodan is connected only when a
 key is configured. Discover which tools are connected before using them.
 
 Use NVD for published CVE records and never invent CVE identifiers. Use
-Playwright for browser behavior. Use Shodan only for infrastructure that is
+Playwright or Chrome DevTools for browser behavior; Chrome DevTools also
+gives the console, network requests, and performance traces. Never read
+cookies, authorization headers, or storage. Use Shodan only for infrastructure that is
 already indexed.
 
 When gateway web search is enabled, use the searxng `web_search` tool. Send

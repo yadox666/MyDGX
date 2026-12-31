@@ -59,6 +59,14 @@ Two modes:
   the machine, searches this documentation, recommends models, and proposes
   actions that only run if you confirm them. See [MyDGX Assistant](asistente-mydgx.md).
 
+In Open WebUI, `/build-prompt` opens a form for drafting a prompt. The
+**Prompt builder** preset uses the first loaded chat model, searches the local
+library, and returns a copyable prompt. `/summarize-text`, `/code-review`,
+`/image-prompt` and `/video-prompt` cover frequent tasks. Turn on the MyDGX
+tools in the chat if the model should query the library. Search on prompts.chat
+stays off unless you set `MYDGX_PROMPTS_CHAT_REMOTE=true`. To extend the local
+library with the CC0 prompts.chat CSV: `python -m backend.prompt_library --refresh`.
+
 ## Models
 
 - **Recommended**: Hugging Face models filtered by task, size,

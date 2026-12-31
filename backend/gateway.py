@@ -35,6 +35,7 @@ from backend.gateway_observability import (
     UsageSniffer,
     access_log,
     labels,
+    live,
     metrics,
     tail_file,
 )
@@ -677,6 +678,22 @@ def request_session(request: Request, payload: dict[str, Any]) -> str:
     if not isinstance(key, str) or not key.strip():
         key = next((request.headers[name] for name in SESSION_HEADERS if request.headers.get(name)), "")
     return key.strip()[:256]
+
+
+def anthropic_session(request: Request, payload: dict[str, Any]) -> str:
+    """Conversation behind a Messages request, or "" when pinning it would hurt.
+
+    Claude Code sends titles and classifiers under the session ID of the main
+    conversation. In its slot they would evict the very cache pinning protects.
+    """
+    if session := request_session(request, payload):
+        return session
+    session = request.headers.get("x-claude-code-session-id", "").strip()
+    kind = request.headers.get("x-claude-code-request-class", "").strip().lower()
+    if not session or kind == "auxiliary" or (not kind and not payload.get("tools")):
+        return ""
+    agent = request.headers.get("x-claude-code-agent-id", "").strip()
+    return (f"{session}:{agent}" if agent else session)[:256]
 
 
 def pin_session_slot(model: dict[str, Any], payload: dict[str, Any], session: str) -> Callable[[], None] | None:
@@ -3011,7 +3028,13 @@ async def proxy_litellm_request(request: Request, endpoint: str) -> Response:
         return compatible_error(
             is_anthropic, "El adaptador LiteLLM no está disponible", 503, "adapter_unavailable"
         )
-    if is_anthropic and normalize_anthropic_thinking(payload):
+    changed = is_anthropic and normalize_anthropic_thinking(payload)
+    if endpoint == "/v1/messages" and model["engine"] == "llama.cpp" and (session := anthropic_session(request, payload)):
+        # LiteLLM drops client headers but sends extra_headers to the internal chat leg, which pins the slot.
+        extra = payload.get("extra_headers")
+        payload["extra_headers"] = {**(extra if isinstance(extra, dict) else {}), "x-mydgx-session": session}
+        changed = True
+    if changed:
         body = json.dumps(payload, ensure_ascii=False).encode()
     forwarded_headers = {"content-type": "application/json"}
     for header in ("anthropic-version", "anthropic-beta", "user-agent", "x-request-id"):
@@ -3690,6 +3713,7 @@ def record_request(
         "first_byte_ms": None if first_byte is None else round(first_byte * 1000),
         "prompt_tokens": usage.get("prompt"),
         "completion_tokens": usage.get("completion"),
+        "cached_tokens": usage.get("cached"),
         "client": "local" if client_host in LOOPBACK_HOSTS else "remote",
     })
 
@@ -3701,12 +3725,15 @@ async def observe_requests(request: Request, call_next: Any) -> Any:
         return await call_next(request)
     started = time.monotonic()
     metrics.started(endpoint)
+    entry = live.start(endpoint, request.state)
     try:
         response = await call_next(request)
     except BaseException:
+        live.finish(entry, None)
         record_request(request, endpoint, 500, started, None, {})
         raise
     sniffer = None if endpoint in NO_TOKEN_ACCOUNTING else UsageSniffer()
+    entry.streaming = response.headers.get("content-type", "").startswith("text/event-stream")
     body = response.body_iterator
 
     async def observed() -> AsyncIterator[bytes]:
@@ -3715,11 +3742,15 @@ async def observe_requests(request: Request, call_next: Any) -> Any:
             async for chunk in body:
                 if first_byte is None:
                     first_byte = time.monotonic() - started
-                if sniffer is not None and isinstance(chunk, bytes):
-                    sniffer.feed(chunk)
+                if isinstance(chunk, bytes):
+                    if sniffer is not None:
+                        sniffer.feed(chunk)
+                    if entry.streaming:
+                        entry.feed(chunk)
                 yield chunk
         finally:
-            usage = sniffer.values if sniffer is not None else {}
+            live.finish(entry, sniffer)
+            usage = sniffer.usage() if sniffer is not None else {}
             record_request(request, endpoint, response.status_code, started, first_byte, usage)
 
     response.body_iterator = observed()
@@ -3860,6 +3891,32 @@ async def running_models() -> dict[str, Any]:
         "models": models_state,
         "alias_conflicts": list(_alias_conflicts),
     }
+
+
+async def llama_slots(alias: str, model: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            response = await client.get(upstream_url(model, "/slots"))
+            response.raise_for_status()
+            return live.slots(alias, response.json())
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        return []
+
+
+@app.get("/activity", dependencies=gateway_auth)
+async def live_activity() -> dict[str, Any]:
+    """Phase and token counts of the requests in progress, plus the last finished one per model. No text."""
+    requests = live.by_model()
+    try:
+        _, routes = active_routes()
+    except HTTPException:
+        routes = {}
+    local = [alias for alias in requests if (routes.get(alias) or {}).get("engine") == "llama.cpp"]
+    slots = dict(zip(local, await asyncio.gather(*(llama_slots(alias, routes[alias]) for alias in local))))
+    return {"models": [
+        {"id": alias, "requests": requests.get(alias, []), "slots": slots.get(alias, []), "last": live.last.get(alias)}
+        for alias in sorted({*requests, *live.last})
+    ]}
 
 
 def model_log_path(alias: str) -> Path | None:
@@ -4243,7 +4300,8 @@ async def internal_litellm_upstream(
         return await relay_upstream(model, endpoint, payload)
     fold_thinking_history(payload)
     return await relay_upstream(
-        model, endpoint, payload, reasoning_exclude=exclude, tool_names=requested_tool_names(payload)
+        model, endpoint, payload, reasoning_exclude=exclude, tool_names=requested_tool_names(payload),
+        release=pin_session_slot(model, payload, request_session(request, payload)),
     )
 
 

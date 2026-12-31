@@ -8,6 +8,7 @@ repeated when that card states them.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from backend.i18n import active_request_language
@@ -1090,8 +1091,25 @@ def _publish(card: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+MMS_TTS_REPO = re.compile(r"facebook/mms-tts-[a-z]{3}(?:-(?:script|dialect)_[a-z]+)?")
+# Every Meta MMS language shares one card; the language is in the repo id.
+MMS_TTS_CARD = _card(
+    "audio", (),
+    """Voz de texto a voz del proyecto Massively Multilingual Speech de Meta para un solo idioma, el que indica el código al final del nombre. Es un VITS de una sola voz, de unos 36M de parámetros, que genera audio a 16 kHz. No clona voces; MyDGX ignora la voz de referencia. Algunos idiomas se leen pasando antes el texto a alfabeto latino con uroman, de Ulf Hermjakob (USC ISI). En tibetano, los signos sánscritos de los mantras (ཾ, ྃ, ཎ) se leen con su equivalente tibetano. Las cifras no se leen.
+
+- **Autor:** Meta AI
+- **Licencia:** CC-BY-NC-4.0, solo uso no comercial
+- **Categoría:** voz · multilingüe""",
+    """Text-to-speech voice from Meta's Massively Multilingual Speech project for a single language, given by the code at the end of the name. It is a single-voice VITS model with about 36M parameters that outputs 16 kHz audio. It does not clone voices; MyDGX ignores the reference voice. Some languages are read after romanizing the text with uroman, by Ulf Hermjakob (USC ISI). In Tibetan, Sanskrit signs used in mantras (ཾ, ྃ, ཎ) are read as their Tibetan equivalents. Digits are not read.
+
+- **Author:** Meta AI
+- **License:** CC-BY-NC-4.0, non-commercial use only
+- **Category:** speech · multilingual""",
+)
+
+
 def curated_model_card(repo_id: str) -> dict[str, Any] | None:
-    card = CARDS.get(repo_id)
+    card = CARDS.get(repo_id) or (MMS_TTS_CARD if MMS_TTS_REPO.fullmatch(repo_id) else None)
     return _publish(card) if card else None
 
 

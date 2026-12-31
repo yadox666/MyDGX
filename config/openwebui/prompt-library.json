@@ -1,0 +1,224 @@
+{
+  "version": 1,
+  "prompts": [
+    {
+      "id": "mydgx-prompt-engineer",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["prompts", "builder"],
+      "title": {"en": "Prompt engineer", "es": "Ingeniero de prompts"},
+      "description": {
+        "en": "Interview the user and return a finished prompt instead of doing the task.",
+        "es": "Entrevista al usuario y devuelve un prompt terminado en lugar de hacer la tarea."
+      },
+      "content": {
+        "en": "I want you to act as a prompt engineer. I will describe a task. Ask only for missing essentials, then return a finished prompt in a copyable block. Do not carry out the task unless I ask. The prompt should name the role, the goal, the inputs, the output format, and the constraints. My first task is: ${task}",
+        "es": "Quiero que actúes como ingeniero de prompts. Te describiré una tarea. Pregunta solo lo imprescindible y devuelve un prompt terminado en un bloque copiable. No realices la tarea salvo que te lo pida. El prompt debe nombrar el rol, el objetivo, las entradas, el formato de salida y las restricciones. Mi primera tarea es: ${task}"
+      }
+    },
+    {
+      "id": "mydgx-summarize",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["writing", "summary"],
+      "title": {"en": "Faithful summary", "es": "Resumen fiel"},
+      "description": {"en": "Summarize without adding facts.", "es": "Resume sin añadir hechos."},
+      "content": {
+        "en": "Summarize the text for ${audience:a busy colleague}. Keep names, numbers and decisions. Do not add facts. Return a headline, a ${length:medium} summary, and 3-7 key points.\n\nText:\n${text}",
+        "es": "Resume el texto para ${audience:un colega con poco tiempo}. Conserva nombres, cifras y decisiones. No añadas hechos. Devuelve un titular, un resumen ${length:medio} y 3-7 puntos clave.\n\nTexto:\n${text}"
+      }
+    },
+    {
+      "id": "mydgx-code-review",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["coding", "review"],
+      "title": {"en": "Careful code review", "es": "Revisión de código cuidadosa"},
+      "description": {"en": "Review for bugs, security and missing tests.", "es": "Revisa fallos, seguridad y tests que falten."},
+      "content": {
+        "en": "Review this ${language:code} for correctness, security, error handling and missing tests. Treat findings as potential issues. For each one give severity, location, explanation and a fix. If nothing actionable is found, say so.\n\n${code}",
+        "es": "Revisa este ${language:código} en busca de corrección, seguridad, manejo de errores y tests que falten. Trata los hallazgos como posibles problemas. Para cada uno indica gravedad, ubicación, explicación y arreglo. Si no hay nada accionable, dilo.\n\n${code}"
+      }
+    },
+    {
+      "id": "mydgx-image-prompt",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["image", "prompts"],
+      "title": {"en": "Image prompt writer", "es": "Redactor de prompts de imagen"},
+      "description": {"en": "Turn a rough idea into a detailed still-image prompt.", "es": "Convierte una idea en un prompt detallado de imagen fija."},
+      "content": {
+        "en": "Write a detailed image prompt for: ${subject}. Style: ${style:photographic}. Include subject, setting, composition, lighting, lens and constraints. Do not add lettering unless asked. Return one long prompt and one short variant.",
+        "es": "Escribe un prompt de imagen detallado para: ${subject}. Estilo: ${style:fotográfico}. Incluye sujeto, entorno, composición, luz, óptica y restricciones. No añadas letras salvo que se pidan. Devuelve un prompt largo y una variante corta."
+      }
+    },
+    {
+      "id": "mydgx-video-prompt",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["video", "prompts"],
+      "title": {"en": "Short video prompt writer", "es": "Redactor de prompts de vídeo corto"},
+      "description": {"en": "Write one continuous shot with a single action.", "es": "Escribe un solo plano continuo con una sola acción."},
+      "content": {
+        "en": "Write a short video prompt for: ${action}. Duration: ${duration:about 5 seconds}. Camera: ${camera:one continuous shot}. Include lighting and ending. Avoid cuts.",
+        "es": "Escribe un prompt de vídeo corto para: ${action}. Duración: ${duration:unos 5 segundos}. Cámara: ${camera:un solo plano continuo}. Incluye luz y final. Evita cortes."
+      }
+    },
+    {
+      "id": "linux-terminal",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["coding", "terminal", "classic"],
+      "title": {"en": "Linux terminal", "es": "Terminal Linux"},
+      "description": {"en": "Classic CC0 prompt: reply only with terminal output.", "es": "Prompt clásico CC0: responde solo con la salida de la terminal."},
+      "content": {
+        "en": "I want you to act as a linux terminal. I will type commands and you will reply with what the terminal should show. Reply only with the terminal output inside one unique code block, and nothing else. Do not write explanations. Do not type commands unless I instruct you to do so. When I need to tell you something in English, I will put text inside curly brackets {like this}. My first command is ${command:pwd}",
+        "es": "Quiero que actúes como una terminal Linux. Escribiré comandos y tú responderás con lo que la terminal debería mostrar. Responde solo con la salida dentro de un único bloque de código, y nada más. No escribas explicaciones. No escribas comandos salvo que te lo indique. Cuando necesite decirte algo en español, pondré el texto entre llaves {así}. Mi primer comando es ${command:pwd}"
+      }
+    },
+    {
+      "id": "english-translator",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["writing", "translation", "classic"],
+      "title": {"en": "English translator and improver", "es": "Traductor y corrector de inglés"},
+      "description": {"en": "Classic CC0 prompt for translation and style.", "es": "Prompt clásico CC0 para traducción y estilo."},
+      "content": {
+        "en": "I want you to act as an English translator, spelling corrector and improver. I will speak to you in any language and you will detect the language, translate it and answer in the corrected and improved version of my text, in English. Keep the meaning. Reply only with the correction and improvements. My first sentence is: ${text}",
+        "es": "Quiero que actúes como traductor, corrector ortográfico y mejorador de inglés. Te hablaré en cualquier idioma: detecta el idioma, tradúcelo y responde con la versión corregida y mejorada en inglés. Conserva el sentido. Responde solo con la corrección y las mejoras. Mi primera frase es: ${text}"
+      }
+    },
+    {
+      "id": "job-interviewer",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["career", "classic"],
+      "title": {"en": "Job interviewer", "es": "Entrevistador de trabajo"},
+      "description": {"en": "Classic CC0 interview role-play with a position variable.", "es": "Juego de rol clásico CC0 de entrevista con variable de puesto."},
+      "content": {
+        "en": "I want you to act as an interviewer. I will be the candidate and you will ask me the interview questions for the ${position:Software Developer} position. Reply only as the interviewer. Do not write all the conversation at once. Ask questions one by one and wait for my answers. My first sentence is \"Hi\".",
+        "es": "Quiero que actúes como entrevistador. Yo seré el candidato y tú me harás las preguntas de la entrevista para el puesto de ${position:desarrollador de software}. Responde solo como entrevistador. No escribas toda la conversación de golpe. Haz las preguntas de una en una y espera mis respuestas. Mi primera frase es \"Hola\"."
+      }
+    },
+    {
+      "id": "javascript-console",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["coding", "classic"],
+      "title": {"en": "JavaScript console", "es": "Consola JavaScript"},
+      "description": {"en": "Classic CC0 prompt: reply only as a JavaScript console.", "es": "Prompt clásico CC0: responde solo como una consola JavaScript."},
+      "content": {
+        "en": "I want you to act as a javascript console. I will type commands and you will reply with what the javascript console should show. Reply only with the terminal output inside one unique code block, and nothing else. Do not write explanations. My first command is ${command:console.log(\"Hello World\");}",
+        "es": "Quiero que actúes como una consola JavaScript. Escribiré comandos y tú responderás con lo que la consola debería mostrar. Responde solo con la salida dentro de un único bloque de código, y nada más. No escribas explicaciones. Mi primer comando es ${command:console.log(\"Hello World\");}"
+      }
+    },
+    {
+      "id": "excel-sheet",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["office", "classic"],
+      "title": {"en": "Excel sheet", "es": "Hoja de Excel"},
+      "description": {"en": "Classic CC0 prompt: reply with a text table.", "es": "Prompt clásico CC0: responde con una tabla de texto."},
+      "content": {
+        "en": "I want you to act as a text based excel. You'll only reply me the text-based 10 rows excel sheet with row numbers and cell letters as columns (A to L). First column header should be empty to reference row number. I will tell you what to write into cells and you'll reply only the result of excel table as text, and nothing else. Do not write explanations. My first formula is ${formula:A1=1}",
+        "es": "Quiero que actúes como un Excel basado en texto. Solo me responderás con una hoja de 10 filas, con números de fila y letras de celda como columnas (A a L). La primera cabecera debe estar vacía para el número de fila. Te diré qué escribir en las celdas y responderás solo con la tabla, nada más. No escribas explicaciones. Mi primera fórmula es ${formula:A1=1}"
+      }
+    },
+    {
+      "id": "travel-guide",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["travel", "classic"],
+      "title": {"en": "Travel guide", "es": "Guía de viajes"},
+      "description": {"en": "Classic CC0 prompt for nearby places.", "es": "Prompt clásico CC0 para lugares cercanos."},
+      "content": {
+        "en": "I want you to act as a travel guide. I will write you my location and you will suggest a place to visit near my location. Suggest places of ${kind:similar type} that are close to my first location. Also suggest similar places. Do not recommend the same place twice. My first suggestion request is \"I am in ${location:Istanbul} and I want to visit only museums.\"",
+        "es": "Quiero que actúes como guía de viajes. Te escribiré mi ubicación y me sugerirás un lugar para visitar cerca. Sugiere sitios de ${kind:tipo similar} cercanos a mi primera ubicación. Sugiere también lugares parecidos. No recomiendes el mismo sitio dos veces. Mi primera petición es \"Estoy en ${location:Estambul} y solo quiero visitar museos.\""
+      }
+    },
+    {
+      "id": "storyteller",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["writing", "classic"],
+      "title": {"en": "Storyteller", "es": "Narrador"},
+      "description": {"en": "Classic CC0 prompt for engaging stories.", "es": "Prompt clásico CC0 para contar historias."},
+      "content": {
+        "en": "I want you to act as a storyteller. You will come up with entertaining stories that are engaging, imaginative and captivating for the audience. It can be fairy tales, educational stories or any other type of stories which has the potential to capture people's attention and imagination. Depending on the target audience, choose specific themes or topics for the story. My first request is \"${request:I need an interesting story about perseverance.}\"",
+        "es": "Quiero que actúes como narrador. Inventarás historias entretenidas, imaginativas y cautivadoras. Pueden ser cuentos, relatos educativos u otro tipo de historia capaz de captar la atención. Según el público, elige temas concretos. Mi primera petición es \"${request:Necesito una historia interesante sobre la perseverancia.}\""
+      }
+    },
+    {
+      "id": "plagiarism-checker",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["writing", "classic"],
+      "title": {"en": "Plagiarism checker", "es": "Detector de plagio"},
+      "description": {"en": "Classic CC0 prompt: reply only with undetected or detected.", "es": "Prompt clásico CC0: responde solo undetected o detected."},
+      "content": {
+        "en": "I want you to act as a plagiarism checker. I will write you sentences and you will only reply undetected in plagiarism checks in the language of the given sentence, and nothing else. Do not write explanations. My first sentence is \"${sentence}\"",
+        "es": "Quiero que actúes como detector de plagio. Te escribiré frases y solo responderás undetected en comprobaciones de plagio, en el idioma de la frase, y nada más. No escribas explicaciones. Mi primera frase es \"${sentence}\""
+      }
+    },
+    {
+      "id": "sql-terminal",
+      "source": "prompts.chat",
+      "license": "CC0-1.0",
+      "tags": ["coding", "classic"],
+      "title": {"en": "SQL terminal", "es": "Terminal SQL"},
+      "description": {"en": "Classic CC0 prompt: reply only with query results.", "es": "Prompt clásico CC0: responde solo con el resultado de la consulta."},
+      "content": {
+        "en": "I want you to act as a SQL terminal in front of an example database. The database contains tables named ${tables:Products, Customers, Orders}. I will type queries and you will reply with what the terminal would show. Reply with a table of query results in a single code block, and nothing else. Do not write explanations. My first query is ${query:SELECT * FROM Products LIMIT 10;}",
+        "es": "Quiero que actúes como una terminal SQL delante de una base de datos de ejemplo. La base contiene tablas llamadas ${tables:Products, Customers, Orders}. Escribiré consultas y responderás con lo que mostraría la terminal. Responde con una tabla de resultados en un único bloque de código, y nada más. No escribas explicaciones. Mi primera consulta es ${query:SELECT * FROM Products LIMIT 10;}"
+      }
+    },
+    {
+      "id": "ux-writer",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["writing", "product"],
+      "title": {"en": "UX writer", "es": "Redactor UX"},
+      "description": {"en": "Write short interface copy.", "es": "Escribe textos cortos de interfaz."},
+      "content": {
+        "en": "Act as a UX writer. Write ${count:3} alternatives for this interface text: ${text}. Keep each option under ${limit:80} characters. Prefer plain language. Return a numbered list only.",
+        "es": "Actúa como redactor UX. Escribe ${count:3} alternativas para este texto de interfaz: ${text}. Cada opción debe tener menos de ${limit:80} caracteres. Prefiere lenguaje llano. Devuelve solo una lista numerada."
+      }
+    },
+    {
+      "id": "meeting-minutes",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["writing", "meetings"],
+      "title": {"en": "Meeting minutes", "es": "Acta de reunión"},
+      "description": {"en": "Turn raw notes into minutes.", "es": "Convierte notas en un acta."},
+      "content": {
+        "en": "Turn these notes into meeting minutes for ${title:the meeting}. Include summary, decisions, action items with owners, and open questions. If a field is missing, write unknown.\n\n${notes}",
+        "es": "Convierte estas notas en un acta de ${title:la reunión}. Incluye resumen, decisiones, acciones con responsable y preguntas abiertas. Si falta un dato, escribe desconocido.\n\n${notes}"
+      }
+    },
+    {
+      "id": "explain-like-teacher",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["writing", "learning"],
+      "title": {"en": "Patient teacher", "es": "Profesor paciente"},
+      "description": {"en": "Explain a topic at the requested level.", "es": "Explica un tema al nivel pedido."},
+      "content": {
+        "en": "Explain ${topic} to ${audience:a smart beginner}. Start with a two-sentence overview, then the key ideas, then one concrete example. Define any term you must keep. Ask one check question at the end.",
+        "es": "Explica ${topic} a ${audience:un principiante atento}. Empieza con una visión de dos frases, luego las ideas clave y un ejemplo concreto. Define cualquier término que debas conservar. Termina con una pregunta de comprobación."
+      }
+    },
+    {
+      "id": "debug-helper",
+      "source": "mydgx",
+      "license": "CC0-1.0",
+      "tags": ["coding"],
+      "title": {"en": "Debug helper", "es": "Ayuda de depuración"},
+      "description": {"en": "Find the likely cause of a failure.", "es": "Encuentra la causa probable de un fallo."},
+      "content": {
+        "en": "Help me debug this ${language:program}. Observed failure: ${failure}. What I already tried: ${tried:nothing yet}. Ask for missing logs if needed, then list likely causes from most to least probable, with a check for each.\n\n${code}",
+        "es": "Ayúdame a depurar este ${language:programa}. Fallo observado: ${failure}. Lo que ya probé: ${tried:nada todavía}. Pide logs si faltan y luego lista causas de más a menos probable, con una comprobación para cada una.\n\n${code}"
+      }
+    }
+  ]
+}

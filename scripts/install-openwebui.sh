@@ -138,11 +138,13 @@ import sys
 from contextlib import closing
 
 from backend.media_scripts import SIGNING_FILE
+from backend.openwebui_prompts import apply_workspace_prompts
 from backend.openwebui_suggestions import suggestions_for
 
 # Bump when the chat defaults below change, so existing installs receive them once.
 CHAT_DEFAULTS_VERSION = "1"
-SUGGESTIONS_VERSION = "1"
+SUGGESTIONS_VERSION = "2"
+WORKSPACE_PROMPTS_VERSION = "1"
 # Bump when the image defaults below change.
 IMAGE_DEFAULTS_VERSION = "1"
 # Bump when the native video defaults below change.
@@ -710,6 +712,7 @@ values = {**existing, **{
     "DO_NOT_TRACK": "True",
     "SCARF_NO_ANALYTICS": "True",
     "WEBUI_SECRET_KEY": secret,
+    "ENABLE_TOOL_SERVERS": "True",
     "DEFAULT_PROMPT_SUGGESTIONS": json.dumps(starters["en"], ensure_ascii=False),
     "DEFAULT_INTERFACE_SETTINGS": json.dumps(with_editable_suggestions(json_object(existing.get("DEFAULT_INTERFACE_SETTINGS")))),
 }}
@@ -862,6 +865,9 @@ if database.is_file():
     apply_scene_upload_filter(database, gateway_url, scene_upload_filter_source)
     apply_translate_filter(database, gateway_url, translate_filter_source)
     apply_media_script_filter(database, gateway_url, media_script_filter_source)
+if database.is_file():
+    apply_workspace_prompts(database, SPARK_LANGUAGE)
+    values["MYDGX_WORKSPACE_PROMPTS"] = WORKSPACE_PROMPTS_VERSION
 if database.is_file() and apply_prompter_filter(database, gateway_url, prompter_filter_source):
     # Marker only when the Filter actually landed in webui.db (schema ready).
     values["MYDGX_PROMPTER_FILTER"] = PROMPTER_FILTER_VERSION

@@ -8,9 +8,12 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
+import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -44,6 +47,12 @@ class SynthesisBody(BaseModel):
     reference_text: str = Field(default="", max_length=2000)
     temperature: float | None = Field(default=None, ge=0.05, le=1.5)
     extras: dict[str, float] = Field(default_factory=dict, max_length=16)
+    # Only the mms worker serves several repos; the others always use MYDGX_TTS_REPO.
+    repo: str = Field(default="", max_length=200)
+
+
+class PreloadBody(BaseModel):
+    repo: str = Field(min_length=1, max_length=200)
 
 
 # Per-engine sampling knobs and their safe ranges; values outside are clamped.
@@ -71,6 +80,7 @@ ENGINE_EXTRAS: dict[str, set[str]] = {
     "omnivoice": {"num_steps", "guidance_scale", "class_temperature", "position_temperature"},
     "f5": {"cfg_strength", "steps"},
     "cosyvoice": {"speed"},
+    "mms": {"speed"},
     "fish": {"temperature", "top_p", "repetition_penalty", "max_new_tokens"},
 }
 
@@ -362,6 +372,91 @@ def load_fish(ref_audio: Path, ref_text: str) -> tuple[Synth, int]:
     return synth, sample_rate
 
 
+# Signs missing from the MMS Tibetan vocabulary, mapped to how Central Tibetan reads them.
+MMS_TIBETAN_FOLD = str.maketrans({
+    "\u0f00": "ཨོམ",  # ༀ
+    "\u0f7e": "མ",  # anusvara ཾ
+    "\u0f82": "མ",  # nada ྂ
+    "\u0f83": "མ",  # anusvara ྃ
+    "\u0f4e": "ན",  # ཎ
+    "\u0f9e": "ྣ",
+    "\u0f65": "ཤ",  # ཥ
+    "\u0fb5": "ཤ",
+    "\u0f80": "ི",  # reversed i ྀ
+    "\u0f7f": None,  # visarga ཿ
+})
+MMS_PAUSE_SECONDS = 0.25
+MMS_REPO = re.compile(r"facebook/mms-tts-([a-z]{3})(?:-(?:script|dialect)_[a-z]+)?")
+# Each language is a ~36M-parameter VITS model; keep the most recently used ones on the GPU.
+MMS_CACHE_SIZE = 8
+MMS_SAMPLE_RATE = 16000
+mms_cache: "OrderedDict[str, tuple[Any, Any]]" = OrderedDict()
+mms_uroman: list[Any] = []
+
+
+def mms_phrases(text: str) -> list[str]:
+    if any("\u0f00" <= char <= "\u0fff" for char in text):
+        text = unicodedata.normalize("NFD", text).translate(MMS_TIBETAN_FOLD)
+    return [part.strip() for part in re.split(r"[།༎༏༐༑༔.!?;।॥。！？؟]+", text) if part.strip()]
+
+
+def mms_model(repo: str) -> tuple[Any, Any]:
+    from transformers import AutoTokenizer, VitsModel
+
+    if not MMS_REPO.fullmatch(repo):
+        raise HTTPException(status_code=400, detail="Modelo MMS no válido")
+    if repo in mms_cache:
+        mms_cache.move_to_end(repo)
+        return mms_cache[repo]
+    try:
+        root = snapshot_dir(repo)
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=f"{repo} no está descargado") from exc
+    tokenizer = AutoTokenizer.from_pretrained(root)
+    model = VitsModel.from_pretrained(root).to("cuda").eval()
+    if int(model.config.sampling_rate) != MMS_SAMPLE_RATE:
+        raise HTTPException(status_code=400, detail=f"{repo} no genera audio a {MMS_SAMPLE_RATE} Hz")
+    mms_cache[repo] = (tokenizer, model)
+    while len(mms_cache) > MMS_CACHE_SIZE:
+        mms_cache.popitem(last=False)
+        torch.cuda.empty_cache()
+    return tokenizer, model
+
+
+def mms_romanize(text: str, repo: str) -> str:
+    if not mms_uroman:
+        import uroman
+
+        mms_uroman.append(uroman.Uroman())
+    match = MMS_REPO.fullmatch(repo)
+    return str(mms_uroman[0].romanize_string(text, lcode=match.group(1) if match else None))
+
+
+def mms_synth(repo: str) -> Synth:
+    tokenizer, model = mms_model(repo)
+    pause = np.zeros(int(MMS_PAUSE_SECONDS * MMS_SAMPLE_RATE), dtype=np.float32)
+
+    def synth(text: str, _: str, _ref: Path, _ref_text: str, extras: dict[str, float]) -> np.ndarray:
+        model.speaking_rate = extras.get("speed", 1.0)
+        pieces: list[np.ndarray] = []
+        for phrase in mms_phrases(text):
+            if getattr(tokenizer, "is_uroman", False):
+                phrase = mms_romanize(phrase, repo)
+            inputs = tokenizer(phrase, return_tensors="pt").to("cuda")
+            if inputs["input_ids"].shape[-1] < 2:
+                continue
+            pieces += [as_mono(model(**inputs).waveform), pause]
+        if not pieces:
+            raise HTTPException(status_code=400, detail="El texto no contiene caracteres que este modelo sepa leer")
+        return np.concatenate(pieces[:-1])
+
+    return synth
+
+
+def load_mms(_ref_audio: Path, _ref_text: str) -> tuple[Synth, int]:
+    return mms_synth(REPO), MMS_SAMPLE_RATE
+
+
 LOADERS = {
     "qwen3": load_qwen3,
     "chatterbox": load_chatterbox,
@@ -369,6 +464,7 @@ LOADERS = {
     "f5": load_f5,
     "cosyvoice": load_cosyvoice,
     "fish": load_fish,
+    "mms": load_mms,
 }
 
 state: dict[str, Any] = {"ready": False}
@@ -378,7 +474,16 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"ready": state["ready"], "engine": ENGINE, "repo": REPO}
+    return {"ready": state["ready"], "engine": ENGINE, "repo": REPO, "loaded": list(mms_cache)}
+
+
+@app.post("/preload")
+def preload(body: PreloadBody) -> dict[str, Any]:
+    if ENGINE != "mms":
+        raise HTTPException(status_code=400, detail="Solo el motor mms carga varios modelos")
+    with lock:
+        mms_model(body.repo)
+    return {"loaded": list(mms_cache)}
 
 
 @app.post("/synthesize")
@@ -399,7 +504,8 @@ def synthesize(body: SynthesisBody) -> Response:
         started = time.monotonic()
         try:
             with torch.inference_mode():
-                samples = state["synth"](text, body.language, ref_audio, ref_text, engine_extras(body))
+                synth = mms_synth(body.repo) if ENGINE == "mms" and body.repo else state["synth"]
+                samples = synth(text, body.language, ref_audio, ref_text, engine_extras(body))
             torch.cuda.synchronize()
         except HTTPException:
             raise

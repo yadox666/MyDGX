@@ -132,6 +132,9 @@ struct Metrics: Decodable {
     let gpuMemoryUsed: Int64?
     let gpuMemoryTotal: Int64?
     let gpuTemperature: Double?
+    let cpuPercent: Double?
+    /// Use of the Spark's root disk.
+    let diskPercent: Double?
     /// Share of the last 10 s in which every task waited for memory (`/proc/pressure/memory`).
     let memoryPressureFull: Double?
 
@@ -144,6 +147,8 @@ struct Metrics: Decodable {
         case gpuMemoryUsed = "gpu_memory_used"
         case gpuMemoryTotal = "gpu_memory_total"
         case gpuTemperature = "gpu_temperature"
+        case cpuPercent = "cpu_percent"
+        case diskPercent = "disk_percent"
         case memoryPressureFull = "memory_psi_full_avg10"
     }
 
@@ -412,10 +417,12 @@ struct ComfyUIModelsReport: Decodable {
     let selectedIDs: [String]
     let preloading: Bool
     let releasable: Bool
+    /// Main switch off: the kind stays out of memory and refuses renders.
+    let paused: Bool
     let models: [ComfyUIModelChoice]
 
     enum CodingKeys: String, CodingKey {
-        case enabled, preloading, releasable, models
+        case enabled, preloading, releasable, paused, models
         case selectedIDs = "selected_ids"
     }
 
@@ -425,6 +432,7 @@ struct ComfyUIModelsReport: Decodable {
         selectedIDs = (try? values.decodeIfPresent([String].self, forKey: .selectedIDs)) ?? []
         preloading = (try? values.decodeIfPresent(Bool.self, forKey: .preloading)) ?? false
         releasable = (try? values.decodeIfPresent(Bool.self, forKey: .releasable)) ?? false
+        paused = (try? values.decodeIfPresent(Bool.self, forKey: .paused)) ?? false
         models = (try? values.decodeIfPresent([ComfyUIModelChoice].self, forKey: .models)) ?? []
     }
 }

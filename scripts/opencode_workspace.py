@@ -23,6 +23,8 @@ def tr(spanish: str, english: str) -> str:
     return spanish if SPANISH else english
 
 PLAYWRIGHT_MCP = "@playwright/mcp@0.0.83"
+CHROME_DEVTOOLS_MCP = "chrome-devtools-mcp@1.17.0"
+MAC_CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SHODAN_MCP = "@burtthecoder/mcp-shodan@1.0.32"
 NVD_MCP = "@cyanheads/nist-nvd-mcp-server@0.3.2"
 SEARXNG_MCP = Path(__file__).resolve().parent / "opencode_searxng_mcp.py"
@@ -150,8 +152,9 @@ or private key material. Stay inside the workspace where OpenCode was launched.
 Do not use external directories. Do not launch subagents. If a tool fails or
 returns empty, report it once instead of repeating the same call.
 
-Browser, Shodan, and NVD tools exist only in the active profile. Discover which
-tools are connected before using them. Use NVD for published CVE records and
+Browser (Playwright, Chrome DevTools), Shodan, and NVD tools exist only in the
+active profile. Discover which tools are connected before using them. Never read
+cookies, authorization headers, or storage through the browser tools. Use NVD for published CVE records and
 never invent CVE identifiers. Only perform security testing against systems for
 which the user has explicit authorization.
 
@@ -401,6 +404,39 @@ def playwright_command(workspace: Path) -> list[str]:
     return command
 
 
+def chrome_executable() -> str:
+    if MAC_CHROME.is_file():
+        return str(MAC_CHROME)
+    for name in ("google-chrome-stable", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def chrome_devtools_args(workspace: Path, agent_dir: str) -> list[str] | None:
+    """npx arguments for Chrome DevTools MCP, or None without Chrome.
+
+    By default each workspace gets its own headless profile, like Playwright.
+    MYDGX_CHROME_PROFILE points at a profile the user signs into; that browser
+    opens a window so the user can see it and log in.
+    """
+    chrome = chrome_executable()
+    if not chrome:
+        return None
+    args = ["-y", CHROME_DEVTOOLS_MCP, "--no-usage-statistics"]
+    shared = os.environ.get("MYDGX_CHROME_PROFILE", "").strip()
+    if shared:
+        args.append(f"--userDataDir={Path(shared).expanduser()}")
+    else:
+        profile = workspace / agent_dir / "chrome-devtools-profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        args.extend(["--headless", f"--userDataDir={profile}"])
+    if chrome != str(MAC_CHROME):
+        args.append(f"--executablePath={chrome}")
+    return args
+
+
 def write_config(
     workspace: Path,
     base_url: str,
@@ -516,6 +552,7 @@ def write_config(
         "list": "allow",
         "bash": "ask",
         "playwright_*": "allow",
+        "chrome-devtools_*": "allow",
         "shodan_*": "allow",
         "nvd_*": "allow",
     }
@@ -600,6 +637,15 @@ def write_config(
                 "timeout": 60_000,
             },
         })
+        chrome = chrome_devtools_args(workspace, ".opencode")
+        if chrome:
+            mcp["chrome-devtools"] = {
+                "type": "local",
+                "command": ["npx", *chrome],
+                "environment": {"CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1", "HOME": "{env:HOME}"},
+                "enabled": True,
+                "timeout": 120_000,
+            }
     if mcp:
         config["mcp"] = mcp
 

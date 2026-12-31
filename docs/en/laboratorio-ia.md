@@ -104,8 +104,8 @@ The frontend uses:
 
 Open WebUI also receives an OpenAPI tool server limited to
 `/api/openwebui/tools/*`. It lets you discover capabilities, run tasks
-without attachments, and create or check video jobs. It does not expose system,
-update, profile, or deletion operations.
+without attachments, create or check video jobs, and search the local prompt
+library. It does not expose system, update, profile, or deletion operations.
 
 Example embeddings request:
 

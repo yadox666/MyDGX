@@ -133,5 +133,13 @@ expect(ProfileAvailability.ready(needsDownload: false).sortRank < ProfileAvailab
 expect(segments.first { $0.kind == .system }?.bytes == 5 * gib, "system includes the driver")
 expect(segments.reduce(Int64(0)) { $0 + $1.bytes } == memory.total, "slices add up to the total")
 
+let trayMetrics = try! JSONDecoder().decode(Metrics.self, from: Data("""
+{"memory_percent":74.4,"memory_used":1,"memory_total":2,"gpu_utilization":null,"cpu_percent":23,"disk_percent":91}
+""".utf8))
+let trayColumns = TrayMetric.columns(trayMetrics)
+expect(trayColumns.map(\.label) == ["GPU", "CPU", "RAM", "DISK"], "menu bar column order")
+expect(trayColumns.map(\.text) == ["—", "23%", "74%", "91%"], "menu bar figures, dash when unknown")
+expect(trayColumns.map(\.level) == [.unknown, .normal, .high, .critical], "menu bar colour levels")
+
 print(failures == 0 ? "\nall passed" : "\n\(failures) failed")
 exit(failures == 0 ? 0 : 1)

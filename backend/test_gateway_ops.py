@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -14,7 +16,7 @@ from fastapi.testclient import TestClient
 import backend.gateway as gateway_module
 import backend.main as main_module
 from backend.gateway import app as gateway_app
-from backend.gateway_observability import UsageSniffer, access_log, metrics, tail_file
+from backend.gateway_observability import LiveActivity, UsageSniffer, access_log, live, metrics, tail_file
 from backend.main import db, redact_log_text, settings
 
 settings.trusted_hosts = "testserver"
@@ -40,6 +42,7 @@ class IsolatedDatabase(unittest.TestCase):
         settings.gateway_api_key = KEY
         gateway_module._health_cache.clear()
         metrics.reset()
+        live.reset()
         activity = patch("backend.gateway.mark_gateway_inference")
         activity.start()
         self.addCleanup(activity.stop)
@@ -591,6 +594,83 @@ class ObservabilityTests(IsolatedDatabase):
         quoted = UsageSniffer()
         quoted.feed(b'{"content":"say \\"prompt_tokens\\": 99"}')
         self.assertEqual(quoted.values, {})
+
+    def test_usage_sniffer_reads_cached_tokens_in_every_dialect(self) -> None:
+        openai = UsageSniffer()
+        openai.feed(b'{"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":80}}}')
+        self.assertEqual((openai.usage()["cached"], openai.prompt_total()), (80, 100))
+        anthropic = UsageSniffer()
+        anthropic.feed(b'{"usage":{"input_tokens":20,"cache_read_input_tokens":80,"output_tokens":5}}')
+        self.assertEqual((anthropic.usage()["cached"], anthropic.prompt_total()), (80, 100))
+        llama = UsageSniffer()
+        llama.feed(b'data: {"choices":[],"timings":{"cache_n":14,"prompt_n":4,"predicted_n":8}}')
+        self.assertEqual(llama.usage(), {"cached": 14, "prompt": 18, "completion": 8})
+
+    def test_live_phase_follows_the_stream_and_ignores_quoted_text(self) -> None:
+        activity = LiveActivity()
+        entry = activity.start("/v1/chat/completions", SimpleNamespace(model_alias="m"))
+        phases = []
+        for chunk in (
+            b'data: {"choices":[{"delta":{"role":"assistant","content":null}}]}',
+            b'data: {"choices":[{"delta":{"reasoning_content":"hm"}}]}',
+            b'data: {"choices":[{"delta":{"content":"say \\"tool_calls\\":[{ now"}}]}',
+            b'data: {"choices":[{"delta":{"tool_ca', b'lls":[{"index":0}]}}]}',
+        ):
+            entry.feed(chunk)
+            phases.append(entry.phase)
+        self.assertEqual(phases, ["waiting", "thinking", "writing", "writing", "tool"])
+        self.assertNotIn("say", json.dumps(activity.by_model()))
+        del entry
+        gc.collect()
+        self.assertEqual(activity.by_model(), {})
+
+    def test_slots_show_reading_generating_and_time_without_progress(self) -> None:
+        activity = LiveActivity()
+        slot = {
+            "id": 0, "id_task": 5, "is_processing": True, "n_prompt_tokens": 1000, "n_prompt_tokens_cache": 600,
+            "n_prompt_tokens_processed": 100, "next_token": [{"n_decoded": 0}], "prompt": "secret",
+        }
+        with patch("backend.gateway_observability.time.monotonic", side_effect=[10.0, 55.0, 60.0]):
+            first = activity.slots("m", [slot, {"id": 1, "is_processing": False}])
+            stalled = activity.slots("m", [slot])
+            moving = activity.slots("m", [{**slot, "next_token": [{"n_decoded": 3}]}])
+        self.assertEqual((first[0]["phase"], first[0]["read_tokens"], first[0]["cached_tokens"]), ("reading", 700, 600))
+        self.assertIsNone(first[0]["prompt_tokens"])  # llama.cpp raises n_prompt_tokens as it reads
+        self.assertEqual(len(first), 1)
+        self.assertEqual(stalled[0]["quiet_seconds"], 45.0)
+        self.assertEqual((moving[0]["phase"], moving[0]["quiet_seconds"]), ("generating", 0.0))
+        self.assertNotIn("secret", json.dumps(first))
+
+    def test_activity_lists_a_request_while_it_runs_and_its_cache_when_done(self) -> None:
+        during: list[dict[str, Any]] = []
+
+        async def send(*_: Any, **__: Any) -> httpx.Response:
+            during.append(await gateway_module.live_activity())
+            return upstream_json("http://127.0.0.1:18080/v1/chat/completions", {
+                "choices": [{"message": {"content": "private answer"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 6}},
+            })
+
+        slots = AsyncMock(return_value=[{"phase": "reading"}])
+        routes = ({"id": "p"}, {"public-model": CHAT_MODEL})
+        with (
+            patch("backend.gateway.loaded_routes", new=AsyncMock(return_value=routes)),
+            patch("backend.gateway.active_routes", return_value=routes),
+            patch("backend.gateway.llama_slots", new=slots),
+            patch("httpx.AsyncClient.send", new=send),
+            TestClient(gateway_app) as gateway,
+        ):
+            gateway.post("/v1/chat/completions", headers=AUTH, json={
+                "model": "public-model", "messages": [{"role": "user", "content": "secret prompt"}],
+            })
+            denied = gateway.get("/activity")
+            after = gateway.get("/activity", headers=AUTH).json()["models"]
+        self.assertEqual(denied.status_code, 401)
+        self.assertEqual(during[0]["models"][0]["requests"][0]["phase"], "waiting")
+        self.assertEqual(during[0]["models"][0]["slots"], [{"phase": "reading"}])
+        self.assertEqual(after[0]["requests"], [])
+        self.assertEqual((after[0]["last"]["prompt_tokens"], after[0]["last"]["cached_tokens"]), (10, 6))
+        self.assertNotIn("secret prompt", json.dumps([during, after]))
 
     def test_model_log_tail_redacts_secrets_and_follows_appends(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

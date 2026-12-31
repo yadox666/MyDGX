@@ -1,6 +1,6 @@
 # MyDGX Tray para macOS
 
-Cliente nativo de barra de menús para un equipo con MyDGX. Muestra GPU y memoria,
+Cliente nativo de barra de menús para un equipo con MyDGX. Muestra GPU, CPU, RAM y disco,
 abre el dashboard, Open WebUI y SSH, activa perfiles de inferencia y permite un
 apagado remoto confirmado.
 

@@ -91,6 +91,13 @@ final class MyDGXClient {
         let _: EmptyResponse = try await request(path: "/api/models/comfyui/release", method: "POST", timeoutInterval: 60)
     }
 
+    /// Interrupts the active ComfyUI prompt and cancels queued video jobs.
+    func cancelComfyUIGeneration() async throws {
+        let _: EmptyResponse = try await request(
+            path: "/api/comfyui/cancel-generation", method: "POST", timeoutInterval: 90
+        )
+    }
+
     func memoryMode() async throws -> MemoryModeStatus {
         try await request(path: "/api/memory-mode", timeoutInterval: 30)
     }
@@ -101,6 +108,14 @@ final class MyDGXClient {
         let body = try JSONSerialization.data(withJSONObject: ["action": action, "confirm": "\(action) comfyui"])
         let _: EmptyResponse = try await request(
             path: "/api/memory-mode/services/comfyui", method: "POST", body: body, timeoutInterval: 180
+        )
+    }
+
+    /// Main image/video switch: off frees that kind's memory and keeps it free.
+    func setComfyUIPower(kind: ComfyUIKind, enabled: Bool) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        let _: EmptyResponse = try await request(
+            path: "/api/comfyui/power/\(kind.rawValue)", method: "PUT", body: body, timeoutInterval: 90
         )
     }
 

@@ -235,6 +235,7 @@ Si era la última publicada, también detiene el proxy.
 | `OPENWEBUI_URL` | `http://127.0.0.1:3000` | Open WebUI (uso interno). |
 | `OPENWEBUI_PUBLIC_URL` | vacío | URL de Open WebUI que abre el navegador, por ejemplo a través del túnel. |
 | `OPENWEBUI_TOOL_API_KEY` | vacío | **Secreto.** Clave con la que Open WebUI llama a `/api/openwebui/tools/*`. La genera el despliegue. |
+| `MYDGX_PROMPTS_CHAT_REMOTE` | `false` | Si es `true`, Open WebUI puede buscar prompts públicos en prompts.chat. Por defecto la biblioteca es local. |
 | `DGX_DASHBOARD_URL` | `http://127.0.0.1:11000` | Dashboard oficial de NVIDIA. |
 | `VLLM_URL` | `http://127.0.0.1:8000` | vLLM externo. |
 | `SGLANG_URL` | `http://127.0.0.1:30000` | SGLang externo. |

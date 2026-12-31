@@ -2,6 +2,7 @@
 
 SECURITY NOTES:
 - Nothing here records prompts, completions, headers, API keys, query strings or client IPs.
+- Live activity keeps the phase, counters and timings of each request, never its text or tool names.
 - Metric labels are limited to resolved model aliases and fixed endpoint templates, so a client
   cannot inflate label cardinality with made-up model names or paths.
 - Model log lines pass through redact_log_text before they leave the process.
@@ -13,6 +14,7 @@ import json
 import logging
 import re
 import time
+import weakref
 from collections import deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -25,6 +27,17 @@ USAGE_KIND = {
     b"prompt_tokens": "prompt", b"input_tokens": "prompt",
     b"completion_tokens": "completion", b"output_tokens": "completion",
 }
+# Prompt tokens served from the engine's prefix cache: OpenAI, Anthropic and llama.cpp spellings.
+CACHED_RE = re.compile(rb'"(cached_tokens|cache_read_input_tokens|cache_n)"\s*:\s*(\d+)')
+# llama.cpp closes streams with timings even when the client did not ask for usage.
+TIMINGS_RE = re.compile(rb'"(prompt_n|predicted_n)"\s*:\s*(\d+)')
+# Quotes inside generated text arrive escaped, so these only match real JSON keys.
+PHASE_RE = re.compile(
+    rb'(?P<tool>"tool_calls"\s*:\s*\[\s*\{|"input_json_delta"|"tool_use"|"response\.function_call_arguments\.delta")'
+    rb'|(?P<thinking>"(?:reasoning_content|reasoning)"\s*:\s*"[^"]|"thinking_delta"|"response\.reasoning[a-z_.]*\.delta")'
+    rb'|(?P<writing>"content"\s*:\s*"[^"]|"text_delta"|"response\.output_text\.delta")'
+)
+PHASE_CARRY = 48
 # Counting endpoints report sizes, not inference.
 NO_TOKEN_ACCOUNTING = {"/v1/responses/input_tokens", "/v1/messages/count_tokens"}
 ACCESS_BUFFER_LINES = 1000
@@ -142,13 +155,139 @@ class UsageSniffer:
     def __init__(self) -> None:
         self.carry = b""
         self.values: dict[str, int] = {}
+        self.timings: dict[bytes, int] = {}
+        self.cache_outside_prompt = False
 
     def feed(self, chunk: bytes) -> None:
         window = self.carry + chunk
         if b"_tokens" in window:
             for name, value in USAGE_RE.findall(window):
                 self.values[USAGE_KIND[name]] = int(value)
+        if b"cache" in window:
+            for name, value in CACHED_RE.findall(window):
+                self.values["cached"] = int(value)
+                self.cache_outside_prompt = name == b"cache_read_input_tokens"
+        if b"_n\"" in window:
+            self.timings.update((name, int(value)) for name, value in TIMINGS_RE.findall(window))
         self.carry = window[-64:]
+
+    def usage(self) -> dict[str, int]:
+        """Reported usage, completed with llama.cpp timings, where prompt_n leaves the cached part out."""
+        values = dict(self.values)
+        if "prompt" not in values and b"prompt_n" in self.timings:
+            values["prompt"] = self.timings[b"prompt_n"] + values.get("cached", 0)
+        if "completion" not in values and b"predicted_n" in self.timings:
+            values["completion"] = self.timings[b"predicted_n"]
+        return values
+
+    def prompt_total(self) -> int | None:
+        """Whole prompt including the cached part, which Anthropic reports separately."""
+        values = self.usage()
+        if "prompt" not in values:
+            return None
+        return values["prompt"] + (values.get("cached", 0) if self.cache_outside_prompt else 0)
+
+
+class LiveRequest:
+    """Phase and timing of one request in progress. `state` is the request state that gets the model alias."""
+
+    def __init__(self, endpoint: str, state: Any) -> None:
+        self.endpoint = endpoint
+        self.state = state
+        self.started = self.last_data = time.monotonic()
+        self.phase = "waiting"
+        self.streaming = False
+        self.carry = b""
+
+    @property
+    def model(self) -> str | None:
+        return getattr(self.state, "model_alias", None)
+
+    def feed(self, chunk: bytes) -> None:
+        self.last_data = time.monotonic()
+        window = self.carry + chunk
+        for match in PHASE_RE.finditer(window):
+            self.phase = str(match.lastgroup)
+        self.carry = window[-PHASE_CARRY:]
+
+    def report(self) -> dict[str, Any]:
+        now = time.monotonic()
+        return {
+            "endpoint": self.endpoint,
+            "phase": self.phase,
+            "streaming": self.streaming,
+            "seconds": round(now - self.started, 1),
+            "quiet_seconds": round(now - self.last_data, 1),
+        }
+
+
+class LiveActivity:
+    """Requests in progress. Weak references: one dropped without finishing must not look hung forever."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.requests: weakref.WeakSet[LiveRequest] = weakref.WeakSet()
+        self.last: dict[str, dict[str, Any]] = {}
+        self.progress: dict[tuple[str, int], tuple[tuple[int, int, int], float]] = {}
+
+    def start(self, endpoint: str, state: Any) -> LiveRequest:
+        entry = LiveRequest(endpoint, state)
+        self.requests.add(entry)
+        return entry
+
+    def finish(self, entry: LiveRequest, sniffer: UsageSniffer | None) -> None:
+        self.requests.discard(entry)
+        if entry.model and sniffer is not None and (usage := sniffer.usage()):
+            self.last[entry.model] = {
+                "prompt_tokens": sniffer.prompt_total(),
+                "cached_tokens": usage.get("cached"),
+                "completion_tokens": usage.get("completion"),
+                "seconds": round(time.monotonic() - entry.started, 1),
+            }
+
+    def by_model(self) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for entry in sorted(self.requests, key=lambda item: item.started):
+            if entry.model:
+                grouped.setdefault(entry.model, []).append(entry.report())
+        return grouped
+
+    def slots(self, model: str, payload: Any) -> list[dict[str, Any]]:
+        """Busy llama.cpp slots, numbers only. It is the only view into requests sent without streaming."""
+        now = time.monotonic()
+        busy: list[dict[str, Any]] = []
+        for slot in payload if isinstance(payload, list) else []:
+            if not isinstance(slot, dict):
+                continue
+            key = (model, slot_number(slot.get("id")))
+            if slot.get("is_processing") is not True:
+                self.progress.pop(key, None)
+                continue
+            following = slot.get("next_token")
+            following = following[0] if isinstance(following, list) and following else following
+            decoded = slot_number(following.get("n_decoded")) if isinstance(following, dict) else 0
+            cached = slot_number(slot.get("n_prompt_tokens_cache"))
+            read = cached + slot_number(slot.get("n_prompt_tokens_processed"))
+            mark = (slot_number(slot.get("id_task")), read, decoded)
+            previous = self.progress.get(key)
+            since = previous[1] if previous and previous[0] == mark else now
+            self.progress[key] = (mark, since)
+            busy.append({
+                "phase": "generating" if decoded else "reading",
+                # n_prompt_tokens grows batch by batch, so the total is only known once reading ends.
+                "prompt_tokens": read if decoded else None,
+                "read_tokens": read,
+                "cached_tokens": cached,
+                "generated_tokens": decoded,
+                "quiet_seconds": round(now - since, 1),
+            })
+        return busy
+
+
+def slot_number(value: Any) -> int:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
 class AccessLog:
@@ -245,4 +384,5 @@ async def tail_file(
 
 
 metrics = GatewayMetrics()
+live = LiveActivity()
 access_log = AccessLog()

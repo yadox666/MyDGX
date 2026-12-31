@@ -79,6 +79,7 @@
 "Actualizar y reiniciar" = "Update and restart";
 "Agentes de código" = "Coding agents";
 "Agentes de código · sin modelo adecuado" = "Coding agents · no suitable model";
+"Al apagarlo se detiene lo que esté generando, se libera su memoria y no se vuelve a cargar hasta que lo enciendas." = "Turning it off stops what it is generating, frees its memory and keeps it unloaded until you turn it on.";
 "Al pulsar Buscar, macOS preguntará si «MyDGX Tray» puede encontrar dispositivos en tu red local. Pulsa **Permitir**: sin ese permiso la app no puede encontrar el Spark ni conectarse a él. Solo se pregunta una vez." = "When you click Search, macOS will ask whether “MyDGX Tray” can find devices on your local network. Click **Allow**: without that permission, the app can’t find or connect to the Spark. You’re only asked once.";
 "Alias" = "Alias";
 "Alias del proyecto" = "Project alias";
@@ -88,6 +89,7 @@
 "Apagado" = "Off";
 "Apagado no confirmado" = "Shutdown not confirmed";
 "Apagado solicitado" = "Shutdown requested";
+"Apagado: no ocupa memoria y el chat no puede generar hasta que lo enciendas." = "Off: it uses no memory and chat cannot generate until you turn it on.";
 "Apagando…" = "Shutting down…";
 "Apagar" = "Turn off";
 "Apagar equipo" = "Shut down device";
@@ -140,6 +142,8 @@
 "Cambiar equipo" = "Switch device";
 "Cambiar la selección vacía la memoria de imagen y vídeo; el modelo nuevo se carga solo." = "Changing the selection empties image and video memory; the new model loads on its own.";
 "Cancelar" = "Cancel";
+"Cancelar generación" = "Cancel generation";
+"Cancelar generación…" = "Cancel generation…";
 "Cargando modelo" = "Loading model";
 "Cargando…" = "Loading…";
 "Cerrar" = "Close";
@@ -155,6 +159,7 @@
 "Clave desbloqueada en el agente SSH" = "Key unlocked in the SSH agent";
 "Clave privada" = "Private key";
 "Clave verificada; identificando hardware…" = "Key verified; identifying hardware…";
+"ComfyUI dejará el clip o la imagen actual. Si no responde, prueba de nuevo o vacía la memoria de imagen y vídeo." = "ComfyUI will stop the current clip or image. If it does not respond, try again or clear image and video memory.";
 "ComfyUI detenido: su memoria está libre" = "ComfyUI stopped: its memory is free";
 "ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar." = "ComfyUI is stopped to free memory. Click «Resume ComfyUI» under Memory to generate again.";
 "ComfyUI no disponible" = "ComfyUI unavailable";
@@ -299,6 +304,7 @@
 "En el chat" = "In chat";
 "En marcha" = "Running";
 "En memoria" = "In memory";
+"Encendiendo…" = "Turning on…";
 "Enciende el Spark y conéctalo a la misma red que este Mac, por cable o Wi-Fi. MyDGX lo busca solo y detecta la marca, el modelo y el puerto de acceso." = "Start the Spark and connect it to the same network as this Mac, by cable or Wi-Fi. MyDGX finds it automatically and detects its brand, model, and access port.";
 "Enfriando GPU antes de reiniciar…" = "Cooling GPU before restart…";
 "Entrar sin contraseña" = "Sign in without a password";
@@ -318,6 +324,7 @@
 "Error de conexión" = "Connection error";
 "Error de despliegue" = "Deployment error";
 "Es demasiado grande para la memoria de este equipo." = "It's too large for this machine's memory.";
+"Es el único en el chat: activa otro antes de quitarlo." = "It is the only one in chat: turn on another before removing it.";
 "Es el único perfil: se sustituirá por uno vacío que puedes configurar a mano o con el asistente." = "It’s the only profile: it will be replaced by an empty one that you can set up by hand or with the assistant.";
 "Es normal en un alquiler nuevo (AxForge) o en un equipo reinstalado. Si no es tu caso, cancela: alguien podría estar interceptando la conexión.\n\nGuardada: %@\nActual: %@\n\nCompara la actual con la que muestra la consola del proveedor o del equipo antes de sustituirla." = "This is expected on a new rental (AxForge) or a reinstalled machine. Otherwise, cancel: someone could be intercepting the connection.\n\nStored: %@\nCurrent: %@\n\nCompare the current one with the fingerprint shown by the provider or machine console before replacing it.";
 "Escribe el usuario que creaste al encender el Spark por primera vez." = "Enter the user name you created when you first started the Spark.";
@@ -350,6 +357,7 @@
 "Frase de paso de tu clave" = "Your key’s passphrase";
 "Funcionando" = "Running";
 "Genera primero el par de claves SSH." = "Generate the SSH key pair first.";
+"Generación de imagen o vídeo cancelada" = "Image or video generation cancelled";
 "General" = "General";
 "GPU" = "GPU";
 "Guarda MyDGX y los datos de Open WebUI en ~/.MyDGX/backups." = "Saves MyDGX and Open WebUI data to ~/.MyDGX/backups.";
@@ -377,6 +385,8 @@
 "Idioma del Spark" = "Spark language";
 "Idioma por defecto del panel, esta app, Open WebUI, el OCR de documentos y la lectura en voz alta. Cada usuario puede elegir otro, y se cambia en Configuración del panel." = "Default language of the dashboard, this app, Open WebUI, document OCR and read-aloud. Each user can still choose another; change it in the dashboard Settings.";
 "Imagen" = "Image";
+"Imagen apagada: su memoria se está liberando" = "Image turned off: its memory is being freed";
+"Imagen encendida" = "Image turned on";
 "Imagen y vídeo" = "Image and video";
 "Imagen y vídeo (ComfyUI)" = "Image and video (ComfyUI)";
 "Imagen y vídeo con FLUX.1 y Wan 2.1" = "Image and video with FLUX.1 and Wan 2.1";
@@ -399,6 +409,7 @@
 "Instalar MyDGX" = "Install MyDGX";
 "Instancia AxForge" = "AxForge instance";
 "Internet" = "Internet";
+"Interrumpe el clip o la imagen que ComfyUI está generando ahora." = "Stops the clip or image ComfyUI is generating right now.";
 "Investigación" = "Research";
 "IP o hostname de red local" = "Local network IP or hostname";
 "IP o hostname público (opcional)" = "Public IP or hostname (optional)";
@@ -441,6 +452,7 @@
 "Las contraseñas del panel no coinciden." = "The dashboard passwords do not match.";
 "Las versiones se descargan de GitHub (%@) y se verifican con SHA-256 y codesign." = "Versions are downloaded from GitHub (%@) and verified with SHA-256 and codesign.";
 "Libera memoria sin tocar el modelo del chat ni el perfil Default." = "Frees memory without touching the chat model or the Default profile.";
+"Liberando memoria…" = "Freeing memory…";
 "Libre" = "Free";
 "Listo" = "Done";
 "Listo para arrancar" = "Ready to start";
@@ -478,6 +490,7 @@
 "MyDGX devolvió una respuesta no válida." = "MyDGX returned an invalid response.";
 "MyDGX está disponible, pero MyDGXTray necesita una clave API en ~/.MyDGX/credentials." = "MyDGX is available, but MyDGXTray needs an API key in ~/.MyDGX/credentials.";
 "MyDGX está instalado, pero este Mac aún no logra conectarse. Pulsa Reintentar en unos segundos." = "MyDGX is installed, but this Mac can’t connect yet. Click Retry in a few seconds.";
+"MyDGX está ocupado; puedes cancelar la generación visual sin esperar." = "MyDGX is busy; you can cancel visual generation without waiting.";
 "MyDGX está preparado en %@." = "MyDGX is ready on %@.";
 "MyDGX no desplegado" = "MyDGX not deployed";
 "MyDGX no está conectado." = "MyDGX isn’t connected.";
@@ -729,6 +742,8 @@
 "Voz (TTS)" = "Speech (TTS)";
 "Vuelve a arrancar ComfyUI: la imagen y el vídeo del chat vuelven a funcionar." = "Starts ComfyUI again: image and video in the chat work again.";
 "Vídeo" = "Video";
+"Vídeo apagado: su memoria se está liberando" = "Video turned off: its memory is being freed";
+"Vídeo encendido" = "Video turned on";
 "Workspace habitual" = "Usual workspace";
 "Ya configurado · SSH actualizado %@ → %@" = "Already configured · SSH updated %@ → %@";
 "Ya está configurado · puerto anunciado sin verificar" = "Already set up · advertised port not verified";
@@ -746,6 +761,7 @@
 "¿Actualizar MyDGXTray a %@?" = "Update MyDGXTray to %@?";
 "¿Apagar %@?" = "Shut down %@?";
 "¿Arrancar %@?" = "Start %@?";
+"¿Cancelar la generación en curso?" = "Cancel the generation in progress?";
 "¿Desplegar MyDGX en %@?" = "Deploy MyDGX to %@?";
 "¿Detener %@ para arrancar %@?" = "Stop %@ to start %@?";
 "¿Detener %@?" = "Stop %@?";

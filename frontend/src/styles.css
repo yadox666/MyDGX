@@ -428,6 +428,7 @@ button.no-fit:disabled { cursor: help; pointer-events: auto; color: var(--text-m
 .gpu-activity-col li div { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .gpu-activity-col li strong { overflow: hidden; font-size: calc(13px * var(--font-scale)); font-weight: 650; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
 .gpu-activity-col li small { color: var(--text-muted); font-size: calc(12px * var(--font-scale)); line-height: 1.3; }
+.gpu-activity-col li small.stalled { color: var(--amber); font-weight: 650; }
 .gpu-activity-col li.busy strong { color: var(--accent-strong); }
 .gpu-activity-col.previous li strong { color: var(--text-secondary); font-weight: 550; }
 .gpu-activity-tag { padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--surface) 70%, var(--border)); border: 1px solid var(--border); color: var(--text-muted); font-size: calc(10px * var(--font-scale)); font-weight: 750; letter-spacing: .05em; text-transform: uppercase; white-space: nowrap; }
@@ -2818,6 +2819,22 @@ button.bpm-chip:disabled { cursor: not-allowed; opacity: .5; }
 .component-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; box-shadow: none; }
 .component-card.status-outdated { border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); }
 .component-card-head { display: flex; align-items: center; gap: 10px; }
+.tts-languages-dialog { display: grid; gap: 12px; }
+.tts-languages-note, .tts-languages-usage { margin: 0; color: var(--text-muted); font-size: calc(13px * var(--font-scale)); line-height: 1.45; }
+.tts-languages-usage { display: flex; gap: 6px; align-items: flex-start; }
+.tts-languages-usage svg { flex: none; margin-top: 2px; }
+.tts-languages-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--text-muted); font-size: calc(12px * var(--font-scale)); }
+.tts-languages-search { flex: 1 1 280px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; }
+.tts-languages-search input { flex: 1; min-width: 0; padding: 8px 0; border: 0; background: transparent; color: inherit; outline: none; }
+.tts-languages-list { margin: 0; padding: 0; list-style: none; max-height: min(52vh, 520px); overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+.tts-languages-list li { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.tts-languages-list li:last-child { border-bottom: 0; }
+.tts-languages-list li.installed { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.tts-language-state { display: inline-flex; width: 16px; color: var(--accent); }
+.tts-language-name { flex: 1; min-width: 0; display: grid; gap: 2px; cursor: pointer; }
+.tts-language-name code { color: var(--text-muted); font-size: calc(11px * var(--font-scale)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tts-language-tag { padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); font-size: calc(11px * var(--font-scale)); font-weight: 700; }
+.tts-languages-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .component-card-head > div { display: grid; gap: 2px; }
 .component-icon { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 10px; background: var(--accent-soft); color: var(--accent-strong); }
 .component-status { font-size: calc(11px * var(--font-scale)); font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--text-muted); }

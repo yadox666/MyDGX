@@ -520,10 +520,13 @@ EOF
 cat >/etc/systemd/system/mydgx-duckdns.timer <<EOF
 [Unit]
 Description=Keep MyDGX DuckDNS address current
+After=time-sync.target
+Wants=time-sync.target
 
 [Timer]
 OnBootSec=15s
 OnUnitActiveSec=2min
+OnCalendar=*-*-* *:0/2:00
 AccuracySec=15s
 Persistent=true
 RandomizedDelaySec=15s

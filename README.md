@@ -122,8 +122,8 @@ Spark over SSH. The Spark builds and installs everything else.
 
 **MyDGX Tray** is the all-in-one suite to control your DGX Spark from your Mac.
 It installs MyDGX, keeps the connection alive and gathers in a single menu, next to the clock,
-everything you would do from the Terminal. The menu bar always shows the Spark's GPU and RAM
-usage (`GPU 4% · RAM 29%`); one click opens the menu.
+everything you would do from the Terminal. The menu bar always shows the Spark's GPU, CPU,
+RAM and disk usage, coloured by load; one click opens the menu.
 
 ![MyDGX Tray: the menu bar menu explained block by block](docs/images/mydgx-tray.png)
 
@@ -734,7 +734,10 @@ you ask for one, the script refuses to start and explains how to raise the
 profile's context. The minimum can be changed with `MYDGX_AGENT_MIN_CONTEXT`.
 
 The default mode is `plan` and read-only. `--active` allows editing,
-asks for confirmation for bash and enables the Playwright, Shodan and NVD MCPs.
+asks for confirmation for bash and enables the Playwright, Chrome DevTools, Shodan and NVD MCPs.
+Chrome DevTools (`chrome-devtools-mcp`, pinned) is added when Google Chrome is installed.
+Each workspace gets its own headless profile. `MYDGX_CHROME_PROFILE` points it at a
+profile you sign into instead; that browser opens a window so you can log in.
 Web search is enabled by default in both modes: OpenCode queries
 local SearXNG through `POST /v1/search`. It is turned off in Settings → Gateway
 and OpenCode stops offering the tool the next time it is opened. `webfetch`
@@ -778,15 +781,18 @@ Each run discovers the gateway's chat or vision models and generates
 `~/claude-code/.claude/mydgx-settings.json`, which is passed with `--settings`. All
 Claude Code model tiers (Fable, Opus, Sonnet, Haiku and subagents)
 point to the selected alias, compaction uses the model's real context and
-telemetry, auto-update, automatic memory (which
-would save project notes in `~/.claude`) and the attribution header that
-invalidates the KV cache of local engines are disabled. `~/.claude` is not modified. The
+telemetry, auto-update and the attribution header that invalidates the KV cache
+of local engines are disabled. Automatic memory is stored in `.mydgx/memory`,
+inside each project and outside git, not in `~/.claude`. Projects in
+subdirectories use their own `mydgx-settings-<id>.json`. In `plan` mode notes are
+read but not written; for a session without memory, set
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. The
 launcher's header goes to stderr, so `-p --output-format json` produces
 clean JSON for scripts and CI.
 
 The modes match OpenCode's: `plan` and read-only by default;
 `--active` accepts edits, asks for confirmation for bash and loads only the
-Playwright and NVD MCPs and, if `SHODAN_API_KEY` exists in the environment or in `.env`,
+Playwright, Chrome DevTools (if Chrome is installed) and NVD MCPs and, if `SHODAN_API_KEY` exists in the environment or in `.env`,
 Shodan (`--strict-mcp-config`).
 Web search is enabled by default in both modes, with the same `searxng` MCP
 as OpenCode and the same checkbox in Settings → Gateway. Native `WebSearch`

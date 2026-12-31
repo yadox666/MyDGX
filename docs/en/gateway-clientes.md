@@ -45,7 +45,10 @@ Prompt cache: on Chat Completions, a session identifier in `prompt_cache_key`
 or in the `X-Session-Id` header sends each conversation back to the llama.cpp
 slot that already holds its prompt. This only applies to models with more than
 one parallel slot. When that slot is busy, the gateway does not pin the request
-and llama.cpp picks a free slot, so no request waits for its old slot.
+and llama.cpp picks a free slot, so no request waits for its old slot. Claude
+Code (`/v1/messages`) gets this without any setup through its
+`X-Claude-Code-Session-Id` header; its side requests, such as titles, are not
+pinned, so they do not evict the conversation's cache.
 
 ## Open WebUI
 

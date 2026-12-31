@@ -8,6 +8,8 @@ final class ProfilesPanelState: ObservableObject {
     @Published private(set) var reports: [ComfyUIKind: ComfyUIModelsReport] = [:]
     @Published private(set) var loadedReports = false
     @Published var expandedKinds: Set<ComfyUIKind> = []
+    /// Switches already flipped by the user while the Spark applies the change.
+    @Published var pendingToggles: [String: Bool] = [:]
     @Published private(set) var comfyUIService: MemoryModeService?
 
     func reloadReports(_ model: AppModel) async {
@@ -56,6 +58,14 @@ struct ProfilesManagerView: View {
             } else {
                 if let error = model.lastError {
                     errorBanner(error)
+                }
+                if model.operationInProgress {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("MyDGX está ocupado; puedes cancelar la generación visual sin esperar.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if let pending = model.pendingProfileName {
                     startingCard(pending)
@@ -194,6 +204,13 @@ struct ProfilesManagerView: View {
             }
             Divider()
             HStack(spacing: 10) {
+                Button {
+                    confirmCancelVisualGeneration()
+                } label: {
+                    Label("Cancelar generación…", systemImage: "xmark.circle")
+                }
+                .disabled(!model.canUseAPI)
+                .help(String(localized: "Interrumpe el clip o la imagen que ComfyUI está generando ahora."))
                 Button {
                     confirmStopAll()
                 } label: {
@@ -448,8 +465,15 @@ struct ProfilesManagerView: View {
                     Pill(text: String(localized: "Cargando…"), color: .blue)
                 }
                 Spacer()
+                if let report = state.reports[kind], report.enabled {
+                    powerSwitch(kind, title: title, report: report)
+                }
             }
-            if let report = state.reports[kind] {
+            if let report = state.reports[kind], report.paused {
+                Text("Apagado: no ocupa memoria y el chat no puede generar hasta que lo enciendas.")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            } else if let report = state.reports[kind] {
                 let installed = report.models.filter(\.installed)
                 let selected = installed.filter { report.selectedIDs.contains($0.id) || $0.inUse }
                 if !report.enabled {
@@ -478,14 +502,25 @@ struct ProfilesManagerView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            if isSelected && selected.count <= 1 {
+                                Text("Es el único en el chat: activa otro antes de quitarlo.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer()
+                        if state.pendingToggles[choice.id] != nil {
+                            ProgressView().controlSize(.small)
+                        }
                         Toggle(isOn: Binding(
-                            get: { isSelected },
+                            get: { state.pendingToggles[choice.id] ?? isSelected },
                             set: { enabled in
+                                guard state.pendingToggles.isEmpty else { return }
+                                state.pendingToggles[choice.id] = enabled
                                 Task {
                                     await model.setComfyUIModel(kind, choice: choice, enabled: enabled)
                                     await state.reloadReports(model)
+                                    state.pendingToggles[choice.id] = nil
                                 }
                             }
                         )) {
@@ -493,7 +528,7 @@ struct ProfilesManagerView: View {
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .disabled(!model.canManageProfiles || (isSelected && selected.count <= 1))
+                        .disabled(!model.canManageProfiles || !state.pendingToggles.isEmpty || (isSelected && selected.count <= 1))
                         .help(isSelected && selected.count <= 1
                             ? String(localized: "Debe quedar al menos un modelo en el chat.")
                             : String(localized: "Muestra u oculta este modelo en el selector de Open WebUI."))
@@ -536,6 +571,34 @@ struct ProfilesManagerView: View {
         }
         .padding(10)
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func powerSwitch(_ kind: ComfyUIKind, title: String, report: ComfyUIModelsReport) -> some View {
+        let key = "power.\(kind.rawValue)"
+        if let target = state.pendingToggles[key] {
+            ProgressView().controlSize(.small)
+            Text(target ? String(localized: "Encendiendo…") : String(localized: "Liberando memoria…"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Toggle(title, isOn: Binding(
+            get: { state.pendingToggles[key] ?? !report.paused },
+            set: { enabled in
+                guard state.pendingToggles.isEmpty else { return }
+                state.pendingToggles[key] = enabled
+                Task {
+                    await model.setComfyUIPower(kind, enabled: enabled)
+                    await state.reloadReports(model)
+                    state.pendingToggles[key] = nil
+                    await model.refresh()
+                }
+            }
+        ))
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .disabled(!model.canUseAPI || !state.pendingToggles.isEmpty)
+        .help(String(localized: "Al apagarlo se detiene lo que esté generando, se libera su memoria y no se vuelve a cargar hasta que lo enciendas."))
     }
 
     // MARK: Confirmations
@@ -609,6 +672,19 @@ struct ProfilesManagerView: View {
             destructive: true
         ) else { return }
         Task { await model.stopAllModels() }
+    }
+
+    private func confirmCancelVisualGeneration() {
+        guard confirm(
+            String(localized: "¿Cancelar la generación en curso?"),
+            String(localized: "ComfyUI dejará el clip o la imagen actual. Si no responde, prueba de nuevo o vacía la memoria de imagen y vídeo."),
+            button: String(localized: "Cancelar generación"),
+            destructive: true
+        ) else { return }
+        Task {
+            await model.cancelVisualGeneration()
+            await state.reloadReports(model)
+        }
     }
 
     private func confirmReleaseComfyUI() {

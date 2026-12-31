@@ -33,7 +33,7 @@ from backend.main import (
     profile_model_uncensored,
     saved_model_description,
 )
-from backend.model_cards import MMS_TTS_REPO, SAME_MODEL, benchmark_curated_card, curated_model_card, model_facts
+from backend.model_cards import MMS_TTS_REPO, SAME_MODEL, benchmark_curated_card, curated_model_card, model_facts, profile_sentences
 
 logger = logging.getLogger("mydgx.gateway")
 
@@ -79,6 +79,11 @@ def _listed(value: Any) -> list[str]:
 def _without_install_notes(text: str) -> str:
     sentences = re.split(r"(?<=\.)\s+", " ".join(text.split()))
     return " ".join(sentence for sentence in sentences if not INSTALL_NOTE.search(sentence))
+
+
+def _with_profile(text: str, key: str) -> str:
+    """Clients that only read `description` also get the speciality, training data and tool calling."""
+    return f"{text} {profile_sentences(key)}".strip() if text else ""
 
 
 def _license(card: dict[str, Any]) -> str:
@@ -129,10 +134,13 @@ def _comfyui_details(model: dict[str, Any], english: bool) -> tuple[str, dict[st
     text = _without_install_notes(str(text or ""))
     # Catalog texts sit under a "generate images" heading in the dashboard; here they stand alone.
     purpose = TASK_DESCRIPTIONS["video-generation" if kind == "video" else "image-generation"][1 if english else 0]
-    return f"{purpose} {text}"[:DESCRIPTION_LIMIT] if text else "", {
+    key = f"comfyui:{choice['id']}" if choice.get("id") else ""
+    text = f"{purpose} {text}"[:DESCRIPTION_LIMIT] if text else ""
+    return _with_profile(text, key), {
         "license": str(choice.get("license") or ""),
         "size_gb": choice.get("size_gb"),
         "uncensored": True if choice and comfyui_choice_uncensored(choice) else None,
+        **model_facts(key),
     }
 
 
@@ -160,7 +168,8 @@ def _hub_details(model: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     languages = _listed(card.get("language"))
     if not languages and MMS_TTS_REPO.fullmatch(repo):
         languages = [repo.rsplit("-", 1)[-1][:3]] if "script" not in repo and "dialect" not in repo else []
-    facts = model_facts(repo) if repo else {}
+    key = repo if repo and model_facts(repo) else f"{source}:{reference}"
+    facts = model_facts(key)
     identity = repo or reference
     stored = model_specialty_assignments().get(f"{source}:{identity.casefold()}") or []
     # "general" is also what gets stored when nothing better is known, so a reviewed card beats it.
@@ -168,7 +177,7 @@ def _hub_details(model: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         (stored if stored != ["general"] else [])
         or curated.get("specialties") or stored or infer_model_specialties(identity)
     )
-    return model_card_summary(text, DESCRIPTION_LIMIT), {
+    return _with_profile(model_card_summary(text, DESCRIPTION_LIMIT), key), {
         "author": str(curated.get("author") or (repo.split("/")[0] if repo else "")),
         "source": f"https://huggingface.co/{repo}" if repo else "",
         "base_model": ", ".join(bases) or SAME_MODEL.get(repo, ""),

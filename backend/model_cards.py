@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from backend.i18n import active_request_language
+from backend.model_profiles import MMS_PROFILE, PROFILES
 
 CATEGORIES = frozenset({
     "text", "code", "vision", "embeddings", "image", "video", "audio", "privacy",
@@ -1196,11 +1197,10 @@ CARDS: dict[str, dict[str, Any]] = {
 
 
 def _facts(
-    *, uncensored: bool | None = None, method: tuple[str, str] | None = None, training: tuple[str, str] | None = None,
-    **published: Any,
+    *, uncensored: bool | None = None, method: tuple[str, str] | None = None, **published: Any,
 ) -> dict[str, Any]:
     """`published` holds model_card fields that read the same in both languages."""
-    return {"uncensored": uncensored, "method": method, "training": training, "published": published}
+    return {"uncensored": uncensored, "method": method, "published": published}
 
 
 # (es, en) facts the gateway adds to /v1/models. Only what the model's own card or its published weights state.
@@ -1211,9 +1211,6 @@ MODEL_FACTS: dict[str, dict[str, Any]] = {
     ),
     "ResembleAI/chatterbox": _facts(parameters_b=0.5),
     "TMElyralab/MuseTalk-1.5": _facts(source="https://huggingface.co/TMElyralab/MuseTalk", license="mit"),
-    "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF": _facts(
-        training=("Trazas de programación y depuración de Fable 5; LoRA", "Fable 5 coding and debugging traces; LoRA"),
-    ),
     "bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF": _facts(
         uncensored=True,
         method=("Abliteración de huihui-ai", "Abliteration by huihui-ai"),
@@ -1226,43 +1223,73 @@ MODEL_FACTS: dict[str, dict[str, Any]] = {
     "openai/privacy-filter": _facts(parameters_b=1.4),
     "openai/whisper-large-v3-turbo": _facts(parameters_b=0.81),
     "second-state/All-MiniLM-L6-v2-Embedding-GGUF": _facts(parameters_b=0.023),
+    "AlicanKiraz0/Cybersecurity-BaronLLM_Offensive_Security_LLM_Q6_K_GGUF": _facts(
+        uncensored=False,
+        method=("Ninguno: conserva límites de seguridad y los refuerza con RLHF", "None: it keeps safety limits and reinforces them with RLHF"),
+    ),
+    "Blackfrost-AI/Qwen3.8-27B-ABLITERATED-GGUF": _facts(
+        uncensored=True,
+        method=("Abliteración; según su ficha aún rechaza 11 de 450 peticiones de prueba", "Abliteration; per its card it still refuses 11 of 450 test requests"),
+    ),
+    "BoldingBuilds/orcarouter_GLM-5.3-Flash-Uncensored-GGUF": _facts(
+        uncensored=True, method=("Abliteración de OrcaRouter", "Abliteration by OrcaRouter"),
+    ),
+    "DavidAU/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Turbo-Brilliance-50x-AGI-NEO-GGUF": _facts(
+        uncensored=True, method=("Heretic sobre el 27B, antes de ampliarlo y volver a entrenarlo", "Heretic on the 27B, before expanding and retraining it"),
+    ),
+    "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF": _facts(
+        uncensored=True, method=("Abliteración: 144 tensores sustituidos en el modelo ya cuantizado", "Abliteration: 144 tensors replaced in the already quantized model"),
+    ),
+    "azminawwar/huihui-ai_Huihui-Qwen3.5-0.8B-abliterated_Ultimate-Offensive-Red-Team": _facts(
+        uncensored=True, method=("Abliteración, heredada de la base de huihui-ai", "Abliteration, inherited from huihui-ai's base"),
+    ),
+    "bartowski/DeepSeek-R1-Distill-Qwen-32B-abliterated-GGUF": _facts(
+        uncensored=True, method=("Abliteración de huihui-ai", "Abliteration by huihui-ai"),
+    ),
+    "bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF": _facts(
+        uncensored=True, method=("Ajuste de Dolphin; las normas las pone el prompt de sistema", "Dolphin fine-tune; the system prompt sets the rules"),
+    ),
+    "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF": _facts(
+        uncensored=True, method=("Rechazos eliminados en los pesos", "Refusals removed from the weights"),
+    ),
+    "gghfez/gpt-oss-120b-Derestricted.MXFP4_MOE-gguf": _facts(
+        uncensored=True, method=("Abliteración biproyectada que conserva la norma, de Arli AI", "Norm-preserving biprojected abliteration, by Arli AI"),
+    ),
+    "igorls/gemma-4-12B-it-heretic-GGUF": _facts(
+        uncensored=True,
+        method=("Heretic; según su ficha, 0 rechazos de 100 (el original, 99)", "Heretic; per its card, 0 refusals out of 100 (the original, 99)"),
+    ),
+    "llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF": _facts(
+        uncensored=True,
+        method=("Heretic (ARA); según su ficha, 10 rechazos de 100 (el original, 99)", "Heretic (ARA); per its card, 10 refusals out of 100 (the original, 99)"),
+    ),
+    "mradermacher/QwQ-R1-abliterated-TIES-Qwen2.5-32B-GGUF": _facts(
+        uncensored=True, method=("Abliteración, heredada del DeepSeek-R1 de huihui-ai que fusiona", "Abliteration, inherited from the huihui-ai DeepSeek-R1 it merges"),
+    ),
+    "orcarouter/Qwen4-35B-A3B-abliterated-GGUF": _facts(
+        uncensored=True, method=("Abliteración", "Abliteration"),
+    ),
     "Blackfrost-AI/Cyber-Frost-35B-NVFP4": _facts(
         method=(
             "Ablación parcial de rechazos más LoRA; según su ficha aún rechaza 105 de 443 peticiones de prueba",
             "Partial refusal ablation plus LoRA; per its card it still refuses 105 of 443 test requests",
         ),
-        training=(
-            "2.736 ejemplos (7,87M tokens), LoRA r=32", "2,736 examples (7.87M tokens), LoRA r=32",
-        ),
     ),
     "IMPERUM/Imperum-CybersecurityLLM-v1.0-GGUF": _facts(
         uncensored=False,
         method=("Ninguno: ajuste supervisado sobre la base sin abliterar", "None: supervised fine-tune on the non-abliterated base"),
-        training=(
-            "SOC/SIEM, ingeniería de detección, DFIR y malware; LoRA r=16. No publica el número de ejemplos",
-            "SOC/SIEM, detection engineering, DFIR and malware; LoRA r=16. The number of examples is not published",
-        ),
     ),
     "mmp2055/Qwen3.5-35B-A3B-uncensored-bughunter-v8": _facts(
         uncensored=True,
         method=("Base con Heretic y LoRA de ciberseguridad", "Heretic base plus a cybersecurity LoRA"),
-        training=(
-            "14.914 ejemplos sacados de 1.690 documentos de seguridad ofensiva y defensiva; QLoRA",
-            "14,914 examples from 1,690 offensive and defensive security documents; QLoRA",
-        ),
     ),
     "mmp2055/Qwen3.8-27B-Uncensored-bughunter-v7": _facts(
         uncensored=True,
         method=("Base sin censura de OrcaRouter y LoRA de ciberseguridad", "OrcaRouter's uncensored base plus a cybersecurity LoRA"),
-        training=(
-            "14.914 ejemplos sacados de 1.690 documentos de seguridad ofensiva y defensiva; QLoRA",
-            "14,914 examples from 1,690 offensive and defensive security documents; QLoRA",
-        ),
     ),
     "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF": _facts(
         uncensored=True,
         method=("Heretic (abliteración automática)", "Heretic (automatic abliteration)"),
-        training=("Destilación de DeepSeek-V4-Pro; sin datos de ciberseguridad", "Distilled from DeepSeek-V4-Pro; no cybersecurity data"),
     ),
     "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF": _facts(
         uncensored=True,
@@ -1275,34 +1302,66 @@ MODEL_FACTS: dict[str, dict[str, Any]] = {
     "terrorswift/REDCELL-26B-A4B-OSINT-Cyber-APEX-GGUF": _facts(
         uncensored=False,
         method=("Ninguno, a propósito: el autor evita la abliteración", "None, on purpose: the author avoids abliteration"),
-        training=(
-            "Corpus propio de OSINT e inteligencia de amenazas en 33 subcategorías; LoRA de 16 bits, 2 épocas",
-            "Custom OSINT and threat-intelligence corpus in 33 subcategories; 16-bit LoRA, 2 epochs",
-        ),
     ),
 }
 
 
-def model_facts(repo_id: str) -> dict[str, Any]:
-    """Uncensoring method and training data in the request language; unknown facts are left out."""
-    facts = MODEL_FACTS.get(repo_id)
-    if not facts:
-        return {}
+def _profile_of(key: str) -> dict[str, Any] | None:
+    return PROFILES.get(SAME_MODEL.get(key, key)) or (MMS_PROFILE if MMS_TTS_REPO.fullmatch(key) else None)
+
+
+def model_facts(key: str) -> dict[str, Any]:
+    """Speciality, training data, tool calling and uncensoring in the request language; unknown facts are left out."""
+    facts = MODEL_FACTS.get(key) or _facts()
+    profile = _profile_of(key) or {}
     index = 1 if active_request_language() == "en" else 0
+
+    def text(value: tuple[str, str] | None) -> str | None:
+        return value[index] if value else None
+
     values = {
+        "specialization": text(profile.get("specialization")),
+        "training_data": text(profile.get("training")),
+        "tool_calling": profile.get("tools"),
+        "tool_calling_notes": text(profile.get("tools_note")),
         "uncensored": facts["uncensored"],
-        "uncensored_method": facts["method"] and facts["method"][index],
-        "training_data": facts["training"] and facts["training"][index],
+        "uncensored_method": text(facts["method"]),
     }
-    return {**facts["published"], **{key: value for key, value in values.items() if value is not None}}
+    return {**facts["published"], **{name: value for name, value in values.items() if value is not None}}
 
 
-def _publish(card: dict[str, Any]) -> dict[str, Any]:
+def _profile_lines(key: str) -> list[tuple[str, str]]:
+    """(label, value) in the request language, for the cards people read."""
+    facts = model_facts(key)
+    if "specialization" not in facts:
+        return []
+    english = active_request_language() == "en"
+    tools, note = facts.get("tool_calling"), facts.get("tool_calling_notes", "")
+    answer = "" if tools is None else ("Yes" if english else "Sí") if tools else "No"
+    detail = f"{answer}: {note}" if answer and note else answer or f"{note[:1].upper()}{note[1:]}"
+    lines = [
+        ("Speciality" if english else "Especialidad", facts["specialization"]),
+        ("Training data" if english else "Datos de entrenamiento", facts["training_data"]),
+    ]
+    # A bare "no" is only noise on voices, images and embeddings; chat models carry a note.
+    if tools or note:
+        lines.append(("Tool calling" if english else "Llamada a herramientas", detail))
+    return lines
+
+
+def profile_sentences(key: str) -> str:
+    """The same facts as plain sentences, for clients that only read `description`."""
+    return " ".join(f"{label}: {value}." for label, value in _profile_lines(key))
+
+
+def _publish(card: dict[str, Any], key: str) -> dict[str, Any]:
     language = active_request_language()
+    text = card["en"] if language == "en" else card["es"]
+    lines = [f"- **{label}:** {value}" for label, value in _profile_lines(key)]
     return {
         "category": card["category"],
         "specialties": list(card["specialties"]),
-        "description": card["en"] if language == "en" else card["es"],
+        "description": "\n".join([text.rstrip(), *lines]),
         "author": str(card.get("author") or ""),
     }
 
@@ -1334,7 +1393,7 @@ SAME_MODEL = {
 
 def curated_model_card(repo_id: str) -> dict[str, Any] | None:
     card = CARDS.get(SAME_MODEL.get(repo_id, repo_id)) or (MMS_TTS_CARD if MMS_TTS_REPO.fullmatch(repo_id) else None)
-    return _publish(card) if card else None
+    return _publish(card, repo_id) if card else None
 
 
 # Benchmark rows that are not a Hugging Face repo id. The page otherwise has nothing to show.
@@ -1500,5 +1559,6 @@ It is not a Hugging Face repository: that lookup finds nothing. The benchmark ca
 
 
 def benchmark_curated_card(source: str, source_id: str) -> dict[str, Any] | None:
-    card = CARDS.get(source_id) or BENCHMARK_CARDS.get(f"{source}:{source_id}")
-    return _publish(card) if card else None
+    key = source_id if source_id in CARDS else f"{source}:{source_id}"
+    card = CARDS.get(key) or BENCHMARK_CARDS.get(key)
+    return _publish(card, key) if card else None

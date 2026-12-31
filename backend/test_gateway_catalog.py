@@ -10,7 +10,8 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from backend import gateway, gateway_catalog, main
-from backend.model_cards import MODEL_FACTS, curated_model_card
+from backend.model_cards import BENCHMARK_CARDS, CARDS, MODEL_FACTS, curated_model_card
+from backend.model_profiles import MMS_PROFILE, PROFILES
 
 TIEL = "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF"
 BASE = {"id": "primary", "engine": "llama.cpp", "task": "chat", "jinja": 1, "reasoning_off": 1}
@@ -77,7 +78,9 @@ class GatewayCatalogTests(unittest.TestCase):
         self.assertEqual(card["specialties"], ["coding", "cyber"])
         self.assertIs(card["uncensored"], True)
         self.assertIn("Abliteración", card["uncensored_method"])
-        self.assertNotIn("training_data", card)
+        self.assertIn("exploit-db", card["training_data"])
+        self.assertIs(card["tool_calling"], True)
+        self.assertIn("Especialidad: Programar como agente", tiel["description"])
         self.assertEqual(listed["voice"]["description"], "Convierte texto en voz.")
 
     def test_single_model_matches_the_list_and_follows_the_language(self) -> None:
@@ -180,10 +183,33 @@ class GatewayCatalogTests(unittest.TestCase):
     def test_facts_belong_to_a_card_and_have_both_languages(self) -> None:
         for repo, facts in MODEL_FACTS.items():
             self.assertIsNotNone(curated_model_card(repo), repo)
-            for name in ("method", "training"):
-                if facts[name]:
-                    self.assertEqual(len(facts[name]), 2, repo)
-                    self.assertTrue(all(facts[name]), repo)
+            if facts["method"]:
+                self.assertEqual(len(facts["method"]), 2, repo)
+                self.assertTrue(all(facts["method"]), repo)
+
+    def test_every_card_and_catalog_model_has_a_complete_profile(self) -> None:
+        catalog = {f"comfyui:{item['id']}" for kind in ("image", "video") for item in main.comfyui_model_catalog(kind)["models"]}
+        # Paramita is a RAGKit project, not a model with training of its own.
+        self.assertEqual((set(CARDS) | set(BENCHMARK_CARDS) | catalog) - set(PROFILES), {"huggingface:paramita"})
+        self.assertEqual(set(PROFILES) - set(CARDS) - set(BENCHMARK_CARDS) - catalog, set())
+        for key, profile in [*PROFILES.items(), ("mms", MMS_PROFILE)]:
+            for name in ("specialization", "training", "tools_note"):
+                text = profile[name]
+                if text is None and name == "tools_note":
+                    self.assertIsNotNone(profile["tools"], key)
+                    continue
+                self.assertEqual(len(text), 2, key)
+                for value in text:
+                    self.assertTrue(value and not value.endswith("."), key)
+            category = (CARDS.get(key) or BENCHMARK_CARDS.get(key) or {}).get("category")
+            if category in {"text", "code", "vision"} and profile["tools"] is False:
+                self.assertIsNotNone(profile["tools_note"], key)
+
+    def test_dashboard_card_lists_the_profile(self) -> None:
+        text = curated_model_card("terrorswift/REDCELL-26B-A4B-OSINT-Cyber-APEX-GGUF")["description"]
+        self.assertIn("- **Datos de entrenamiento:** Unos 6.500 ejemplos", text)
+        self.assertIn("- **Llamada a herramientas:** Sí", text)
+        self.assertNotIn("herramientas", curated_model_card("SWivid/F5-TTS")["description"])
 
 
 if __name__ == "__main__":

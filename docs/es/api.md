@@ -391,9 +391,10 @@ En llama.cpp, MyDGX convierte la petición en el interruptor de la plantilla de 
 | `description` | Qué es el modelo y para qué sirve, en texto plano. |
 | `architecture` | `modality` (por ejemplo `text+image->text`), `input_modalities` y `output_modalities`, con el formato de OpenRouter. |
 | `supported_parameters` | Parámetros de chat admitidos, con los nombres de OpenRouter. Solo en modelos de chat y visión. |
-| `model_card` | `author`, `source`, `base_model`, `license`, `languages`, `specialties`, `parameters_b`, `active_parameters_b`, `parameters_estimated`, `quantization`, `native_context_length`, `size_gb`, `uncensored`, `uncensored_method` y `training_data`. |
+| `model_card` | `author`, `source`, `base_model`, `license`, `languages`, `specialties`, `parameters_b`, `active_parameters_b`, `parameters_estimated`, `quantization`, `native_context_length`, `size_gb`, `uncensored`, `uncensored_method`, `specialization`, `tool_calling`, `tool_calling_notes` y `training_data`. |
 
 - En `model_card` solo aparece lo que se conoce: si falta un campo, MyDGX no tiene el dato.
+- `specialization` y `training_data` son texto en el idioma de la petición; cuando el autor no publica los datos de entrenamiento, el texto lo dice. `tool_calling` indica si el modelo admite herramientas; `capabilities.tools`, si están activas en el modelo cargado. `description` repite estos datos para los clientes que solo leen ese campo.
 - `context_length` es el contexto con el que está cargado el modelo; `model_card.native_context_length`, el máximo que declara el archivo.
 - `capabilities` y `architecture` describen el modelo tal como está cargado. La descripción puede citar visión aunque el perfil no la active.
 - El idioma sale de `X-MyDGX-Language` o `Accept-Language` y, si faltan, es el del Spark. Los modelos sin ficha revisada muestran el texto de su autor en Hugging Face, en su idioma original.

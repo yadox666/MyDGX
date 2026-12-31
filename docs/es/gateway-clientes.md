@@ -18,7 +18,8 @@ perfil conversacional cargado. Las reglas de enrutado y seguridad están en
 - Conteo Anthropic: `POST /v1/messages/count_tokens`
 - Catálogo: `GET /v1/models`, con `context_length` y `capabilities`
   (`tools`, `reasoning`, `vision`) por alias. `tools` es `false` en modelos
-  llama.cpp sin plantilla Jinja.
+  llama.cpp sin plantilla Jinja. Cada modelo lleva también descripción y ficha;
+  ver [Ficha de cada modelo](api.md#ficha-de-cada-modelo).
 - Completions, embeddings, imagen (generación y edición), audio, vídeo y reranking: rutas descritas en
   el README, condicionadas por la tarea del modelo.
 - ComfyUI administrado: `POST /v1/images/generations`, `POST /v1/videos`,

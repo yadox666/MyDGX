@@ -321,7 +321,7 @@ Detalle en [Asistente MyDGX](asistente-mydgx.md).
 | POST | `/upstream/{alias}/{path}` | El mismo acceso con cuerpo (hasta `max_request_mb`). Administración. |
 | POST | `/v1/search` | Búsqueda web vía SearXNG local. Cuerpo: `{"query":"términos","limit":5}`. Si se añade `"include_read_ids":true` y RustXNG está instalado, un resultado apto incluye `read_id`. `403` si está desactivada, `503` si SearXNG no responde. No registra la consulta. |
 | POST | `/v1/web/read` | Lee un `read_id` del mismo cliente obtenido en `/v1/search`, con la misma autenticación. Cuerpo: `{"read_id":"<id>","max_chars":4000}` (máx. 20.000). Devuelve URL final, título, Markdown no confiable y `truncated`. No acepta URLs directas. `404` si el ID no existe o caducó (10 minutos), `502` si la página no se pudo extraer y `503` si el lector no está instalado o no responde. |
-| GET | `/v1/models` | Modelos publicados por los perfiles cargados (alias y nombre completo). |
+| GET | `/v1/models` | Modelos publicados por los perfiles cargados (alias y nombre completo), con descripción y ficha. Ver [Ficha de cada modelo](#ficha-de-cada-modelo). |
 | GET | `/v1/models/{model_id}` | Detalle de un modelo publicado. |
 | POST | `/v1/chat/completions` | Chat OpenAI (streaming incluido). |
 | POST | `/v1/completions` | Completado de texto clásico. |
@@ -381,6 +381,23 @@ Los modelos que saben pensar muestran su razonamiento en todos los formatos de A
 En llama.cpp, MyDGX convierte la petición en el interruptor de la plantilla de chat (`enable_thinking`, `thinking`, `reasoning_effort`). Si la petición no trae ninguno de estos parámetros, manda el ajuste **Razonamiento desactivado** del perfil. Si un modelo escribe `<think>…</think>` dentro del texto, MyDGX lo pasa a `reasoning_content`. El campo `reasoning` de Ollama también se copia a `reasoning_content`. `reasoning.exclude: true` quita el razonamiento de la respuesta. `budget_tokens` y `reasoning.max_tokens` solo activan el razonamiento; llama.cpp no tiene presupuesto por petición.
 
 `/v1/models` indica `capabilities.reasoning` (el modelo sabe pensar) y `capabilities.reasoning_default` (piensa sin pedírselo).
+
+### Ficha de cada modelo
+
+`GET /v1/models` y `GET /v1/models/{model_id}` añaden estos campos a los de OpenAI. Los clientes que no los conocen los ignoran y siguen viendo la lista de modelos.
+
+| Campo | Contenido |
+|---|---|
+| `description` | Qué es el modelo y para qué sirve, en texto plano. |
+| `architecture` | `modality` (por ejemplo `text+image->text`), `input_modalities` y `output_modalities`, con el formato de OpenRouter. |
+| `supported_parameters` | Parámetros de chat admitidos, con los nombres de OpenRouter. Solo en modelos de chat y visión. |
+| `model_card` | `author`, `source`, `base_model`, `license`, `languages`, `specialties`, `parameters_b`, `active_parameters_b`, `parameters_estimated`, `quantization`, `native_context_length`, `size_gb`, `uncensored`, `uncensored_method` y `training_data`. |
+
+- En `model_card` solo aparece lo que se conoce: si falta un campo, MyDGX no tiene el dato.
+- `context_length` es el contexto con el que está cargado el modelo; `model_card.native_context_length`, el máximo que declara el archivo.
+- `capabilities` y `architecture` describen el modelo tal como está cargado. La descripción puede citar visión aunque el perfil no la active.
+- El idioma sale de `X-MyDGX-Language` o `Accept-Language` y, si faltan, es el del Spark. Los modelos sin ficha revisada muestran el texto de su autor en Hugging Face, en su idioma original.
+- No se publican rutas locales, direcciones internas ni el repositorio de los modelos y LoRA de ComfyUI que añade el usuario.
 
 Configuración de clientes (OpenCode, Claude Code, Open WebUI, SDK de OpenAI) en
 [Clientes del gateway](gateway-clientes.md).

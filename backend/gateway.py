@@ -30,6 +30,7 @@ from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 
 from backend import media_scripts, qwen_image_continuity, scene_continuity, visual_chat_commands, web_reader
+from backend.gateway_catalog import catalog_details
 from backend.gateway_observability import (
     NO_TOKEN_ACCOUNTING,
     UsageSniffer,
@@ -75,6 +76,7 @@ from backend.main import (
     running_profiles,
     runtime_state,
     settings,
+    spark_language,
     tts_voices,
     use_published_runtime,
 )
@@ -4177,13 +4179,23 @@ def model_capabilities(model: dict[str, Any]) -> dict[str, bool]:
     return capabilities
 
 
+async def published_details(routes: dict[str, dict[str, Any]], request: Request) -> dict[str, dict[str, Any]]:
+    """Description and model card per alias, in the client's language or else the Spark's."""
+    def build() -> dict[str, dict[str, Any]]:
+        language = request_language(request.headers, default=spark_language())
+        return {alias: catalog_details(route, model_capabilities(route), language) for alias, route in routes.items()}
+
+    return await asyncio.to_thread(build)
+
+
 @app.get("/v1/models", dependencies=gateway_auth)
-async def models() -> dict[str, Any]:
+async def models(request: Request) -> dict[str, Any]:
     try:
         profile, routes = await loaded_routes()
     except HTTPException as exc:
         return openai_error(str(exc.detail), exc.status_code, "profile_unavailable")
     created = int(time.time())
+    details = await published_details(routes, request)
     return {
         "object": "list",
         "data": [
@@ -4202,6 +4214,7 @@ async def models() -> dict[str, Any]:
                 ),
                 "capabilities": model_capabilities(model),
                 **model_suggestion_info(model),
+                **details[alias],
             }
             for alias, model in sorted(routes.items())
         ],
@@ -4209,7 +4222,7 @@ async def models() -> dict[str, Any]:
 
 
 @app.get("/v1/models/{model_id}", dependencies=gateway_auth)
-async def model(model_id: str) -> Any:
+async def model(model_id: str, request: Request) -> Any:
     try:
         profile, routes = await loaded_routes(model_id)
     except HTTPException as exc:
@@ -4218,6 +4231,7 @@ async def model(model_id: str) -> Any:
     if not found:
         return openai_error("Modelo no cargado", 404, "model_not_found")
     model_id, route = found
+    details = await published_details({model_id: route}, request)
     return {
         "id": model_id,
         "object": "model",
@@ -4233,6 +4247,7 @@ async def model(model_id: str) -> Any:
         ),
         "capabilities": model_capabilities(route),
         **model_suggestion_info(route),
+        **details[model_id],
     }
 
 

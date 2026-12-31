@@ -309,6 +309,21 @@ CARDS: dict[str, dict[str, Any]] = {
 - **License:** Apache-2.0
 - **Category:** speech""",
     ),
+    "IMPERUM/Imperum-CybersecurityLLM-v1.0-GGUF": _card(
+        "text", ("cyber",),
+        """Imperum v1.0 es un ajuste defensivo de Qwen3.6-35B-A3B para el trabajo de un SOC: triaje de alertas, ingeniería de detección, DFIR, análisis de malware e inteligencia de amenazas. Es un MoE con unos 3B activos. No está abliterado, así que puede rechazar peticiones, y esta copia no incluye visión.
+
+- **Autor:** Imperum, con Alican Kiraz
+- **Base:** Qwen/Qwen3.6-35B-A3B
+- **Licencia:** Apache-2.0
+- **Categoría:** texto · ciberseguridad""",
+        """Imperum v1.0 is a defensive fine-tune of Qwen3.6-35B-A3B for SOC work: alert triage, detection engineering, DFIR, malware analysis and threat intelligence. It is a mixture-of-experts with about 3B active. It is not abliterated, so it can refuse requests, and this copy has no vision.
+
+- **Author:** Imperum, with Alican Kiraz
+- **Base:** Qwen/Qwen3.6-35B-A3B
+- **License:** Apache-2.0
+- **Category:** text · cybersecurity""",
+    ),
     "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF": _card(
         "code", ("coding",),
         """Compresión de DeepSeek-V4.1-Flash hecha por ISTA-DASLab para código y agentes. Quitan la mitad de los expertos de cada capa y cuantizan el resto con GSQ-RCO, cerca de 1 bit por parámetro. La ficha habla de 763B de origen y de unos 72 GB de pesos del transformador. Sigue siendo un modelo de visión y texto.
@@ -386,12 +401,12 @@ CARDS: dict[str, dict[str, Any]] = {
     ),
     "Qwen/Qwen3-TTS-12Hz-1.7B-Base": _card(
         "audio", (),
-        """Qwen3-TTS 1.7B Base es la variante grande de la misma familia. También clona una voz desde un audio corto, en los mismos diez idiomas, y la ficha destaca el control de tono, ritmo y emoción a partir del texto. Misma licencia y el mismo uso que el 0.6B, con más calidad y más memoria.
+        """Qwen3-TTS 1.7B Base es el modelo grande de texto a voz de Alibaba. Clona una voz a partir de un audio corto y cubre diez idiomas, entre ellos español. La ficha destaca el control de tono, ritmo y emoción a partir del texto. Da más calidad que el de 0.6B y ocupa más memoria.
 
 - **Autor:** Qwen, Alibaba
 - **Licencia:** Apache-2.0
 - **Categoría:** voz""",
-        """Qwen3-TTS 1.7B Base is the larger model in the same family. It also clones a voice from a short clip, in the same ten languages, and the card emphasizes control of tone, pace and emotion from the text. Same license and same use as the 0.6B, with higher quality and more memory.
+        """Qwen3-TTS 1.7B Base is Alibaba's larger text-to-speech model. It clones a voice from a short audio clip and covers ten languages, including Spanish. The card emphasizes control of tone, pace and emotion from the text. It sounds better than the 0.6B and takes more memory.
 
 - **Author:** Qwen, Alibaba
 - **License:** Apache-2.0
@@ -1010,6 +1025,21 @@ CARDS: dict[str, dict[str, Any]] = {
 - **License:** Apache-2.0
 - **Category:** embeddings""",
     ),
+    "terrorswift/REDCELL-26B-A4B-OSINT-Cyber-APEX-GGUF": _card(
+        "vision", ("cyber",),
+        """REDCELL es un ajuste de Gemma 4 26B-A4B para OSINT, inteligencia de amenazas y periodismo de investigación. Es un MoE con unos 4B activos y conserva la visión de Gemma con su mmproj. El autor evita la abliteración a propósito. Su conocimiento llega hasta mayo de 2024.
+
+- **Autor:** terrorswift
+- **Base:** unsloth/gemma-4-26B-A4B-it
+- **Licencia:** Apache-2.0
+- **Categoría:** visión · ciberseguridad""",
+        """REDCELL is a fine-tune of Gemma 4 26B-A4B for OSINT, threat intelligence and investigative journalism. It is a mixture-of-experts with about 4B active and keeps Gemma's vision through its mmproj. The author avoids abliteration on purpose. Its knowledge ends around May 2024.
+
+- **Author:** terrorswift
+- **Base:** unsloth/gemma-4-26B-A4B-it
+- **License:** Apache-2.0
+- **Category:** vision · cybersecurity""",
+    ),
     "unsloth/GLM-5.3-Flash-GGUF": _card(
         "vision", ("general",),
         """GGUF Dynamic de Unsloth del GLM-5.3-Flash oficial de Z.ai. La ficha de Unsloth lo presenta como el primer GLM nativamente multimodal de esa serie y lo publica para llama.cpp. Es el modelo con sus rechazos de origen, no la variante abliterada de OrcaRouter.
@@ -1046,14 +1076,14 @@ CARDS: dict[str, dict[str, Any]] = {
     ),
     "unsloth/Qwen3.8-27B-GGUF": _card(
         "vision", ("general",),
-        """GGUF Dynamic de Unsloth del Qwen3.8-27B oficial de Alibaba. Es el modelo denso de 27B, multimodal, con la censura de origen. Sirve de referencia frente a las copias abliteradas y a los ajustes bughunter que parten de él o de un primo cercano.
+        """GGUF Dynamic de Unsloth del Qwen3.8-27B oficial de Alibaba. Es un modelo denso de 27B para chat general, código y razonamiento, multimodal y con la censura de origen.
 
 - **Cuantización:** Unsloth
 - **Autor:** Qwen, Alibaba
 - **Base:** Qwen/Qwen3.8-27B
 - **Licencia:** Apache-2.0
 - **Categoría:** visión · chat general""",
-        """Unsloth's Dynamic GGUF of Alibaba's official Qwen3.8-27B. It is the dense 27B multimodal model, with the original censorship. It is the reference next to the abliterated copies and the bughunter fine-tunes that start from it or from a close cousin.
+        """Unsloth's Dynamic GGUF of Alibaba's official Qwen3.8-27B. It is a dense 27B model for general chat, code and reasoning, multimodal and with the original censorship.
 
 - **Quantizer:** Unsloth
 - **Author:** Qwen, Alibaba
@@ -1078,7 +1108,193 @@ CARDS: dict[str, dict[str, Any]] = {
 - **Card license:** other
 - **Category:** vision · general chat""",
     ),
+    "Qwen/Qwen3-4B-Instruct-2507": _card(
+        "text", ("general",),
+        """Qwen3-4B-Instruct-2507 es un modelo pequeño de chat de Alibaba, sin modo de razonamiento. Sigue instrucciones, usa herramientas y responde rápido en varios idiomas, así que encaja en asistentes de voz y tareas ligeras. Admite hasta 256K tokens de contexto.
+
+- **Autor:** Qwen
+- **Licencia:** Apache-2.0
+- **Categoría:** texto · chat general""",
+        """Qwen3-4B-Instruct-2507 is a small chat model from Alibaba without a thinking mode. It follows instructions, uses tools and answers quickly in several languages, so it suits voice assistants and light tasks. It supports up to 256K tokens of context.
+
+- **Author:** Qwen
+- **License:** Apache-2.0
+- **Category:** text · general chat""",
+    ),
+    "Qwen/Qwen3-8B-AWQ": _card(
+        "text", ("general",),
+        """Qwen3-8B es un modelo de chat de Alibaba que puede responder directamente o razonar antes. Usa herramientas y cubre más de 100 idiomas y dialectos. Esta es la copia oficial cuantizada a 4 bits con AWQ, con 32K tokens de contexto nativo.
+
+- **Autor:** Qwen
+- **Base:** Qwen/Qwen3-8B
+- **Licencia:** Apache-2.0
+- **Categoría:** texto · chat general""",
+        """Qwen3-8B is a chat model from Alibaba that can answer directly or reason first. It uses tools and covers more than 100 languages and dialects. This is the official copy quantized to 4 bits with AWQ, with 32K tokens of native context.
+
+- **Author:** Qwen
+- **Base:** Qwen/Qwen3-8B
+- **License:** Apache-2.0
+- **Category:** text · general chat""",
+    ),
+    "TMElyralab/MuseTalk-1.5": _card(
+        "video", (),
+        """MuseTalk sincroniza los labios de una cara con un audio. Recibe un vídeo o una imagen de la persona y la voz, y devuelve el vídeo con la boca ajustada. Funciona en tiempo real y con varios idiomas. Sirve para avatares y doblaje; no genera escenas desde texto.
+
+- **Autor:** TMElyralab
+- **Licencia:** MIT
+- **Categoría:** vídeo · sincronización labial""",
+        """MuseTalk syncs a face's lips to an audio track. It takes a video or image of the person plus the speech and returns the video with the mouth adjusted. It runs in real time and handles several languages. Use it for avatars and dubbing; it does not generate scenes from text.
+
+- **Author:** TMElyralab
+- **License:** MIT
+- **Category:** video · lip sync""",
+    ),
+    "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF": _card(
+        "code", ("coding",),
+        """Ajuste de Qwen4-35B-A3B para programar y depurar, destilado de trazas de código de Fable 5. Es un MoE con unos 3B activos y admite llamada a herramientas, así que sirve para agentes como OpenCode o Cline. No está orientado a seguridad.
+
+- **Autor:** banyohavlusu23
+- **Base:** Qwen/Qwen4-35B-A3B
+- **Licencia:** Apache-2.0
+- **Categoría:** código""",
+        """Fine-tune of Qwen4-35B-A3B for coding and debugging, distilled from Fable 5 code traces. It is a mixture-of-experts with about 3B active and supports tool calling, so it works with agents such as OpenCode or Cline. It is not aimed at security.
+
+- **Author:** banyohavlusu23
+- **Base:** Qwen/Qwen4-35B-A3B
+- **License:** Apache-2.0
+- **Category:** code""",
+    ),
+    "mozophe/Qwen-Image-2.1-PE-MTP-GGUF": _card(
+        "text", ("writing",),
+        """Mejorador de prompts de Qwen-Image 2.1: convierte una idea corta en una descripción detallada para generar o editar imágenes. No genera la imagen ni es un chat general. Es un Qwen3.5 9B ajustado, en GGUF y con cabeza MTP para acelerar la respuesta.
+
+- **Autor:** mozophe
+- **Base:** Qwen/Qwen-Image-2.1-PE-T2I y Qwen/Qwen-Image-2.1-PE-I2I
+- **Licencia:** Qwen Research
+- **Categoría:** texto · prompts de imagen""",
+        """Prompt enhancer for Qwen-Image 2.1: it turns a short idea into a detailed description for generating or editing images. It does not draw the image and is not a general chat model. It is a fine-tuned Qwen3.5 9B in GGUF, with an MTP head for faster output.
+
+- **Author:** mozophe
+- **Base:** Qwen/Qwen-Image-2.1-PE-T2I and Qwen/Qwen-Image-2.1-PE-I2I
+- **License:** Qwen Research
+- **Category:** text · image prompts""",
+    ),
+    "pyannote/speaker-diarization-community-1": _card(
+        "audio", (),
+        """Diarización de pyannote: separa quién habla y cuándo en una grabación. Trabaja con audio mono a 16 kHz y devuelve los turnos de cada hablante. No transcribe; se combina con un modelo como Whisper para saber qué dijo cada uno.
+
+- **Autor:** pyannote
+- **Licencia:** CC-BY-4.0
+- **Categoría:** voz · diarización""",
+        """pyannote's diarization pipeline: it tells apart who speaks and when in a recording. It works on 16 kHz mono audio and returns each speaker's turns. It does not transcribe; combine it with a model such as Whisper to know what each person said.
+
+- **Author:** pyannote
+- **License:** CC-BY-4.0
+- **Category:** speech · diarization""",
+    ),
 }
+
+
+def _facts(
+    *, uncensored: bool | None = None, method: tuple[str, str] | None = None, training: tuple[str, str] | None = None,
+    **published: Any,
+) -> dict[str, Any]:
+    """`published` holds model_card fields that read the same in both languages."""
+    return {"uncensored": uncensored, "method": method, "training": training, "published": published}
+
+
+# (es, en) facts the gateway adds to /v1/models. Only what the model's own card or its published weights state.
+MODEL_FACTS: dict[str, dict[str, Any]] = {
+    "Qwen/Qwen3-4B-Instruct-2507": _facts(license="apache-2.0", native_context_length=262144),
+    "Qwen/Qwen3-8B-AWQ": _facts(
+        base_model="Qwen/Qwen3-8B", license="apache-2.0", parameters_b=8.2, native_context_length=32768,
+    ),
+    "ResembleAI/chatterbox": _facts(parameters_b=0.5),
+    "TMElyralab/MuseTalk-1.5": _facts(source="https://huggingface.co/TMElyralab/MuseTalk", license="mit"),
+    "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF": _facts(
+        training=("Trazas de programación y depuración de Fable 5; LoRA", "Fable 5 coding and debugging traces; LoRA"),
+    ),
+    "bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF": _facts(
+        uncensored=True,
+        method=("Abliteración de huihui-ai", "Abliteration by huihui-ai"),
+        parameters_b=80.0, active_parameters_b=3.0,
+    ),
+    "dropbox-dash/faster-whisper-large-v3-turbo": _facts(base_model="openai/whisper-large-v3-turbo", parameters_b=0.81),
+    "ggml-org/Inkling-2-Mini-GGUF": _facts(parameters_b=26.1, license="apache-2.0"),
+    "gpustack/bge-reranker-v2-m3-GGUF": _facts(parameters_b=0.57),
+    "k2-fsa/OmniVoice": _facts(parameters_b=0.61),
+    "openai/privacy-filter": _facts(parameters_b=1.4),
+    "openai/whisper-large-v3-turbo": _facts(parameters_b=0.81),
+    "second-state/All-MiniLM-L6-v2-Embedding-GGUF": _facts(parameters_b=0.023),
+    "Blackfrost-AI/Cyber-Frost-35B-NVFP4": _facts(
+        method=(
+            "Ablación parcial de rechazos más LoRA; según su ficha aún rechaza 105 de 443 peticiones de prueba",
+            "Partial refusal ablation plus LoRA; per its card it still refuses 105 of 443 test requests",
+        ),
+        training=(
+            "2.736 ejemplos (7,87M tokens), LoRA r=32", "2,736 examples (7.87M tokens), LoRA r=32",
+        ),
+    ),
+    "IMPERUM/Imperum-CybersecurityLLM-v1.0-GGUF": _facts(
+        uncensored=False,
+        method=("Ninguno: ajuste supervisado sobre la base sin abliterar", "None: supervised fine-tune on the non-abliterated base"),
+        training=(
+            "SOC/SIEM, ingeniería de detección, DFIR y malware; LoRA r=16. No publica el número de ejemplos",
+            "SOC/SIEM, detection engineering, DFIR and malware; LoRA r=16. The number of examples is not published",
+        ),
+    ),
+    "mmp2055/Qwen3.5-35B-A3B-uncensored-bughunter-v8": _facts(
+        uncensored=True,
+        method=("Base con Heretic y LoRA de ciberseguridad", "Heretic base plus a cybersecurity LoRA"),
+        training=(
+            "14.914 ejemplos sacados de 1.690 documentos de seguridad ofensiva y defensiva; QLoRA",
+            "14,914 examples from 1,690 offensive and defensive security documents; QLoRA",
+        ),
+    ),
+    "mmp2055/Qwen3.8-27B-Uncensored-bughunter-v7": _facts(
+        uncensored=True,
+        method=("Base sin censura de OrcaRouter y LoRA de ciberseguridad", "OrcaRouter's uncensored base plus a cybersecurity LoRA"),
+        training=(
+            "14.914 ejemplos sacados de 1.690 documentos de seguridad ofensiva y defensiva; QLoRA",
+            "14,914 examples from 1,690 offensive and defensive security documents; QLoRA",
+        ),
+    ),
+    "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF": _facts(
+        uncensored=True,
+        method=("Heretic (abliteración automática)", "Heretic (automatic abliteration)"),
+        training=("Destilación de DeepSeek-V4-Pro; sin datos de ciberseguridad", "Distilled from DeepSeek-V4-Pro; no cybersecurity data"),
+    ),
+    "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF": _facts(
+        uncensored=True,
+        method=("Abliteración, heredada de la base de huihui-ai", "Abliteration, inherited from huihui-ai's base"),
+    ),
+    "philbert440/Qwen3.8-27B-Uncensored-Cyber-GGUF": _facts(
+        uncensored=True,
+        method=("Rechazos eliminados en los pesos, orientado a ciberseguridad", "Refusals removed from the weights, aimed at cybersecurity"),
+    ),
+    "terrorswift/REDCELL-26B-A4B-OSINT-Cyber-APEX-GGUF": _facts(
+        uncensored=False,
+        method=("Ninguno, a propósito: el autor evita la abliteración", "None, on purpose: the author avoids abliteration"),
+        training=(
+            "Corpus propio de OSINT e inteligencia de amenazas en 33 subcategorías; LoRA de 16 bits, 2 épocas",
+            "Custom OSINT and threat-intelligence corpus in 33 subcategories; 16-bit LoRA, 2 epochs",
+        ),
+    ),
+}
+
+
+def model_facts(repo_id: str) -> dict[str, Any]:
+    """Uncensoring method and training data in the request language; unknown facts are left out."""
+    facts = MODEL_FACTS.get(repo_id)
+    if not facts:
+        return {}
+    index = 1 if active_request_language() == "en" else 0
+    values = {
+        "uncensored": facts["uncensored"],
+        "uncensored_method": facts["method"] and facts["method"][index],
+        "training_data": facts["training"] and facts["training"][index],
+    }
+    return {**facts["published"], **{key: value for key, value in values.items() if value is not None}}
 
 
 def _publish(card: dict[str, Any]) -> dict[str, Any]:
@@ -1108,8 +1324,16 @@ MMS_TTS_CARD = _card(
 )
 
 
+# Quantized copies whose own card says nothing: they share the original model's card.
+SAME_MODEL = {
+    "gpustack/bge-m3-GGUF": "BAAI/bge-m3",
+    "gpustack/bge-reranker-v2-m3-GGUF": "BAAI/bge-reranker-v2-m3",
+    "second-state/All-MiniLM-L6-v2-Embedding-GGUF": "sentence-transformers/all-MiniLM-L6-v2",
+}
+
+
 def curated_model_card(repo_id: str) -> dict[str, Any] | None:
-    card = CARDS.get(repo_id) or (MMS_TTS_CARD if MMS_TTS_REPO.fullmatch(repo_id) else None)
+    card = CARDS.get(SAME_MODEL.get(repo_id, repo_id)) or (MMS_TTS_CARD if MMS_TTS_REPO.fullmatch(repo_id) else None)
     return _publish(card) if card else None
 
 
@@ -1118,18 +1342,33 @@ BENCHMARK_CARDS: dict[str, dict[str, Any]] = {
     "ollama:nemotron-3.5-super:120b-a12b": {
         **_card(
             "vision", ("reasoning", "coding"),
-            """Este resultado es el GGUF Q4 de Nemotron 3.5 Super servido por Ollama, no la copia NVFP4. NVIDIA lo construye como un modelo híbrido de Mamba-2, mezcla de expertos y atención. El nombre 120B-A12B indica 120.000 millones de parámetros totales y 12.000 millones activos; Ollama declara 123,6B. El runtime local le marca visión, herramientas y razonamiento, con un contexto de un millón de tokens.
+            """Nemotron 3.5 Super es el modelo de NVIDIA para razonar, programar y usar herramientas. Esta copia es el GGUF Q4 que sirve Ollama, no la NVFP4. Es un híbrido de Mamba-2, mezcla de expertos y atención. El nombre 120B-A12B indica 120.000 millones de parámetros totales y 12.000 millones activos; Ollama declara 123,6B. El runtime local le marca visión, herramientas y razonamiento, con un contexto de un millón de tokens.
 
 - **Origen:** Ollama, archivo nemotron-3.5-super Q4
 - **Autor:** NVIDIA
 - **Categoría:** visión · razonamiento · código""",
-            """This result is the Q4 GGUF of Nemotron 3.5 Super served by Ollama, not the NVFP4 copy. NVIDIA builds it as a hybrid of Mamba-2, a mixture-of-experts and attention. The name 120B-A12B means 120 billion total parameters and 12 billion active; Ollama reports 123.6B. The local runtime marks vision, tools and reasoning, with a one-million-token context.
+            """Nemotron 3.5 Super is NVIDIA's model for reasoning, coding and tool use. This copy is the Q4 GGUF served by Ollama, not the NVFP4 one. It is a hybrid of Mamba-2, a mixture-of-experts and attention. The name 120B-A12B means 120 billion total parameters and 12 billion active; Ollama reports 123.6B. The local runtime marks vision, tools and reasoning, with a one-million-token context.
 
 - **Origin:** Ollama, file nemotron-3.5-super-q4_K_M.gguf
 - **Author:** NVIDIA
 - **Category:** vision · reasoning · code""",
         ),
         "author": "NVIDIA",
+    },
+    # Name of MyDGX's resident Whisper service while it has no checkpoint loaded.
+    "huggingface:whisper": {
+        **_card(
+            "audio", (),
+            """Whisper es el reconocedor de voz de OpenAI. Transcribe audio a texto en decenas de idiomas y puede traducirlo al inglés. MyDGX lo mantiene como servicio propio; no sintetiza voz.
+
+- **Autor:** OpenAI
+- **Categoría:** voz · transcripción""",
+            """Whisper is OpenAI's speech recognizer. It transcribes audio to text in dozens of languages and can translate it into English. MyDGX keeps it as its own service; it does not synthesize speech.
+
+- **Author:** OpenAI
+- **Category:** speech · transcription""",
+        ),
+        "author": "OpenAI",
     },
     "ollama:deepseek-coder:6.7b": {
         **_card(
@@ -1166,11 +1405,15 @@ BENCHMARK_CARDS: dict[str, dict[str, Any]] = {
     "huggingface:paramita": {
         **_card(
             "text", ("general",),
-            """Paramita es el proyecto de chat de RAGKit que el gateway publica como modelo. No es un repositorio de Hugging Face: esa búsqueda no encuentra nada. La ficha del benchmark solo conserva el nombre que le dio el runtime, RAGKit Paramita.
+            """Paramita es el proyecto de chat de RAGKit que el gateway publica como modelo.
+
+No es un repositorio de Hugging Face: esa búsqueda no encuentra nada. La ficha del benchmark solo conserva el nombre que le dio el runtime, RAGKit Paramita.
 
 - **Origen:** proyecto local de RAGKit
 - **Categoría:** texto · chat""",
-            """Paramita is the RAGKit chat project the gateway publishes as a model. It is not a Hugging Face repository: that lookup finds nothing. The benchmark card only keeps the name the runtime gave it, RAGKit Paramita.
+            """Paramita is the RAGKit chat project the gateway publishes as a model.
+
+It is not a Hugging Face repository: that lookup finds nothing. The benchmark card only keeps the name the runtime gave it, RAGKit Paramita.
 
 - **Origin:** local RAGKit project
 - **Category:** text · chat""",

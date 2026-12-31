@@ -18,7 +18,8 @@ conversational profile is loaded. The routing and security rules are recorded in
 - Anthropic token count: `POST /v1/messages/count_tokens`
 - Catalog: `GET /v1/models`, with `context_length` and `capabilities`
   (`tools`, `reasoning`, `vision`) per alias. `tools` is `false` for
-  llama.cpp models without a Jinja template.
+  llama.cpp models without a Jinja template. Each model also carries a description
+  and a model card; see [Model details](api.md#model-details).
 - Completions, embeddings, image generation and editing, audio, video and reranking: routes described in
   the README, depending on the model's task.
 - Managed ComfyUI: `POST /v1/images/generations`, `POST /v1/videos`,

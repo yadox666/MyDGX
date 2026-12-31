@@ -4,9 +4,61 @@
 
 .mydgx-panel-icon {
   icon-size: 18px;
+  padding: 0;
+  margin: 0;
+}
+
+.mydgx-panel-icon-small {
+  icon-size: 12px;
+}
+
+/* As tall as a figure, so "MyDGX" lines up with the other captions. */
+.mydgx-title-icon {
+  width: 18px;
+  height: 16px;
+}
+
+.mydgx-metrics {
+  spacing: 4px;
+}
+
+/* Fixed, so the panel does not shift when the figures change. */
+.mydgx-metric {
+  width: 28px;
+}
+
+.mydgx-caption {
+  font-size: 8px;
+  font-weight: 600;
+}
+
+.mydgx-value {
+  height: 16px;
+  font-size: 12px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.mydgx-value-long {
+  height: 15px;
+  padding-top: 1px;
+  font-size: 10px;
+}
+
+.mydgx-value-normal {
+  color: #6ed3a2;
+}
+
+.mydgx-value-high {
+  color: #f7c172;
+}
+
+.mydgx-value-critical {
+  color: #ff7b72;
 }
 
 .mydgx-panel-label {
+  padding-left: 4px;
   font-feature-settings: "tnum";
 }
 
@@ -15,6 +67,12 @@
   height: 7px;
   border-radius: 4px;
   border: 1px solid rgba(0, 0, 0, 0.45);
+}
+
+.mydgx-dot-small {
+  width: 4px;
+  height: 4px;
+  border-radius: 3px;
 }
 
 .mydgx-dot-ok {

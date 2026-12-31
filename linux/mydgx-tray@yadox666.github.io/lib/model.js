@@ -501,15 +501,29 @@ export class TrayModel {
         return this.canUseAPI && Jobs.canDeploy(this.connection, this._extensionDir);
     }
 
+    /** GPU, CPU, RAM and disk columns of the panel; null while there is only text to show. */
+    get panelMetrics() {
+        const metrics = this.overview?.metrics;
+        if (this.benchmarkSuite || !metrics)
+            return null;
+        return [
+            ['GPU', metrics.gpu_utilization], ['CPU', metrics.cpu_percent],
+            ['RAM', metrics.memory_percent], ['DISK', metrics.disk_percent],
+        ].map(([label, value]) => {
+            if (!Number.isFinite(value))
+                return {label, text: '—', level: 'unknown'};
+            const percent = Math.max(0, Math.min(100, value));
+            // Same thresholds as TrayMetrics.swift.
+            const level = percent >= 90 ? 'critical' : percent >= 60 ? 'high' : 'normal';
+            return {label, text: `${Math.round(percent)}%`, level};
+        });
+    }
+
     get panelLabel() {
         const suite = this.benchmarkSuite;
         if (suite)
             return fmt(_('Benchmarks %d%%'), Math.round(suite.progress ?? 0));
-        const metrics = this.overview?.metrics;
-        if (!metrics)
-            return 'MyDGX';
-        const gpu = Number.isFinite(metrics.gpu_utilization) ? `${Math.round(metrics.gpu_utilization)}%` : '—';
-        return `GPU ${gpu} · RAM ${Math.round(metrics.memory_percent ?? 0)}%`;
+        return this.panelMetrics?.map(({label, text}) => `${label} ${text}`).join(' · ') ?? 'MyDGX';
     }
 
     /** ok, busy, error or off: the colour of the dot next to the panel icon. */

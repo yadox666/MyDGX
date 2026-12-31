@@ -300,10 +300,28 @@ class ProfilesWindow {
         box.append(label(_('Modelos que el chat (Open WebUI) usa para crear imágenes y vídeos. Se cargan en memoria al generar y puedes vaciarlos cuando necesites sitio.'),
             {css_classes: ['dim-label']}));
         this._mediaLists = {};
+        this._powerSwitches = {};
+        this._powerLabels = {};
+        this._powerPending = null;
         for (const kind of ['image', 'video']) {
             const heading = new Gtk.Box({spacing: 8, margin_top: 6});
             heading.append(new Gtk.Image({icon_name: kind === 'image' ? 'image-x-generic-symbolic' : 'video-x-generic-symbolic'}));
-            heading.append(new Gtk.Label({label: kind === 'image' ? _('Imagen') : _('Vídeo'), css_classes: ['heading'], xalign: 0}));
+            heading.append(new Gtk.Label({label: kind === 'image' ? _('Imagen') : _('Vídeo'), css_classes: ['heading'], xalign: 0, hexpand: true}));
+            this._powerLabels[kind] = new Gtk.Label({css_classes: ['caption', 'dim-label']});
+            heading.append(this._powerLabels[kind]);
+            const power = new Gtk.Switch({
+                valign: Gtk.Align.CENTER, visible: false,
+                tooltip_text: _('Al apagarlo se detiene lo que esté generando, se libera su memoria y no se vuelve a cargar hasta que lo enciendas.'),
+            });
+            power.update_property([Gtk.AccessibleProperty.LABEL], [kind === 'image' ? _('Imagen') : _('Vídeo')]);
+            power.connect('notify::active', () => {
+                // Rendering also moves the switch; only a change against the report comes from the user.
+                if (this._powerPending || !this._reports[kind] || power.active === !this._reports[kind].paused)
+                    return;
+                this._setMediaPower(kind, power.active).catch(logError);
+            });
+            this._powerSwitches[kind] = power;
+            heading.append(power);
             box.append(heading);
             const list = boxedList();
             this._mediaLists[kind] = list;
@@ -652,12 +670,24 @@ class ProfilesWindow {
             const list = this._mediaLists[kind];
             list.remove_all();
             const report = this._reports[kind];
+            const pending = this._powerPending?.kind === kind ? this._powerPending : null;
+            const power = this._powerSwitches[kind];
+            power.visible = Boolean(report?.enabled);
+            power.sensitive = !this._busy;
+            if (report)
+                power.active = pending ? pending.enabled : !report.paused;
+            this._powerLabels[kind].label = pending
+                ? (pending.enabled ? _('Encendiendo…') : _('Liberando memoria…')) : '';
             if (!report) {
                 list.append(messageRow(this._reportsLoaded ? _('No disponible') : _('Cargando…')));
                 continue;
             }
             if (this._comfyService?.stopped_by_memory_mode)
                 list.append(messageRow(_('ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar.')));
+            if (report.enabled && report.paused) {
+                list.append(messageRow(_('Apagado: no ocupa memoria y el chat no puede generar hasta que lo enciendas.')));
+                continue;
+            }
             const selectedIDs = new Set(report.selected_ids ?? []);
             const installed = (report.models ?? []).filter(model => model.installed);
             const isSelected = model => selectedIDs.has(model.id) || model.in_use;
@@ -711,9 +741,9 @@ class ProfilesWindow {
                 }));
                 list.append(more);
             }
-            const pending = (report.models ?? []).length - installed.length;
-            if (report.enabled && pending > 0) {
-                const row = new Adw.ActionRow({title: escape(fmt(_('%d modelo(s) más para descargar en el Dashboard'), pending)),
+            const missing = (report.models ?? []).length - installed.length;
+            if (report.enabled && missing > 0) {
+                const row = new Adw.ActionRow({title: escape(fmt(_('%d modelo(s) más para descargar en el Dashboard'), missing)),
                     activatable: true});
                 row.add_css_class('dim-label');
                 row.add_suffix(new Gtk.Image({icon_name: 'go-next-symbolic'}));
@@ -908,6 +938,24 @@ class ProfilesWindow {
         await this._run(async () => {
             await this._client.setComfyUIService(resume);
             this._toast(resume ? _('ComfyUI reanudado') : _('ComfyUI detenido: su memoria está libre'));
+        });
+    }
+
+    async _setMediaPower(kind, enabled) {
+        if (this._busy)
+            return;
+        this._powerPending = {kind, enabled};
+        const messages = kind === 'image'
+            ? [_('Imagen encendida'), _('Imagen apagada: su memoria se está liberando')]
+            : [_('Vídeo encendido'), _('Vídeo apagado: su memoria se está liberando')];
+        await this._run(async () => {
+            try {
+                await this._client.setComfyUIPower(kind, enabled);
+                this._reports[kind] = {...this._reports[kind], paused: !enabled};
+                this._toast(enabled ? messages[0] : messages[1]);
+            } finally {
+                this._powerPending = null;
+            }
         });
     }
 

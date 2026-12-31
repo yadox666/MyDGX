@@ -71,7 +71,7 @@ const loop = new GLib.MainLoop(null, false);
         await model.refresh();
     check('API connected', model.overview !== null, model.statusMessage);
     check('status message', model.statusMessage.startsWith('Conectado a'), model.statusMessage);
-    check('panel label', /^GPU .* · RAM \d+%$/.test(model.panelLabel) || model.panelLabel.startsWith('Benchmarks'),
+    check('panel label', /^GPU .* · CPU .* · RAM \d+% · DISK /.test(model.panelLabel) || model.panelLabel.startsWith('Benchmarks'),
         model.panelLabel);
     check('profiles listed', model.profiles.length > 0, `${model.profiles.length} profiles, ` +
         `${model.runningProfiles.length} running`);

@@ -929,7 +929,7 @@ export default class MyDGXPreferences extends ExtensionPreferences {
 
         const appearance = new Adw.PreferencesGroup({title: _('Barra superior')});
         const label = new Adw.SwitchRow({
-            title: _('Mostrar GPU y RAM junto al icono'),
+            title: _('Mostrar GPU, CPU, RAM y disco junto al icono'),
             active: this._settings.showPanelLabel !== false,
         });
         label.connect('notify::active', () => {

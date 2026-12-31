@@ -63,7 +63,7 @@
   "Clave API borrada.": "API key deleted.",
   "%s guardado.": "%s saved.",
   "Barra superior": "Top bar",
-  "Mostrar GPU y RAM junto al icono": "Show GPU and RAM next to the icon",
+  "Mostrar GPU, CPU, RAM y disco junto al icono": "Show GPU, CPU, RAM and disk next to the icon",
   "Terminal": "Terminal",
   "Para la terminal SSH y los agentes de código. Vacío: se detecta GNOME Console, GNOME Terminal, Ptyxis o x-terminal-emulator. El script a ejecutar se añade al final del comando.": "For the SSH terminal and the coding agents. Empty: GNOME Console, GNOME Terminal, Ptyxis or x-terminal-emulator is detected. The script to run is appended to the command.",
   "Comando del terminal (p. ej. gnome-terminal --)": "Terminal command (e.g. gnome-terminal --)",

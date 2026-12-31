@@ -2,6 +2,7 @@ import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Pango from 'gi://Pango';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -99,6 +100,16 @@ class MyDGXProgressItem extends PopupMenu.PopupBaseMenuItem {
     }
 });
 
+/** A small caption over its content, as in the macOS menu bar. */
+function panelColumn(caption, content, styleClass) {
+    const column = verticalBox({y_align: Clutter.ActorAlign.CENTER, style_class: styleClass});
+    const label = new St.Label({text: caption, x_align: Clutter.ActorAlign.CENTER, style_class: 'mydgx-caption'});
+    content.x_align = Clutter.ActorAlign.CENTER;
+    column.add_child(label);
+    column.add_child(content);
+    return {column, label};
+}
+
 const MyDGXIndicator = GObject.registerClass(
 class MyDGXIndicator extends PanelMenu.Button {
     _init(extension, model, gicon) {
@@ -109,17 +120,35 @@ class MyDGXIndicator extends PanelMenu.Button {
         this._avatarKey = '';
 
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box mydgx-panel'});
-        this._iconBin = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: Clutter.ActorAlign.CENTER});
-        this._icon = new St.Icon({gicon, style_class: 'system-status-icon mydgx-panel-icon'});
+        this._iconBin = new St.Widget({layout_manager: new Clutter.BinLayout(), x_expand: false, y_expand: false, y_align: Clutter.ActorAlign.CENTER});
+        this._icon = new St.Icon({
+            gicon,
+            style_class: 'system-status-icon mydgx-panel-icon',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
         this._iconBin.add_child(this._icon);
         this._dot = new St.Widget({
             style_class: 'mydgx-dot mydgx-dot-off',
             x_align: Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.END,
+            // Without expand, BinLayout ignores the alignment and centres it.
+            x_expand: true,
+            y_expand: true,
         });
         this._iconBin.add_child(this._dot);
         this._label = new St.Label({text: 'MyDGX', y_align: Clutter.ActorAlign.CENTER, style_class: 'mydgx-panel-label'});
-        box.add_child(this._iconBin);
+        const title = panelColumn('MyDGX', this._iconBin, 'mydgx-title-column');
+        this._title = title.label;
+        box.add_child(title.column);
+        this._metrics = new St.BoxLayout({style_class: 'mydgx-metrics', visible: false});
+        this._values = ['GPU', 'CPU', 'RAM', 'DISK'].map(caption => {
+            const value = new St.Label({text: '—', style_class: 'mydgx-value'});
+            value.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+            this._metrics.add_child(panelColumn(caption, value, 'mydgx-metric').column);
+            return value;
+        });
+        box.add_child(this._metrics);
         box.add_child(this._label);
         this.add_child(box);
 
@@ -165,9 +194,19 @@ class MyDGXIndicator extends PanelMenu.Button {
     _sync() {
         const model = this._model;
         this._applyAvatarIcon();
+        const showText = model.settings.showPanelLabel !== false;
+        const metrics = showText ? model.panelMetrics : null;
+        metrics?.forEach(({text, level}, index) => {
+            this._values[index].text = text;
+            this._values[index].style_class = `mydgx-value mydgx-value-${level}${text.length > 3 ? ' mydgx-value-long' : ''}`;
+        });
+        this._metrics.visible = metrics !== null;
+        this._title.visible = metrics !== null;
+        this._iconBin.style_class = metrics ? 'mydgx-title-icon' : '';
+        this._icon.style_class = `system-status-icon mydgx-panel-icon${metrics ? ' mydgx-panel-icon-small' : ''}`;
         this._label.text = model.panelLabel;
-        this._label.visible = model.settings.showPanelLabel !== false;
-        this._dot.style_class = `mydgx-dot mydgx-dot-${model.statusLevel}`;
+        this._label.visible = showText && metrics === null;
+        this._dot.style_class = `mydgx-dot mydgx-dot-${model.statusLevel}${metrics ? ' mydgx-dot-small' : ''}`;
         const identity = model.overview?.host?.instance?.display_name
             || model.overview?.host?.instance?.alias
             || model.overview?.host?.hostname

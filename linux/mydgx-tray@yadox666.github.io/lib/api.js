@@ -69,11 +69,14 @@ export class MyDGXClient {
         this._apiKey = apiKey;
         this._timeoutSeconds = timeoutSeconds;
         this._session = new Soup.Session({timeout: timeoutSeconds, user_agent: USER_AGENT});
+        // Switching image or video off waits for ComfyUI to stop and unload.
+        this._slowSession = new Soup.Session({timeout: Math.max(90, timeoutSeconds), user_agent: USER_AGENT});
         // Plain http (through the SSH tunnel) has no TLS to pin, so a stale CA path must not block it.
         const ca = this._base.startsWith('https:') ? expandHome(connection.caCertificatePath ?? '') : '';
         if (ca) {
             try {
                 this._session.tls_database = Gio.TlsFileDatabase.new(ca);
+                this._slowSession.tls_database = this._session.tls_database;
             } catch {
                 throw new ApiError(_('El certificado CA configurado no es válido.'), {tls: true});
             }
@@ -82,9 +85,10 @@ export class MyDGXClient {
 
     abort() {
         this._session.abort();
+        this._slowSession.abort();
     }
 
-    async _request(method, path, body = null) {
+    async _request(method, path, body = null, session = this._session) {
         const message = Soup.Message.new(method, `${this._base}${path}`);
         if (!message)
             throw new ApiError(_('La URL de MyDGX no es válida.'));
@@ -97,7 +101,7 @@ export class MyDGXClient {
         }
         let bytes;
         try {
-            bytes = await this._session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
+            bytes = await session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, null);
         } catch (error) {
             throw new ApiError(error.message, {
                 timeout: isTimeout(error),
@@ -183,6 +187,11 @@ export class MyDGXClient {
     setComfyUIService(running) {
         const action = running ? 'start' : 'stop';
         return this._request('POST', '/api/memory-mode/services/comfyui', {action, confirm: `${action} comfyui`});
+    }
+
+    /** Main image/video switch: off stops that kind, frees its memory and keeps it free until it is on again. */
+    setComfyUIPower(kind, enabled) {
+        return this._request('PUT', `/api/comfyui/power/${checkComfyUIKind(kind)}`, {enabled: Boolean(enabled)}, this._slowSession);
     }
 
     comfyUIModels(kind) {

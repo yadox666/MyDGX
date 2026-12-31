@@ -77,7 +77,7 @@ server.add_handler(null, (_server, msg, path) => {
     if (path === '/api/overview') {
         respond(msg, 200, {
             metrics: {memory_percent: 42.4, memory_used: 50 * 2 ** 30, memory_total: 120 * 2 ** 30,
-                memory_available: 70 * 2 ** 30, gpu_utilization: 12.6},
+                memory_available: 70 * 2 ** 30, gpu_utilization: 12.6, cpu_percent: 71.2, disk_percent: null},
             host: {hostname: 'spark-test', device_model: 'DGX Spark'},
             services: {},
             web_apps: [{name: 'demo', alias: 'Demo', port: 7860, state: 'running', reachable: true}],
@@ -90,6 +90,15 @@ server.add_handler(null, (_server, msg, path) => {
         });
     } else if (path === '/api/jobs') {
         respond(msg, 200, []);
+    } else if (path === '/api/comfyui/power/video' && method === 'PUT') {
+        state.power ??= {};
+        state.power.video = JSON.parse(new TextDecoder().decode(msg.get_request_body().flatten().get_data())).enabled;
+        msg.pause();
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2500, () => {
+            respond(msg, 200, {kind: 'video', enabled: state.power.video, released: true});
+            msg.unpause();
+            return GLib.SOURCE_REMOVE;
+        });
     } else if (path === '/api/profiles/p-chat/runtime-plan') {
         respond(msg, 200, {profile_ids: ['p-chat'], unique_models: 1, shared_models: 0, required_mb: 20480,
             incremental_mb: 20480, reserve_mb: 8192, capacity_mb: 110000, available_mb: 90000,
@@ -299,6 +308,20 @@ async function testClient() {
     const overview = await client.overview();
     check('overview over HTTP', overview.host.hostname === 'spark-test');
     check('API key header sent', state.seenKeys.has(API_KEY));
+    // The switch waits for ComfyUI to unload, longer than the other calls of the same client.
+    const impatient = new Api.MyDGXClient(c, API_KEY, {timeoutSeconds: 1});
+    await impatient.overview();
+    await impatient.setComfyUIPower('video', false);
+    check('video main switch turned off by a slow server', JSON.stringify(state.power) === '{"video":false}', JSON.stringify(state.power));
+    await impatient.setComfyUIPower('video', true);
+    check('video main switch turned on', state.power.video === true);
+    let badKind = null;
+    try {
+        client.setComfyUIPower('audio', false);
+    } catch (e) {
+        badKind = e;
+    }
+    check('unknown kind has no main switch', badKind instanceof Api.ApiError && Object.keys(state.power).length === 1);
     let error = null;
     try {
         await new Api.MyDGXClient(c, 'wrong-key-wrong-key-wrong').overview();
@@ -345,7 +368,9 @@ async function testModel() {
     await model.refresh();
     check('model connects', model.overview?.host?.hostname === 'spark-test', model.lastError ?? '');
     check('status message', model.statusMessage.includes('spark-test'), model.statusMessage);
-    check('panel label', model.panelLabel === 'GPU 13% · RAM 42%', model.panelLabel);
+    check('panel label', model.panelLabel === 'GPU 13% · CPU 71% · RAM 42% · DISK —', model.panelLabel);
+    check('panel colour levels', model.panelMetrics.map(({level}) => level).join() === 'normal,high,normal,unknown',
+        JSON.stringify(model.panelMetrics));
     check('status level ok', model.statusLevel === 'ok');
     check('quick profile is not a user profile', model.runningUserProfileCount === 0);
     check('device model cached in config', Config.loadConfig().connections[0].detectedDeviceModel === 'DGX Spark');

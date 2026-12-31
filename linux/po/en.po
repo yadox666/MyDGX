@@ -1512,8 +1512,8 @@ msgstr "Press any key to close…"
 msgid "Barra superior"
 msgstr "Top bar"
 
-msgid "Mostrar GPU y RAM junto al icono"
-msgstr "Show GPU and RAM next to the icon"
+msgid "Mostrar GPU, CPU, RAM y disco junto al icono"
+msgstr "Show GPU, CPU, RAM and disk next to the icon"
 
 msgid "Idioma"
 msgstr "Language"
@@ -1617,6 +1617,9 @@ msgstr "Image and video"
 msgid "Modelos que el chat (Open WebUI) usa para crear imágenes y vídeos. Se cargan en memoria al generar y puedes vaciarlos cuando necesites sitio."
 msgstr "Models the chat (Open WebUI) uses to create images and videos. They load into memory when generating, and you can empty them when you need room."
 
+msgid "Al apagarlo se detiene lo que esté generando, se libera su memoria y no se vuelve a cargar hasta que lo enciendas."
+msgstr "Turning it off stops what it is generating, frees its memory and keeps it unloaded until you turn it on."
+
 msgid "Cambiar la selección vacía la memoria de imagen y vídeo; el modelo nuevo se carga solo."
 msgstr "Changing the selection empties image and video memory; the new model loads on its own."
 
@@ -1698,6 +1701,12 @@ msgstr "Start"
 msgid "Hacer sitio y arrancar…"
 msgstr "Make room and start…"
 
+msgid "Encendiendo…"
+msgstr "Turning on…"
+
+msgid "Liberando memoria…"
+msgstr "Freeing memory…"
+
 msgid "No disponible"
 msgstr "Not available"
 
@@ -1706,6 +1715,9 @@ msgstr "Loading…"
 
 msgid "ComfyUI está detenido para liberar memoria. Pulsa «Reanudar ComfyUI» en Memoria para volver a generar."
 msgstr "ComfyUI is stopped to free memory. Click «Resume ComfyUI» under Memory to generate again."
+
+msgid "Apagado: no ocupa memoria y el chat no puede generar hasta que lo enciendas."
+msgstr "Off: it uses no memory and chat cannot generate until you turn it on."
 
 msgid "ComfyUI no está instalado. Puedes instalarlo desde el Dashboard."
 msgstr "ComfyUI isn't installed. You can install it from the Dashboard."
@@ -1811,6 +1823,18 @@ msgstr "ComfyUI resumed"
 
 msgid "ComfyUI detenido: su memoria está libre"
 msgstr "ComfyUI stopped: its memory is free"
+
+msgid "Imagen encendida"
+msgstr "Image turned on"
+
+msgid "Imagen apagada: su memoria se está liberando"
+msgstr "Image turned off: its memory is being freed"
+
+msgid "Vídeo encendido"
+msgstr "Video turned on"
+
+msgid "Vídeo apagado: su memoria se está liberando"
+msgstr "Video turned off: its memory is being freed"
 
 msgid "%s disponible en el chat"
 msgstr "%s available in chat"

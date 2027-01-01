@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
 from fastapi.testclient import TestClient
 
 import backend.coding_skills as skills
@@ -544,6 +545,63 @@ See https://github.com/ada-labs/harbor-tools
             )
             self.assertEqual(refused.status_code, 422)
             self.assertIsInstance(refused.json()["detail"], list)
+
+    def delivered(self, skill_id: str, agent: str = "opencode") -> tuple[str, dict]:
+        item = next(item for item in skills.bundle(agent, {skill_id})["skills"] if item["id"] == skill_id)
+        raw = next(file for file in item["files"] if file["path"] == "SKILL.md")["content_base64"]
+        text = __import__("base64").b64decode(raw).decode()
+        return text, yaml.safe_load(text.split("\n---\n", 1)[0][4:])
+
+    def test_manual_delivery_keeps_the_header_valid(self) -> None:
+        markdown = (
+            "---\nname: bug-report\ndescription: \"Writes \\\"good\\\" reports\"\n"
+            "argument-hint: \"[system: x | y] [--review full|lean]\"\n"
+            "metadata:\n  author: someone\n  tags: [a, b]\n---\n\n# Bug\n\nText.\n"
+        )
+        result = skills.import_zip(skill_zip("bug-report", markdown))
+        self.assertEqual(result["repaired"], 0)
+        text, meta = self.delivered("bug-report")
+        self.assertEqual(meta["name"], "bug-report")
+        self.assertEqual(meta["description"], f'{skills.MANUAL_NOTE} Writes "good" reports')
+        self.assertEqual(meta["argument-hint"], "[system: x | y] [--review full|lean]")
+        self.assertEqual(meta["metadata"], {"author": "someone", "tags": ["a", "b"]})
+        self.assertIs(meta["disable-model-invocation"], True)
+        self.assertTrue(text.endswith("# Bug\n\nText.\n"))
+
+    def test_a_broken_header_is_reported_and_repaired_only_on_delivery(self) -> None:
+        markdown = (
+            "---\nname: apple\ndescription: Reductive to its core: every pixel counts\n"
+            "metadata:\n  note: one: two\n---\n\n# Apple\n"
+        )
+        result = skills.import_zip(skill_zip("apple", markdown))
+        self.assertEqual(result["repaired"], 1)
+        stored = skills.get_skill("apple")
+        self.assertEqual(stored["markdown"], markdown)
+        self.assertEqual([item["id"] for item in stored["header_issues"]], ["yaml"])
+        self.assertEqual(stored["security"]["status"], "pass")
+        for issue in stored["header_issues"]:
+            self.assertNotEqual(translate_text(issue["title"], "en"), issue["title"])
+            self.assertNotEqual(translate_text(issue["detail"], "en"), issue["detail"])
+        _, manual = self.delivered("apple")
+        self.assertEqual(manual["description"], f"{skills.MANUAL_NOTE} Reductive to its core: every pixel counts")
+        self.assertEqual(manual["metadata"], {"note": "one: two"})
+        saved = skills.update_skill("apple", skills.SkillUpdate(
+            markdown=markdown.replace("  note: one: two\n", "  note: one\n"), description='Core: "every" pixel',
+            categories=["design"], opencode=True, claude=False, invoke="auto",
+        ))
+        self.assertEqual(saved["header_issues"], [])
+        self.assertEqual(saved["description"], 'Core: "every" pixel')
+        text, auto = self.delivered("apple")
+        self.assertEqual(text, skills.get_skill("apple")["markdown"])
+        self.assertEqual(auto["description"], 'Core: "every" pixel')
+
+    def test_a_missing_description_or_repeated_key_is_filled_in_on_delivery(self) -> None:
+        skills.import_zip(skill_zip("paws", "---\nname: paws\nversion: 1\nversion: 2\n---\n\n# Paws\n\nA playful look: soft.\n"))
+        stored = skills.get_skill("paws")
+        self.assertEqual([item["id"] for item in stored["header_issues"]], ["yaml", "description"])
+        text, meta = self.delivered("paws")
+        self.assertEqual(meta["description"], f"{skills.MANUAL_NOTE} A playful look: soft.")
+        self.assertEqual(text.count("version:"), 1)
 
 
 if __name__ == "__main__":

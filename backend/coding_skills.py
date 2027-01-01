@@ -33,6 +33,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
+import yaml
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
@@ -72,6 +73,7 @@ SKILL_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 READ_SECRET = re.compile(r"(?i)\b(?:read|cat|open|source|load)\b[^\n]{0,80}\.(?:env|pem|key)\b")
 SECRET_QUERY = {"token", "access_token", "key", "api_key", "password"}
+MAX_FRONTMATTER = 64 * 1024
 MANUAL_NOTE = "Only when the user explicitly asks for this skill by name."
 GITHUB = re.compile(
     r"^/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?"
@@ -160,6 +162,33 @@ def _save(payload: dict[str, Any]) -> None:
     _atomic_write(store_path(), payload)
 
 
+def _load_yaml(text: str) -> dict[str, Any] | None:
+    """Parse like the agents do; None when the block is not a valid YAML mapping."""
+    if len(text) > MAX_FRONTMATTER:
+        return None
+    try:
+        data = yaml.safe_load(text)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _unquote(value: str) -> str:
+    if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+        parsed = (_load_yaml(f"v: {value}") or {}).get("v")
+        if isinstance(parsed, str):
+            return parsed
+    return value.strip('"').strip("'")
+
+
+def _yaml_line(key: str, value: str) -> str:
+    """One `key: value` line that always reads back as the same text, quoted only when YAML needs it."""
+    plain = f"{key}: {value}"
+    if _load_yaml(plain) == {key: value}:
+        return plain
+    return f"{key}: {json.dumps(value, ensure_ascii=False)}"
+
+
 def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
     text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if not text.startswith("---\n"):
@@ -192,13 +221,13 @@ def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
                 index += 1
             meta[key] = " ".join(part for part in block if part)
             continue
-        meta[key] = value.strip('"').strip("'")
+        meta[key] = _unquote(value)
         index += 1
     return meta, "\n".join(lines[end + 1:])
 
 
 def _dump_frontmatter(meta: dict[str, str], body: str) -> str:
-    lines = ["---", *[f"{key}: {value}" for key, value in meta.items()], "---", body if body.startswith("\n") else f"\n{body}"]
+    lines = ["---", *[_yaml_line(key, value) for key, value in meta.items()], "---", body if body.startswith("\n") else f"\n{body}"]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -589,13 +618,13 @@ def _replace_frontmatter_field(text: str, key: str, value: str) -> str:
             if rest in {">", "|", ">-", "|-", ">+", "|+"}:
                 while index < end and (not lines[index].strip() or lines[index][0] in " \t"):
                     index += 1
-            kept.append(f"{key}: {value}")
+            kept.append(_yaml_line(key, value))
             replaced = True
             continue
         kept.append(line)
         index += 1
     if not replaced:
-        kept.insert(0, f"{key}: {value}")
+        kept.insert(0, _yaml_line(key, value))
     body = "\n".join(lines[end + 1:])
     return "---\n" + "\n".join(kept) + "\n---\n" + (body if body.endswith("\n") or not body else body + "\n")
 
@@ -1015,6 +1044,7 @@ def _public(skill: dict[str, Any]) -> dict[str, Any]:
         "id": skill["id"],
         "description": _skill_description(skill),
         "security": _scan_skill_files(files if isinstance(files, dict) else {}, skill.get("dropped") or []),
+        "header_issues": _header_issues(str(skill["files"].get("SKILL.md", ""))),
         "categories": skill["categories"],
         "opencode": bool(skill["opencode"]),
         "claude": bool(skill["claude"]),
@@ -1250,7 +1280,8 @@ def _add_skills(
         added.append(skill["id"])
     if added:
         _save(payload)
-    return {"ids": added, "skipped": skipped}
+    repaired = sum(bool(_header_issues(known[skill_id]["files"]["SKILL.md"])) for skill_id in added)
+    return {"ids": added, "skipped": skipped, "repaired": repaired}
 
 
 def _has_frontmatter_skill(data: bytes) -> bool:
@@ -1746,14 +1777,89 @@ def install_marketplace_skill(
     return import_url(url, fetch=fetch)
 
 
-def _deployment_markdown(text: str, manual: bool) -> str:
-    if not manual:
+def _frontmatter_fields(text: str) -> tuple[list[tuple[str, list[str]]], str]:
+    """Top-level fields with their original lines, so nested values survive a repair."""
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    end = next((index for index, line in enumerate(lines[1:], start=1) if line.strip() == "---"), None)
+    if lines[0] != "---" or end is None:
+        raise SkillError("SKILL.md tiene que empezar por un bloque ---")
+    fields: list[tuple[str, list[str]]] = []
+    for line in lines[1:end]:
+        match = re.match(r"([A-Za-z][A-Za-z0-9_-]*)\s*:(?=\s|$)", line)
+        if match:
+            fields.append((match.group(1), [line]))
+        elif fields:
+            fields[-1][1].append(line)
+    return fields, "\n".join(lines[end + 1:])
+
+
+def _repair_field(key: str, lines: list[str]) -> list[str]:
+    """Quote what strict YAML rejects; a nested value that stays broken is dropped."""
+    if _load_yaml("\n".join(lines)) is not None:
+        return lines
+    value = lines[0].split(":", 1)[1].strip()
+    if value:
+        rest = [line.strip() for line in lines[1:] if line.strip()]
+        head = [] if re.fullmatch(r"[>|][0-9+-]*", value) else [value]
+        return [_yaml_line(key, _unquote(" ".join(head + rest)))]
+    nested = [lines[0]]
+    for line in lines[1:]:
+        match = re.match(r"(\s+)([A-Za-z][A-Za-z0-9_-]*):\s+(\S.*)$", line)
+        if match and _load_yaml(line.strip()) is None:
+            line = match.group(1) + _yaml_line(match.group(2), _unquote(match.group(3).strip()))
+        nested.append(line)
+    return nested if _load_yaml("\n".join(nested)) is not None else []
+
+
+def _header_issues(text: str) -> list[dict[str, str]]:
+    """What would stop an agent from loading or choosing the skill if it got the file untouched."""
+    try:
+        fields, _ = _frontmatter_fields(text)
+    except SkillError:
+        return []
+    keys = [key for key, _ in fields]
+    meta = _load_yaml("\n".join(line for _, lines in fields for line in lines))
+    issues = []
+    if meta is None or len(keys) != len(set(keys)):
+        issues.append({
+            "id": "yaml",
+            "title": "Cabecera YAML no válida",
+            "detail": "Algún valor necesita comillas o está repetido, y un agente podría descartar el skill. "
+                      "MyDGX lo corrige al desplegarlo; el original no cambia.",
+        })
+    description = meta.get("description") if meta is not None else _split_frontmatter(text)[0].get("description")
+    if not isinstance(description, str) or not description.strip():
+        issues.append({
+            "id": "description",
+            "title": "Sin descripción en la cabecera",
+            "detail": "El agente no sabría cuándo usar el skill. MyDGX despliega la descripción de esta ficha; "
+                      "revísala y guarda para dejarla en el archivo.",
+        })
+    return issues
+
+
+def _deployment_markdown(text: str, manual: bool, description: str = "") -> str:
+    """The SKILL.md an agent receives: valid YAML, with a description and the manual flag when it applies."""
+    try:
+        fields, body = _frontmatter_fields(text)
+    except SkillError:
         return text
-    meta, body = _split_frontmatter(text)
-    if MANUAL_NOTE not in meta.get("description", ""):
-        meta["description"] = f"{MANUAL_NOTE} {meta.get('description', '')}".strip()
-    meta["disable-model-invocation"] = "true"
-    return _dump_frontmatter(meta, body)
+    if not manual and not _header_issues(text):
+        return text
+    # A repeated key keeps its last value, as the catalog does.
+    header = {key: _repair_field(key, lines) for key, lines in fields}
+    meta = _load_yaml("\n".join(line for lines in header.values() for line in lines)) or {}
+    summary = meta.get("description")
+    if not isinstance(summary, str) or not summary.strip():
+        summary = _split_frontmatter(text)[0].get("description") or description
+    summary = _clean_description(summary)
+    if manual:
+        if MANUAL_NOTE not in summary:
+            summary = f"{MANUAL_NOTE} {summary}".strip()
+        header["disable-model-invocation"] = ["disable-model-invocation: true"]
+    header["description"] = [_yaml_line("description", summary)]
+    lines = [line for field in header.values() for line in field]
+    return "\n".join(["---", *lines, "---", body]).rstrip() + "\n"
 
 
 def bundle(agent: str, selected: set[str] | None = None) -> dict[str, Any]:
@@ -1774,7 +1880,9 @@ def bundle(agent: str, selected: set[str] | None = None) -> dict[str, Any]:
             continue
         files = []
         for name, text in skill["files"].items():
-            content = _deployment_markdown(text, skill["invoke"] == "manual") if name == "SKILL.md" else text
+            content = _deployment_markdown(
+                text, skill["invoke"] == "manual", _skill_description(skill),
+            ) if name == "SKILL.md" else text
             data = content.encode("utf-8")
             files.append({
                 "path": name,

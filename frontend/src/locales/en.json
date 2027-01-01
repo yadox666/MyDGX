@@ -2923,6 +2923,7 @@
   "No se pudo guardar el skill": "The skill could not be saved",
   "Skill eliminado": "Skill deleted",
   "No se pudo eliminar el skill": "The skill could not be deleted",
+  "Con la cabecera mal escrita o sin descripción: {count}. MyDGX la corrige al desplegar.": "With a malformed header or no description: {count}. MyDGX fixes it when deploying.",
   "Importados {count} skills, desactivados hasta que los revises": "Imported {count} skills, disabled until you review them",
   "Importados {count} skills, desactivados hasta que los revises. Omitidos {skipped}.": "Imported {count} skills, disabled until you review them. {skipped} omitted.",
   "Diseño": "Design",

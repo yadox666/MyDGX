@@ -26,7 +26,10 @@ type SkillSummary = {
   files: SkillFile[];
   markdown?: string;
   security?: SkillSecurity;
+  header_issues?: { id: string; title: string; detail: string }[];
 };
+
+type ImportResult = { ids: string[]; skipped?: { path: string }[]; repaired?: number };
 
 type SkillGroup = {
   id: string;
@@ -47,11 +50,13 @@ type MarketplaceSkill = {
   installed: boolean;
 };
 
-function importedNotice(result: { ids: string[]; skipped?: { path: string }[] }) {
+function importedNotice(result: ImportResult) {
   const skipped = result.skipped?.length ?? 0;
-  return skipped
+  const notice = skipped
     ? t("Importados {count} skills, desactivados hasta que los revises. Omitidos {skipped}.", { count: result.ids.length, skipped })
     : t("Importados {count} skills, desactivados hasta que los revises", { count: result.ids.length });
+  if (!result.repaired) return notice;
+  return `${notice.replace(/\.$/, "")}. ${t("Con la cabecera mal escrita o sin descripción: {count}. MyDGX la corrige al desplegar.", { count: result.repaired })}`;
 }
 
 function markdownBody(markdown: string) {
@@ -79,6 +84,9 @@ function frontmatterDescription(markdown: string) {
         index += 1;
       }
       return block.join(" ");
+    }
+    if (rest.length > 1 && rest.startsWith('"') && rest.endsWith('"')) {
+      try { return String(JSON.parse(rest)); } catch { /* not a JSON-style string: strip the quotes below */ }
     }
     return rest.replace(/^["']|["']$/g, "");
   }
@@ -736,7 +744,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   async function importZip(file: File) {
     const body = new FormData();
     body.append("file", file);
-    const result = await skillRequest<{ ids: string[]; skipped?: { path: string }[] }>("/api/coding-skills/import", { method: "POST", body });
+    const result = await skillRequest<ImportResult>("/api/coding-skills/import", { method: "POST", body });
     if (result.ids[0]) setSelected(result.ids[0]);
     return result;
   }
@@ -751,12 +759,14 @@ export default function SkillsView({ notify }: { notify: (message: string, error
     try {
       let imported = 0;
       let skipped = 0;
+      let repaired = 0;
       for (const file of accepted) {
         const result = await importZip(file);
         imported += result.ids.length;
         skipped += result.skipped?.length ?? 0;
+        repaired += result.repaired ?? 0;
       }
-      notify(importedNotice({ ids: Array.from({ length: imported }, (_, index) => String(index)), skipped: Array.from({ length: skipped }, () => ({ path: "" })) }));
+      notify(importedNotice({ ids: Array.from({ length: imported }, (_, index) => String(index)), skipped: Array.from({ length: skipped }, () => ({ path: "" })), repaired }));
       load();
     } catch (error) {
       notify(error instanceof Error ? error.message : t("No se pudo importar el ZIP"), true);
@@ -775,7 +785,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
     event.preventDefault();
     setBusy(true);
     try {
-      const result = await skillRequest<{ ids: string[]; skipped?: { path: string }[] }>("/api/coding-skills/import-url", {
+      const result = await skillRequest<ImportResult>("/api/coding-skills/import-url", {
         method: "POST",
         body: JSON.stringify({ url }),
       });
@@ -814,7 +824,7 @@ export default function SkillsView({ notify }: { notify: (message: string, error
   async function installMarketplace(skill: MarketplaceSkill) {
     setInstalling(skill.id);
     try {
-      const result = await skillRequest<{ ids: string[]; skipped?: { path: string }[] }>("/api/coding-skills/marketplace/install", {
+      const result = await skillRequest<ImportResult>("/api/coding-skills/marketplace/install", {
         method: "POST",
         body: JSON.stringify({ source: skill.source, skill_id: skill.skill_id }),
       });
@@ -1153,6 +1163,13 @@ export default function SkillsView({ notify }: { notify: (message: string, error
                         <li key={item.id}><strong>{item.title}</strong><span>{item.detail}</span></li>
                       ))
                       : <li><strong>{t("Nada que señalar")}</strong><span>{t("No se han detectado inyecciones, secretos ni órdenes ocultas. El test cubre inyección, jailbreak, Unicode oculto, Base64, webhooks, tokens y comandos destructivos. Los ejemplos en código no puntúan.")}</span></li>}
+                  </ul>
+                )}
+                {!!current.header_issues?.length && (
+                  <ul className="skill-security-findings warn">
+                    {current.header_issues.map((item) => (
+                      <li key={item.id}><strong>{item.title}</strong><span>{item.detail}</span></li>
+                    ))}
                   </ul>
                 )}
               </div>

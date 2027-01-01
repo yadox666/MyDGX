@@ -550,6 +550,8 @@ with `SKILL.md`. It is edited as markdown and shown as HTML.
 - A project alias creates `~/opencode/projects/<alias>` or
   `~/claude-code/projects/<alias>` and the session starts there. The same alias
   opens that directory again.
+- If a skill header has invalid YAML or no description, its page says so. MyDGX
+  fixes it in the copy the agent receives; the original stays unchanged.
 - The tray calls `GET /api/coding-skills/bundle` and writes the chosen set
   before opening the terminal. If the dashboard does not answer, it reuses the
   last copy.

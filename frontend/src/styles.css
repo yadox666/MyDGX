@@ -480,10 +480,10 @@ button.no-fit:disabled { cursor: help; pointer-events: auto; color: var(--text-m
 .telemetry-history-heading > div:first-child > small { display: block; margin-top: 6px; color: var(--text-muted); font-size: calc(14px * var(--font-scale)); }
 .telemetry-history-controls { display: flex; align-items: center; gap: 9px; }
 .telemetry-range-selector { display: flex; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-soft); }
-.telemetry-range-selector button { min-width: 44px; height: 34px; padding: 0 10px; color: var(--text-muted); border: 0; border-radius: 6px; background: transparent; font-size: calc(13px * var(--font-scale)); font-weight: 650; cursor: pointer; }
+.telemetry-range-selector button { min-width: 44px; white-space: nowrap; height: 34px; padding: 0 10px; color: var(--text-muted); border: 0; border-radius: 6px; background: transparent; font-size: calc(13px * var(--font-scale)); font-weight: 650; cursor: pointer; }
 .telemetry-range-selector button.active { color: var(--text); background: var(--surface-raised); box-shadow: 0 1px 5px rgba(0,0,0,.08); }
 .telemetry-navigation { display: flex; align-items: center; gap: 5px; }
-.telemetry-navigation .button { height: 34px; padding-inline: 12px; font-size: calc(13px * var(--font-scale)); }
+.telemetry-navigation .button, .telemetry-export { height: 34px; padding-inline: 12px; font-size: calc(13px * var(--font-scale)); }
 .telemetry-history-error { min-height: 40px; padding: 10px 12px; display: flex; align-items: center; gap: 8px; color: var(--red); border: 1px solid color-mix(in srgb, var(--red) 25%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--red) 8%, var(--surface)); font-size: calc(14px * var(--font-scale)); }
 .telemetry-history-error button { margin-left: auto; color: inherit; border: 0; background: transparent; font-size: calc(14px * var(--font-scale)); font-weight: 700; cursor: pointer; }
 .telemetry-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

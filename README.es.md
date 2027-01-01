@@ -26,7 +26,7 @@
 MyDGX reúne en una sola interfaz las tareas habituales de un equipo de IA local:
 
 - monitorización de GPU, CPU, memoria unificada, temperatura, potencia, red y disco;
-- histórico persistente en SQLite con navegación de 1 hora a 7 días;
+- histórico persistente en SQLite con navegación de 1 hora a 1 mes;
 - inventario, inspección y eliminación de modelos;
 - búsqueda en Hugging Face con recomendador para el Spark y comprobación previa
   de las cabeceras GGUF antes de descargar;
@@ -221,7 +221,7 @@ herramientas instaladas.
 
 ![Telemetría del sistema](docs/screenshots/resumen-telemetria-darkmode.png)
 
-- **telemetría histórica** persistente en SQLite, de 1 hora a 7 días, con
+- **telemetría histórica** persistente en SQLite, de 1 hora a 1 mes, con
   navegación hacia atrás;
 - gráficas de utilización y temperatura de GPU, potencia, CPU y memoria, red y
   E/S de disco, con media y máximo del intervalo.
@@ -1045,6 +1045,7 @@ HOST=127.0.0.1
 PORT=8088
 DATABASE_PATH=./data/mydgx.db
 METRICS_RETENTION_HOURS=168
+SYSTEM_METRICS_RETENTION_HOURS=720
 
 ASSISTANT_ENABLED=true
 ASSISTANT_MODEL=llama3.2:3b
@@ -1064,7 +1065,7 @@ Variables destacadas:
 - `LLAMA_CPP_SERVER_PATH`: ejecutable de llama-server;
 - `ENABLE_PROFILE_AUTOSTART`: arranque del perfil predeterminado;
 - `GATEWAY_HOST`, `GATEWAY_PORT`: endpoint OpenAI del perfil activo;
-- `METRICS_INTERVAL_SECONDS`, `METRICS_RETENTION_HOURS`: histórico;
+- `METRICS_INTERVAL_SECONDS`, `METRICS_RETENTION_HOURS`, `SYSTEM_METRICS_RETENTION_HOURS`: histórico;
 - `ENABLE_SYSTEM_UPDATES`, `ENABLE_FIRMWARE_UPDATES`, `ENABLE_SERVICE_CONTROL`: operaciones privilegiadas;
 - `DEVICE_VARIANT_OVERRIDE`: `nvidia`, `asus`, `hp`, `lenovo`, `dell` o `generic` cuando
   la detección automática del chasis no sea suficiente;

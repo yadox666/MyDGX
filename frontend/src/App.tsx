@@ -221,6 +221,7 @@ type ModelMetricsResponse = {
   current: ModelMetric[];
   history: ModelMetric[];
   retention_hours: number;
+  system_retention_hours?: number;
 };
 
 type InstanceAvatarInfo = {
@@ -4626,11 +4627,12 @@ function Dashboard({
   const [history, setHistory] = useState<Metrics[]>([]);
   const [historyMinutes, setHistoryMinutes] = useState(() => {
     const saved = Number(localStorage.getItem("mydgx-history-minutes") || 60);
-    return [60, 360, 1440, 4320, 10080].includes(saved) ? saved : 60;
+    return [60, 360, 1440, 4320, 10080, 43200].includes(saved) ? saved : 60;
   });
   const [historyOffset, setHistoryOffset] = useState(0);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
+  const [historyExporting, setHistoryExporting] = useState(false);
   const [gateway, setGateway] = useState<GatewayConfig | null>(null);
   const [visibleRange, setVisibleRange] = useState({ start: new Date(), end: new Date() });
 
@@ -4668,6 +4670,28 @@ function Dashboard({
       if (request === historyRequest.current) setHistoryLoading(false);
     }
   }, [historyMinutes, historyOffset]);
+
+  async function exportHistory() {
+    setHistoryExporting(true);
+    try {
+      const params = new URLSearchParams({
+        start: visibleRange.start.toISOString(),
+        end: visibleRange.end.toISOString(),
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      });
+      const url = URL.createObjectURL(await apiBlob(`/api/metrics/history.xlsx?${params}`));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `mydgx-telemetry-${localIsoDay(visibleRange.start)}-${localIsoDay(visibleRange.end)}.xlsx`;
+      link.click();
+      URL.revokeObjectURL(url);
+      setHistoryError("");
+    } catch (exportError) {
+      setHistoryError((exportError as Error).message);
+    } finally {
+      setHistoryExporting(false);
+    }
+  }
 
   useEffect(() => {
     localStorage.setItem("mydgx-history-minutes", String(historyMinutes));
@@ -4713,9 +4737,10 @@ function Dashboard({
   });
   const displayedMetrics = history[history.length - 1] ?? m;
   const latestTelemetry = telemetryData[telemetryData.length - 1];
+  const historyRetentionHours = modelMetrics.system_retention_hours ?? modelMetrics.retention_hours;
   const maxHistoryOffset = Math.max(
     0,
-    Math.floor((Math.max(1, modelMetrics.retention_hours) * 60) / historyMinutes) - 1,
+    Math.floor((Math.max(1, historyRetentionHours) * 60) / historyMinutes) - 1,
   );
   const modelHistory = modelMetrics.history.reduce<Record<string, ModelMetric[]>>((groups, sample) => {
     const key = `${sample.profile_id || "standalone"}:${sample.model_id}`;
@@ -4925,7 +4950,8 @@ function Dashboard({
                 [1440, "24 h"],
                 [4320, "3 d"],
                 [10080, "7 d"],
-              ] as const).filter(([minutes]) => minutes <= Math.max(60, modelMetrics.retention_hours * 60)).map(([minutes, label]) => (
+                [43200, t("1 mes")],
+              ] as const).filter(([minutes]) => minutes <= Math.max(60, historyRetentionHours * 60)).map(([minutes, label]) => (
                 <button
                   className={historyMinutes === minutes ? "active" : ""}
                   key={minutes}
@@ -4938,6 +4964,7 @@ function Dashboard({
               <button className="button secondary" disabled={historyOffset === 0} onClick={() => setHistoryOffset(0)}>{t("Ahora")}</button>
               <button className="icon-button" aria-label={t("Periodo siguiente")} disabled={historyOffset === 0} onClick={() => setHistoryOffset((value) => Math.max(0, value - 1))}><ChevronRight size={15} /></button>
             </div>
+            <button className="button secondary telemetry-export" disabled={historyExporting || !history.length} title={t("Descarga el periodo visible en Excel (.xlsx): todas las muestras hasta 24 h y una fila por minuto en periodos mayores")} onClick={() => void exportHistory()}><Download size={14} />{historyExporting ? t("Exportando…") : t("Exportar Excel")}</button>
           </div>
         </div>
         {historyError && <div className="telemetry-history-error"><TriangleAlert size={14} />{historyError}<button onClick={() => void loadHistory()}>{t("Reintentar")}</button></div>}
@@ -5016,7 +5043,7 @@ function Dashboard({
             domain={[0, 100]}
           />
         </div>
-        <p className="telemetry-retention-note">{t("Las muestras se conservan en SQLite durante")}{" "}{modelMetrics.retention_hours || 168}{" "}{t("horas. Las tasas de red y disco se calculan entre muestras consecutivas.")}</p>
+        <p className="telemetry-retention-note">{t("Las muestras se conservan en SQLite durante")}{" "}{historyRetentionHours || 720}{" "}{t("horas. Las tasas de red y disco se calculan entre muestras consecutivas.")}</p>
       </section>
 
       <EnergySection />
@@ -15235,6 +15262,7 @@ function envSettingGroups(): Array<{ title: string; items: Record<string, { labe
       MYDGX_SESSION_TTL_MINUTES: { label: t("Cierre por inactividad (min)"), hint: t("La sesión se renueva mientras usas el dashboard; se cierra tras este tiempo sin actividad") },
       MYDGX_SESSION_MAX_HOURS: { label: t("Duración máxima de la sesión (h)"), hint: t("Tras este tiempo desde que entras hay que volver a escribir la contraseña, aunque sigas trabajando") },
       METRICS_RETENTION_HOURS: { label: t("Retención de métricas (h)"), hint: t("Telemetría que se conserva en la base de datos") },
+      SYSTEM_METRICS_RETENTION_HOURS: { label: t("Retención de la telemetría del sistema (h)"), hint: t("Histórico del equipo para las gráficas y la exportación; nunca menos que la retención de métricas") },
       LOG_RETENTION_DAYS: { label: t("Retención de logs (días)"), hint: t("Eventos y auditoría que se conservan") },
     } },
   ];

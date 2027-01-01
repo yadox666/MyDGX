@@ -3069,5 +3069,10 @@
   "{count} de caché": "{count} from cache",
   "Generando": "Generating",
   "{count} tokens": "{count} tokens",
-  "{count} en cola": "{count} queued"
+  "{count} en cola": "{count} queued",
+  "1 mes": "1 month",
+  "Exportar Excel": "Export Excel",
+  "Descarga el periodo visible en Excel (.xlsx): todas las muestras hasta 24 h y una fila por minuto en periodos mayores": "Downloads the visible period as Excel (.xlsx): every sample up to 24 h and one row per minute for longer periods",
+  "Retención de la telemetría del sistema (h)": "System telemetry retention (h)",
+  "Histórico del equipo para las gráficas y la exportación; nunca menos que la retención de métricas": "Machine history for the charts and the export; never less than the metrics retention"
 }

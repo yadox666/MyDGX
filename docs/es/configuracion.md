@@ -20,7 +20,7 @@ claves y las aplica al momento, salvo las marcadas con reinicio:
 `BENCHMARK_AUTO_NEW_MODELS`, `BENCHMARK_REPETITIONS`, `BENCHMARK_QUIET_SECONDS`,
 `ASSISTANT_ENABLED`, `ASSISTANT_MODEL`, `ENABLE_PROFILE_AUTOSTART` (reinicio),
 `DEFAULT_PROFILE_ID` (reinicio), `PROFILE_START_TIMEOUT_SECONDS`,
-`MYDGX_SESSION_TTL_MINUTES`, `MYDGX_SESSION_MAX_HOURS`, `METRICS_RETENTION_HOURS`
+`MYDGX_SESSION_TTL_MINUTES`, `MYDGX_SESSION_MAX_HOURS`, `METRICS_RETENTION_HOURS`, `SYSTEM_METRICS_RETENTION_HOURS`
 y `LOG_RETENTION_DAYS`.
 
 El token de Hugging Face se comprueba con Hugging Face antes de guardarlo y
@@ -224,7 +224,8 @@ Si era la última publicada, también detiene el proxy.
 | Variable | Por defecto | Descripción |
 |---|---|---|
 | `METRICS_INTERVAL_SECONDS` | `5` | Intervalo de muestreo. |
-| `METRICS_RETENTION_HOURS` | `168` | Horas de histórico de métricas. |
+| `METRICS_RETENTION_HOURS` | `168` | Horas de histórico de métricas por modelo. |
+| `SYSTEM_METRICS_RETENTION_HOURS` | `720` | Horas de histórico de la telemetría del sistema, para las gráficas de hasta 1 mes y la exportación a Excel. Si `METRICS_RETENTION_HOURS` es mayor, se aplica esa. |
 | `LOG_RETENTION_DAYS` | `30` | Días de logs técnicos. |
 
 ## Servicios locales

@@ -1686,5 +1686,6 @@
   "Voces por idioma (MMS)": "Voices by language (MMS)",
   "El texto no contiene caracteres que este modelo sepa leer": "The text has no characters this model can read",
   "{0} no está descargado": "{0} is not downloaded",
-  "Modelo MMS no válido": "Invalid MMS model"
+  "Modelo MMS no válido": "Invalid MMS model",
+  "Zona horaria no válida": "Invalid time zone"
 }

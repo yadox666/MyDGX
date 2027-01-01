@@ -40,13 +40,14 @@ import zlib
 from collections import deque
 from contextlib import asynccontextmanager, closing, suppress
 from contextvars import ContextVar
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Iterable, Literal
 from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # huggingface_hub 1.x sustituye hf_transfer por el cliente Xet. Esta variable
 # debe estar activa antes de importar la librería.
@@ -78,10 +79,12 @@ from backend import qwen_image_continuity
 from backend import scene_continuity
 from backend import visual_chat_commands
 from backend import web_reader
+from backend import xlsx
 from backend.coding_skills import example_skills_versions, register_coding_skill_routes
 from backend import vllm_runtime
 from backend.interface_addrs import net_if_addrs
 from backend.i18n import (
+    active_request_language,
     DEFAULT_LANGUAGE,
     push_request_language,
     request_language,
@@ -125,6 +128,7 @@ class Settings(BaseSettings):
     database_path: str = str(ROOT / "data" / "mydgx.db")
     metrics_interval_seconds: int = 5
     metrics_retention_hours: int = 168
+    system_metrics_retention_hours: int = 720
     log_retention_days: int = 30
     ollama_url: str = "http://127.0.0.1:11434"
     openwebui_url: str = "http://127.0.0.1:3000"
@@ -4926,6 +4930,23 @@ def energy_history_range(start: date | None, end: date | None) -> tuple[date, da
     return start, end
 
 
+def system_metrics_retention_hours() -> int:
+    """Host samples are small, so they outlive the per-model ones; a longer general retention still wins."""
+    return max(1, settings.system_metrics_retention_hours, settings.metrics_retention_hours)
+
+
+def prune_metric_samples() -> None:
+    now = datetime.now(timezone.utc)
+    db.execute(
+        "DELETE FROM metric_samples WHERE created_at < ?",
+        ((now - timedelta(hours=system_metrics_retention_hours())).isoformat(),),
+    )
+    db.execute(
+        "DELETE FROM model_metric_samples WHERE created_at < ?",
+        ((now - timedelta(hours=settings.metrics_retention_hours)).isoformat(),),
+    )
+
+
 async def metrics_sampler() -> None:
     while True:
         await asyncio.sleep(max(2, settings.metrics_interval_seconds))
@@ -4944,10 +4965,7 @@ async def metrics_sampler() -> None:
             await cpu_governor_tick(sample)
             model_samples = await collect_model_metrics()
             persist_model_metrics(model_samples)
-            cutoff = time.time() - settings.metrics_retention_hours * 3600
-            cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
-            db.execute("DELETE FROM metric_samples WHERE created_at < ?", (cutoff_iso,))
-            db.execute("DELETE FROM model_metric_samples WHERE created_at < ?", (cutoff_iso,))
+            prune_metric_samples()
         except Exception as exc:
             with suppress(Exception):
                 db.audit("metrics.sample", "host", False, type(exc).__name__)
@@ -9537,6 +9555,7 @@ EDITABLE_ENV_SETTINGS: dict[str, dict[str, Any]] = {
     "MYDGX_SESSION_TTL_MINUTES": {"attr": "mydgx_session_ttl_minutes", "type": "int", "min": 5, "max": 1440, "restart": False},
     "MYDGX_SESSION_MAX_HOURS": {"attr": "mydgx_session_max_hours", "type": "int", "min": 1, "max": 168, "restart": False},
     "METRICS_RETENTION_HOURS": {"attr": "metrics_retention_hours", "type": "int", "min": 1, "max": 8760, "restart": False},
+    "SYSTEM_METRICS_RETENTION_HOURS": {"attr": "system_metrics_retention_hours", "type": "int", "min": 1, "max": 8760, "restart": False},
     "LOG_RETENTION_DAYS": {"attr": "log_retention_days", "type": "int", "min": 1, "max": 365, "restart": False},
     "MODEL_IMPORT_MAX_GB": {"attr": "model_import_max_gb", "type": "int", "min": 1, "max": 4096, "restart": False},
 }
@@ -10522,45 +10541,157 @@ async def safe_memory_breakdown(*, fresh: bool = False) -> dict[str, Any]:
     return await _cached_async_snapshot(_memory_breakdown_cache, DASHBOARD_SNAPSHOT_TTL_SECONDS, _build, fresh=fresh)
 
 
+METRIC_HISTORY_MAX_POINTS = 800
+METRIC_EXPORT_RAW_SPAN = timedelta(hours=24)
+
+
+def metric_history_window(minutes: int, start: datetime | None, end: datetime | None) -> tuple[datetime, datetime]:
+    """UTC bounds of a telemetry query: an explicit start and end, or the last minutes."""
+    if (start is None) != (end is None):
+        raise HTTPException(status_code=422, detail="start y end deben indicarse juntos")
+    if start is None or end is None:
+        now = datetime.now(timezone.utc)
+        return now - timedelta(minutes=minutes), now
+    start = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start.astimezone(timezone.utc)
+    end = end.replace(tzinfo=timezone.utc) if end.tzinfo is None else end.astimezone(timezone.utc)
+    if start >= end:
+        raise HTTPException(status_code=422, detail="start debe ser anterior a end")
+    retention = system_metrics_retention_hours()
+    if end - start > timedelta(hours=retention):
+        raise HTTPException(status_code=422, detail=f"El intervalo supera la retención de {retention} horas")
+    return start, end
+
+
+def metric_history_rows(start: datetime, end: datetime) -> list[dict[str, Any]]:
+    """Evenly spaced samples, first and last included. The ids are picked on the index, so a month
+    does not load half a million rows."""
+    bounds = (start.isoformat(), end.isoformat())
+    total = db.rows(
+        "SELECT COUNT(*) AS total FROM metric_samples WHERE created_at >= ? AND created_at <= ?", bounds,
+    )[0]["total"]
+    stride = max(1, math.ceil(total / METRIC_HISTORY_MAX_POINTS))
+    if stride == 1:
+        return db.rows(
+            "SELECT * FROM metric_samples WHERE created_at >= ? AND created_at <= ? ORDER BY created_at ASC", bounds,
+        )
+    return db.rows(
+        """
+        SELECT * FROM metric_samples WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY created_at) AS position
+                FROM metric_samples WHERE created_at >= ? AND created_at <= ?
+            ) WHERE (position - 1) % ? = 0 OR position = ?
+        ) ORDER BY created_at ASC
+        """,
+        (*bounds, stride, total),
+    )
+
+
 @app.get("/api/metrics/history", dependencies=secure)
 async def metrics_history(
-    minutes: int = Query(default=60, ge=1, le=10080),
+    minutes: int = Query(default=60, ge=1, le=43200),
     start: datetime | None = Query(default=None),
     end: datetime | None = Query(default=None),
 ) -> list[dict[str, Any]]:
-    if (start is None) != (end is None):
-        raise HTTPException(status_code=422, detail="start y end deben indicarse juntos")
-    if start is not None and end is not None:
-        start = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start.astimezone(timezone.utc)
-        end = end.replace(tzinfo=timezone.utc) if end.tzinfo is None else end.astimezone(timezone.utc)
-        if start >= end:
-            raise HTTPException(status_code=422, detail="start debe ser anterior a end")
-        maximum_span = timedelta(hours=max(1, settings.metrics_retention_hours))
-        if end - start > maximum_span:
-            raise HTTPException(
-                status_code=422,
-                detail=f"El intervalo supera la retención de {settings.metrics_retention_hours} horas",
-            )
-        cutoff = start.isoformat()
-        upper_bound = end.isoformat()
-    else:
-        cutoff = datetime.fromtimestamp(time.time() - minutes * 60, timezone.utc).isoformat()
-        upper_bound = datetime.now(timezone.utc).isoformat()
-    rows = db.rows(
+    return await asyncio.to_thread(metric_history_rows, *metric_history_window(minutes, start, end))
+
+
+def metrics_export(start: datetime, end: datetime, zone: tzinfo | None, zone_label: str) -> bytes:
+    """Every sample up to a day, one row per minute beyond it. Rates come from the counter deltas
+    between rows and stay empty on the first row and after a counter reset."""
+    per_minute = end - start > METRIC_EXPORT_RAW_SPAN
+    english = active_request_language() == "en"
+    query = f"""
+        SELECT MAX(created_at) AS created_at, COUNT(*) AS samples,
+            AVG(gpu_utilization) AS gpu, MAX(gpu_utilization) AS gpu_max,
+            AVG(gpu_temperature) AS gpu_temperature, MAX(gpu_temperature) AS gpu_temperature_max,
+            AVG(soc_temperature) AS soc_temperature, MAX(soc_temperature) AS soc_temperature_max,
+            AVG(gpu_power_watts) AS power, MAX(gpu_power_watts) AS power_max,
+            AVG(gpu_clock_mhz) AS clock, AVG(cpu_percent) AS cpu,
+            AVG(memory_percent) AS memory_percent, AVG(memory_used) AS memory_used,
+            AVG(disk_percent) AS disk_percent, AVG(disk_used) AS disk_used,
+            network_received, network_sent, disk_read_bytes, disk_write_bytes
+        FROM metric_samples WHERE created_at >= ? AND created_at <= ?
+        GROUP BY {"substr(created_at, 1, 16)" if per_minute else "created_at"}
+        ORDER BY 1
         """
-        SELECT * FROM metric_samples
-        WHERE created_at >= ? AND created_at <= ?
-        ORDER BY created_at ASC
-        """,
-        (cutoff, upper_bound),
+    with db.connect() as connection:
+        # Grouping a month sorts half a million rows; keep that out of the temporary directory.
+        connection.execute("PRAGMA temp_store=MEMORY")
+        rows = [dict(row) for row in connection.execute(query, (start.isoformat(), end.isoformat()))]
+    # (column, Spanish title, English title, divisor, decimals, only with one row per minute)
+    gauges = (
+        ("gpu", "GPU (%)", "GPU (%)", 1, 1, False),
+        ("gpu_max", "GPU máx. (%)", "GPU max (%)", 1, 1, True),
+        ("gpu_temperature", "Temperatura GPU (°C)", "GPU temperature (°C)", 1, 1, False),
+        ("gpu_temperature_max", "Temperatura GPU máx. (°C)", "GPU temperature max (°C)", 1, 1, True),
+        ("soc_temperature", "Temperatura SoC (°C)", "SoC temperature (°C)", 1, 1, False),
+        ("soc_temperature_max", "Temperatura SoC máx. (°C)", "SoC temperature max (°C)", 1, 1, True),
+        ("power", "Potencia GPU (W)", "GPU power (W)", 1, 1, False),
+        ("power_max", "Potencia GPU máx. (W)", "GPU power max (W)", 1, 1, True),
+        ("clock", "Reloj GPU (MHz)", "GPU clock (MHz)", 1, 0, False),
+        ("cpu", "CPU (%)", "CPU (%)", 1, 1, False),
+        ("memory_percent", "Memoria (%)", "Memory (%)", 1, 1, False),
+        ("memory_used", "Memoria usada (GiB)", "Memory used (GiB)", 1024 ** 3, 2, False),
+        ("disk_percent", "Disco (%)", "Disk (%)", 1, 1, False),
+        ("disk_used", "Disco usado (GiB)", "Disk used (GiB)", 1024 ** 3, 2, False),
     )
-    if len(rows) <= 800:
-        return rows
-    stride = max(1, math.ceil(len(rows) / 800))
-    sampled = rows[::stride]
-    if sampled[-1]["id"] != rows[-1]["id"]:
-        sampled.append(rows[-1])
-    return sampled
+    gauges = tuple(gauge for gauge in gauges if per_minute or not gauge[5])
+    counters = (
+        ("network_received", "Red recibido (MiB/s)", "Network received (MiB/s)"),
+        ("network_sent", "Red enviado (MiB/s)", "Network sent (MiB/s)"),
+        ("disk_read_bytes", "Lectura de disco (MiB/s)", "Disk read (MiB/s)"),
+        ("disk_write_bytes", "Escritura de disco (MiB/s)", "Disk write (MiB/s)"),
+    )
+    header = [
+        f"{'Date and time' if english else 'Fecha y hora'} ({zone_label})",
+        *(gauge[2 if english else 1] for gauge in gauges),
+        *(counter[2 if english else 1] for counter in counters),
+        "Samples" if english else "Muestras",
+    ]
+
+    def lines() -> Iterable[list[Any]]:
+        previous: dict[str, Any] | None = None
+        previous_at: datetime | None = None
+        for row in rows:
+            created = datetime.fromisoformat(row["created_at"])
+            seconds = (created - previous_at).total_seconds() if previous_at else 0.0
+            line: list[Any] = [created.astimezone(zone)]
+            for column, _, _, divisor, decimals, _ in gauges:
+                value = row[column]
+                line.append(None if value is None else round(value / divisor, decimals))
+            for column, _, _ in counters:
+                prior = previous[column] if previous else 0
+                delta = row[column] - prior
+                line.append(round(delta / seconds / 1024 ** 2, 3) if prior > 0 and delta >= 0 and seconds > 0 else None)
+            line.append(row["samples"])
+            previous, previous_at = row, created
+            yield line
+
+    return xlsx.workbook("Telemetry" if english else "Telemetría", header, lines())
+
+
+@app.get("/api/metrics/history.xlsx", dependencies=secure)
+async def metrics_history_export(
+    minutes: int = Query(default=60, ge=1, le=43200),
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    timezone_name: str | None = Query(default=None, alias="tz", max_length=64),
+) -> Response:
+    first, last = metric_history_window(minutes, start, end)
+    zone: tzinfo | None = None
+    if timezone_name:
+        try:
+            zone = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail="Zona horaria no válida") from exc
+    content = await asyncio.to_thread(metrics_export, first, last, zone, timezone_name or "Spark")
+    filename = f"mydgx-telemetry-{first.astimezone(zone):%Y%m%d-%H%M}-{last.astimezone(zone):%Y%m%d-%H%M}.xlsx"
+    return Response(
+        content,
+        media_type=xlsx.MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/energy", dependencies=secure)
@@ -10651,6 +10782,7 @@ async def model_metrics_history(
         "current": current,
         "history": history,
         "retention_hours": settings.metrics_retention_hours,
+        "system_retention_hours": system_metrics_retention_hours(),
     }
 
 
@@ -33624,7 +33756,7 @@ ASSISTANT_TOOLS = [
     assistant_tool(
         "get_metrics_summary",
         "Resume telemetría histórica del host en un intervalo reciente.",
-        {"minutes": {"type": "integer", "minimum": 1, "maximum": 10080, "default": 60}},
+        {"minutes": {"type": "integer", "minimum": 1, "maximum": 43200, "default": 60}},
     ),
     assistant_tool(
         "get_model_metrics",
@@ -34296,8 +34428,8 @@ async def execute_assistant_read_tool(name: str, arguments: dict[str, Any], lang
     if name == "get_overview":
         return await overview()
     if name == "get_metrics_summary":
-        minutes = max(1, min(10080, int(arguments.get("minutes") or 60)))
-        return summarize_metric_rows(await metrics_history(minutes=minutes), minutes)
+        minutes = max(1, min(43200, int(arguments.get("minutes") or 60)))
+        return summarize_metric_rows(await metrics_history(minutes=minutes, start=None, end=None), minutes)
     if name == "get_model_metrics":
         minutes = max(1, min(10080, int(arguments.get("minutes") or 60)))
         profile_id = str(arguments.get("profile_id") or "")[:80] or None

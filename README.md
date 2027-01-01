@@ -26,7 +26,7 @@
 MyDGX brings the everyday tasks of a local AI machine together in a single interface:
 
 - monitoring of GPU, CPU, unified memory, temperature, power, network and disk;
-- persistent history in SQLite, browsable from 1 hour to 7 days;
+- persistent history in SQLite, browsable from 1 hour to 1 month;
 - model inventory, inspection and removal;
 - Hugging Face search with a recommender for the Spark and a pre-check of the
   GGUF headers before downloading;
@@ -220,7 +220,7 @@ installed tools.
 
 ![System telemetry](docs/screenshots/resumen-telemetria-darkmode.png)
 
-- persistent **historical telemetry** in SQLite, from 1 hour to 7 days, with
+- persistent **historical telemetry** in SQLite, from 1 hour to 1 month, with
   backward navigation;
 - charts for GPU utilization and temperature, power, CPU and memory, network and
   disk I/O, with the interval's average and maximum.
@@ -1042,6 +1042,7 @@ HOST=127.0.0.1
 PORT=8088
 DATABASE_PATH=./data/mydgx.db
 METRICS_RETENTION_HOURS=168
+SYSTEM_METRICS_RETENTION_HOURS=720
 
 ASSISTANT_ENABLED=true
 ASSISTANT_MODEL=llama3.2:3b
@@ -1061,7 +1062,7 @@ Key variables:
 - `LLAMA_CPP_SERVER_PATH`: llama-server executable;
 - `ENABLE_PROFILE_AUTOSTART`: startup of the default profile;
 - `GATEWAY_HOST`, `GATEWAY_PORT`: OpenAI endpoint of the active profile;
-- `METRICS_INTERVAL_SECONDS`, `METRICS_RETENTION_HOURS`: history;
+- `METRICS_INTERVAL_SECONDS`, `METRICS_RETENTION_HOURS`, `SYSTEM_METRICS_RETENTION_HOURS`: history;
 - `ENABLE_SYSTEM_UPDATES`, `ENABLE_FIRMWARE_UPDATES`, `ENABLE_SERVICE_CONTROL`: privileged operations;
 - `DEVICE_VARIANT_OVERRIDE`: `nvidia`, `asus`, `hp`, `lenovo`, `dell` or `generic` when
   automatic chassis detection is not enough;

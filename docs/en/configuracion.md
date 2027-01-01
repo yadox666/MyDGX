@@ -20,7 +20,7 @@ and applies them immediately, except those marked as requiring a restart:
 `BENCHMARK_AUTO_NEW_MODELS`, `BENCHMARK_REPETITIONS`, `BENCHMARK_QUIET_SECONDS`,
 `ASSISTANT_ENABLED`, `ASSISTANT_MODEL`, `ENABLE_PROFILE_AUTOSTART` (restart),
 `DEFAULT_PROFILE_ID` (restart), `PROFILE_START_TIMEOUT_SECONDS`,
-`MYDGX_SESSION_TTL_MINUTES`, `MYDGX_SESSION_MAX_HOURS`, `METRICS_RETENTION_HOURS`
+`MYDGX_SESSION_TTL_MINUTES`, `MYDGX_SESSION_MAX_HOURS`, `METRICS_RETENTION_HOURS`, `SYSTEM_METRICS_RETENTION_HOURS`
 and `LOG_RETENTION_DAYS`.
 
 The Hugging Face token is checked with Hugging Face before it is saved and
@@ -222,7 +222,8 @@ If it was the last one published, the proxy stops too.
 | Variable | Default | Description |
 |---|---|---|
 | `METRICS_INTERVAL_SECONDS` | `5` | Sampling interval. |
-| `METRICS_RETENTION_HOURS` | `168` | Hours of metrics history. |
+| `METRICS_RETENTION_HOURS` | `168` | Hours of per-model metrics history. |
+| `SYSTEM_METRICS_RETENTION_HOURS` | `720` | Hours of system telemetry history, for the charts of up to 1 month and the Excel export. If `METRICS_RETENTION_HOURS` is longer, that one applies. |
 | `LOG_RETENTION_DAYS` | `30` | Days of technical logs. |
 
 ## Local services

@@ -30,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 from unittest.mock import ANY, AsyncMock, MagicMock, mock_open, patch
+from xml.etree import ElementTree
 
 import httpx
 from fastapi import HTTPException
@@ -9705,6 +9706,110 @@ class ProfileApiTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(invalid.status_code, 422)
+        db.path = original_path
+
+    def insert_metric_samples(self, samples: list[tuple[datetime, float, int]]) -> None:
+        with db.connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO metric_samples(
+                    created_at,cpu_percent,memory_percent,memory_used,memory_total,gpu_utilization,
+                    gpu_temperature,gpu_power_watts,disk_percent,disk_used,disk_total,
+                    disk_read_bytes,disk_write_bytes,network_sent,network_received
+                ) VALUES(?,10,20,1073741824,10,?,50,40,50,5,10,1,1,1,?)
+                """,
+                [(created.isoformat(), gpu, received) for created, gpu, received in samples],
+            )
+            connection.commit()
+
+    def test_metrics_history_covers_a_month_with_bounded_points(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "metrics-month.db"
+            with TestClient(app) as client:
+                first = datetime(2024, 1, 1, tzinfo=timezone.utc)
+                last = first + timedelta(days=30)
+                self.insert_metric_samples([(first + timedelta(minutes=20 * step), 30, 1) for step in range(2161)])
+                query = {"start": first.isoformat(), "end": last.isoformat()}
+                points = client.get("/api/metrics/history", params=query).json()
+                self.assertLessEqual(len(points), main_module.METRIC_HISTORY_MAX_POINTS + 1)
+                self.assertEqual(points[0]["created_at"], first.isoformat())
+                self.assertEqual(points[-1]["created_at"], last.isoformat())
+                too_long = {**query, "end": (last + timedelta(hours=1)).isoformat()}
+                self.assertEqual(client.get("/api/metrics/history", params=too_long).status_code, 422)
+                self.assertEqual(client.get("/api/metrics/history.xlsx", params=too_long).status_code, 422)
+        db.path = original_path
+
+    def test_metrics_history_exports_an_excel_file(self) -> None:
+        def sheet(content: bytes) -> list[dict[str, str]]:
+            space = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                self.assertIsNone(archive.testzip())
+                root = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+            return [
+                {re.sub(r"\d", "", cell.get("r", "")): "".join(cell.itertext()) for cell in row}
+                for row in root.iter(f"{space}row")
+            ]
+
+        original_path = db.path
+        mib = 1024 ** 2
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "metrics-export.db"
+            with TestClient(app) as client:
+                first = datetime(2024, 1, 1, 12, tzinfo=timezone.utc)
+                self.insert_metric_samples([
+                    (first, 10, 1 * mib),
+                    (first + timedelta(seconds=10), 30, 21 * mib),
+                    (first + timedelta(seconds=70), 50, 5 * mib),
+                ])
+                query = {"start": first.isoformat(), "end": (first + timedelta(hours=1)).isoformat(), "tz": "Europe/Madrid"}
+                response = client.get("/api/metrics/history.xlsx", params=query)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["content-type"], main_module.xlsx.MEDIA_TYPE)
+                self.assertIn("mydgx-telemetry-20240101-1300", response.headers["content-disposition"])
+                raw = sheet(response.content)
+                columns = {title: letter for letter, title in raw[0].items()}
+                received = columns["Red recibido (MiB/s)"]
+                self.assertEqual(len(raw), 4)
+                self.assertNotIn("GPU máx. (%)", columns)
+                self.assertAlmostEqual(float(raw[1]["A"]), 45292 + 13 / 24, places=6)
+                self.assertEqual(raw[1][columns["Memoria usada (GiB)"]], "1.0")
+                self.assertNotIn(received, raw[1])
+                self.assertEqual(raw[2][received], "2.0")
+                self.assertNotIn(received, raw[3])
+
+                query["end"] = (first + timedelta(days=2)).isoformat()
+                minutes = sheet(client.get(
+                    "/api/metrics/history.xlsx", params=query, headers={"X-MyDGX-Language": "en"},
+                ).content)
+                columns = {title: letter for letter, title in minutes[0].items()}
+                self.assertEqual(len(minutes), 3)
+                self.assertEqual(minutes[1][columns["GPU (%)"]], "20.0")
+                self.assertEqual(minutes[1][columns["GPU max (%)"]], "30.0")
+                self.assertEqual(minutes[1][columns["Samples"]], "2")
+                self.assertEqual(client.get("/api/metrics/history.xlsx", params={"tz": "../etc/passwd"}).status_code, 422)
+        db.path = original_path
+
+    def test_system_samples_outlive_model_samples(self) -> None:
+        original_path = db.path
+        with tempfile.TemporaryDirectory() as directory:
+            db.path = Path(directory) / "metrics-prune.db"
+            db.initialize()
+            now = datetime.now(timezone.utc)
+            self.insert_metric_samples([(now - timedelta(days=days), 1, 1) for days in (31, 29, 1)])
+            for days in (8, 1):
+                db.execute(
+                    "INSERT INTO model_metric_samples(created_at,model_id,model_name,engine,attribution) VALUES(?,?,?,?,?)",
+                    ((now - timedelta(days=days)).isoformat(), "m", "m", "vllm", "process"),
+                )
+            with patch.object(main_module.settings, "metrics_retention_hours", 168), \
+                    patch.object(main_module.settings, "system_metrics_retention_hours", 720):
+                main_module.prune_metric_samples()
+                self.assertEqual(db.rows("SELECT COUNT(*) AS n FROM metric_samples")[0]["n"], 2)
+                self.assertEqual(db.rows("SELECT COUNT(*) AS n FROM model_metric_samples")[0]["n"], 1)
+            with patch.object(main_module.settings, "metrics_retention_hours", 2000), \
+                    patch.object(main_module.settings, "system_metrics_retention_hours", 720):
+                self.assertEqual(main_module.system_metrics_retention_hours(), 2000)
         db.path = original_path
 
     def test_job_status_endpoint_returns_current_progress_and_events(self) -> None:

@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -55,6 +56,31 @@ class PromptLibraryTests(unittest.TestCase):
         self.assertTrue(reserved.isdisjoint(commands))
         spanish = prompt_library.workspace_prompt(prompt_library.workspace_catalog()[0], "es")
         self.assertIn("prompt", spanish["content"].casefold())
+
+    def test_visual_forms_offer_matching_menus_in_both_languages(self) -> None:
+        field = re.compile(r"{{\s*(\w+)\s*\|\s*([^}]+?)\s*}}")
+        entries = {entry["command"]: entry for entry in prompt_library.workspace_catalog()}
+        for command, menus in (
+            ("image-prompt", ["style", "framing", "camera_angle", "light", "time_of_day", "depth_of_field"]),
+            ("video-prompt", ["camera_move", "framing", "light", "time_of_day"]),
+        ):
+            sizes = {}
+            for language, neutral in (("en", "no preference"), ("es", "sin preferencia")):
+                content = prompt_library.workspace_prompt(entries[command], language)["content"]
+                fields = field.findall(content)
+                self.assertEqual(len(fields), content.count("{{"))
+                self.assertTrue(all(':label="' in definition for _, definition in fields))
+                selects = [(name, definition) for name, definition in fields if definition.startswith("select:")]
+                self.assertEqual([name for name, _ in selects], menus)
+                sizes[language] = []
+                for name, definition in selects:
+                    options = json.loads(re.search(r":options=(\[.*?\])", definition).group(1))
+                    self.assertEqual(options[0], neutral)
+                    self.assertTrue(definition.endswith(f':default="{neutral}"'))
+                    self.assertEqual(len(options), len(set(options)), name)
+                    self.assertLessEqual(len(options), 13, name)
+                    sizes[language].append(len(options))
+            self.assertEqual(sizes["en"], sizes["es"])
 
 
 class OpenWebUIPromptSeedTests(unittest.TestCase):

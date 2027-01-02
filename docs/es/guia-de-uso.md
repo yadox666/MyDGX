@@ -63,7 +63,9 @@ En Open WebUI, `/build-prompt` abre un formulario para redactar un prompt. El
 preset **Constructor de prompts** (o **Prompt builder**) usa el primer modelo de
 chat cargado, busca borradores en la biblioteca local y devuelve un prompt
 copiable. Los comandos `/summarize-text`, `/code-review`, `/image-prompt` y
-`/video-prompt` cubren tareas frecuentes. Activa las herramientas de MyDGX en el
+`/video-prompt` cubren tareas frecuentes. Los dos últimos traen desplegables de
+estilo, encuadre, luz, hora y cámara; lo que dejes en «sin preferencia» lo decide
+el modelo. Activa las herramientas de MyDGX en el
 chat si el modelo debe consultar la biblioteca. La búsqueda en prompts.chat
 permanece apagada salvo que pongas `MYDGX_PROMPTS_CHAT_REMOTE=true`. Para
 ampliar la biblioteca local con el CSV CC0 de prompts.chat:

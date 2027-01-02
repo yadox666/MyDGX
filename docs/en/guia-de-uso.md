@@ -62,7 +62,9 @@ Two modes:
 In Open WebUI, `/build-prompt` opens a form for drafting a prompt. The
 **Prompt builder** preset uses the first loaded chat model, searches the local
 library, and returns a copyable prompt. `/summarize-text`, `/code-review`,
-`/image-prompt` and `/video-prompt` cover frequent tasks. Turn on the MyDGX
+`/image-prompt` and `/video-prompt` cover frequent tasks. The last two have menus
+for style, framing, light, time of day and camera; the model decides whatever you
+leave at "no preference". Turn on the MyDGX
 tools in the chat if the model should query the library. Search on prompts.chat
 stays off unless you set `MYDGX_PROMPTS_CHAT_REMOTE=true`. To extend the local
 library with the CC0 prompts.chat CSV: `python -m backend.prompt_library --refresh`.
